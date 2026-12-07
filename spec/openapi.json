@@ -17050,6 +17050,307 @@
         "x-sortyard-mcp-tool": "list_item_runs"
       }
     },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/findings": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getItemFindings",
+        "summary": "One item's review findings and answers, round by round",
+        "tags": [
+          "Work"
+        ],
+        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item_id",
+                    "open",
+                    "rounds"
+                  ],
+                  "properties": {
+                    "item_id": {
+                      "type": "string"
+                    },
+                    "open": {
+                      "description": "Findings open after the last round whose count is known; null before any review.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "rounds": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "round",
+                          "kind",
+                          "sequence",
+                          "head",
+                          "at",
+                          "findings",
+                          "open"
+                        ],
+                        "properties": {
+                          "round": {
+                            "description": "The round's place among the item's rounds, from 1.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "kind": {
+                            "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043) or fix (the fix round the review's findings went to).",
+                            "type": "string",
+                            "enum": [
+                              "review",
+                              "verify",
+                              "fix"
+                            ]
+                          },
+                          "sequence": {
+                            "description": "The stay (listItemRuns) of the round: its reviewing or fixing stay.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "head": {
+                            "description": "The head commit the round reviewed, or the fix left.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "at": {
+                            "description": "When the round ended.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "verdict": {
+                            "description": "A review or verify round's verdict: approved or findings.",
+                            "type": "string",
+                            "enum": [
+                              "approved",
+                              "findings"
+                            ]
+                          },
+                          "committed": {
+                            "description": "A fix round: whether it changed the head; null where a head is not known.",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "to": {
+                            "description": "A fix round: the state the fix left for (checks after the fix, a decision, a wait).",
+                            "type": "string"
+                          },
+                          "dropped": {
+                            "description": "Findings the reviewer raised that did not fit its result, counted.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "recorded": {
+                            "description": "A verify round: the recorded findings it judged, each with whether it found it fixed.",
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "index",
+                                "kind"
+                              ],
+                              "properties": {
+                                "index": {
+                                  "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "kind": {
+                                  "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "security",
+                                    "data-loss",
+                                    null
+                                  ]
+                                },
+                                "fixed": {
+                                  "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
+                                  "type": "boolean"
+                                },
+                                "answer": {
+                                  "description": "A fix round's answer to the finding (SY-DEC-043): fixed, already-fixed, stale, disagree or conflicts-with; null where the fixer gave no valid answer.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "fixed",
+                                    "already-fixed",
+                                    "stale",
+                                    "disagree",
+                                    "conflicts-with",
+                                    null
+                                  ]
+                                },
+                                "with": {
+                                  "description": "For conflicts-with: the index of the other finding.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            }
+                          },
+                          "findings": {
+                            "description": "A review or verify round: the findings that block, which the fix is handed. A fix round: the same findings, each with the fixer's answer; null when the fix gave no answers (a table before SY-DEC-043).",
+                            "type": [
+                              "array",
+                              "null"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "index",
+                                "kind"
+                              ],
+                              "properties": {
+                                "index": {
+                                  "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "kind": {
+                                  "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "security",
+                                    "data-loss",
+                                    null
+                                  ]
+                                },
+                                "fixed": {
+                                  "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
+                                  "type": "boolean"
+                                },
+                                "answer": {
+                                  "description": "A fix round's answer to the finding (SY-DEC-043): fixed, already-fixed, stale, disagree or conflicts-with; null where the fixer gave no valid answer.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "fixed",
+                                    "already-fixed",
+                                    "stale",
+                                    "disagree",
+                                    "conflicts-with",
+                                    null
+                                  ]
+                                },
+                                "with": {
+                                  "description": "For conflicts-with: the index of the other finding.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            }
+                          },
+                          "open": {
+                            "description": "Findings open after the round: a review's or verify round's blocking findings; after a fix, those not answered fixed, already-fixed or stale (disagree and conflicts-with leave a finding open; under SY-DEC-043 they do not block the merge). Null after a fix that gave no answers: its verify round counts them.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "filer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "get_item_findings"
+      }
+    },
     "/v1/workspaces/{workspace_id}/backlog": {
       "parameters": [
         {

@@ -373,6 +373,7 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
     assert call("GET", "/items/item-1") == 200
     assert call("GET", "/items/item-1/timeline") == 200
     assert call("GET", "/items/item-1/runs") == 200
+    assert call("GET", "/items/item-1/findings") == 200
     # No other operation of the matrix: the roles say so, and so do the calls.
     allowed = {
         "getSession",
@@ -383,6 +384,7 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
         "getItem",
         "getItemTimeline",
         "listItemRuns",
+        "getItemFindings",
     }
     assert {op for op, o in permissions.OPERATIONS.items() if "filer" in o.roles} == allowed
     assert not permissions.capabilities("filer")

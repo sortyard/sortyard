@@ -660,6 +660,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "getItemFindings": "GET",
         "listItemRuns": "GET",
         "requestItemChange": "POST",
         "amendItem": "POST",

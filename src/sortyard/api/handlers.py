@@ -16,7 +16,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -1514,11 +1514,133 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(row["detail"] or {}))),
+            "detail": _masked(_named(_shown(_evidence(row["detail"] or {})))),
         }
         for row in rows
     ]
     return Reply(200, {"items": runs})
+
+
+# An item's findings, round by round (getItemFindings; the plan's R1, the owner's convergence
+# signal: open findings should fall round on round to zero). Read from the item's stays: a
+# review's findings are the detail of the fixing stay it sent the item to, a verify round's report
+# is kept on its reviewing stay as it closes (sortyard.kernel.item), and a fix's answers
+# (SY-DEC-043) are the detail of the stay the fix left for. Served as the listItemRuns rules
+# allow: each finding by its place and its blocking kind, an answer by its code, never a key,
+# a text or a reason a worker wrote.
+ANSWER_CODES = {"f": "fixed", "a": "already-fixed", "s": "stale", "d": "disagree"}
+SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.worker.SETTLED
+CONFLICTS = re.compile(r"c(\d+)")
+_FINDING_RUNS = (
+    "SELECT sequence, state, from_state, cause, entered_at, left_at, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+def _kind(found: Any) -> str | None:
+    kind = found.get("kind") if isinstance(found, dict) else None
+    return kind if kind in BLOCKING else None
+
+
+def _answer(code: str) -> dict[str, Any]:
+    """One finding's answer from its code in a fix's `answers.codes` (sortyard.services.worker)."""
+    if code in ANSWER_CODES:
+        return {"answer": ANSWER_CODES[code]}
+    if matched := CONFLICTS.fullmatch(code):
+        return {"answer": "conflicts-with", "with": int(matched.group(1))}
+    return {"answer": None}  # "-": no valid answer
+
+
+def _head(detail: Mapping[str, Any]) -> str | None:
+    head = detail.get("head")
+    return (
+        head
+        if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", head)
+        else None
+    )
+
+
+def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The review, verify and fix rounds of an item's stays (in sequence order), each with its
+    findings and how many were open after it."""
+    rounds: list[dict[str, Any]] = []
+    handed: dict[str, Any] | None = None  # the round whose findings the open fix answers
+    fixing: Mapping[str, Any] | None = None  # that fix's stay, while the item is in it
+    for n, row in enumerate(rows):
+        detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        before = rows[n - 1] if n else None
+        if before is not None and before["state"] == "reviewing" and row["cause"] == "outcome":
+            report = before["detail"] if isinstance(before["detail"], dict) else {}
+            verify = "fixed" in report
+            found = detail.get("findings") if row["state"] == "fixing" else []
+            found = found if isinstance(found, list) else []
+            entry: dict[str, Any] = {
+                "kind": "verify" if verify else "review",
+                "sequence": before["sequence"],
+                "head": _head(report) or _head(detail),
+                "at": _when(before["left_at"]),
+                "verdict": "findings" if found else "approved",
+                "findings": [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)],
+                "open": len(found),
+            }
+            if verify:
+                recorded = report.get("recorded")
+                bits = str(report.get("fixed") or "")
+                entry["recorded"] = [
+                    {"index": i, "kind": _kind(f), "fixed": bits[i : i + 1] == "1"}
+                    for i, f in enumerate(recorded if isinstance(recorded, list) else [])
+                ]
+            if isinstance(dropped := detail.get("dropped"), int) and dropped > 0:
+                entry["dropped"] = dropped
+            if row["state"] in ("fixing", "merging"):  # findings to fix, or approved
+                rounds.append(entry)
+                handed, fixing = (entry, row) if found else (None, None)
+            continue
+        if fixing is not None and before is fixing:  # the fix this round's findings went to
+            answers = detail.get("answers")
+            codes = answers.get("codes") if isinstance(answers, dict) else None
+            assert handed is not None
+            fix: dict[str, Any] = {
+                "kind": "fix",
+                "sequence": fixing["sequence"],
+                "head": _head(detail),
+                "at": _when(fixing["left_at"]),
+                "committed": None
+                if _head(detail) is None or handed["head"] is None
+                else _head(detail) != handed["head"],
+                "to": row["state"],
+            }
+            if isinstance(codes, str):
+                given = codes.split(",")
+                fix["findings"] = [
+                    {
+                        "index": i,
+                        "kind": found["kind"],
+                        **_answer(given[i] if i < len(given) else "-"),
+                    }
+                    for i, found in enumerate(handed["findings"])
+                ]
+                fix["open"] = sum(f["answer"] not in SETTLED for f in fix["findings"])
+            else:  # a fix that gave no answers (a table before SY-DEC-043): open as it was
+                fix["findings"], fix["open"] = None, None
+            rounds.append(fix)
+            handed, fixing = None, None
+    return [{"round": i, **entry} for i, entry in enumerate(rounds, 1)]
+
+
+@handles("getItemFindings")
+def get_item_findings(req: Request) -> Reply:
+    """An item's review, verify and fix rounds, each with its findings, their answers and the
+    findings left open after it: the convergence of its reviews."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
+    rounds = finding_rounds(rows)
+    known = [r["open"] for r in rounds if r["open"] is not None]
+    return Reply(
+        200,
+        {"item_id": item_id, "open": known[-1] if known else None, "rounds": rounds},
+    )
 
 
 _ITEM = (

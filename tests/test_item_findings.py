@@ -1,0 +1,180 @@
+"""Acceptance (the plan's R1, reduced; owner's I117 addendum): an item's findings and answers,
+round by round, with the findings open after each round (getItemFindings). The convergence
+signal: open findings should fall round on round to zero.
+
+The item workflow, the engine (its test server), the ledger, the database and the API service
+are real; only the owners are scripted, with replies in the shapes the worker gives them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard.engine import Registry
+from sortyard.engine.testing import time_skipping_engine
+from sortyard.kernel.item import register, start_item
+from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import StateTable, load, one_pass_text, shipped
+from tests.api_harness import ITEM, WS, Api, running_api
+from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
+
+A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+SECRET = "ghp_" + "Z" * 36  # what a reviewer or fixer could repeat from a check's output
+
+
+def found(key: str, kind: str | None = None) -> dict[str, str]:
+    return {"key": f"{key}-{SECRET}", "text": f"{key}: the log prints {SECRET}"} | (
+        {"kind": kind} if kind else {}
+    )
+
+
+def green(head: str) -> dict[str, Any]:
+    return {"outcome": "green", "detail": {"head": head}}
+
+
+def review(head: str, *findings: dict[str, Any]) -> dict[str, Any]:
+    detail = {"head": head, "finding": findings[0]["key"], "findings": list(findings), "dropped": 0}
+    return {"outcome": "findings", "detail": detail}
+
+
+def merged_run(table: StateTable, script: dict[str, list[Any]]) -> dict[str, Any]:
+    """Run the item on `table` with the owners' `script` until it is merged; then read it
+    through getItemFindings and listItemRuns, as a viewer."""
+    owners = Owners(script=script)
+
+    def state(api: Api) -> Any:
+        with psycopg.connect(api.conninfo) as conn:
+            row = conn.execute("SELECT state FROM sortyard.item WHERE id = %s", (ITEM,)).fetchone()
+        return row[0] if row else None
+
+    async def scenario() -> dict[str, Any]:
+        async with time_skipping_engine() as skipping:
+            serving = running_api()
+            api = next(serving)
+            try:
+                registry = Registry()
+                by_owner = {s.owner: owners.owner for s in table.states.values() if s.owner}
+                record = Ledger(functools.partial(psycopg.connect, api.conninfo)).record
+                register(registry, owners=by_owner, decide=owners.decide, record=record)
+                worker = asyncio.create_task(skipping.engine.run_worker(registry))
+                try:
+                    await start_item(skipping.engine, ITEM, tenant=WS, table=table)
+
+                    async def read() -> Any:
+                        return await asyncio.to_thread(state, api)
+
+                    await until(read, lambda s: s in ("merged", "escalated"), "the item merged")
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+                findings = await asyncio.to_thread(
+                    api.ws, "GET", f"/items/{ITEM}/findings", "viewer"
+                )
+                runs = await asyncio.to_thread(api.ws, "GET", f"/items/{ITEM}/runs", "viewer")
+                assert (findings.status, runs.status) == (200, 200), (findings.body, runs.body)
+                return {"state": await read(), "findings": findings.body, "runs": runs.body}
+            finally:
+                next(serving, None)
+
+    return asyncio.run(scenario())
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+@requires_postgres
+def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling() -> None:
+    """SY-DEC-043: three findings (one security) to one fix round that answers each; the round
+    leaves open only the finding the fixer disagreed with, and the item merges."""
+    answers = {"codes": "f,d,c0", "reasons": {"1": f"not so: {SECRET}", "2": "undoes 0"}}
+    ran = merged_run(
+        load(one_pass_text()),
+        {
+            "checking": [green(A)],
+            "reviewing": [review(A, found("leak", "security"), found("naming"), found("dup"))],
+            "fixing": [{"outcome": "fixed", "detail": {"head": B, "answers": answers}}],
+            "checking-after-fix": [green(B)],
+        },
+    )
+    assert ran["state"] == "merged"
+    body = ran["findings"]
+    rounds = body["rounds"]
+    assert [(r["round"], r["kind"], r["open"]) for r in rounds] == [
+        (1, "review", 3),
+        (2, "fix", 2),
+    ]
+    review_round, fix = rounds
+    assert review_round["verdict"] == "findings" and review_round["head"] == A
+    assert review_round["findings"] == [
+        {"index": 0, "kind": "security"},
+        {"index": 1, "kind": None},
+        {"index": 2, "kind": None},
+    ]
+    assert (fix["head"], fix["committed"], fix["to"]) == (B, True, "checking-after-fix")
+    assert fix["findings"] == [
+        {"index": 0, "kind": "security", "answer": "fixed"},
+        {"index": 1, "kind": None, "answer": "disagree"},
+        {"index": 2, "kind": None, "answer": "conflicts-with", "with": 0},
+    ]
+    assert body["open"] == 2 and body["item_id"] == ITEM
+    # Never a finding's key or text, nor a fixer's reason: here or in the item's stays.
+    for served in (body, ran["runs"]):
+        assert SECRET not in json.dumps(served), served
+        assert "undoes 0" not in json.dumps(served)
+
+
+@requires_postgres
+def test_verify_rounds_of_the_shipped_table_count_what_stays_open_until_none_does() -> None:
+    """On a table before SY-DEC-043 a fix gives no answers: its open count is the next verify
+    round's. Two findings, one fixed by the first fix, the other by the second: 2, 1, 0."""
+    ran = merged_run(
+        shipped(),
+        {
+            "checking": [green(A), green(B), green(C)],
+            "reviewing": [
+                review(A, found("one"), found("two", "data-loss")),
+                {"outcome": "findings", "detail": {"head": B, "fixed": "10", "new": []}},
+                {"outcome": "approved", "detail": {"head": C, "fixed": "11", "new": []}},
+            ],
+            "fixing": [
+                {"outcome": "fixed", "detail": {"head": B}},
+                {"outcome": "fixed", "detail": {"head": C}},
+            ],
+        },
+    )
+    assert ran["state"] == "merged", ran
+    rounds = ran["findings"]["rounds"]
+    assert [(r["kind"], r["open"]) for r in rounds] == [
+        ("review", 2),
+        ("fix", None),
+        ("verify", 1),
+        ("fix", None),
+        ("verify", 0),
+    ]
+    assert rounds[2]["recorded"] == [
+        {"index": 0, "kind": None, "fixed": True},
+        {"index": 1, "kind": "data-loss", "fixed": False},
+    ]
+    assert rounds[2]["findings"] == [{"index": 0, "kind": "data-loss"}]
+    assert rounds[4]["verdict"] == "approved" and rounds[4]["findings"] == []
+    assert [r["committed"] for r in rounds if r["kind"] == "fix"] == [True, True]
+    assert ran["findings"]["open"] == 0
+    assert SECRET not in json.dumps(ran["findings"])
+
+
+@requires_postgres
+def test_an_item_with_no_review_yet_has_no_rounds_and_no_open_count(api: Api) -> None:
+    reply = api.ws("GET", f"/items/{ITEM}/findings", "viewer")
+    assert reply.status == 200, reply.body
+    assert reply.body == {"item_id": ITEM, "open": None, "rounds": []}
+    assert api.ws("GET", "/items/no-such-item/findings", "viewer").status == 404
