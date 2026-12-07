@@ -1,0 +1,292 @@
+"""Acceptance (sy-checking-limit-from-history, plan item C2, oddity #11): the checking limit.
+
+- A repository whose required check takes about 30 minutes gets a checking limit above that
+  with no lane setting: the CI adapter keeps what each completed run took (migration 0024), and
+  admission works the limit of checking and checking-after-fix out from the latest runs, with
+  a floor (the table's 10m) and a ceiling (the table's `running`, 3h).
+- CI not started and CI still running are two waits: at the limit a run the provider reports in
+  progress is answered `running`, and the stay is waited out up to the ceiling, not sent to the
+  default at 10 minutes. A table without the key keeps the final limit (it replays unchanged).
+- A head with no run started by the limit is probed as today (no check run started for head).
+- A lane's explicit check-limit still wins (Rove's 150m keeps working).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard.api import handlers
+from sortyard.kernel import states
+from sortyard.kernel.item import LIMIT_STATUS, RUNNING, send_outcome
+from sortyard.kernel.store import Items, longest_check
+from sortyard.lane.github import NO_RUN, Check, CiAdapter
+from tests.api_harness import Api, FakeStarts, running_api
+from tests.pg import requires_postgres
+from tests.test_definitions_pinning import SLOW_LANE, admit_ok
+from tests.test_item_workflow import SILENT, Fakes, kernel, one_timer, until
+from tests.test_lane_github import REPO, call, world
+from tests.worker_harness import LANE
+
+SHIPPED = states.shipped()
+TEN, CEILING = timedelta(minutes=10), timedelta(hours=3)
+CI_STATES = ("checking", "checking-after-fix")
+
+
+def limits(table: states.StateTable) -> dict[str, timedelta | None]:
+    return {name: table.states[name].limit.duration for name in CI_STATES}  # type: ignore[union-attr]
+
+
+# --- the table ---------------------------------------------------------------------------------
+
+
+def test_the_shipped_tables_checks_have_a_floor_and_a_ceiling() -> None:
+    for name in CI_STATES:
+        state = SHIPPED.states[name]
+        assert state.limit is not None and state.limit.duration == TEN
+        assert state.running == CEILING
+    # The key survives the record a workflow starts on; an older record reads back without it.
+    again = states.from_record(states.to_record(SHIPPED))
+    assert again.states["checking"].running == CEILING
+    verify = states.from_record(states.to_record(states.load(_verify_text())))
+    assert verify.states["checking"].running is None
+
+
+def _verify_text() -> str:
+    from tests.verify_table import verify_table_text
+
+    return verify_table_text()
+
+
+def test_running_is_a_probe_states_ceiling_no_shorter_than_its_limit() -> None:
+    text = states.shipped_text()
+    for bad in ('running = "5m"', 'running = "soon"', "running = 3"):
+        broken = text.replace('running = "3h"', bad, 1)
+        assert any("running" in error for error in states.errors(broken)), bad
+    unprobed = text.replace('probe = true\nlimit = "10m"\nrunning', 'limit = "10m"\nrunning', 1)
+    assert any("probe" in error for error in states.errors(unprobed))
+
+
+def test_the_limit_from_history_is_the_longest_run_with_margin_between_floor_and_ceiling() -> None:
+    assert limits(states.with_history_limit(SHIPPED, None)) == dict.fromkeys(CI_STATES, TEN)
+    # About 30 minutes: half again, a whole minute, above the run.
+    thirty = limits(states.with_history_limit(SHIPPED, 30 * 60 + 12))
+    assert thirty == dict.fromkeys(CI_STATES, timedelta(minutes=46))
+    # A quick check keeps the floor; one longer than the ceiling is capped there.
+    assert limits(states.with_history_limit(SHIPPED, 90)) == dict.fromkeys(CI_STATES, TEN)
+    assert limits(states.with_history_limit(SHIPPED, 5 * 3600)) == dict.fromkeys(CI_STATES, CEILING)
+    # A table without the key (adopted before it) keeps its limits whatever the history.
+    old = states.load(_verify_text())
+    assert states.with_history_limit(old, 30 * 60).states["checking"].limit == (
+        old.states["checking"].limit
+    )
+
+
+# --- admission ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def starts() -> FakeStarts:
+    return FakeStarts()
+
+
+@pytest.fixture
+def api(starts: FakeStarts) -> Iterator[Api]:
+    kernel_ = handlers.Kernel({LANE.name: LANE, SLOW_LANE.name: SLOW_LANE}, starts)
+    yield from running_api(kernel=kernel_)
+
+
+def took(seconds: float, name: str = "test", run_id: int = 1) -> Check:
+    """A completed run of `name` that ran `seconds`."""
+    ended = datetime(2026, 12, 7, 10, tzinfo=UTC)
+    started = (ended - timedelta(seconds=seconds)).isoformat()
+    return Check(name, "completed", "success", ended.isoformat(), run_id, started)
+
+
+@requires_postgres
+def test_a_repository_whose_check_takes_30_minutes_gets_a_limit_above_that(
+    api: Api, starts: FakeStarts
+) -> None:
+    """With no lane setting, an item of a repository whose required check took about 30
+    minutes is admitted with checking and checking-after-fix limits above that; one of a
+    repository with no kept run gets the floor."""
+    admit_ok(api, "ITEM-0")
+    assert limits(starts.tables["ITEM-0"]) == dict.fromkeys(CI_STATES, TEN)
+
+    items = Items(lambda: psycopg.connect(api.conninfo, autocommit=True))
+    items.record_durations(REPO, [took(29 * 60, run_id=1), took(31 * 60, run_id=2)])
+    items.record_durations(REPO, [took(31 * 60, run_id=2)])  # a run seen again is kept once
+    items.record_durations("other/repo", [took(4 * 3600, run_id=3)])
+    with psycopg.connect(api.conninfo) as conn:
+        assert longest_check(conn, REPO) == 31 * 60
+        kept = conn.execute("SELECT count(*) FROM sortyard.check_run_duration").fetchone()
+        assert kept is not None and kept[0] == 3
+
+    assert LANE.check_limit is None
+    admit_ok(api, "ITEM-1")
+    got = limits(starts.tables["ITEM-1"])
+    assert got == dict.fromkeys(CI_STATES, timedelta(minutes=47))  # 31m and half again
+    assert all(TEN < limit <= CEILING for limit in got.values() if limit is not None)
+
+
+@requires_postgres
+def test_a_lanes_explicit_check_limit_still_wins(api: Api, starts: FakeStarts) -> None:
+    """Rove's 150m: a lane's check-limit is the limit, whatever the history says."""
+    items = Items(lambda: psycopg.connect(api.conninfo, autocommit=True))
+    items.record_durations(REPO, [took(31 * 60, run_id=7)])
+    admit_ok(api, "ITEM-1", lane=SLOW_LANE.name)
+    assert limits(starts.tables["ITEM-1"]) == dict.fromkeys(CI_STATES, timedelta(minutes=150))
+
+
+def test_a_lanes_check_limit_wins_without_a_database_too() -> None:
+    lane = SLOW_LANE
+    assert lane.check_limit == timedelta(minutes=150)
+    table = states.with_checking_limit(SHIPPED, lane.check_limit)
+    assert limits(table) == dict.fromkeys(CI_STATES, timedelta(minutes=150))
+
+
+# --- the CI adapter ----------------------------------------------------------------------------
+
+
+def at_limit(state: str = "checking", **detail: Any) -> dict[str, Any]:
+    outcomes = sorted(SHIPPED.states[state].next)
+    return {**call(state, outcomes=outcomes, **detail), "cause": LIMIT_STATUS}
+
+
+def test_at_the_limit_a_run_in_progress_is_running_and_no_run_is_probed_as_today() -> None:
+    kept: list[tuple[str, list[Check]]] = []
+    with world() as w:
+        ci = CiAdapter(
+            w.port, w.target_of, lambda: False, durations=lambda r, runs: kept.append((r, [*runs]))
+        )
+        w.fake.protect(w.repo, "main", ["test"])
+        pull = w.open()
+        # No run started for the head by the limit: as today, no check run started.
+        none = ci.observe(at_limit())
+        assert none.outcome == "output-unavailable"
+        assert none.detail["finding"] == NO_RUN + pull.head
+        # A run the provider reports in progress is not late.
+        w.fake.check(w.repo, pull.head, "test", None)
+        late = ci.observe(at_limit())
+        assert late.outcome == RUNNING and late.detail["running"] == ["test"]
+        # Before the limit it is the same wait as ever: no answer.
+        assert ci(call("checking")) is None
+        assert kept == []
+        # Completed: green, and what it took is kept for the repository.
+        w.fake.check(w.repo, pull.head, "test", took=1800)
+        green = ci.observe(at_limit())
+        assert green.outcome == "green"
+    assert kept and kept[-1][0] == REPO
+    assert [(run.name, run.seconds) for run in kept[-1][1]] == [("test", 1800.0)]
+
+
+@requires_postgres
+def test_the_ci_adapter_keeps_what_runs_took_in_the_database() -> None:
+    from tests.kernel_db import database
+
+    for connect in database():
+        with world() as w:
+            items = Items(connect)
+            ci = CiAdapter(w.port, w.target_of, durations=items.record_durations)
+            w.fake.protect(w.repo, "main", ["test"])
+            pull = w.open()
+            w.fake.check(w.repo, pull.head, "test", took=1795)
+            assert ci(call("checking"))["outcome"] == "green"  # type: ignore[index]
+            assert ci(call("checking"))["outcome"] == "green"  # type: ignore[index]
+        with connect() as conn:
+            assert longest_check(conn, REPO) == 1795.0
+            rows = conn.execute("SELECT count(*) FROM sortyard.check_run_duration").fetchone()
+            assert rows is not None and rows[0] == 1
+
+
+# --- the workflow ------------------------------------------------------------------------------
+
+RUN: dict[str, Any] = {"outcome": RUNNING, "detail": {"running": ["test"]}}
+
+
+def test_a_head_with_a_run_in_progress_is_waited_for_up_to_the_ceiling() -> None:
+    """A run in progress at 10 minutes is not sent to the default: the stay goes on, and a green
+    after two hours moves the item on with no limit passed and no decision."""
+    fakes = Fakes(script={"checking": [SILENT, *[RUN] * 40]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes, SHIPPED) as k:
+            identifier = await k.start(table=SHIPPED)
+            one_timer(await k.idle_in(identifier, "checking"), TEN)
+            for _ in range(12):  # two hours, a limit at a time
+                await k.clock.advance(TEN)
+                await asyncio.sleep(0.05)
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("checking")),
+                lambda calls: len(calls) >= 12,
+                "the limit asked again while the run is in progress",
+            )
+            await k.idle_in(identifier, "checking")
+            await send_outcome(k.engine, identifier, state="checking", outcome="green")
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert not [e for e in fakes.events if e["cause"] == "limit"]
+    assert not fakes.questions
+    checking = fakes.calls_for("checking")
+    assert {c["attempt"] for c in checking} == {1}  # one stay, never redispatched
+    assert [c["cause"] for c in checking[1:]] == [LIMIT_STATUS] * (len(checking) - 1)
+    assert fakes.states().count("checking") == 1
+
+
+def test_a_run_still_in_progress_at_the_ceiling_gets_the_default() -> None:
+    fakes = Fakes(script={"checking": [SILENT, *[RUN] * 40]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes, SHIPPED) as k:
+            identifier = await k.start(table=SHIPPED)
+            await k.idle_in(identifier, "checking")
+            for _ in range(18):
+                await k.clock.advance(TEN)
+                await asyncio.sleep(0.05)
+            await until(
+                lambda: asyncio.sleep(0, [e for e in fakes.events if e["cause"] == "limit"]),
+                bool,
+                "the default at the ceiling",
+            )
+            return [e for e in fakes.events if e["cause"] == "limit"]
+
+    passed = asyncio.run(scenario())
+    assert passed[0]["from_state"] == "checking" and passed[0]["action"] == "rerun-checks"
+    asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+    assert len(asked) == 1 + 18  # the dispatch, then a look at each limit: 10m, 20m, .., 3h
+
+
+def test_on_a_table_without_running_the_limit_is_final_as_before() -> None:
+    """An item on a table without the key (one adopted before it, or a running workflow) is
+    answered as before: the running answer is no outcome of the state, the default applies."""
+    old = states.load(_verify_text())
+    fakes = Fakes(script={"checking": [SILENT, RUN, SILENT, SILENT]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes, old) as k:
+            identifier = await k.start(table=old)
+            one_timer(await k.idle_in(identifier, "checking"), TEN)
+            await k.clock.advance(TEN)
+            await until(
+                lambda: asyncio.sleep(0, [e for e in fakes.events if e["cause"] == "limit"]),
+                bool,
+                "the default at 10 minutes",
+            )
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("checking")),
+                lambda calls: len(calls) >= 3,
+                "the retry's dispatch",
+            )
+
+    asyncio.run(scenario())
+    assert [c["cause"] for c in fakes.calls_for("checking")][:3] == [
+        "outcome",
+        LIMIT_STATUS,
+        "limit",
+    ]

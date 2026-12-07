@@ -14,7 +14,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import astuple, dataclass
 from typing import Any
 
@@ -46,6 +46,51 @@ def pins_ready(conn: Conn) -> bool:
 
 
 _INPUTS_READY = False
+_DURATIONS_READY = False
+
+#: How many of a check's latest runs, and of how many days back, its checking limit is from.
+RUNS_KEPT, RUNS_DAYS = 10, 30
+
+
+def durations_ready(conn: Conn) -> bool:
+    """Whether the database keeps check run durations (migration 0024); once seen, kept."""
+    global _DURATIONS_READY
+    if not _DURATIONS_READY:
+        row = conn.execute(
+            "SELECT to_regclass('sortyard.check_run_duration') IS NOT NULL"
+        ).fetchone()
+        _DURATIONS_READY = bool(row and row[0])
+    return _DURATIONS_READY
+
+
+def record_durations(conn: Conn, repository: str, runs: Sequence[tuple[int, str, float]]) -> None:
+    """Keep what completed check runs (id, name, seconds) of `repository` took, each run once."""
+    if not durations_ready(conn):
+        return
+    for run_id, name, seconds in runs:
+        if run_id <= 0:  # a run whose id is not known cannot be kept once
+            continue
+        conn.execute(
+            "INSERT INTO sortyard.check_run_duration (repository, run_id, name, seconds)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (repository, run_id, name, seconds),
+        )
+
+
+def longest_check(conn: Conn, repository: str) -> float | None:
+    """The longest any check of `repository` took in its latest `RUNS_KEPT` runs of the last
+    `RUNS_DAYS` days, in seconds; None when none is kept (or before migration 0024)."""
+    if not durations_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT max(seconds) FROM (SELECT seconds, row_number() OVER"
+        "   (PARTITION BY name ORDER BY recorded_at DESC, run_id DESC) AS n"
+        "   FROM sortyard.check_run_duration"
+        "   WHERE repository = %s AND recorded_at > now() - make_interval(days => %s)) AS r"
+        " WHERE n <= %s",
+        (repository, RUNS_DAYS, RUNS_KEPT),
+    ).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
 
 
 def inputs_ready(conn: Conn) -> bool:
@@ -125,6 +170,14 @@ class Items:
                 " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
                 (list(OPEN_KINDS),),
             ).fetchall()
+
+    def record_durations(self, repository: str, runs: Sequence[Any]) -> None:
+        """Keep what the completed check runs `runs` (each with `id`, `name` and `seconds`)
+        of `repository` took (migration 0024)."""
+        kept = [(r.id, r.name, r.seconds) for r in runs if r.seconds is not None]
+        if kept:
+            with self._connect() as conn:
+                record_durations(conn, repository, kept)
 
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None

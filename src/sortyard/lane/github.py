@@ -52,16 +52,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, Payload
+from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RUNNING, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -150,6 +151,22 @@ class Check:
     status: str
     conclusion: str | None
     at: str = ""  # when it completed, else when it started: the latest run of a name counts
+    id: int = 0  # the run's id (0: not known)
+    started: str = ""  # when it started (empty: not known)
+
+    @property
+    def seconds(self) -> float | None:
+        """How long a completed run took, from its start to its end; None when not known."""
+        if not self.done or not self.started or not self.at:
+            return None
+        try:
+            began, ended = (
+                datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (self.started, self.at)
+            )
+        except ValueError:
+            return None
+        taken = (ended - began).total_seconds()
+        return taken if taken >= 0 else None
 
     @property
     def done(self) -> bool:
@@ -373,6 +390,8 @@ class HttpGitHub:
                     str(run["status"]),
                     run["conclusion"],
                     str(run.get("completed_at") or run.get("started_at") or ""),
+                    int(run.get("id") or 0),
+                    str(run.get("started_at") or ""),
                 )
                 for run in reply["check_runs"]
             ]
@@ -451,6 +470,9 @@ Outage = Callable[[], bool | None]
 # one stay at once each count; it answers the count saved, which the next observation reads back
 # in the call's detail, or None when nothing was saved (no store, or the stay was left).
 Count = Callable[[Payload, str, str, str | None], int | None]
+# Keeps the durations of a repository's completed check runs (sortyard.check_run_duration), from
+# which an item's checking limit is worked out at admission (sy-checking-limit-from-history).
+Durations = Callable[[str, Sequence[Check]], None]
 
 
 def branch_of(item: str) -> str:
@@ -533,18 +555,21 @@ class _Adapter:
         return {"finding": CHECKS_FAILED + ", ".join(names), "failed": names, "output": said}
 
     def _checks(
-        self, token: Token, target: Target, pull: Pull
+        self, token: Token, target: Target, pull: Pull, ran: dict[str, Check] | None = None
     ) -> tuple[str, list[str], dict[str, bool]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts. The
         third is the detail entry saying whether those names are configured (`CHECKS_CONFIGURED`):
-        with none configured they are the names GitHub reported for the head's runs."""
+        with none configured they are the names GitHub reported for the head's runs. `ran`, when
+        given, is filled with the latest run of each name."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         named = {CHECKS_CONFIGURED: names is not None}
         runs = self._port.checks(token, target.repository, pull.head)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+        if ran is not None:
+            ran.update(latest)
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
@@ -599,9 +624,10 @@ class CiAdapter(_Adapter):
         outage: Outage = lambda: None,
         *,
         count: Count = lambda call, key, head, said: None,
+        durations: Durations = lambda repository, runs: None,
     ) -> None:
         super().__init__(port, target_of, outage)
-        self._count = count
+        self._count, self._durations = count, durations
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:
@@ -618,7 +644,9 @@ class CiAdapter(_Adapter):
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        state, names, named = self._checks(token, target, pull)
+        ran: dict[str, Check] = {}
+        state, names, named = self._checks(token, target, pull, ran)
+        self._keep(target.repository, [ran[n] for n in names if n in ran])
         if (
             state == "red"
             and not call.get("runless")
@@ -644,12 +672,28 @@ class CiAdapter(_Adapter):
                     return self._unread(call, stay, pull, {**seen, **named, **red})
             return Observation("red", {**seen, **named, **red})
         if state == "pending":
+            running = sorted(n for n in names if n in ran and not ran[n].done)
+            if call.get("runless") and running:
+                # At the limit, a run the provider reports in progress is not late: the answer
+                # says so, and a table with a `running` ceiling waits for it (an older table has
+                # no such outcome, so it is no answer there, as before).
+                said = {"waiting": "check run in progress", "running": running}
+                return Observation(RUNNING, {**seen, **named, **said})
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
                 if takes:  # no check run, so no output to read: no fix is sent without one
                     return self._runless(call, pull, seen)
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
+
+    def _keep(self, repository: str, runs: list[Check]) -> None:
+        """What the head's wanted checks took, those that have ended: kept, so the next item of
+        the repository is given a checking limit they fit in. A store that fails does not stop
+        the look."""
+        done = [run for run in runs if run.seconds is not None]
+        if done:
+            with suppress(Exception):
+                self._durations(repository, done)
 
     def _runless(self, call: Payload, pull: Pull, seen: dict[str, Any]) -> Observation:
         """A head no check run started for, at the limit, on a stay that takes output-unavailable:

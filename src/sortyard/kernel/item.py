@@ -314,6 +314,7 @@ EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
+RUNNING = "running"  # its answer when a run is in progress: not late (a `running` table)
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
@@ -395,6 +396,16 @@ def rules_of(table: StateTable) -> Rules:
         never_outcomes={s.name: frozenset(s.not_by_table.get("outcomes", ())) for s in deciding},
         always_person={s.name: frozenset(s.always_person) for s in deciding},
     )
+
+
+def _extended(state: State, began: datetime, deadline: datetime, now: datetime) -> datetime | None:
+    """The new deadline of a stay whose run is still in progress at `deadline`: one limit more
+    (its declared duration, else what it was), never past `began` plus the state's `running`
+    ceiling. None when the ceiling is reached: the limit then does what it does."""
+    assert state.running is not None
+    step = state.limit.duration if state.limit and state.limit.duration else deadline - began
+    later = min(max(deadline, now) + step, began + state.running)
+    return later if later > deadline and later > now else None
 
 
 class _Inputs:
@@ -499,6 +510,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
 
+    began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
         entered = ctx.now()
         sequence += 1
@@ -512,6 +524,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
+        if not resumed and not state.decision:
+            began = entered  # when the stay began: a resumed one keeps its own
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
@@ -692,7 +706,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
-                if outcome is None and state.name in rules.probe and deadline and left:
+                while outcome is None and state.name in rules.probe and deadline and left:
                     # The end of a checking stay: the owner is asked once, as a limit, for what
                     # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
                     # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
@@ -704,10 +718,22 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
                         with suppress(LimitPassed, StepFailed):
                             ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                            ask["deadline"] = deadline.isoformat()
                             ask["limit_seconds"] = rest.total_seconds()
                             outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                        if outcome is not None and outcome[0] == RUNNING and state.running:
+                            # A run the provider reports in progress is not late (a table with
+                            # `running`, sy-checking-limit-from-history): the stay goes on, a
+                            # limit at a time, until it has lasted the ceiling. An item on a
+                            # table without the key is answered as before.
+                            later = _extended(state, began, deadline, ctx.now())
+                            outcome = None
+                            if later is not None:
+                                deadline, left = later, later - ctx.now()
+                                continue
                         if outcome is not None and outcome[0] not in state.next:
                             outcome = None
+                    break
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
