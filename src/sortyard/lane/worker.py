@@ -969,9 +969,13 @@ class Launcher:
         clock: Callable[[], float] = time.time,
         credentials: CredentialPool | None = None,
         reviewed: Callable[[str, str, str], str | None] | None = None,
+        reviewed_commit: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
+        # The commit the item's last verdict was on, from its record (trust T2): what a review
+        # of a later head is told to review the diff since, however it came to be launched.
+        self._reviewed_commit = reviewed_commit
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
@@ -1104,6 +1108,11 @@ class Launcher:
             head = str(detail.get("head") or "")
             if (since := self._reviewed(tenant, item, head)) and _HEAD.fullmatch(since):
                 call = {**call, "detail": {**detail, "since": since}}  # a verify round's base
+        verify = isinstance(detail.get("recorded"), list)
+        if MODES[state] == REVIEW and not verify and self._reviewed_commit is not None:
+            since = self._reviewed_commit(tenant, item)
+            if since and _HEAD.fullmatch(since) and since != detail.get("head"):
+                call = {**call, "detail": {**detail, "since": since}}  # a diff review (T2)
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
         job = manifest(

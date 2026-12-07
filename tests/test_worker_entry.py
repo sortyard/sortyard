@@ -1365,7 +1365,10 @@ def test_a_verify_round_has_the_last_reviews_commit_though_no_branch_holds_it(
     git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
     green = push_branch(tmp_path, bare, "fix.txt")
     git("update-ref", "refs/keep/old", old, cwd=bare)  # on no branch, still on the remote
-    review = brief(bare, "review", agent_command(tmp_path, "review"), head=green, since=old)
+    # A verify round: its brief names the recorded findings (an unreadable `since` is no failure
+    # for it; a review of the diff since is another rule, trust T2).
+    agent = agent_command(tmp_path, "review")
+    review = brief(bare, "review", agent, head=green, since=old, recorded=[])
     status, text = run_worker(tmp_path / "job", review)
     assert (status, json.loads(text)["head"]) == (0, green)
     git("cat-file", "-e", f"{old}^{{commit}}", cwd=tmp_path / "job" / "state" / "origin.git")
@@ -1923,6 +1926,23 @@ def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person
     assert said["outcome"] == "unresolved" and said["unresolved"] == [2]
     said = run("g", "commit-say:h.txt:" + answered(naming={"answer": "fixed"}, order=disagree))
     assert said["outcome"] == "unresolved" and said["unresolved"] == [1]
+
+
+def test_a_review_of_the_diff_since_a_commit_it_cannot_read_is_no_review(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Trust T2: a review of the diff since the reviewed commit needs that commit; when it
+    cannot be read, the result is failed (the stay's limit and default apply), never a verdict
+    on a diff the reviewer could not compute. A verify round keeps its own rule."""
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    missing = "f" * 40
+    made = brief(bare, "review", agent_command(tmp_path, "review"), head=head, since=missing)
+    status, text = run_worker(tmp_path / "job", made)
+    assert status == 1 and json.loads(text)["outcome"] == "failed"
+    assert missing in json.loads(text)["reason"]
+    status, text = run_worker(tmp_path / "job2", {**made, "since": head})
+    assert status == 0 and json.loads(text)["outcome"] == "findings"
 
 
 def test_long_proof_and_many_answers_still_fit_the_termination_message(

@@ -74,6 +74,8 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.preflight import ProbeResult
 
+# The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
+GITHUB_COMMITTER = "noreply@github.com"
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
@@ -222,6 +224,11 @@ class GitHub(Protocol):
 
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         """The parent commits of a commit, in order."""
+
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        """Whether GitHub itself made and signed the commit, as it does the merge of a branch
+        update (`update_branch`): committed by GitHub and verified. A merge a worker pushed is
+        not, whatever it says (trust T2)."""
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
@@ -436,6 +443,16 @@ class HttpGitHub:
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         path = f"/repos/{repository}/git/commits/{sha}"
         return self._read(lambda r: tuple(str(p["sha"]) for p in r["parents"]), "GET", path, token)
+
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        path = f"/repos/{repository}/git/commits/{sha}"
+
+        def shape(reply: Any) -> bool:
+            committer = reply.get("committer") or {}
+            verified = (reply.get("verification") or {}).get("verified") is True
+            return verified and committer.get("email") == GITHUB_COMMITTER
+
+        return bool(self._read(shape, "GET", path, token))
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         path = f"/repos/{repository}/compare/{branch}...{sha}"
@@ -889,9 +906,13 @@ class MergeAdapter(_Adapter):
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
 
-    def _reviewed(self, token: Token, repository: str, pull: Pull, reviewed: Any) -> bool:
+    def _reviewed(
+        self, token: Token, repository: str, pull: Pull, reviewed: Any, signed: bool = False
+    ) -> bool:
         """Whether the head is the reviewed commit, or the reviewed commit with only merges of
-        the base branch on top: a moved base does not ask for another review (3.6)."""
+        the base branch on top: a moved base does not ask for another review (3.6). `signed`
+        (trust T2): only merges GitHub made, a branch update's, count as merges of the base; a
+        merge a worker pushed can hold any change, and is reviewed."""
         sha = pull.head
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
@@ -900,6 +921,8 @@ class MergeAdapter(_Adapter):
             if len(parents) != 2:
                 return False
             if not self._port.on_branch(token, repository, pull.base, parents[1]):
+                return False
+            if signed and not self._port.made_by_github(token, repository, sha):
                 return False
             sha = parents[0]
         return bool(sha == reviewed)
@@ -922,7 +945,7 @@ class MergeAdapter(_Adapter):
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if not self._reviewed(token, repository, pull, reviewed):
+        if not self._reviewed(token, repository, pull, reviewed, signed=checked):
             if checked:
                 since = {"since": reviewed} if isinstance(reviewed, str) else {}
                 return Observation(UNREVIEWED, {**seen, **since})

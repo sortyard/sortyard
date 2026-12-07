@@ -199,6 +199,7 @@ def build(
         clock=clock,
         credentials=credentials,
         reviewed=items.reviewed_head,
+        reviewed_commit=items.reviewed_commit,
     )
     preflight = Preflight(
         lookup=needs,

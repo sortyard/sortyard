@@ -1424,7 +1424,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         runtime,
         "Items",
         lambda connect: SimpleNamespace(
-            spec=lambda t, i: spec, record_probe=None, reviewed_head=None
+            spec=lambda t, i: spec, record_probe=None, reviewed_head=None, reviewed_commit=None
         ),
     )
     with github_world() as w:
@@ -1513,7 +1513,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         runtime,
         "Items",
         lambda connect: SimpleNamespace(
-            spec=lambda t, i: spec, record_probe=None, reviewed_head=None
+            spec=lambda t, i: spec, record_probe=None, reviewed_head=None, reviewed_commit=None
         ),
     )
     status: list[bool | None] = [True]  # the CI provider is down throughout

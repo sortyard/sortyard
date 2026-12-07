@@ -471,7 +471,11 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
     def fix(w: World, pull: FakePull, reviewed: str) -> None:
         w.fake.push(w.repo, BRANCH)
 
-    def base_merge(w: World, pull: FakePull, reviewed: str) -> None:
+    def base_merge(w: World, pull: FakePull, reviewed: str) -> None:  # GitHub's branch update
+        w.fake.push(w.repo, "main")
+        w.fake.land(w.repo, pull)
+
+    def pushed_merge(w: World, pull: FakePull, reviewed: str) -> None:  # a worker's own merge
         w.fake.push(w.repo, BRANCH, parents=[pull.head, w.fake.push(w.repo, "main")])
 
     def nothing(w: World, pull: FakePull, reviewed: str) -> None:
@@ -485,6 +489,8 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
     assert (
         merged["outcome"] == "merged" and merged["detail"]["reviewed"] != merged["detail"]["head"]
     )
+    # A merge of the base a worker pushed can hold any edit: it is reviewed (T2 review, P1).
+    assert look(pushed_merge, outcomes=takes)["outcome"] == "unreviewed"
     same = look(nothing, outcomes=takes)
     assert same["outcome"] == "merged" and same["detail"]["reviewed"] == same["detail"]["head"]
     never = look(nothing, None, outcomes=takes)
