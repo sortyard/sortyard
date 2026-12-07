@@ -13,13 +13,13 @@ from typing import Any
 import pytest
 
 from sortyard.api.handlers import (
-    ApiError,
     Kernel,
     _evidence,
     _shown,
     amended_inputs,
     finding_rounds,
 )
+from sortyard.api.store import ApiError
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.admission import Admission, Refused, admit
 from sortyard.kernel.store import Items
