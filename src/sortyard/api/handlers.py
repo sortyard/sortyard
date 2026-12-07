@@ -2210,6 +2210,7 @@ def request_item_change(req: Request) -> Reply:
     brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
+    grave_floor(req, item_id, row, answer)
     if offered_by:  # D3: the item's table lists the answers its questions take
         request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
@@ -2253,6 +2254,27 @@ def request_item_change(req: Request) -> Reply:
     return Reply(202, reply)
 
 
+def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str) -> None:
+    """Refuse (403) an answer that would close a security or data-loss finding of the item's open
+    question unless the sender is an admin (audit of 2026-12-07, S4): whatever policy the item
+    pinned and whether or not its table lists answers, so an item admitted under an earlier
+    policy or table is held to it too. A pinned policy may restrict further; it is asked after."""
+    if answer not in policies.CLOSING or req.principal.role == "admin":
+        return
+    question = open_question(row["detail"])
+    closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+    kind = gravest(closes)
+    if kind in policies.GRAVE:
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"the answer {answer} would close a {kind} finding: it takes the role admin"
+            f" (the role {req.principal.role} may not close one)",
+            "decision_policy",
+            {"answer": answer, "role": req.principal.role, "roles": ["admin"]},
+        )
+
+
 def answer_checked(
     req: Request,
     item_id: str,
@@ -2291,8 +2313,8 @@ def answer_checked(
     # only such a request.
     carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
     closes: list[Doc] = []
-    if answer in policies.CLOSING and question is not None:
-        closes = closed_findings(req.conn, req.workspace_id, item_id, question)
+    if answer in policies.CLOSING:  # no open question closes nothing: no grave kind
+        closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
     elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
@@ -2317,12 +2339,8 @@ def answer_checked(
         "detail": row["detail"] or {},
     }
     role = req.principal.role
-    # Closing a security or data-loss finding takes an admin, whatever policy the item pinned
-    # (audit of 2026-12-07, S4): an item admitted under an earlier policy is held to it too.
-    floor = answer in policies.CLOSING and carried.get("kind") in policies.GRAVE
-    if (floor and role != "admin") or not policies.grants(policy, asked, answer, role):
+    if not policies.grants(policy, asked, answer, role):
         roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
-        roles = [r for r in roles if r == "admin"] if floor else roles
         of = f" of a {carried['kind']} finding" if carried.get("kind") in policies.GRAVE else ""
         takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
         raise ApiError(

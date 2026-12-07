@@ -633,3 +633,17 @@ def test_an_item_pinned_to_an_earlier_policy_still_keeps_closing_a_grave_finding
     reply = ran["reply"]
     assert reply.status == 403, reply.body
     assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
+
+
+@requires_postgres
+def test_an_item_whose_table_lists_no_answers_still_keeps_closing_a_grave_finding_for_an_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit of 2026-12-07, S4: the admin floor is checked before, and apart from, the table's
+    answers: an item whose table lists none (one admitted before them) is refused all the same."""
+    monkeypatch.setattr(handlers, "item_answers", lambda record: {})
+    ran = answered("no-answers", ESCALATES, send("no-answers", "defer"), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
+    assert ran["path"][-1] == "escalated"
