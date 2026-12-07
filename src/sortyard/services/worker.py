@@ -139,13 +139,18 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from sortyard.kernel import scope as scopes
+
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
-ANCHOR_LIMIT = 160  # characters of a finding's repository and file kept on the result
+# The most bytes (as JSON) of a finding's repository or file anchor kept on the result: a
+# longer one is left out, never cut (a cut path could leave an allowed path), and the finding
+# is then judged inside the scope.
+ANCHOR_LIMIT = 160
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
 # and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
@@ -257,10 +262,14 @@ def _verdict(
     head: str,
     recorded: Sequence[str] | None = None,
     blocking: Sequence[str] = BLOCKING,
+    scope: Mapping[str, Any] | None = None,
+    repository: str = "",
 ) -> dict[str, Any]:
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
     keys of the recorded findings (a verify round's brief names them) it is a verify result,
-    packed by the kinds that block the item's review (`blocking`: its table's, from level 9)."""
+    packed by the kinds that block the item's review (`blocking`: its table's, from level 9).
+    With the item's `scope` (plan item X1), the findings inside it are packed before those
+    outside it, so no finding outside ever takes the room of one inside."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
@@ -269,15 +278,15 @@ def _verdict(
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
     if recorded is not None:
-        return _verified(verdict, head, recorded, blocking)
+        return _verified(verdict, head, recorded, blocking, scope, repository)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    found = [_finding(finding, TEXT_LIMIT, blocking) for finding in findings]
-    kept = _unique(sorted(found, key=lambda f: "kind" not in f), ())  # blocking ones kept first
+    found = _ordered([_finding(f, TEXT_LIMIT, blocking) for f in findings], scope, repository)
+    kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -291,7 +300,8 @@ def _verdict(
     while not fits() and len(kept) > 1:
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
-    left = sum("kind" in f for f in found) - sum("kind" in f for f in kept)
+    inside = [f for f in found if _inside(f, scope, repository)]
+    left = sum("kind" in f for f in inside) - sum("kind" in f for f in kept if f in inside)
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
         more = f"{left + ('kind' in kept[-1])} more {' or '.join(blocking)} findings did not fit"
         kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
@@ -324,9 +334,28 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
         kept["kind"] = finding["kind"]
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
-        if isinstance(said, str) and said.strip():
-            kept[anchor] = said.strip()[:ANCHOR_LIMIT]
+        if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
+            kept[anchor] = said.strip()
     return kept
+
+
+def _inside(finding: Mapping[str, Any], scope: Mapping[str, Any] | None, repository: str) -> bool:
+    """Whether a packed finding is inside the item's scope (every one is, with no scope)."""
+    return scope is None or scopes.inside(scope, repository, finding)
+
+
+def _ordered(
+    found: list[dict[str, str]], scope: Mapping[str, Any] | None, repository: str
+) -> list[dict[str, str]]:
+    """`found` in the order it is packed: inside the scope before outside it, and in each the
+    blocking ones before the others."""
+    return sorted(found, key=lambda f: (not _inside(f, scope, repository), "kind" not in f))
+
+
+def _bytes(finding: Mapping[str, Any]) -> int:
+    """The bytes a verify finding's slot takes: its share, and its anchors beyond it."""
+    anchors = [f', "{a}": {json.dumps(finding[a])}' for a in ("repository", "file") if a in finding]
+    return NEW_SHARE + sum(len(a) for a in anchors)
 
 
 def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
@@ -358,14 +387,17 @@ def _verified(
     head: str,
     recorded: Sequence[str],
     blocking_kinds: Sequence[str] = BLOCKING,
+    scope: Mapping[str, Any] | None = None,
+    repository: str = "",
 ) -> dict[str, Any]:
     """A verify round's result (SY-DEC-024), which fits the termination message by
     construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
     `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
-    of `NEW_SHARE` bytes (a unique key and clipped text), the blocking ones first. Blocking ones
-    that find no slot are counted in `dropped` and in the last slot, which blocks too (the
-    item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
-    The item workflow judges it."""
+    of `NEW_SHARE` bytes (a unique key and clipped text) and their anchors' bytes, those inside
+    the item's scope first and in each the blocking ones first. Blocking ones inside the scope
+    that find no slot are counted in `dropped` and in one more slot, kept free for it, which
+    blocks too (the item's next review is then a full one); the others that find none in
+    `noticed_dropped`. The item workflow judges it."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
@@ -373,25 +405,25 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    found = sorted(
-        (_finding(f, TEXT_LIMIT, blocking_kinds) for f in new), key=lambda f: "kind" not in f
-    )
+    found = _ordered([_finding(f, TEXT_LIMIT, blocking_kinds) for f in new], scope, repository)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
-    slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
-    blocking = sum("kind" in finding for finding in found)
-    result: dict[str, Any] = {"head": head, "fixed": bits, "new": found[:slots]}
-    if blocking > slots:
-        result["dropped"] = blocking - slots + 1
+    room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
+    placed: list[dict[str, str]] = []
+    for finding in found:  # in order, while each fits with its anchors
+        if _bytes(finding) > room:
+            break
+        room -= _bytes(finding)
+        placed.append(finding)
+    blocking = [f for f in found if "kind" in f and _inside(f, scope, repository)]
+    left = sum(f not in placed for f in blocking)
+    result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
+    if left:
+        result["dropped"] = left
         named = " or ".join(blocking_kinds)  # the item's own blocking kinds, not always security
-        more = f"{result['dropped']} more {named} findings did not fit"
-        result["new"][-1] = {
-            "key": "more-blocking-findings",
-            "text": more,
-            "kind": blocking_kinds[0],
-        }
-    ordinary = sum("kind" not in finding for finding in result["new"])
-    result["noticed_dropped"] = len(found) - blocking - ordinary
+        more = f"{left} more {named} findings did not fit"
+        placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
+    result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
     every = len(bits) == len(recorded) and "0" not in bits
     return {"outcome": "approved" if every and not blocking else "findings", **result}
 
@@ -1031,7 +1063,15 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     if mode == "review":
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
-        return _verdict(answer, before, brief.get("recorded"), blocking)
+        scope = brief.get("scope")  # the item's (plan item X1): what is packed first
+        return _verdict(
+            answer,
+            before,
+            brief.get("recorded"),
+            blocking,
+            scope if isinstance(scope, Mapping) else None,
+            str(brief.get("repository") or ""),
+        )
     if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
         # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
         # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and

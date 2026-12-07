@@ -33,6 +33,7 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import CapabilityError, Lane
 from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import (
@@ -1418,11 +1419,12 @@ def _masked(value: Any) -> Any:
 # required check or the branch's code put in it.
 PRINTED = frozenset({"output", "reason", "said", "reasons"})
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
-# `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
-# is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
-# the reviewer wrote into it, are withheld, as is the `finding` that names one of them, and
-# whatever such a key holds that is not a list.
-FOUND = frozenset({"findings", "new", "noticed", "recorded"})
+# `recorded` ones a verify round answers, those outside the item's scope a review noticed (plan
+# item X1: a full review's `noticed`, a verify report's `outside`)): each is shown as its `kind`
+# only, and only where that is one that blocks (sortyard.services.worker.BLOCKING); its `key`
+# and `text`, like anything else the reviewer wrote into it, are withheld, as is the `finding`
+# that names one of them, and whatever such a key holds that is not a list.
+FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
 # checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
@@ -1513,12 +1515,18 @@ def _named(value: Any) -> Any:
     }
 
 
+# Findings a review noticed outside the item's scope (plan item X1), wherever a detail holds
+# them: served by blocking kind alone, never their text or anchors (`_found`).
+NOTICED = frozenset({"noticed", "outside"})
+
+
 def _evidence(value: Any) -> Any:
     """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
     (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
-    `what` and `command` (masked), a fix's `answers` as their `codes`; anything else under those
-    keys is withheld. What a command printed and what a fixer wrote can repeat a credential, and
-    are kept on the item's record, not served. An amendment's inputs are not evidence: the
+    `what` and `command` (masked), a fix's `answers` as their `codes`, the findings noticed
+    outside the scope as their blocking kinds; anything else under those keys is withheld.
+    What a command printed and what a fixer wrote can repeat a credential, and are kept on the
+    item's record, not served. An amendment's inputs are not evidence: the
     timeline serves amendment events as recorded (`_served`)."""
     if isinstance(value, list):
         return [_evidence(inner) for inner in value]
@@ -1532,6 +1540,8 @@ def _evidence(value: Any) -> Any:
                 for p in (inner if isinstance(inner, list) else [])
                 if isinstance(p, dict)
             ]
+        elif key in NOTICED:  # findings outside the scope (X1): by blocking kind, as `FOUND`
+            shown[key] = _found(inner)
         elif key == "answers":
             codes = inner.get("codes") if isinstance(inner, dict) else None
             valid = isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes) is not None
@@ -2011,6 +2021,7 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
         finding = handed[n] if 0 <= n < len(handed) and isinstance(handed[n], dict) else {}
         kind = finding.get("kind")
         found.append({"index": n, "kind": kind if isinstance(kind, str) else None, "stay": stay})
+        found[-1]["anchor"] = {k: finding[k] for k in ("repository", "file") if k in finding}
     return found
 
 
@@ -2210,6 +2221,9 @@ def answer_checked(
         # The findings left open go on with the person's words, never dropped: the fix answers
         # each again, and a security or data-loss one not settled comes back to a person.
         held = closed_findings(req.conn, req.workspace_id, item_id, question)
+        if answer == "re-scope":  # a finding the new scope leaves out is not the fixer's (X1)
+            scope = scopes.of(brought.get("scope"), row["repository"])
+            held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
         carried["carries"] = [f["index"] for f in held]
     rules = row["policy"]
     policy = policies.from_record(rules) if rules else policies.shipped()
@@ -2303,8 +2317,10 @@ def amended_inputs(body: Doc) -> Doc:
             raise ApiError(
                 422, "Unprocessable Content", "; ".join(reasons), "amendment", {"reasons": reasons}
             )
-    if "scope" in asked and asked["scope"] is not None and not isinstance(asked["scope"], dict):
-        raise unprocessable("scope must be an object or null")
+    if "scope" in asked and asked["scope"] is not None and (why := scopes.reasons(asked["scope"])):
+        raise ApiError(  # its shape here; the lane's repositories where it is written
+            422, "Unprocessable Content", "; ".join(why), "amendment", {"reasons": why}
+        )
     if "priority" in asked:
         priority = asked["priority"]
         if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)):
@@ -2427,6 +2443,19 @@ def amend_item(req: Request) -> Reply:
     return Reply(200, {"item_id": item_id, "version": version, "inputs": inputs})
 
 
+def scope_in_lane(req: Request, item_id: str, scope: Any) -> None:
+    """422 unless `scope` names only repositories of the item's lane (plan item X1), as
+    admission checks it; a lane this deployment does not run allows the item's own alone."""
+    found = req.conn.execute(
+        "SELECT lane, repository FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    lane = req.kernel.lanes.get(found[0]) if found is not None and req.kernel else None
+    allowed = list(lane.repositories) if lane is not None else [found[1]] if found else []
+    if why := scopes.reasons(scope, allowed):
+        raise ApiError(422, "Unprocessable Content", "; ".join(why), "scope", {"reasons": why})
+
+
 def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
     """The scope an item was admitted with (migration 0025), or None (its own repository)."""
     if not scope_ready(conn):
@@ -2451,6 +2480,8 @@ def write_inputs(
     Event (`transition`) and the previous values; the version of now and the inputs. The same
     inputs again write nothing. The caller holds the tenant's link lock when links change."""
     tenant = req.workspace_id
+    if asked.get("scope") is not None:
+        scope_in_lane(req, item_id, asked["scope"])
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
     previous: Doc = {
@@ -2559,8 +2590,17 @@ AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
 
 def admission_request(body: Doc) -> AdmissionRequest:
     """An admitItem body, checked: its text fields with their defaults, its lists, its spec."""
-    closed(body, {*_ADMIT_TEXT, *_ADMIT_OPTIONAL, *_ADMIT_LISTS, "spec"}, [*_ADMIT_TEXT, "spec"])
+    closed(
+        body,
+        {*_ADMIT_TEXT, *_ADMIT_OPTIONAL, *_ADMIT_LISTS, "spec", "scope"},
+        [*_ADMIT_TEXT, "spec"],
+    )
     text: dict[str, Any] = {key: non_empty_string(body, key) for key in _ADMIT_TEXT}
+    # The repositories (and paths) it may change (plan item X1); admission checks them against
+    # the lane's. None: its own repository.
+    text["scope"] = body.get("scope")
+    if text["scope"] is not None and not isinstance(text["scope"], dict):
+        raise unprocessable("scope must be an object or null")
     for key, default in _ADMIT_OPTIONAL.items():
         text[key] = body.get(key, default)
         if text[key] is not None and not (isinstance(text[key], str) and text[key]):
@@ -2777,6 +2817,7 @@ def admit(
         risk_tier=text["risk_tier"],
         milestone=text["milestone_id"],
         replaces=text["replaces"],
+        scope=text.get("scope"),
     )
     table, pinned, fresh = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
@@ -3154,20 +3195,24 @@ def drop_backlog_entry(req: Request) -> Reply:
     return Reply(200, save_entry(req, before, changes, "drop", **record))
 
 
-_ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs")
+_ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs", "scope")
 
 
 @handles("admitBacklogEntry")
 def admit_backlog_entry(req: Request) -> Reply:
     """Admit an open entry as the item of the same id, through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
-    A refusal leaves the entry open. The item as admitted is kept on the entry's `admit`
-    ledger Event, and an admitted entry answers it again, unchanged."""
+    The body may give the item's `scope` too (plan item X1). A refusal leaves the entry open.
+    The item as admitted is kept on the entry's `admit` ledger Event, and an admitted entry
+    answers it again, unchanged."""
     body = {} if req.body is None else object_body(req)
     closed(body, set(_ADMIT_OVERRIDES))
     for key, value in body.items():
         valid = isinstance(value, list) and all(isinstance(each, str) for each in value)
-        if not (valid if key == "needs" else isinstance(value, str) and value):
+        if key == "scope":  # the item's scope (plan item X1), checked as admitItem's
+            if value is not None and not isinstance(value, dict):
+                raise unprocessable("scope must be an object or null")
+        elif not (valid if key == "needs" else isinstance(value, str) and value):
             raise unprocessable(
                 f"{key} must be a list of strings"
                 if key == "needs"

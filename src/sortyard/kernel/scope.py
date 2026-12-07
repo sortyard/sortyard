@@ -8,10 +8,15 @@ reviewer (SY-DEC-036 rule 8)."""
 from __future__ import annotations
 
 import fnmatch
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 KEYS = ("repositories", "paths")
+# A repository anchor as GitHub names one (owner/name); an anchor of any other shape, or a file
+# anchor longer than a path can be or leaving the repository, is not placed: inside.
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+FILE_LIMIT = 4096
 
 
 def default(repository: str) -> dict[str, Any]:
@@ -44,28 +49,28 @@ def reasons(scope: Any, repositories: Sequence[str] | None = None) -> list[str]:
 
 
 def of(scope: Any, repository: str) -> dict[str, Any]:
-    """The scope an item works in: `scope` as stored, else its repository's default."""
-    return (
-        dict(scope)
-        if isinstance(scope, Mapping) and scope.get("repositories")
-        else default(repository)
-    )
+    """The scope an item works in: `scope` as stored when it is one, else its repository's."""
+    return dict(scope) if not reasons(scope) else default(repository)
 
 
 def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
     """Whether a finding is anchored inside `scope`. Its anchor is the `repository` and `file`
-    the reviewer reported; with no repository it is the item's (`repository`), with no file it
-    is the repository as a whole. One it cannot place is inside: it is worked as before."""
+    the reviewer reported; with no repository (or one not shaped owner/name) it is the item's
+    (`repository`), with no file it is the repository as a whole. One it cannot place is
+    inside: it is worked as before, so a garbled anchor never takes a blocking finding out."""
     if not isinstance(finding, Mapping):
         return True
     named = finding.get("repository")
-    where = named.strip() if isinstance(named, str) and named.strip() else repository
+    named = named.strip() if isinstance(named, str) else ""
+    where = named if REPOSITORY_NAME.fullmatch(named) else repository
     if where not in list(scope.get("repositories") or [repository]):
         return False
     paths, file = scope.get("paths"), finding.get("file")
     if not paths or not isinstance(file, str) or not file.strip():
         return True
     path = file.strip().removeprefix("./")
+    if len(path) > FILE_LIMIT or path.startswith("/") or ".." in path.split("/"):
+        return True  # an anchor it cannot place in the repository: worked as before
     return any(_matches(path, str(p).strip().strip("/")) for p in paths)
 
 
@@ -82,7 +87,7 @@ def split(
 
 def said(scope: Mapping[str, Any]) -> str:
     """The scope in the words a brief gives it."""
-    text = "This item may change only repositories " + ", ".join(scope["repositories"])
+    text = "This item may change only repositories " + ", ".join(map(str, scope["repositories"]))
     if scope.get("paths"):
         text += ", and in them only the paths " + ", ".join(map(str, scope["paths"]))
     return text + "."
