@@ -58,12 +58,18 @@ _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's I
 # A branch name a lane's bases may list: one `git check-ref-format --branch` takes. Any other
 # character is allowed, non-ASCII ones too; git refuses control characters, space, ~ ^ : ? * [ \,
 # `..`, `@{`, a component that is empty, starts with `.` or ends with `.lock`, a name that
-# ends with `.` or is `@`, and a branch that starts with `-` or is HEAD.
+# ends with `.`, and a branch that starts with `-` or is HEAD. `@` alone is a branch git takes
+# (`git check-ref-format --branch @`, refs/heads/@).
 _REF_REFUSED = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
 
 
+def branch_name(name: str) -> bool:
+    """Whether `name` is a branch name git takes (`git check-ref-format --branch`)."""
+    return _branch(name)
+
+
 def _branch(name: str) -> bool:
-    if name in ("@", "HEAD") or name.startswith("-") or name.endswith("."):
+    if name == "HEAD" or name.startswith("-") or name.endswith("."):
         return False
     parts = name.split("/")
     return not _REF_REFUSED.search(name) and all(

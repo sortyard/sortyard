@@ -26,6 +26,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel import capabilities
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
@@ -140,6 +141,8 @@ def check(
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can."""
     reasons: list[str] = []
+    if not capabilities.branch_name(asked.base):  # a NUL, a space, `..`: no branch git takes
+        reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
     if not ref_safe(asked.item):
         reasons.append(f"unsafe-id: sortyard/{asked.item} is not a branch name git accepts")
     for kind, wanted in (("project", asked.project), ("milestone", asked.milestone)):
