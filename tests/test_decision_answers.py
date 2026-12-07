@@ -4,8 +4,9 @@ accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait.
 
 - Each question offers only the answers that fit its cause (the shipped table's `answers` on its
   decision state), and requestItemChange refuses any other with 422.
-- Who may give which is the decision policy's, by role: an operator's waiver of a security or
-  data-loss finding is refused (403) naming the role it takes, admin.
+- Who may give which is the decision policy's, by role: an operator's answer that would close a
+  security or data-loss finding (waive, defer, accept-out-of-scope; audit of 2026-12-07, S4) is
+  refused (403) naming the role it takes, admin.
 - defer of an unresolved finding (a one-pass fix round) closes it, admits a linked follow-up item
   carrying it, and the item goes on to its checks and merges.
 - change-spec on an item with a branch writes a new input version and sends the item to fixing
@@ -105,14 +106,16 @@ def question(kind: str | None, answer: str = "waive") -> dict[str, Any]:
     return {"state": "escalated", "cause": "request", "request": request}
 
 
-def test_the_shipped_policy_keeps_the_waiver_of_a_grave_finding_for_an_admin() -> None:
+def test_the_shipped_policy_keeps_closing_a_grave_finding_for_an_admin() -> None:
     shipped_policy = policies.shipped()
-    for grave in ("security", "data-loss"):
-        assert not policies.grants(shipped_policy, question(grave), "waive", "operator")
-        assert policies.grants(shipped_policy, question(grave), "waive", "admin")
-    assert policies.grants(shipped_policy, question("other"), "waive", "operator")
+    for closing in policies.CLOSING:  # waive, defer, accept-out-of-scope (audit S4)
+        for grave in ("security", "data-loss"):
+            asked = question(grave, closing)
+            assert not policies.grants(shipped_policy, asked, closing, "operator")
+            assert policies.grants(shipped_policy, asked, closing, "admin")
+        assert policies.grants(shipped_policy, question("other", closing), closing, "operator")
     for answer in PERSON_ANSWERS:
-        if answer != "waive":
+        if answer not in policies.CLOSING:
             assert policies.grants(shipped_policy, question(None, answer), answer, "operator")
         assert policies.grants(shipped_policy, question("security", answer), answer, "admin")
         for role in ("viewer", "conductor", "build-worker"):
@@ -276,7 +279,8 @@ def send(item: str, answer: str, role: str = "operator", **body: Any) -> Callabl
 
 @requires_postgres
 def test_an_unresolved_finding_answered_defer_is_closed_followed_up_and_the_item_merges() -> None:
-    ran = answered("defer-a", ESCALATES, send("defer-a", "defer"), "merged")
+    # The findings include a security one: closing it takes an admin (S4).
+    ran = answered("defer-a", ESCALATES, send("defer-a", "defer", "admin"), "merged")
     assert ran["question"]["cause"] == "unresolved" and "defer" in ran["question"]["answers"]
     reply = ran["reply"]
     assert reply.status == 202, reply.body
@@ -477,6 +481,32 @@ def test_an_operators_waiver_of_a_security_finding_is_refused_naming_the_admin_r
 
 
 @requires_postgres
+@pytest.mark.parametrize("closing", ["defer", "accept-out-of-scope"])
+def test_an_operators_defer_or_acceptance_of_a_security_finding_is_refused_naming_admin(
+    closing: str,
+) -> None:
+    """Audit of 2026-12-07, S4: defer and accept-out-of-scope close a finding as surely as a
+    waiver does, so an operator may not give either for a security or data-loss finding."""
+    item = f"close-{closing}"
+    ran = answered(item, ESCALATES, send(item, closing), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
+    assert "security" in reply.body["detail"] and "admin" in reply.body["detail"]
+    assert reply.body["roles"] == ["admin"]
+    assert ran["path"][-1] == "escalated"  # nothing was sent: the item still waits
+    assert ran["started"][1:] == []  # no follow-up was admitted
+
+
+@requires_postgres
+def test_an_operators_defer_of_findings_none_of_them_grave_is_granted() -> None:
+    item = "defer-other"
+    plain = {**ESCALATES, "reviewing": [review(A, found("naming"), found("order"))]}
+    ran = answered(item, plain, send(item, "defer"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+
+
+@requires_postgres
 def test_an_admins_waiver_of_a_security_finding_goes_on_to_the_checks_and_merge() -> None:
     ran = answered("waive-b", ESCALATES, send("waive-b", "waive", "admin"), "merged")
     assert ran["reply"].status == 202, ran["reply"].body
@@ -581,3 +611,39 @@ def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
     relinked = api.ws("POST", path, "operator",
                       {"answer": "relink", "reason": "x", "blocked_by": ["in-a"]})  # fmt: skip
     assert relinked.status == 422 and relinked.body["reason_code"] == "cycle", relinked.body
+
+
+@requires_postgres
+def test_an_item_pinned_to_an_earlier_policy_still_keeps_closing_a_grave_finding_for_an_admin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Audit of 2026-12-07, S4: an item admitted under a policy that let an operator defer
+    (the shipped one before S4, pinned at its admission) is refused all the same."""
+    text = policies.shipped_text()
+    for answer in ("defer", "accept-out-of-scope"):
+        rule = f'request = "{answer}"\nrole = "operator"\nvia = "answers"\nkind = "other"\n'
+        assert rule in text
+        text = text.replace(rule, rule.replace('kind = "other"\n', ""))
+    before = policies.load(text)
+    assert policies.grants(before, question("security", "defer"), "defer", "operator")
+    earlier = tmp_path / "decision_policy.toml"
+    earlier.write_text(text)
+    monkeypatch.setenv("SORTYARD_DECISION_POLICY", str(earlier))
+    ran = answered("pinned-before", ESCALATES, send("pinned-before", "defer"), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
+
+
+@requires_postgres
+def test_an_item_whose_table_lists_no_answers_still_keeps_closing_a_grave_finding_for_an_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit of 2026-12-07, S4: the admin floor is checked before, and apart from, the table's
+    answers: an item whose table lists none (one admitted before them) is refused all the same."""
+    monkeypatch.setattr(handlers, "item_answers", lambda record: {})
+    ran = answered("no-answers", ESCALATES, send("no-answers", "defer"), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
+    assert ran["path"][-1] == "escalated"
