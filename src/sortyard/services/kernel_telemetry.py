@@ -1404,17 +1404,20 @@ class _Deletes:
                 self._running[lane] += 1
             self._run(lane, call)
 
-    def wait(self, *lanes: str) -> None:
+    def wait(self, *lanes: str, serve: tuple[str, ...] = ()) -> None:
         """Return once every call submitted to `lanes` (every lane, when none is named; those
         the calls submit included) has returned, running on this thread the calls of such a
         lane no thread of its own serves. A lane not named is not waited for: its calls, stalled
-        or not, hold nothing that waits for the others."""
+        or not, hold nothing that waits for the others. A lane in `serve` is not waited for
+        either, but its calls no thread of its own serves run here first, before this returns:
+        so they are never left queued behind what the caller does next."""
         lanes = lanes or (self.SECRET, self.JOB)
+        served = tuple(serve) + tuple(lane for lane in lanes if lane not in serve)
         while True:
             with self._cond:
                 while True:
                     lane = next(
-                        (lane for lane in lanes if self._queued[lane] and not self._live[lane]),
+                        (lane for lane in served if self._queued[lane] and not self._live[lane]),
                         None,
                     )
                     if lane is not None:
@@ -1593,8 +1596,10 @@ class _CountedJobs:
                 if status is None:  # running: cancelled at once, never behind a Secret delete
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
             # Only the Secret deletes are waited for before the outcomes are written: a running
-            # Job's delete (its ConfigMap's) that stalls holds no ended Job's owed row.
-            deletes.wait(_Deletes.SECRET)
+            # Job's delete (its ConfigMap's) that stalls on a Job thread holds no ended Job's owed
+            # row. Running Jobs' deletes no Job thread serves (none could start) run here first,
+            # so no ledger write ever holds a running Job's cancellation.
+            deletes.wait(_Deletes.SECRET, serve=(_Deletes.JOB,))
             ended = [(name, status) for name, status in listed if status is not None]
             try:
                 self._telemetry.owe_ended(ended)
