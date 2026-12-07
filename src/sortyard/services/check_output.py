@@ -66,7 +66,8 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # `TESTS` of them, each line at most `LINE` characters, with ANSI sequences and C0 and C1 control
 # characters removed. A failure a share cannot hold whole loses its last tests. A check run's
 # reads are kept (the last `READS` runs here; every run in the database, migration 0016, when the
-# client has one), so a run seen again, by this kernel or a restarted one, is not read again.
+# client has one), so a run seen again, by this kernel or a restarted one, is not read again; a
+# read that failed is not kept, so the run seen again is read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 LINE_HEAD = 16_384  # bytes of a log line `Summaries` reads it by
 Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
@@ -368,9 +369,11 @@ class CheckOutput(HttpGitHub):
         return field(entries, len(names) - len(entries))
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
-        """A failed check run's log tail and `failure`, read from its job once (`READS`): a read
-        that failed once its job was asked for is kept too (why, and no `failure`). A kept read
-        is private Actions output: it is given only once a token that reads Actions is had now."""
+        """A failed check run's log tail and `failure`, read from its job once (`READS`). A read
+        that failed (why, and no `failure`) is not kept: the run seen again is asked for again,
+        so a transient failure does not stand for the run's output (sy-red-carries-failure). A
+        kept read is private Actions output: it is given only once a token that reads Actions is
+        had now."""
         logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
         if (done := self._reads.get((repository, job)) or self._kept(repository, job)) is None:
             try:
@@ -380,7 +383,7 @@ class CheckOutput(HttpGitHub):
                 whole, tests = self._log(logs, repository, job, deadline)
                 done = (self._tail(whole), {**failure("", named), "failed_tests": tests})
             except FAILED as error:
-                done = (why(error), None)
+                return why(error), None
             self._keep(repository, job, done)
         self._reads[(repository, job)] = done
         while len(self._reads) > READS:
@@ -400,17 +403,22 @@ class CheckOutput(HttpGitHub):
                 ).fetchone()
         except psycopg.Error:
             return None
-        return None if row is None else (str(row[0]), None if row[1] is None else dict(row[1]))
+        if row is None or row[1] is None:  # a failed read kept before reads that failed weren't
+            return None
+        return str(row[0]), dict(row[1])
 
     def _keep(self, repository: str, job: int, done: tuple[str, Read]) -> None:
-        """Keep a run's read in the database (the first one stays); a failed write loses it."""
+        """Keep a run's read in the database (the first one stays, unless it is a failed read
+        kept before failed reads were not); a failed write loses it."""
         if self._connect is None:
             return
         try:
             with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
-                    " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    " VALUES (%s, %s, %s, %s) ON CONFLICT (repository, run_id) DO UPDATE"
+                    " SET tail = EXCLUDED.tail, failure = EXCLUDED.failure"
+                    " WHERE sortyard.check_run_read.failure = 'null'::jsonb",
                     (repository, job, done[0], Jsonb(done[1])),
                 )
         except psycopg.Error:

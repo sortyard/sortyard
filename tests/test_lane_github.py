@@ -1415,23 +1415,37 @@ def test_a_kept_read_is_not_given_once_the_installation_no_longer_reads_actions(
 
 
 @requires_postgres
-def test_a_check_runs_read_that_failed_is_kept_too_so_its_log_is_not_downloaded_again() -> None:
+def test_a_check_runs_read_that_failed_is_not_kept_so_its_log_is_read_again() -> None:
     """A log the read could not take whole (cut short here; too long to download in time alike)
-    is asked for once: the run seen again, by the same client or a restarted one, says why."""
+    is not kept (sy-red-carries-failure): the run seen again, by the same client or a restarted
+    one, is read again, and once GitHub gives it whole its read is kept, over a failed read a
+    client kept before failed reads were not."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
     for connect in database():
         with world() as w:
             w.fake.short_logs = True
             first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
-            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=b"x" * 100)
+            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=log)
             red = ci(call("checking"))
             assert red is not None and red["outcome"] == "red"
             (entry,) = red["detail"]["output"]["checks"]
             assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
             assert ci(call("checking")) == red
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 2
+            with connect() as conn:  # what a client kept before failed reads were not
+                conn.execute(
+                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
+                    " SELECT %s, run_id, 'old', 'null'::jsonb FROM unnest(%s::bigint[]) AS run_id",
+                    (REPO, [int(r["id"]) for rs in w.fake.repos[REPO].runs.values() for r in rs]),
+                )
+            w.fake.short_logs = False
             restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
-            assert CiAdapter(restarted, w.target_of)(call("checking")) == red
-            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
-            assert w.calls("actions/get-job-for-workflow-run") == 1
+            read = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert read is not None and "test_db" in json.dumps(read["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 3
+            again = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            assert CiAdapter(again, w.target_of)(call("checking")) == read
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 3
 
 
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
