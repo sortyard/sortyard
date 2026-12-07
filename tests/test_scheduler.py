@@ -69,10 +69,10 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
     queued(connect, "E", blocked_by=("B",))
     # Asked last to first. Two slots: A, and C, the next one that nothing holds back. B
     # waits on A although it was created before C; D and E wait for a slot. C asks before A,
-    # which holds B and E: C is not dispatched before it, though both fit. A's slot is
-    # granted then, and A is dispatched when it asks; then C, asked again.
+    # which holds B and E: C is not dispatched before it, though both fit, and nothing is
+    # granted ahead of an ask. A is dispatched when it asks; then C, asked again.
     assert [ask(scheduler, item) for item in "EDC"] == [False, False, False]
-    assert granted(connect) == ["A"]
+    assert granted(connect) == []
     assert [ask(scheduler, item) for item in "BAC"] == [False, True, True]
     assert granted(connect) == ["A", "C"]
     # Asked again, the answer is the same and nothing more is granted.
@@ -101,7 +101,7 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
 @requires_postgres
 def test_ten_items_asked_for_at_once_take_two_slots_and_no_more(connect: Connect) -> None:
     """Ten items admitted at once on a lane with two slots: however many workers ask at the
-    same moment, the two created first are dispatched and no third."""
+    same moment, the two created first are dispatched (one at a time) and no third."""
     items = [f"ITEM-{number:02d}" for number in range(1, 11)]
     queued(connect, *items)
 
@@ -110,8 +110,13 @@ def test_ten_items_asked_for_at_once_take_two_slots_and_no_more(connect: Connect
 
     with ThreadPoolExecutor(20) as pool:
         answers = list(pool.map(asked_by_a_worker, [*reversed(items), *items]))
+    # Only the first ready one is dispatched at a time: ITEM-02 is when it asks after ITEM-01
+    # was, which in one pass of concurrent asks it may not; the next pass settles it.
+    assert granted(connect) in (items[:1], items[:2])
+    assert sum(answers) >= 1
+    with ThreadPoolExecutor(20) as pool:
+        list(pool.map(asked_by_a_worker, [*reversed(items), *items]))
     assert granted(connect) == items[:2]
-    assert sum(answers) >= 2  # each of the two was told at least once
     # A freed slot goes to the next one created, and to no other, however many ask at once.
     # (Draining the rest one merge at a time is the link-order test's, and the bound's.)
     enter(connect, items[0], "preflight")

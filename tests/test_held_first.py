@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel.asks import REROUTE, asked, open_asks
 from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.scheduler import Scheduler
 from tests.api_harness import WS, project
 from tests.kernel_db import PROJECTS, Connect, admitted, database, enter
@@ -71,6 +72,28 @@ def test_the_blocker_of_two_queued_items_is_dispatched_first_whatever_its_positi
     enter(connect, "A2", "merged")
     # B and C, now free, go in the order they were admitted.
     assert [ask(scheduler, item) for item in ("C", "B")] == [False, True]
+
+
+@requires_postgres
+def test_with_free_slots_for_all_the_ready_items_go_in_held_first_order(
+    connect: Connect,
+) -> None:
+    """Three free slots; A holds two items, B one, C none. Asked C, B, A in one pass, only A is
+    dispatched (nothing is granted ahead of its ask); then B, then C."""
+    three = replace(LANE, slots=3)
+    lanes = {three.name: three}
+    scheduler = Scheduler(connect, lanes)
+    for item in "ABC":
+        admitted(connect, lanes, item, lane=three.name)
+        enter(connect, item, "admitted")
+    for item, blocker in (("A1", "A"), ("A2", "A"), ("B1", "B")):
+        admitted(connect, lanes, item, lane=three.name, blocked_by=(blocker,))
+        enter(connect, item, "admitted")
+    assert [ask(scheduler, item) for item in "CBA"] == [False, False, True]
+    enter(connect, "A", "preflight")
+    assert [ask(scheduler, item) for item in "CB"] == [False, True]
+    enter(connect, "B", "preflight")
+    assert ask(scheduler, "C")
 
 
 @requires_postgres
@@ -203,7 +226,8 @@ def test_the_wait_is_elapsed_time_across_a_daylight_saving_change() -> None:
 @requires_postgres
 def test_an_ask_shows_no_item_of_another_project(connect: Connect) -> None:
     """What waits behind an ask is read within its project: an item of another project blocked
-    by it, and what waits only through that item, are neither counted nor named."""
+    by it is neither counted nor named; an item of this project that waits on it through that
+    one is (the link is followed, the other project's item is not shown)."""
     with connect() as conn:
         other = {**project("proj-other"), "workspace_id": WS}
         conn.execute("INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(other)])
@@ -213,11 +237,11 @@ def test_an_ask_shows_no_item_of_another_project(connect: Connect) -> None:
     ledger.create_item(tenant=WS, item="Z", project="proj-other", title="Item Z")
     ledger.link(tenant=WS, item="Z", blocked_by="A")
     enter(connect, "Z", "admitted")
-    queued(connect, "Y", blocked_by=("Z",))  # of this project, but held only through Z
+    queued(connect, "Y", blocked_by=("Z",))  # of this project, held through Z
     escalate(connect, "A")
     with connect() as conn:
         (only,) = open_asks(conn, WS, PROJECT)
-    assert (only["item_id"], only["held"], only["held_ids"]) == ("A", 1, ["B"])
+    assert (only["item_id"], only["held"], only["held_ids"]) == ("A", 2, ["B", "Y"])
     with connect() as conn:
         sequence = conn.execute(
             "SELECT sequence FROM sortyard.item WHERE workspace_id = %s AND id = 'A'", (WS,)
@@ -234,7 +258,7 @@ def test_an_ask_shows_no_item_of_another_project(connect: Connect) -> None:
                 "SELECT doc->'facts' FROM sortyard.event WHERE transition = 'escalation'"
             ).fetchall()
         ]
-    assert (facts["held"], facts["held_ids"]) == (1, ["B"])
+    assert (facts["held"], facts["held_ids"]) == (2, ["B", "Y"])
 
 
 @requires_postgres
@@ -266,7 +290,9 @@ def test_a_refused_cleanup_is_an_open_ask_that_reaches_the_admin(connect: Connec
     queued(connect, "A")
     for state in ("preflight", "withdrawn"):
         sequence = enter(connect, "A", state)
-    ended = datetime.now(UTC)
+    # The item ended past the cleanup's grace before the refusal was escalated: the ask opens
+    # at the escalation, not at the end the Event is dated by.
+    ended = datetime.now(UTC) - timedelta(minutes=20)
     with connect() as conn:
         assert open_asks(conn, WS, PROJECT) == []
     transition = {
@@ -289,8 +315,42 @@ def test_a_refused_cleanup_is_an_open_ask_that_reaches_the_admin(connect: Connec
         "deadline": None,
     }
     Ledger(connect).escalate(transition, {"job_cleanup_refused": "forbidden", "jobs": "a"})
+    escalated = ended + timedelta(minutes=20)
     with connect() as conn:
-        (now,) = open_asks(conn, WS, PROJECT, ended + timedelta(minutes=1))
+        (now,) = open_asks(conn, WS, PROJECT, escalated + timedelta(minutes=1))
         assert (now["item_id"], now["state"], now["asked"]) == ("A", "withdrawn", ["operator"])
-        (later,) = open_asks(conn, WS, PROJECT, ended + REROUTE + timedelta(seconds=1))
+        assert datetime.fromisoformat(now["entered_at"]) >= escalated
+        (early,) = open_asks(conn, WS, PROJECT, ended + REROUTE + timedelta(seconds=1))
+        assert early["asked"] == ["operator"]
+        opened = datetime.fromisoformat(now["entered_at"])
+        (later,) = open_asks(conn, WS, PROJECT, opened + REROUTE + timedelta(seconds=1))
         assert later["asked"] == ["operator", "admin"]
+
+
+@requires_postgres
+def test_a_capacity_wait_escalated_to_the_operator_is_an_open_ask_that_reaches_the_admin(
+    connect: Connect,
+) -> None:
+    """An item waiting on its lane's model capacity, escalated to the operator, is an open ask
+    while it waits, from the escalation; two hours on the admin is asked as well."""
+    queued(connect, "A")
+    queued(connect, "B", blocked_by=("A",))
+    enter(connect, "A", "preflight")
+    wait = {"need": CAPACITY_NEED, "reset": None, "until": None, "at_limit": "closed"}
+    sequence = enter(connect, "A", "waiting", detail=wait)
+    with connect() as conn:
+        assert open_asks(conn, WS, PROJECT) == []  # not escalated (yet)
+    transition = {"item": "A", "tenant": WS, "sequence": sequence, "state": "waiting"}
+    transition |= {"state_kind": "need", "owner": None, "limit": None, "reason": None}
+    transition |= {"entered_at": datetime.now(UTC).isoformat(), "from_state": "preflight"}
+    transition |= {"cause": "outcome", "detail": wait}
+    Ledger(connect).escalate(transition, {**wait, "lane": ONE.name}, f"{ONE.name}@hour")
+    with connect() as conn:
+        (ask_,) = open_asks(conn, WS, PROJECT)
+        assert (ask_["item_id"], ask_["held_ids"], ask_["asked"]) == ("A", ["B"], ["operator"])
+        opened = datetime.fromisoformat(ask_["entered_at"])
+        (later,) = open_asks(conn, WS, PROJECT, opened + REROUTE + timedelta(seconds=1))
+        assert later["asked"] == ["operator", "admin"]
+    enter(connect, "A", "preflight")  # the wait ended: nothing is asked
+    with connect() as conn:
+        assert open_asks(conn, WS, PROJECT) == []

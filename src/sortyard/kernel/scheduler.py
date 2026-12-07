@@ -8,9 +8,10 @@ Among a lane's queued items whose blockers are merged, the one most others wait 
 ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
 Between equal counts the one admitted first goes first; that is link order, since an item
 cannot be dispatched before what it is blocked by. Only the first of them is dispatched: one
-that asks while others rank before it is not, whatever slots are free; the queued ones ranked
-before it are granted then (they hold their slots, and are dispatched when they ask), and it
-is dispatched when it asks again with nothing ungranted before it. The scheduler is outside
+that asks while others rank before it is not, whatever slots are free, and is dispatched when
+it asks again with nothing ready ranked before it. Nothing is granted ahead of its ask: an item
+holding a grant is dispatched whenever it asks, so a grant taken ahead of another ranked
+before it would be dispatched first. The scheduler is outside
 the item workflow, so the order changes nothing a running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
@@ -126,15 +127,10 @@ class Scheduler:
             keys = [row[:2] for row in ranked]
             if (tenant, item) not in keys:
                 return None
-            place = keys.index((tenant, item))
-            # Held-first holds whichever asks first: an item ranked after another that has no
-            # grant is not dispatched, however many slots are free. The queued items ranked
-            # before it are granted now, so their slots are theirs when they ask; one not yet
-            # recorded is not (it is not dispatched until it asks), and keeps its place.
-            for granted_tenant, granted_item, kind in ranked[:place]:
-                if kind == "queue":
-                    grant(conn, granted_tenant, granted_item, lane.name)
-            if place > 0:
+            # Held-first holds whichever asks first: an item ranked after another ready one is
+            # not dispatched, however many slots are free, and nothing is granted ahead of its
+            # ask (a grant is a dispatch: one taken ahead would be dispatched out of order).
+            if keys.index((tenant, item)) > 0:
                 return None
             grant(conn, tenant, item, lane.name)
         return DISPATCHED
