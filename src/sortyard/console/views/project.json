@@ -34,6 +34,8 @@
                 {"key": "item_id", "header": "Item", "kind": "text"},
                 {"key": "title", "header": "Title", "kind": "text"},
                 {"key": "state", "header": "State", "kind": "state"},
+                {"key": "cause", "header": "Question", "kind": "text"},
+                {"key": "answers", "header": "Answers", "kind": "list"},
                 {"key": "asked", "header": "Asked", "kind": "list"},
                 {"key": "held", "header": "Items waiting", "kind": "count"},
                 {"key": "held_ids", "header": "Waiting items", "kind": "list"},

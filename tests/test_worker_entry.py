@@ -222,6 +222,25 @@ def test_a_rebuild_continues_from_the_branch_an_earlier_dispatch_pushed(
     assert remote_head(bare, BRANCH) == head
 
 
+def test_a_restart_build_starts_from_the_base_and_replaces_the_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A build a person answered restart for (D3, `restart` in its brief) does not continue the
+    branch's earlier work: it starts from the base, and its push replaces the branch."""
+    bare = make_remote(tmp_path)
+    base = remote_head(bare, "main")
+    push_branch(tmp_path, bare, "earlier.txt")
+    restart = brief(bare, "build", agent_command(tmp_path, "commit:again.txt"), restart=True)
+    status, text = run_worker(tmp_path / "job", restart)
+    head = remote_head(bare, BRANCH)
+    assert head is not None
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert git("rev-parse", f"{head}^", cwd=bare) == base  # the earlier work is not under it
+    agent = seen(tmp_path)
+    assert (agent["head"], agent["files"]) == (base, ["README.md"])
+    assert "You are continuing earlier work on this item" not in agent["stdin"]
+
+
 def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_from_it(
     tmp_path: pathlib.Path,
 ) -> None:

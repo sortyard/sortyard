@@ -68,6 +68,7 @@ from typing import Any
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
 from sortyard.kernel.states import (
     ASKED,
+    FIX,
     ORIGIN,
     RULES_IN_TABLE,
     Default,
@@ -410,6 +411,23 @@ def asked_state(table: StateTable, question: Payload) -> str:
     return ORIGIN
 
 
+def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool) -> str:
+    """The state a person's words for the work (`@fix`, D3) send the item to: once the item had
+    its review, the fix the review's findings go to; before it, the build, which continues the
+    item's branch and goes on to the checks and the review (a fix before the review would lead
+    from its checks straight to the merge). Else the state of the question asked."""
+    if reviewed:
+        for name in rules.review:
+            fix = table.state(name).next.get("findings")
+            if fix is not None and fix in table.states:
+                return fix
+    build = next(
+        (s.name for s in table.states.values() if s.owner == EXECUTOR and "built" in s.next),
+        None,
+    )
+    return build if build is not None else asked_state(table, question)
+
+
 class _Inputs:
     """The item's input signals, in arrival order: outcomes for the current stay, and requests.
 
@@ -423,12 +441,19 @@ class _Inputs:
         self._kept: list[Any] = []
         self._seen: set[str] = set()
         self.requests: list[dict[str, Any]] = []
+        #: The item's current stay (its sequence). A request bound to a stay (`stay`, D3: the
+        #: one whose question it answers, as requestItemChange read it) is taken only in that
+        #: stay: once the item has moved on, the question it was checked against is gone.
+        self.stay = 0
 
     def _new_request(self, received: Any) -> dict[str, Any] | None:
         request = _request(received) if self._take_requests else None
         if request is None or str(request.get("id")) in self._seen:
             return None
         self._seen.add(str(request.get("id")))
+        bound = request.get("stay")
+        if isinstance(bound, int) and bound != self.stay:
+            return None
         return request
 
     def enter(self, resuming: bool) -> None:
@@ -511,6 +536,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     resume: tuple[str, int, datetime | None] | None = None
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
+    reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
+    # The findings the last stay was handed (a fix's): what a person's answer to its question
+    # carries on (D3, `carry` in the decision's detail), so they are never dropped.
+    handed: list[Any] = []
 
     while True:
         entered = ctx.now()
@@ -525,9 +554,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
+        inputs.stay = sequence
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
+            if isinstance(detail.get("findings"), list):
+                handed = list(detail["findings"])
         if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         # What the record and the owner are sent. From level 9 a review stay's also names the
@@ -614,6 +646,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
+                carry = detail.pop("carry", None)
+                if isinstance(carry, list):  # the findings a person's answer goes on with
+                    detail["findings"] = [
+                        handed[n] for n in carry if isinstance(n, int) and 0 <= n < len(handed)
+                    ]
             worked.clear()  # any decision, a person's too, is a new start for the same work
             unchanged.clear()
             if not requested:
@@ -640,6 +677,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # escalation recorded, else the stay the decision came from. Only a table that
                 # names @asked has it, so an item on an older table replays as it ran.
                 target = asked_state(table, question)
+            elif target == FIX:  # a person's words for the work (D3): never a fix before review
+                target = fix_state(table, rules, question, reviewed)
             if target == ORIGIN and requested and interrupted is not None:
                 # The request changed nothing: the stay it interrupted carries on.
                 resume = interrupted
@@ -747,6 +786,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             retries_used.pop(state.name, None)
             if state.name in rules.review and outcome[0] in VERDICTS:
+                reviewed = True
                 if recorded is None:  # the item's one full review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
                 else:  # what else it noticed is kept on the reviewing stay's run as it closes

@@ -25,6 +25,13 @@ ORIGIN = "@origin"
 #: A decision answer that sends the item back to the state of the question a person answers
 #: (the one an escalation recorded), not to the stay the request interrupted (SY-DEC-040 I117, D3).
 ASKED = "@asked"
+#: A decision answer that sends the item to work on its branch with a person's words (D3): the
+#: fix its review's findings go to once the item had its review, else its build, which
+#: continues the branch and leads to the checks and the review. Never to a fix before the
+#: review, whose checks would lead straight to the merge.
+FIX = "@fix"
+#: The decision targets that are not states, resolved by the workflow.
+RESOLVED = (ORIGIN, ASKED, FIX)
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -288,8 +295,9 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
     if not flags["decision"] and ORIGIN in transitions.values():
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
-    if not flags["decision"] and ASKED in transitions.values():
-        raise _fail(name, f"only a decision state may send an item back to {ASKED}")
+    for token in (ASKED, FIX):
+        if not flags["decision"] and token in transitions.values():
+            raise _fail(name, f"only a decision state may send an item to {token}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
     return State(
@@ -422,7 +430,7 @@ def load(text: str) -> StateTable:
         raise StateTableError("the table has no terminal state")
     for state in states.values():
         for target in sorted(_targets(state)):
-            if target in (ORIGIN, ASKED):
+            if target in RESOLVED:
                 continue
             if target not in states:
                 raise _fail(state.name, f"leads to {target!r}, which is not a state")
@@ -435,7 +443,7 @@ def load(text: str) -> StateTable:
             # leads to a wait on a named need, which always has a limit.
             assert state.default is not None and state.default.on_repeat is not None
             repeat_target = state.next[state.default.on_repeat]
-            if repeat_target in (ORIGIN, ASKED) or states[repeat_target].kind != "need":
+            if repeat_target in RESOLVED or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
@@ -448,7 +456,7 @@ def load(text: str) -> StateTable:
     ends = {state.name for state in states.values() if state.terminal}
     for start, graph, why, skip in (
         (ends, leads_from, "has no exit: no path from it reaches a terminal state", set()),
-        ({initial[0]}, edges, "cannot be reached from the initial state", {ORIGIN, ASKED}),
+        ({initial[0]}, edges, "cannot be reached from the initial state", set(RESOLVED)),
     ):
         seen, todo = set(start), list(start)
         while todo:

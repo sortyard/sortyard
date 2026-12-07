@@ -331,10 +331,13 @@ always-person = { causes = ["no-progress"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
-next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "fixing", direct = "fixing", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "fixing", re-scope = "fixing", relink = "@asked", restart = "building" }
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "@fix", direct = "@fix", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "@fix", re-scope = "@fix", relink = "@asked", restart = "building" }
 
 # The answers a person may give a question, by its cause (D3; above the state table's own
-# answers). requestItemChange refuses any other (422); who may give which is the decision
+# answers). @fix: a person's words for the work go to the fix the review's findings go to once
+# the item had its review, and before it to the build (which continues the branch and goes on to
+# the checks and the review): never to a fix before the review, whose checks lead to the merge.
+# @asked: back to the state of the question. restart alone builds from the base again. requestItemChange refuses any other (422); who may give which is the decision
 # policy's, by role.
 [states.decision.answers]
 unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]

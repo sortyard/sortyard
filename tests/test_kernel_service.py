@@ -334,8 +334,12 @@ reverse = "ask to resume"
     granted = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="operator"))
     assert granted is not None and granted["answer"] == "withdraw" and granted["reverse"]
     assert verify_table().state("decision").next["withdraw"] == "withdrawn"
-    # An admin is granted every answer of a person (D3).
-    by_admin = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="admin"))
+    # An admin is granted every answer of a person (D3), on a request requestItemChange checked
+    # against the item's question; one it did not check (an item whose table lists no answers,
+    # such as one admitted before them) is decided as before.
+    admins = asked("withdraw", kind="operator", id="op-1", role="admin")
+    assert shipped_rule(admins) is None
+    by_admin = shipped_rule({**admins, "request": {**admins["request"], "via": "answers"}})
     assert by_admin is not None and by_admin["answer"] == "withdraw"
     for refused in (
         asked("withdraw", kind="agent", id="sa-1", role="conductor"),
@@ -350,9 +354,10 @@ reverse = "ask to resume"
     recheck = shipped_rule(asked("recheck", kind="operator", id="op-1", role="operator"))
     assert recheck is not None and recheck["answer"] == "recheck" and recheck["reverse"]
     assert verify_table().state("decision").next["recheck"] == "checking"
-    assert (
-        shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is not None
-    )  # D3
+    admin_recheck = asked("recheck", kind="operator", id="op-1", role="admin")
+    assert shipped_rule(admin_recheck) is None  # not checked against a question: as before
+    checked = {**admin_recheck, "request": {**admin_recheck["request"], "via": "answers"}}
+    assert shipped_rule(checked) is not None  # D3
     # The third (SY-V3-ESCALATION-FREES-SLOT): escalated past its limit is withdrawn; an
     # escalated item's other questions, and that action from another state, are not covered.
     unanswered = {"state": "escalated", "cause": "limit", "action": "unanswered"}

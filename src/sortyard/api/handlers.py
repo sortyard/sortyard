@@ -73,6 +73,9 @@ class Request:
     #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
     #: service runs without one.
     credentials: CredentialAccess | None = None
+    #: Run in order once the handler's transaction has committed (the router does): what must
+    #: not be seen before what the handler wrote is (a workflow signal after an input version).
+    after_commit: list[Callable[[], None]] = field(default_factory=list)
 
     @property
     def actor(self) -> Doc:
@@ -1211,7 +1214,33 @@ def list_project_asks(req: Request) -> Reply:
     """A project's open asks, ranked by how many items wait on each (SY-DEC-040, P4)."""
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
-    return Reply(200, {"asks": asks.open_asks(req.conn, req.workspace_id, project_id)})
+    found = asks.open_asks(req.conn, req.workspace_id, project_id)
+    questions = ask_questions(req, [ask["item_id"] for ask in found])
+    return Reply(200, {"asks": [{**ask, **questions[ask["item_id"]]} for ask in found]})
+
+
+def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
+    """By item: the cause of the question it asks a person and the answers that fit it (D3,
+    as getItem's `question`), or a null cause and no answers where its table lists none or no
+    question is open (an ended item whose cleanup was refused)."""
+    held: dict[str, Doc] = {item: {"cause": None, "answers": []} for item in item_ids}
+    if not item_ids or not pins_ready(req.conn):
+        return held
+    rows = req.conn.execute(
+        "SELECT i.id, r.detail, p.table_record FROM sortyard.item AS i"
+        " JOIN sortyard.item_pin AS p ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+        " LEFT JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = ANY(%s)",
+        (req.workspace_id, list(item_ids)),
+    ).fetchall()
+    for item, detail, table in rows:
+        if open_question(detail) is None:
+            continue
+        question = question_answers(table, detail)
+        if question is not None:
+            held[item] = question
+    return held
 
 
 #: The kinds of state an item can be in (sortyard.kernel.states.State.kind).
@@ -1578,6 +1607,29 @@ def _listed(value: Any) -> list[dict[str, Any]]:
     return [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)]
 
 
+#: The answers by which a person closes a fix's open findings (D3), as getItemFindings serves them.
+PERSON_CLOSED = ("waive", "defer", "accept-out-of-scope")
+
+
+def _person_closed(rounds: list[dict[str, Any]], detail: Mapping[str, Any]) -> None:
+    """Mark the findings a person's answer closed (D3: `closed` on the stay the answer sent the
+    item to, by their places in the last fix round's findings) on that round, which then counts
+    them as no longer open."""
+    closed = detail.get("closed")
+    fixes = [r for r in rounds if r["kind"] == "fix"]
+    if not isinstance(closed, dict) or not fixes or closed.get("answer") not in PERSON_CLOSED:
+        return
+    places = {n for n in closed.get("findings") or [] if isinstance(n, int)}
+    last = fixes[-1]
+    for found in last["findings"]:
+        if found["index"] in places:
+            found["closed"] = closed["answer"]
+    if last["open"] is not None:
+        last["open"] = sum(
+            f.get("answer") not in SETTLED and "closed" not in f for f in last["findings"]
+        )
+
+
 def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The review, verify and fix rounds of an item's stays (in sequence order), each with its
     findings and how many were open after it.
@@ -1594,6 +1646,7 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     fix: Mapping[str, Any] | None = None  # the fixing stay that work began in
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        _person_closed(rounds, detail)
         before = rows[n - 1] if n else None
         if before is None:
             continue
@@ -1923,29 +1976,24 @@ def question_answers(table_record: Any, detail: Any) -> Doc | None:
 def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Doc]:
     """The findings an unresolved question leaves open: those its fix (the stay it came from)
     was handed and did not settle (`unresolved`, their places in that stay's findings), each
-    with its place, key, text and kind."""
+    with its place, its kind and that stay. Never a key or a text: what a reviewer wrote is not
+    carried into what is served or published."""
     held = question.get("detail")
     detail: Doc = held if isinstance(held, dict) else {}
     places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
     row = conn.execute(
-        "SELECT detail FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        "SELECT detail, sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
         " AND state = %s ORDER BY sequence DESC LIMIT 1",
         (tenant, item, question.get("state")),
     ).fetchone()
+    stay = row[1] if row else None
     handed = row[0].get("findings") if row and isinstance(row[0], dict) else None
     handed = handed if isinstance(handed, list) else []
     found = []
     for n in places:
         finding = handed[n] if 0 <= n < len(handed) and isinstance(handed[n], dict) else {}
         kind = finding.get("kind")
-        found.append(
-            {
-                "index": n,
-                "key": str(finding.get("key") or f"finding-{n}")[:200],
-                "text": str(finding.get("text") or "")[:1000],
-                "kind": kind if isinstance(kind, str) else None,
-            }
-        )
+        found.append({"index": n, "kind": kind if isinstance(kind, str) else None, "stay": stay})
     return found
 
 
@@ -1960,7 +2008,12 @@ def admit_follow_up(
 ) -> str:
     """Admit the follow-up item a defer opens (D3): the deferred findings as its spec, the
     original's project, lane, repository, base, needs and risk tier, and a link to the original,
-    which it waits for. Admitted like any item; the same defer again admits nothing new."""
+    which it waits for. Admitted like any item; the same defer again admits nothing new.
+
+    The findings are carried by reference (the original item, its fix round's stay and their
+    places there, with their blocking kinds), never by a reviewer's key or text: the follow-up's
+    title, spec and pull request body are served and published, and what a reviewer wrote can
+    repeat a credential a check printed (getItemFindings serves findings the same way)."""
     follow_up = f"{item_id}-defer-{found['sequence']}"
     original = found["spec"] if isinstance(found["spec"], dict) else {}
     tests = [
@@ -1968,23 +2021,35 @@ def admit_follow_up(
         for a in original.get("acceptance") or []
         if isinstance(a, dict) and isinstance(a.get("test"), str)
     ]
-    said = "; ".join(f"{f['key']}: {f['text']}" if f["text"] else f["key"] for f in closes)
+    places = [f["index"] for f in closes]
+    stay = closes[0].get("stay") if closes else None
+    where = f"stay {stay} of {item_id}" if isinstance(stay, int) else item_id
     spec: Doc = {
-        "outcome": f"The findings deferred from {item_id} are fixed: {said}"[:4000],
+        "outcome": (
+            f"The {len(closes)} review finding(s) deferred from {item_id} are fixed: the findings"
+            f" at places {places} of the fix round of {where}, read with getItemFindings and"
+            f" listItemRuns on {item_id}."
+        ),
         "acceptance": [
-            {"name": f"the deferred finding {f['key']} is fixed"[:300], "test": tests[0]}
-            for f in closes
+            {"name": f"the deferred finding at place {n} of {item_id} is fixed"[:300],
+             "test": tests[0]}
+            for n in places
         ]
         if tests
         else [],
-        "deferred": {"from": item_id, "reason": reason, "findings": closes},
-    }
+        "deferred": {
+            "from": item_id,
+            "stay": stay if isinstance(stay, int) else None,
+            "reason": reason,
+            "findings": [{"index": f["index"], "kind": f["kind"]} for f in closes],
+        },
+    }  # fmt: skip
     repository = found["repository"]
     needs = list(found["needs"] or [])  # as stored: admitting them again stores the same
     text = {
         "id": follow_up,
         "project_id": found["project_id"],
-        "title": f"Deferred from {item_id}: {closes[0]['key']}"[:200],
+        "title": f"Deferred from {item_id}: {len(closes)} review finding(s)"[:200],
         "lane": found["lane"],
         "repository": repository,
         "base": found["base"],
@@ -2047,14 +2112,25 @@ def request_item_change(req: Request) -> Reply:
         # Who asked, with the role the token carries: the decision policy may grant by role.
         "request": {**request, "by": {**req.actor, "role": req.principal.role}},
     }
-    try:
-        req.signal_item(workflow_id(req.workspace_id, item_id), INPUT_SIGNAL, payload)
-    except WorkflowNotFound:
-        raise conflict(f"item {item_id!r} has no running workflow", "no_workflow") from None
-    except (EngineUnavailable, TimeoutError):
-        raise ApiError(
-            503, "Service Unavailable", "the workflow engine did not answer", "engine"
-        ) from None
+    signal_item = req.signal_item
+
+    def send() -> None:
+        try:
+            signal_item(workflow_id(req.workspace_id, item_id), INPUT_SIGNAL, payload)
+        except WorkflowNotFound:
+            raise conflict(f"item {item_id!r} has no running workflow", "no_workflow") from None
+        except (EngineUnavailable, TimeoutError):
+            raise ApiError(
+                503, "Service Unavailable", "the workflow engine did not answer", "engine"
+            ) from None
+
+    if "input_version" in request:
+        # The input the answer brought is committed before the workflow hears of it: the work
+        # it starts reads the item's latest committed inputs, which must be these. Sent again
+        # after a failed signal, the same input writes nothing new.
+        req.after_commit.append(send)
+    else:
+        send()
     # The request is an operator's act: it is in the audit log whether or not the workflow
     # grants it. What the workflow did with it is on the item's timeline.
     store.audit(
@@ -2104,12 +2180,20 @@ def answer_checked(
         raise unprocessable(
             f"the answer {answer} brings no {sorted(set(brought) - {needed})}", "input"
         )
-    carried: Doc = {}
+    # Bound to the stay whose question it was checked against (the item's workflow takes it
+    # in that stay alone), and marked checked: the policy's rules for a person's answers match
+    # only such a request.
+    carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
     closes: list[Doc] = []
     if answer in policies.CLOSING and question is not None:
         closes = closed_findings(req.conn, req.workspace_id, item_id, question)
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
+    elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
+        # The findings left open go on with the person's words, never dropped: the fix answers
+        # each again, and a security or data-loss one not settled comes back to a person.
+        held = closed_findings(req.conn, req.workspace_id, item_id, question)
+        carried["carries"] = [f["index"] for f in held]
     rules = row["policy"]
     policy = policies.from_record(rules) if rules else policies.shipped()
     asked = {

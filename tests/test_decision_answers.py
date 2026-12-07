@@ -31,7 +31,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import ASKED, ORIGIN, load, shipped, shipped_text
+from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
 from tests.kernel_db import SPEC, enter
 from tests.kernel_harness import Owners, until
@@ -75,7 +75,9 @@ def test_restart_is_the_only_answer_that_discards_the_branch() -> None:
     before_branch = {"admitted", "preflight", "building"}
     starts_over = [a for a in PERSON_ANSWERS if decision.next[a] in before_branch]
     assert starts_over == ["restart"]
-    assert decision.next["change-spec"] == decision.next["re-scope"] == "fixing"
+    # A person's words for the work go to the fix after the review, the build before it.
+    for words in ("choose", "direct", "change-spec", "re-scope"):
+        assert decision.next[words] == FIX
     assert decision.next["continue"] == decision.next["relink"] == ASKED
     for closing in ("waive", "defer", "accept-out-of-scope"):
         assert decision.next[closing] == "checking-after-fix"
@@ -231,6 +233,7 @@ def answered(
 
                 await until(last, lambda p: p[-1:] == ["escalated"], f"{item} escalated")
                 got = await asyncio.to_thread(api.ws, "GET", f"/items/{item}", "viewer")
+                asks = await asyncio.to_thread(api.ws, "GET", "/projects/proj-a/asks", "viewer")
                 reply = await asyncio.to_thread(ask, api)
                 if reply.status == 202:
                     await until(last, lambda p: p[-1:] == [until_state], f"{item} {until_state}")
@@ -247,6 +250,10 @@ def answered(
                     "started": running.started,
                     "calls": owners.calls,
                     "view": await asyncio.to_thread(api.ws, "GET", f"/items/{item}", "viewer"),
+                    "asks": asks.body["asks"],
+                    "findings": (
+                        await asyncio.to_thread(api.ws, "GET", f"/items/{item}/findings", "viewer")
+                    ).body,
                 }
             finally:
                 worker.cancel()
@@ -289,12 +296,26 @@ def test_an_unresolved_finding_answered_defer_is_closed_followed_up_and_the_item
     )  # fmt: skip
     deferred = item["spec"]["deferred"]
     assert deferred["from"] == "defer-a"
-    assert [(f["key"], f["kind"]) for f in deferred["findings"]] == [
-        ("leak", "security"), ("naming", None),
+    # Carried by reference, by place and kind: never a reviewer's key or text, which the
+    # follow-up's title, spec and pull request body would publish.
+    assert deferred["findings"] == [
+        {"index": 0, "kind": "security"}, {"index": 1, "kind": None},
     ]  # fmt: skip
-    assert "leak: what the reviewer saw" in item["spec"]["outcome"]
+    fixing_stay = next(n for n, (state, _) in enumerate(ran["runs"], 1) if state == "fixing")
+    assert deferred["stay"] == fixing_stay
+    published = repr([item["title"], item["spec"]["outcome"], item["spec"]["acceptance"]])
+    assert "leak" not in published and "what the reviewer saw" not in published
+    assert "what the reviewer saw" not in repr(item["spec"])
     first_test: Any = SPEC["acceptance"]
     assert item["spec"]["acceptance"][0]["test"] == first_test[0]["test"]
+    # The findings a person closed are not open any more.
+    findings = ran["findings"]
+    assert findings["open"] == 0, findings
+    fix_round = [r for r in findings["rounds"] if r["kind"] == "fix"][-1]
+    assert [f.get("closed") for f in fix_round["findings"]] == ["defer", "defer"]
+    # The console's open asks list the question and the answers it takes.
+    (ask,) = ran["asks"]
+    assert ask["cause"] == "unresolved" and ask["answers"] == ran["question"]["answers"]
 
 
 @requires_postgres
@@ -327,6 +348,118 @@ def test_restart_sends_the_item_to_a_build_again() -> None:
     path = ran["path"]
     after = path[path.index("escalated") + 1 :]
     assert after[:3] == ["decision", "admitted", "building"]
+
+
+def test_restart_builds_from_the_base_and_no_other_answer_does() -> None:
+    """restart's build is told to start the branch again (the worker then checks out the base,
+    not the work tip); a person's other answers carry no such word."""
+    request = {"id": "req-1", "answer": "restart", "reason": "again", "via": policies.CHECKED}
+    asked = {"state": "escalated", "cause": "request", "request": request, "detail": {}}
+    assert policies.detail(asked, "restart") == {
+        "answered": {"answer": "restart", "request": "req-1"}, "restart": True,
+    }  # fmt: skip
+    for answer in PERSON_ANSWERS:
+        if answer != "restart":
+            got = policies.detail({**asked, "request": {**request, "answer": answer}}, answer)
+            assert not (got or {}).get("restart"), answer
+
+
+@requires_postgres
+def test_change_spec_before_the_review_goes_to_a_build_and_the_review_not_to_a_fix() -> None:
+    """Before its review an item's new spec is built on its branch and goes through the checks
+    and the review: never to a fix, whose checks would lead straight to the merge."""
+    script = {
+        "building": [
+            {"outcome": "unproven", "detail": {"head": A, "reason": "no proof"}},
+            {"outcome": "built", "detail": {"head": B}},
+        ],
+    }
+    ran = answered("early-a", script, send("early-a", "change-spec", spec=NEW_SPEC), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    assert ran["question"]["cause"] == "unproven"
+    path = ran["path"]
+    after = path[path.index("escalated") + 1 :]
+    assert "fixing" not in after and "checking-after-fix" not in after
+    assert after[:3] == ["decision", "admitted", "building"]
+    assert after.index("checking") < after.index("reviewing") < after.index("merging")
+    build = [c for c in ran["calls"] if c["state"] == "building"][-1]
+    assert build["detail"]["direction"].startswith("a person answers change-spec")
+    assert not build["detail"].get("restart")
+
+
+@requires_postgres
+def test_direct_on_an_unresolved_question_carries_the_open_findings_to_the_fix() -> None:
+    """A person's words do not drop the findings left open: the fix is handed them again, and
+    asked for an answer to each."""
+    script = {
+        **ESCALATES,
+        "fixing": [unresolved(B, 0, 1), {"outcome": "fixed", "detail": {"head": C}}],
+    }
+    ran = answered("direct-a", script, send("direct-a", "direct"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
+    assert [f["key"] for f in fix["detail"]["findings"]] == ["leak", "naming"]
+    assert fix["detail"]["findings"][0]["kind"] == "security"
+    assert fix["detail"]["direction"] == "a person answers direct"
+    assert "carry" not in fix["detail"]
+
+
+def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:
+    """An item whose table lists no answers (admitted before them, decided by the deployment's
+    policy) sends requests requestItemChange did not check: the rules for a person's answers do
+    not match them, so the policy decides them as it did before."""
+    shipped_policy = policies.shipped()
+    for answer in ("withdraw", "recheck", "continue", "waive"):
+        sent: dict[str, Any] = {"answer": answer, "by": {"role": "admin"}}
+        legacy: dict[str, Any] = {"state": "building", "cause": "request", "request": sent}
+        assert shipped_policy.decide(legacy) is None, answer
+        checked = {**legacy, "request": {**sent, "via": policies.CHECKED}}
+        assert shipped_policy.decide(checked) is not None, answer
+    operator = {"state": "building", "cause": "request",
+                "request": {"answer": "withdraw", "by": {"role": "operator"}}}  # fmt: skip
+    assert shipped_policy.decide(operator) is not None  # the rule it always had
+
+
+class _Drained:
+    def __init__(self, signals: list[Any]) -> None:
+        self.signals = signals
+
+    def drain_signals(self, name: str) -> list[Any]:
+        drained, self.signals = self.signals, []
+        return drained
+
+
+def test_the_workflow_takes_a_bound_answer_in_its_stay_alone() -> None:
+    """A request bound to the stay of the question it was checked against (`stay`) is taken in
+    that stay alone: once the item moved on, an answer authorized for one question (a waiver of
+    an ordinary finding) is not applied to a later one. One bound to none is taken as before."""
+    from sortyard.kernel.item import _Inputs
+
+    def request(rid: str, **more: Any) -> dict[str, Any]:
+        return {"kind": "request", "request": {"id": rid, "answer": "waive", **more}}
+
+    ctx = _Drained([request("r1", stay=4), request("r2", stay=5), request("r3")])
+    inputs = _Inputs(ctx, take_requests=True)  # type: ignore[arg-type]
+    inputs.stay = 5
+    inputs.enter(resuming=False)
+    assert [r["id"] for r in inputs.requests] == ["r2", "r3"]
+
+
+@requires_postgres
+def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
+    held(api, "bind-a", "escalated", escalated_with("outcome", "stuck"))
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT sequence FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (WS, "bind-a"),
+        ).fetchone()
+    assert row is not None
+    ok = api.ws("POST", "/items/bind-a/requests", "operator", {"answer": "wait", "reason": "x"})
+    assert ok.status == 202, ok.body
+    assert api.signals is not None
+    (sent,) = api.signals.sent
+    assert sent[1]["request"]["stay"] == row[0]
+    assert sent[1]["request"]["via"] == policies.CHECKED
 
 
 @requires_postgres

@@ -24,7 +24,11 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind")
+MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
+#: What a request checked by requestItemChange against the item's question carries as `via`
+#: (D3). The rules for a person's answers match it, so an item whose table lists no answers
+#: (one admitted before them, deciding by the deployment's policy) is decided as it was.
+CHECKED = "answers"
 #: The roles a request may be sent with (sortyard.api.permissions: requestItemChange).
 ROLES = ("operator", "admin")
 #: The finding kinds whose waiver the policy may keep from a role (`kind`), and the value for any
@@ -34,6 +38,8 @@ GRAVE, OTHER = ("security", "data-loss"), "other"
 #: to a fix with a person's words.
 CLOSING = ("waive", "defer", "accept-out-of-scope")
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
+#: The answer that starts the item's branch again from its base.
+RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
 
 
@@ -46,8 +52,14 @@ class Policy:
         request = request if isinstance(request, Mapping) else {}
         by = request.get("by")
         role = by.get("role") if isinstance(by, Mapping) else None
-        kind = request.get("kind")
-        asked = {**question, "request": request.get("answer"), "role": role, "kind": kind}
+        kind, via = request.get("kind"), request.get("via")
+        asked = {
+            **question,
+            "request": request.get("answer"),
+            "role": role,
+            "kind": kind,
+            "via": via,
+        }
         for rule in self.rules:
             if all(asked.get(key) == rule[key] for key in MATCH_KEYS if key in rule):
                 return {"answer": rule["answer"], "reverse": rule["reverse"]}
@@ -58,7 +70,10 @@ def grants(policy: Policy, question: Mapping[str, Any], answer: str, role: str) 
     """Whether the policy answers `answer` to a request for it from `role` (D3)."""
     request = question.get("request")
     request = dict(request) if isinstance(request, Mapping) else {}
-    asked = {**question, "request": {**request, "answer": answer, "by": {"role": role}}}
+    asked = {
+        **question,
+        "request": {**request, "answer": answer, "by": {"role": role}, "via": CHECKED},
+    }
     decided = policy.decide(asked)
     return decided is not None and decided["answer"] == answer
 
@@ -98,9 +113,15 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     detail. An answer that closes the findings (waive, defer, accept-out-of-scope) goes on from
     the head the fix left, with what it closed and the follow-up item a defer admitted; one
     that sends the item on with a person's words (continue, choose, direct, change-spec,
-    re-scope) goes on from that head too, the words as the finding to fix."""
+    re-scope) goes on from that head too, the words as the finding to fix and the findings the
+    question left open carried on (`carry`); restart starts the branch again from the base. Only
+    a request requestItemChange checked against the item's question (`via`) takes one."""
     request = question.get("request")
-    if not isinstance(request, Mapping) or answer not in (*CLOSING, *DIRECTING):
+    if not isinstance(request, Mapping) or request.get("via") != CHECKED:
+        return None
+    if answer == RESTART:  # a build from the base: the branch's work is discarded
+        return {"answered": {"answer": answer, "request": request.get("id")}, "restart": True}
+    if answer not in (*CLOSING, *DIRECTING):
         return None
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
@@ -118,6 +139,11 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         return found
     found["finding"] = f"{answer}: {reason}"[:1000]
     found["direction"] = reason[:1000]
+    carries = request.get("carries")
+    if isinstance(carries, list) and carries:
+        # The findings the question left open go on with the person's words: the workflow puts
+        # them back (by their places in the fix's findings), and the fix answers each again.
+        found["carry"] = [n for n in carries if isinstance(n, int)]
     if request.get("input_version") is not None:
         found["input_version"] = request["input_version"]
     return found

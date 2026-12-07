@@ -16001,7 +16001,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask.",
+        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask. `cause` and `answers` are the item's question and the answers it takes (D3), as getItem lists them.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16027,7 +16027,9 @@
                           "entered_at",
                           "asked",
                           "held",
-                          "held_ids"
+                          "held_ids",
+                          "cause",
+                          "answers"
                         ],
                         "properties": {
                           "item_id": {
@@ -16074,6 +16076,20 @@
                             "type": "array",
                             "items": {
                               "$ref": "common.schema.json#/$defs/id"
+                            }
+                          },
+                          "cause": {
+                            "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; null where its state table lists no answers or no question is open.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "answers": {
+                            "description": "The answers that fit the question's cause, which requestItemChange takes (D3); none where `cause` is null.",
+                            "type": "array",
+                            "items": {
+                              "type": "string"
                             }
                           }
                         }
@@ -17445,12 +17461,21 @@
                                   "description": "For conflicts-with: the index of the other finding.",
                                   "type": "integer",
                                   "minimum": 0
+                                },
+                                "closed": {
+                                  "description": "A fix round's finding a person closed by their answer to its question (D3): waive, defer or accept-out-of-scope. A closed finding is not open after the round.",
+                                  "type": "string",
+                                  "enum": [
+                                    "waive",
+                                    "defer",
+                                    "accept-out-of-scope"
+                                  ]
                                 }
                               }
                             }
                           },
                           "open": {
-                            "description": "Findings open after the round: a review's or verify round's blocking findings; after a fix, those not answered fixed, already-fixed or stale (disagree and conflicts-with leave a finding open; under SY-DEC-043 they do not block the merge). Null after a fix that gave no answers: its verify round counts them.",
+                            "description": "Findings open after the round: a review's or verify round's blocking findings; after a fix, those not answered fixed, already-fixed or stale (disagree and conflicts-with leave a finding open; under SY-DEC-043 they do not block the merge). Null after a fix that gave no answers: its verify round counts them. A finding a person closed (`closed`) is not open.",
                             "type": [
                               "integer",
                               "null"
