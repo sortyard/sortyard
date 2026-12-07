@@ -1,9 +1,10 @@
 """The definition registry's API (SY-DEC-040 first slice entry 2, sy-definitions-registry-api).
 
-A workspace or a project reads, checks and adopts its item state table (`state-table`), its
-decision policy (`decision-policy`) and its dependency set (`dependency-set`, plan item G1)
-here; `sortyard.definitions` holds the rules and the store. Every console action on a definition
-is one of these operations (SY-DEC-036 API-first rule 1).
+A workspace or a project reads, checks and adopts its item state table (`state-table`) and its
+decision policy (`decision-policy`) here; `sortyard.definitions` holds the rules and the store.
+Every console action on a definition is one of these operations (SY-DEC-036 API-first rule 1).
+A dependency set is not served: the lane's capability file is its only source, and an adoption
+of one is refused (audit of 2026-12-07, S2).
 
 Scope is the `project_id` query parameter on reads and the body's `project_id` on an adoption:
 absent, the workspace's own definition. A project-confined token reads and adopts only for its
@@ -114,6 +115,14 @@ def check_definition(req: Request) -> Reply:
 
 @handles("adoptDefinitionVersion")
 def adopt_definition_version(req: Request) -> Reply:
+    if req.params["kind"] == definitions.DEPENDENCY_SET:  # the lane file only (audit S2)
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            definitions.LANE_FILE_ONLY,
+            "definition",
+            {"errors": [definitions.LANE_FILE_ONLY]},
+        )
     kind = _kind(req)
     body = object_body(req)
     closed(body, {"text", "follow", "project_id", "reason"}, ())

@@ -1,20 +1,18 @@
-"""Acceptance (plan item G1, I116; sy-dependency-set-kind): what a lane capability file holds of
-a lane's dependencies (defaults, repositories, secrets, services, check-limit) is a definition of
-kind dependency-set in the registry (SY-DEC-040), adopted per workspace or project, versioned and
-pinned at admission like the state table.
+"""Acceptance (audit of 2026-12-07, S2; reverses the API adoption of plan item G1 that #216
+and its fix commit d5f3e845 added): a lane's dependencies (defaults, repositories, secrets,
+services, check-limit) come from its lane capability file, and from nothing else.
 
-- The live lane files load as version 1 of each project's dependency set, and admission resolves
-  the same needs as today: the set made from a lane file gives back that lane, needs and all, and
-  an item admitted under it is admitted and refused exactly as under the file.
-- Adopting a new version for one project changes that project's next item only: another
-  project, and the project's item already admitted, keep what they had.
-- The item's timeline names the dependency-set version it ran under.
-- With no set adopted the lane file (the ConfigMap) is the set, so nothing changes at install.
+- The registry API does not adopt a dependency set: adoptDefinitionVersion refuses one (422,
+  naming the lane file as the only source) and writes nothing; the other definition operations
+  do not serve the kind. The store refuses one too, whoever calls it.
+- A set a release before stored (a row of the registry's) is never read: admission pins the
+  default (the lane file), admits and refuses exactly as the file does, and the item's
+  timeline names scope default.
+- sortyard-red-main watches the lane file's repositories (tests/test_red_main.py).
 """
 
 from __future__ import annotations
 
-import functools
 import pathlib
 from collections.abc import Iterator
 from dataclasses import replace
@@ -27,8 +25,7 @@ import pytest
 from sortyard import definitions as d
 from sortyard.api import handlers
 from sortyard.kernel import capabilities
-from sortyard.kernel.capabilities import CapabilityError, load, set_record, set_text, with_set
-from sortyard.lane.runtime import pinned_lane
+from sortyard.kernel.capabilities import load, set_text
 from tests.api_harness import WS, Api, FakeStarts, running_api
 from tests.fake_kernel_api import Contract
 from tests.kernel_db import SPEC
@@ -81,15 +78,6 @@ def api(starts: FakeStarts) -> Iterator[Api]:
     yield from running_api(kernel=kernel)
 
 
-def adopt(api: Api, text: str, project: str | None = None) -> int:
-    """Adopt through the registry API (adoptDefinitionVersion), as an operator does."""
-    asked: dict[str, Any] = {"text": text, **({"project_id": project} if project else {})}
-    reply = api.ws("POST", f"/definitions/{d.DEPENDENCY_SET}/versions", "operator", asked)
-    assert reply.status == 201, reply.body
-    version: int = reply.body["version"]
-    return version
-
-
 def contract_errors(operation: str, path: str, reply: Any) -> list[str]:
     """What spec/openapi.json says is wrong with a reply of the real API."""
     found = CONTRACT.find("GET", f"/v1/workspaces/{WS}{path}")
@@ -104,168 +92,99 @@ def timeline_set(api: Api, item: str) -> dict[str, Any]:
     return found
 
 
-@pytest.mark.parametrize("lane", LIVE, ids=lambda lane: lane.name)
-def test_a_lane_file_is_its_own_dependency_set(lane: capabilities.Lane) -> None:
-    errors, record = d.check(d.DEPENDENCY_SET, set_text(lane))
-    assert errors == [] and record is not None
-    assert with_set(lane, record) == lane
-    needs = ["secret:" + lane.secrets[0]] if lane.secrets else []
-    assert with_set(lane, record).needs_for(needs) == lane.needs_for(needs)
+DEFAULT_REF = {"kind": d.DEPENDENCY_SET, "scope": "default", "project_id": None, "version": None}
+ACTOR = {"kind": "user", "id": "earlier-release", "role": "admin"}
 
 
-def test_the_default_set_is_the_lane_file() -> None:
-    default = d.default(d.DEPENDENCY_SET)
-    assert default.ref() == {
-        "kind": d.DEPENDENCY_SET,
-        "scope": "default",
-        "project_id": None,
-        "version": None,
-    }
-    assert d.lane_of(LANE, default) is LANE
+def stored_by_an_earlier_release(api: Api, text: str, project: str | None) -> None:
+    """A dependency-set row as a release that adopted sets wrote it, bypassing today's refusal."""
+    _, record = d.check(d.DEPENDENCY_SET, text)
+    assert record is not None
+    with psycopg.connect(api.conninfo, autocommit=True) as conn, conn.transaction():
+        d._adopt(conn, WS, d.DEPENDENCY_SET, text, record, ACTOR, project, "before S2")
+        stored = conn.execute(
+            "SELECT count(*) FROM sortyard.workflow WHERE workspace_id = %s AND kind = %s",
+            (WS, d.DEPENDENCY_SET),
+        ).fetchone()
+    assert stored is not None and stored[0] >= 1
 
 
-def test_a_set_is_checked_before_it_is_adopted() -> None:
-    assert d.check(d.DEPENDENCY_SET, "version = 1\nimages = {}\n")[0][0].startswith("unknown-key")
-    undeclared = 'version = 1\ndefaults = ["secret:NOPE"]\n'
-    assert "undeclared-need" in d.check(d.DEPENDENCY_SET, undeclared)[0][0]
-    optional = 'version = 1\n[[secrets]]\nname = "A"\noptional = true\n'
-    assert "no-optional-credentials" in d.check(d.DEPENDENCY_SET, optional)[0][0]
-    assert "check-limit" in d.check(d.DEPENDENCY_SET, "version = 1\ncheck-limit = 5\n")[0][0]
-    with pytest.raises(CapabilityError):
-        set_record("version = 2\n")
+def test_the_default_set_is_the_lane_file_and_the_only_one() -> None:
+    assert d.default(d.DEPENDENCY_SET).ref() == DEFAULT_REF
+    assert d.DEPENDENCY_SET not in d.KINDS  # not a kind the API serves or a scope adopts
+    assert d.DEPENDENCY_SET in d.ALL_KINDS  # still pinned at admission, as the default
 
 
 @requires_postgres
-def test_live_lane_files_adopt_as_version_1_and_admit_the_same(api: Api) -> None:
-    # Before any adoption: the lane file. An undeclared need is refused, a declared one taken.
-    refused = api.ws("POST", "/items", "operator", body("BEFORE-X", needs=["secret:NEW_TOKEN"]))
-    assert refused.status == 422 and "undeclared-need" in str(refused.body)
-    assert api.ws("POST", "/items", "operator", body("BEFORE")).status == 201
-    assert timeline_set(api, "BEFORE")["scope"] == "default"
-    for project in ("proj-a", "proj-b"):
-        assert adopt(api, set_text(LANE), project) == 1
-    for project in ("proj-a", "proj-b"):
-        item = f"AFTER-{project}"
-        asked = body(item, project, needs=["secret:DEPLOY_TOKEN", "service:cluster-api"])
-        assert api.ws("POST", "/items", "operator", asked).status == 201
-        assert timeline_set(api, item) == {
-            "kind": d.DEPENDENCY_SET,
-            "scope": "project",
-            "project_id": project,
-            "version": 1,
-        }
-        connect = functools.partial(psycopg.connect, api.conninfo)
-        assert pinned_lane(connect, WS, item, LANE) == LANE
-        x = api.ws(
-            "POST", "/items", "operator", body(f"{item}-X", project, needs=["secret:NEW_TOKEN"])
-        )
-        assert x.status == 422 and "undeclared-need" in str(x.body)
+def test_the_store_refuses_to_adopt_a_dependency_set(api: Api) -> None:
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        for follow, text in ((None, set_text(LANE)), ("default", None)):
+            with pytest.raises(d.Refused) as refused:
+                d.adopt(conn, WS, d.DEPENDENCY_SET, text, actor=ACTOR, follow=follow)
+            assert refused.value.errors == [d.LANE_FILE_ONLY]
+        assert d.versions(conn, WS, d.DEPENDENCY_SET) == []
 
 
 @requires_postgres
-def test_the_registry_api_checks_adopts_and_reads_dependency_sets(api: Api) -> None:
-    """dependency-set is a kind of the registry's API: checked, adopted, listed and read back,
-    and an item's definitions, the set's ref among them, are what the spec documents."""
+def test_the_registry_api_refuses_to_adopt_a_dependency_set(api: Api) -> None:
     base = f"/definitions/{d.DEPENDENCY_SET}"
-    default = api.ws("GET", f"{base}/default", "viewer")
-    assert default.status == 200 and default.body["scope"] == "default"
-    assert contract_errors("getDefaultDefinition", f"{base}/default", default) == []
-    assert api.ws("POST", "/items", "operator", body("PIN-0")).status == 201
-    for path, operation in (
-        ("/items/PIN-0", "getItem"),
-        ("/items/PIN-0/timeline", "getItemTimeline"),
-    ):
-        reply = api.ws("GET", path, "viewer")
-        assert reply.body["definitions"][d.DEPENDENCY_SET]["scope"] == "default"
-        assert contract_errors(operation, path, reply) == []
-    bad = api.ws("POST", f"{base}/check", "operator", {"text": "version = 1\nimages = {}\n"})
-    assert bad.status == 200 and not bad.body["ok"] and "unknown-key" in bad.body["errors"][0]
-    good = api.ws("POST", f"{base}/check", "operator", {"text": set_text(LANE)})
-    assert good.body == {"ok": True, "errors": []}
-    assert adopt(api, set_text(LANE), "proj-a") == 1
-    read = api.ws("GET", f"{base}?project_id=proj-a", "viewer")
-    assert read.body["scope"] == "project" and read.body["text"] == set_text(LANE)
-    assert contract_errors("getEffectiveDefinition", f"{base}", read) == []
-    listed = api.ws("GET", f"{base}/versions?project_id=proj-a", "viewer")
-    assert [v["version"] for v in listed.body["items"]] == [1]
-    assert api.ws("GET", f"{base}/versions/1?project_id=proj-a", "viewer").status == 200
-    assert api.ws("POST", "/items", "operator", body("PIN-1")).status == 201
-    reply = api.ws("GET", "/items/PIN-1", "viewer")
-    assert reply.body["definitions"][d.DEPENDENCY_SET]["version"] == 1
-    assert contract_errors("getItem", "/items/PIN-1", reply) == []
+    for role in ("operator", "admin"):
+        for project in (None, "proj-a"):
+            asked: dict[str, Any] = {"text": set_text(LANE)}
+            asked |= {"project_id": project} if project else {}
+            reply = api.ws("POST", f"{base}/versions", role, asked)
+            assert reply.status == 422, reply.body
+            assert reply.body["reason_code"] == "definition"
+            assert reply.body["errors"] == [d.LANE_FILE_ONLY]
+            assert "lane" in reply.body["detail"] and "only source" in reply.body["detail"]
+    follow = api.ws("POST", f"{base}/versions", "admin", {"follow": "default"})
+    assert follow.status == 422 and follow.body["errors"] == [d.LANE_FILE_ONLY]
+    for path in (base, f"{base}/default", f"{base}/versions", f"{base}/versions/1"):
+        assert api.ws("GET", path, "viewer").status == 404, path
+    check = api.ws("POST", f"{base}/check", "operator", {"text": set_text(LANE)})
+    assert check.status == 404
+    with psycopg.connect(api.conninfo) as conn:
+        assert d.versions(conn, WS, d.DEPENDENCY_SET) == []
+    # The kinds the API serves still adopt.
+    table = api.ws("GET", "/definitions/state-table/default", "viewer")
+    assert table.status == 200, table.body
 
 
 @requires_postgres
 @pytest.mark.parametrize("lane", LIVE, ids=lambda lane: lane.name)
-def test_each_live_lane_as_a_projects_version_1_admits_as_its_file(
+def test_a_set_stored_before_is_never_read_admission_runs_the_lane_file(
     api: Api, lane: capabilities.Lane
 ) -> None:
-    """Each live lane file, adopted as proj-a's version 1, admits and refuses every item as the
-    file does for proj-b, which adopted nothing: the same needs resolved, the same refusals."""
-    assert adopt(api, set_text(lane), "proj-a") == 1
+    """A set that would declare a new secret and service, stored for proj-a and for the
+    workspace by an earlier release: admission ignores it and decides by the lane file alone,
+    for proj-a as for proj-b."""
+    wider = replace(lane, secrets=(*lane.secrets, "NEW_TOKEN"), services=(*lane.services, "x"))
+    stored_by_an_earlier_release(api, set_text(wider), "proj-a")
+    stored_by_an_earlier_release(api, set_text(wider), None)
     declared = [f"secret:{name}" for name in lane.secrets]
     declared += [f"service:{name}" for name in lane.services]
     for n, repository in enumerate(lane.repositories):
-        for k, needs in enumerate((declared, ["secret:NOT_DECLARED"], ["service:not-declared"])):
+        for k, needs in enumerate((declared, ["secret:NEW_TOKEN"], ["service:x"])):
             replies = {}
             for project in ("proj-a", "proj-b"):
                 asked = body(f"{project}-{n}-{k}", project, lane=lane.name, needs=needs)
                 reply = api.ws("POST", "/items", "operator", {**asked, "repository": repository})
                 replies[project] = (reply.status, reply.body.get("needs"))
             assert replies["proj-a"] == replies["proj-b"], (repository, needs)
-            assert replies["proj-a"][0] == (201 if k == 0 else 422)
+            assert replies["proj-a"][0] == (201 if k == 0 else 422), replies
             if k == 0:
-                item = f"proj-a-{n}-{k}"
-                assert timeline_set(api, item)["version"] == 1
-                assert timeline_set(api, f"proj-b-{n}-{k}")["scope"] == "default"
-                connect = functools.partial(psycopg.connect, api.conninfo)
-                assert pinned_lane(connect, WS, item, lane) == lane
+                for project in ("proj-a", "proj-b"):
+                    assert timeline_set(api, f"{project}-{n}-{k}") == DEFAULT_REF
 
 
 @requires_postgres
-def test_a_new_version_changes_that_projects_next_item_only(api: Api, starts: FakeStarts) -> None:
-    connect = functools.partial(psycopg.connect, api.conninfo)
-    for project in ("proj-a", "proj-b"):
-        adopt(api, set_text(LANE), project)
-    assert api.ws("POST", "/items", "operator", body("A-1")).status == 201
-    # Version 2 for proj-a: a new secret, and checking at 30 minutes.
-    newer = set_text(replace(LANE, secrets=(*LANE.secrets, "NEW_TOKEN")))
-    newer = newer.replace("defaults = []", 'defaults = []\ncheck-limit = "30m"')
-    assert adopt(api, newer, "proj-a") == 2
-    new_need = ["secret:NEW_TOKEN"]
-    assert api.ws("POST", "/items", "operator", body("A-2", needs=new_need)).status == 201
-    other = api.ws("POST", "/items", "operator", body("B-1", "proj-b", needs=new_need))
-    assert other.status == 422 and "undeclared-need" in str(other.body)
-    assert api.ws("POST", "/items", "operator", body("B-2", "proj-b")).status == 201
-    # Each item runs on the set it pinned: A-1 and B-2 on version 1, A-2 on version 2.
-    assert timeline_set(api, "A-1")["version"] == 1
-    assert timeline_set(api, "A-2")["version"] == 2
-    assert timeline_set(api, "B-2") == {
-        "kind": d.DEPENDENCY_SET,
-        "scope": "project",
-        "project_id": "proj-b",
-        "version": 1,
-    }
-    assert "NEW_TOKEN" not in pinned_lane(connect, WS, "A-1", LANE).secrets
-    assert "NEW_TOKEN" in pinned_lane(connect, WS, "A-2", LANE).secrets
-    assert "NEW_TOKEN" not in pinned_lane(connect, WS, "B-2", LANE).secrets
-    limit = starts.tables["A-2"].states["checking"].limit
-    assert limit is not None and limit.duration == timedelta(minutes=30)
-    limit = starts.tables["A-1"].states["checking"].limit
-    assert limit is not None and limit.duration == timedelta(minutes=10)
-
-
-@requires_postgres
-def test_a_workspace_set_applies_to_projects_without_their_own(api: Api) -> None:
-    newer = set_text(replace(LANE, services=(*LANE.services, "artifact-store")))
-    assert adopt(api, newer) == 1
-    asked = body("W-1", "proj-b", needs=["service:artifact-store"])
-    assert api.ws("POST", "/items", "operator", asked).status == 201
-    assert timeline_set(api, "W-1") == {
-        "kind": d.DEPENDENCY_SET,
-        "scope": "workspace",
-        "project_id": None,
-        "version": 1,
-    }
-    connect = functools.partial(psycopg.connect, api.conninfo)
-    assert "artifact-store" in pinned_lane(connect, WS, "W-1", LANE).services
+def test_an_items_definitions_still_name_the_default_set_as_the_spec_documents(api: Api) -> None:
+    stored_by_an_earlier_release(api, set_text(LANE), "proj-a")
+    assert api.ws("POST", "/items", "operator", body("PIN-0")).status == 201
+    for path, operation in (
+        ("/items/PIN-0", "getItem"),
+        ("/items/PIN-0/timeline", "getItemTimeline"),
+    ):
+        reply = api.ws("GET", path, "viewer")
+        assert reply.body["definitions"][d.DEPENDENCY_SET] == DEFAULT_REF
+        assert contract_errors(operation, path, reply) == []

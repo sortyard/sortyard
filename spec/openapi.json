@@ -21293,8 +21293,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21375,8 +21374,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21446,8 +21444,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21531,7 +21528,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
         "security": [
           {
             "operatorSession": [
@@ -21642,8 +21639,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         },
@@ -21732,8 +21728,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -22655,7 +22650,7 @@
       "Definition": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A definition of the registry (SY-DEC-040): the item state table, the decision policy or the dependency set (`dependency-set`, plan item G1: the lane file's defaults, repositories, secrets, services and check-limit; its default's text is empty, the item's lane file being its set), as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
+        "description": "A definition of the registry (SY-DEC-040): the item state table or the decision policy, as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
         "required": [
           "kind",
           "scope",
@@ -22673,8 +22668,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           },
           "scope": {
@@ -22798,7 +22792,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null) is the lane file itself; absent for an item admitted before dependency sets.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: always scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets.",
         "additionalProperties": false,
         "required": [
           "state-table",

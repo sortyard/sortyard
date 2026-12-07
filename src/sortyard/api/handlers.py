@@ -34,7 +34,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
-from sortyard.kernel.capabilities import CapabilityError, Lane
+from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import (
     StateTable,
@@ -2740,7 +2740,7 @@ def pin_for(
         raise ApiError(
             422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
         )
-    lane = lane_for(req, asked, found[definitions.DEPENDENCY_SET])
+    lane = req.kernel.lanes.get(asked.lane)  # the lane file: a dependency set's only source
     table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
     pinned = admission.Pinned(
         {kind: definition.ref() for kind, definition in found.items()},
@@ -2748,26 +2748,6 @@ def pin_for(
         dict(found[definitions.DECISION_POLICY].record),
     )
     return table, pinned, True
-
-
-def lane_for(
-    req: Request, asked: admission.Admission, dependencies: definitions.Definition | None
-) -> Lane | None:
-    """The item's lane as it runs: its lane file, with the dependency set the item's project
-    resolves to in place of the file's own dependencies (plan item G1); none adopted, the file.
-    None for a lane this deployment does not run (admission refuses it)."""
-    assert req.kernel is not None
-    lane = req.kernel.lanes.get(asked.lane)
-    if lane is None or dependencies is None:
-        return lane
-    try:
-        return definitions.lane_of(lane, dependencies)
-    except CapabilityError as error:
-        reason = f"definition: {dependencies.kind} {dependencies.scope} version "
-        reason += f"{dependencies.version}: {error}"
-        raise ApiError(
-            422, "Unprocessable Content", reason, "admission", {"reasons": [reason]}
-        ) from None
 
 
 def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
@@ -2827,18 +2807,6 @@ def admit_under(
     """The kernel's admission, its refusals as the API answers them."""
     assert req.kernel is not None
     lanes: Mapping[str, Lane] = req.kernel.lanes
-    ref = (pinned.definitions if pinned is not None else {}).get(definitions.DEPENDENCY_SET)
-    if ref is not None and ref.get("version") is not None:  # checked against its adopted set
-        adopted = definitions.version(
-            req.conn,
-            req.workspace_id,
-            definitions.DEPENDENCY_SET,
-            ref["version"],
-            ref["project_id"],
-        )
-        lane = lane_for(req, asked, adopted)
-        if lane is not None:
-            lanes = {**lanes, lane.name: lane}
     try:
         return admission.admit(req.conn, lanes, asked, table, pinned)
     except admission.Different as different:

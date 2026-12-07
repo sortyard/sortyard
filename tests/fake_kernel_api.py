@@ -2,8 +2,7 @@
 
 It stands in for the API in tests of a client of it (`sortyard.services.red_main`). It serves
 the five item operations of `spec/openapi.json` (admitItem, getProjectQueue, getItem,
-getItemTimeline, requestItemChange) from items held in memory, and a project's dependency set
-(getEffectiveDefinition, kind dependency-set: `sets`), and is held to that contract:
+getItemTimeline, requestItemChange) from items held in memory, and is held to that contract:
 
 - every request is matched to an operation of the spec; a call to a path or method the spec
   does not document, or to an operation this fake does not serve, is refused and kept in
@@ -27,13 +26,12 @@ import json
 import pathlib
 import re
 import threading
-import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import jsonschema  # type: ignore[import-untyped]
 from referencing import Registry
@@ -47,14 +45,7 @@ DEFAULTS = {
     kind: {"kind": kind, "scope": "default", "project_id": None, "version": None}
     for kind in ("state-table", "decision-policy", "dependency-set")
 }
-SERVED = (
-    "admitItem",
-    "getProjectQueue",
-    "getItem",
-    "getItemTimeline",
-    "requestItemChange",
-    "getEffectiveDefinition",
-)
+SERVED = ("admitItem", "getProjectQueue", "getItem", "getItemTimeline", "requestItemChange")
 WHEN = "2026-11-24T20:00:00Z"
 PROBLEM = "application/problem+json"
 
@@ -174,9 +165,6 @@ class FakeKernelApi:
         self.lanes = {name: set(repos) for name, repos in lanes.items()}  # lane -> repositories
         self.tokens: dict[str, tuple[str, str | None]] = {}  # token -> (role, project)
         self.items: dict[str, FakeItem] = {}
-        # project -> the dependency set it adopted (its TOML), whose repositories replace the
-        # lane's for that project's items (plan item G1); none adopted, the lane's.
-        self.sets: dict[str, str] = {}
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
@@ -215,14 +203,12 @@ class FakeKernelApi:
         self, method: str, target: str, headers: Mapping[str, str], raw: bytes
     ) -> tuple[int, str, Any]:
         with self._lock:
-            split = urlsplit(target)
-            path = split.path
+            path = urlsplit(target).path
             found = self.contract.find(method, path)
             if found is None:
                 self.violations.append(f"undocumented call: {method} {path}")
                 return 404, PROBLEM, self._problem(404, "no such operation")
             operation, params = found
-            params = {**dict(parse_qsl(split.query)), **params}
             try:
                 body = json.loads(raw) if raw else None
             except ValueError:
@@ -332,7 +318,7 @@ class FakeKernelApi:
             or not all(isinstance(t, dict) and t.get("test") and t.get("name") for t in tests)
         ):
             reasons.append("no-acceptance-test: the spec names no acceptance test")
-        if body["repository"] not in self._repositories(body["lane"], body["project_id"]):
+        if body["repository"] not in self.lanes.get(body["lane"], set()):
             reasons.append(f"undeclared-need: lane {body['lane']!r} lacks {body['repository']}")
         if reasons:
             raise Refused(422, "; ".join(reasons), "admission")
@@ -346,32 +332,6 @@ class FakeKernelApi:
         item = self.items[body["id"]] = FakeItem(dict(body), len(self.items))
         self._transition(item, "start", "admitted", "queue", {})
         return 201, self._admitted(item)
-
-    def _repositories(self, lane: str, project: str) -> set[str]:
-        adopted = self.sets.get(project)
-        if adopted is None:
-            return self.lanes.get(lane, set())
-        return {entry["name"] for entry in tomllib.loads(adopted).get("repositories", [])}
-
-    def _get_effective_definition(
-        self, params: Mapping[str, str], body: Any, role: str, project: str | None
-    ) -> tuple[int, Any]:
-        asked = params.get("project_id")
-        if params["kind"] != "dependency-set" or asked is None:
-            raise Refused(404, "this fake serves a project's dependency set only")
-        if project is not None and asked != project:
-            raise Refused(403, "the project is outside the token's scope")
-        found: dict[str, Any] = {**DEFAULTS["dependency-set"], "text": ""}
-        if asked in self.sets:
-            found.update(scope="project", project_id=asked, version=1, text=self.sets[asked])
-        return 200, {
-            **found,
-            "adopted_by": None,
-            "adopted_at": None,
-            "reason": None,
-            "follow": None,
-            "followed_by": None,
-        }
 
     def _get_project_queue(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None
