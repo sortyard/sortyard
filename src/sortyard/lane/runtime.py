@@ -69,6 +69,7 @@ from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry, pins_ready
 from sortyard.lane import worker
 from sortyard.lane.github import (
+    BASE_GREEN,
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
@@ -80,6 +81,7 @@ from sortyard.lane.github import (
     Outage,
     RepositoryProbe,
     Target,
+    base_green,
     branch_of,
 )
 from sortyard.lane.jobs import Jobs, JobsError
@@ -282,6 +284,15 @@ def build(
         # new one) or back ends the wait now, not at the old time (SY-DEC-031).
         if credentials is not None and worker.capacity_back(credentials, detail):
             return {"outcome": "closed", "detail": {}}
+        if detail.get("need") == BASE_GREEN:  # red on the base too: green there ends it
+            tenant, item = str(stay["tenant"]), str(stay["item"])
+            green = base_green(github, target(tenant, item), detail)
+            if not green:
+                return None
+            # The next checking stay is told which head waited (sy-red-on-base): a head still
+            # there, not brought up to date, has no fresh check, so no fix is sent on it.
+            waited = {k: detail[k] for k in ("head", "base_head") if k in detail}
+            return {"outcome": "operational", "detail": {BASE_GREEN: waited}}
         if detail.get("need") != DEPENDENCY:
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None

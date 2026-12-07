@@ -1030,6 +1030,13 @@ PARKED_ONE_PASS: dict[str, dict[str, list[Reply]]] = {
             {"outcome": "dependency-unavailable", "detail": {"need": "dependency:github-actions"}}
         ],
     },
+    # Red on the base too (sy-red-on-base): the base-green waits, before and after the fix.
+    "waiting-on-base": {"checking": [{"outcome": "red-on-base", "detail": {"need": "base-green"}}]},
+    "waiting-on-base-after-fix": {
+        "reviewing": [_FOUND],
+        "fixing": [_FIXED],
+        "checking-after-fix": [{"outcome": "red-on-base", "detail": {"need": "base-green"}}],
+    },
 }
 OPERATOR = {"kind": "operator", "id": "op-1", "role": "operator"}
 
