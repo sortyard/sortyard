@@ -4348,7 +4348,9 @@ amend = ["spec", "scope", "edges", "priority"]
 - Every answer is one event with its acting identity, its reason and the previous value
   (SY-DEC-028). Who may give which answer is the decision policy's, as today: a rule per answer
   and role. The shipped policy lets an operator give all of them except `waive` on a blocking
-  kind, which takes an admin.
+  kind, which takes an admin. **Amended 2026-12-07 (independent audit, finding S4):** `defer`
+  and `accept-out-of-scope` close a finding as surely as `waive`, so on a security or data-loss
+  finding they take an admin too.
 - **This amends section 1:** inputs are no longer fixed for life. They are fixed at admission
   and changed only by an `amend`, which writes a new input version and keeps the old one. A
   job in the queue has done no work, so `amend` applies at once and planning (P9) runs again

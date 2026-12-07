@@ -63,9 +63,10 @@ reverse = "A withdrawn item is not resumed. Admit the work again under a new id,
 # A person's answers (D3, SY-DEC-040's I117 amendment, P5): the answers a question lists (the
 # state table's `answers`, by the question's cause) and who may give which. requestItemChange
 # asks this policy before it accepts a request and refuses one no rule here grants, naming the
-# role that would be granted it. An operator may give every answer but the waiver of a security
-# or data-loss finding, which takes an admin (`kind` is the gravest kind of the findings the
-# answer would close); an admin may give every answer. Each matches only a request
+# role that would be granted it. An operator may give every answer but those that close a
+# security or data-loss finding (waive, defer, accept-out-of-scope: audit of 2026-12-07, S4),
+# which take an admin (`kind` is the gravest kind of the findings the answer would close); an
+# admin may give every answer. Each matches only a request
 # requestItemChange checked against the item's question (`via = "answers"`): an item whose table
 # lists no answers, such as one admitted before them, is decided by the three rules above alone,
 # as it was.
@@ -99,6 +100,7 @@ cause = "request"
 request = "defer"
 role = "operator"
 via = "answers"
+kind = "other"
 answer = "defer"
 reverse = "Send the item a decision request with a different answer."
 
@@ -107,6 +109,7 @@ cause = "request"
 request = "accept-out-of-scope"
 role = "operator"
 via = "answers"
+kind = "other"
 answer = "accept-out-of-scope"
 reverse = "Send the item a decision request with a different answer."
 

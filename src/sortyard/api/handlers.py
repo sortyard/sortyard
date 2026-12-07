@@ -2317,8 +2317,12 @@ def answer_checked(
         "detail": row["detail"] or {},
     }
     role = req.principal.role
-    if not policies.grants(policy, asked, answer, role):
+    # Closing a security or data-loss finding takes an admin, whatever policy the item pinned
+    # (audit of 2026-12-07, S4): an item admitted under an earlier policy is held to it too.
+    floor = answer in policies.CLOSING and carried.get("kind") in policies.GRAVE
+    if (floor and role != "admin") or not policies.grants(policy, asked, answer, role):
         roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
+        roles = [r for r in roles if r == "admin"] if floor else roles
         of = f" of a {carried['kind']} finding" if carried.get("kind") in policies.GRAVE else ""
         takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
         raise ApiError(
