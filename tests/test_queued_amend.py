@@ -307,3 +307,34 @@ def test_an_amendment_waits_for_the_scheduler_holding_its_lane(api: Api) -> None
     worker.join(30)
     assert replies and replies[0].status == 409, replies
     assert api.ws("GET", "/items/laned", "viewer").body["blocked_by"] == []
+
+
+@requires_postgres
+def test_amending_in_place_is_off_by_the_deployment_setting(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While a release that does not read input versions is the rollback target, the estate
+    turns amending off (chart items.amendInPlace): that release would dispatch an amended item
+    on its first spec."""
+    admit(api, "amend-off")
+    monkeypatch.setenv(handlers.AMEND_ENV, "false")
+    refused = amend(api, "amend-off", spec={**SPEC, "outcome": "changed"})
+    assert refused.status == 503 and handlers.AMEND_ENV in str(refused.body), refused.body
+    monkeypatch.setenv(handlers.AMEND_ENV, "true")
+    assert amend(api, "amend-off", spec={**SPEC, "outcome": "changed"}).status == 200
+
+
+@requires_postgres
+def test_an_amended_spec_holding_answers_or_proof_keys_is_shown_whole(api: Api) -> None:
+    """The timeline withholds only worker evidence (a proof of commands, answers as codes):
+    an item's own inputs under the same names are shown as they were given."""
+    admit(api, "amend-keys")
+    spec = {
+        **SPEC,
+        "answers": {"codes": "a legitimate item input"},
+        "proof": [{"command": "make check", "output": "expected: ok"}],
+    }
+    assert amend(api, "amend-keys", spec=spec).status == 200
+    timeline = api.ws("GET", "/items/amend-keys/timeline", "viewer").body
+    (event,) = [e for e in timeline["items"] if e["transition"]["name"] == "amend"]
+    assert event["facts"]["changed"]["spec"]["to"] == spec

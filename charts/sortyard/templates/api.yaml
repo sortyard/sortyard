@@ -80,6 +80,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "sortyard.postgres.secretName" . }}
                   key: password
+            {{- $items := .Values.items | default dict }}
+            {{- if and (hasKey $items "amendInPlace") (not $items.amendInPlace) }}
+            # Amending a queued item in place is off (sortyard.api.handlers.AMEND_ENV).
+            - name: SORTYARD_AMEND_IN_PLACE
+              value: "false"
+            {{- end }}
             {{- $adopt := (.Values.definitions | default dict).adoptLevel }}
             {{- if not (or (kindIs "invalid" $adopt) (eq (toString $adopt) "")) }}
             # The highest rules level the definition registry adopts (SY-DEC-040).

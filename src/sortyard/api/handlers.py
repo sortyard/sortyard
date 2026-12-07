@@ -1297,7 +1297,9 @@ def get_item_timeline(req: Request) -> Reply:
     return Reply(
         200,
         {
-            "items": _evidence(ledger.timeline(req.conn, req.workspace_id, item_id) or []),
+            "items": [
+                _served(e) for e in ledger.timeline(req.conn, req.workspace_id, item_id) or []
+            ],
             "definitions": pinned[0] if pinned is not None else None,
         },
     )
@@ -1461,27 +1463,39 @@ def _named(value: Any) -> Any:
 
 
 def _evidence(value: Any) -> Any:
-    """`value` (an item's detail, or a timeline entry) with a build's proof shown as what was
-    run (each command, masked) and a fix's answers as their codes (SY-DEC-043), at any depth:
-    what a command printed and what a fixer wrote can repeat a credential, and are kept on the
-    item's record, not served."""
+    """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
+    (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
+    `what` and `command` (masked), a fix's `answers` as their `codes`; anything else under those
+    keys is withheld. What a command printed and what a fixer wrote can repeat a credential, and
+    are kept on the item's record, not served. An amendment's inputs are not evidence: the
+    timeline serves amendment events as recorded (`_served`)."""
     if isinstance(value, list):
         return [_evidence(inner) for inner in value]
     if not isinstance(value, dict):
         return value
     shown: dict[str, Any] = {}
     for key, inner in value.items():
-        if key == "proof" and isinstance(inner, list):
+        if key == "proof":
             shown[key] = [
-                {k: _masked(p[k]) for k in ("what", "command") if k in p}
-                for p in inner
+                {k: _masked(p[k]) for k in ("what", "command") if isinstance(p.get(k), str)}
+                for p in (inner if isinstance(inner, list) else [])
                 if isinstance(p, dict)
             ]
-        elif key == "answers" and isinstance(inner, dict):
-            shown[key] = {"codes": inner["codes"]} if isinstance(inner.get("codes"), str) else {}
+        elif key == "answers":
+            codes = inner.get("codes") if isinstance(inner, dict) else None
+            shown[key] = {"codes": codes} if isinstance(codes, str) else {}
         else:
             shown[key] = _evidence(inner)
     return shown
+
+
+def _served(entry: Any) -> Any:
+    """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
+    whole; any other with its worker evidence cut (`_evidence`)."""
+    transition = entry.get("transition") if isinstance(entry, dict) else None
+    if isinstance(transition, dict) and transition.get("name") == "amend":
+        return entry
+    return _evidence(entry)
 
 
 def _when(value: datetime | None) -> str | None:
@@ -1759,6 +1773,10 @@ def request_item_change(req: Request) -> Reply:
 # item's timeline gets one Event per amendment naming who changed what and the previous value.
 # An item in work takes an amendment only as a decision answer (requestItemChange), never here.
 
+#: The deployment setting that turns amending in place off (chart `items.amendInPlace`): set
+#: false while a release that does not read input versions (before migration 0022's) is the
+#: rollback target, since it would dispatch an amended item on its first spec.
+AMEND_ENV = "SORTYARD_AMEND_IN_PLACE"
 #: The inputs an amendment may change.
 AMENDABLE = ("spec", "scope", "blocked_by", "priority")
 
@@ -1845,6 +1863,15 @@ def amend_item(req: Request) -> Reply:
     closed(body, {*AMENDABLE, "reason"}, ("reason",))
     reason = non_empty_string(body, "reason")
     asked = amended_inputs(body)
+    if os.environ.get(AMEND_ENV, "").strip().lower() in ("false", "0", "off", "no"):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            f"amending a queued item is off in this deployment ({AMEND_ENV}, chart "
+            "items.amendInPlace): the release it can be rolled back to does not read input "
+            "versions, and would dispatch the item on its first spec",
+            "setting",
+        )
     if not inputs_ready(req.conn):
         raise ApiError(
             503,

@@ -1810,3 +1810,13 @@ def test_the_adopted_rules_level_is_a_value_set_on_the_api() -> None:
     assert "SORTYARD_ADOPT_LEVEL" not in env_of(
         container_of(off[("Deployment", "sy-sortyard-api")], "api")
     )
+
+
+def test_amending_in_place_can_be_turned_off_on_the_api() -> None:
+    on = keyed(render("--set", "items.amendInPlace=false"))
+    api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    assert api_env["SORTYARD_AMEND_IN_PLACE"]["value"] == "false"
+    off = keyed(render())
+    env = env_of(container_of(off[("Deployment", "sy-sortyard-api")], "api"))
+    assert "SORTYARD_AMEND_IN_PLACE" not in env
+    keyed(render("--set", "items=null"))

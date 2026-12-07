@@ -171,3 +171,15 @@ def test_proof_output_and_answer_reasons_are_not_served() -> None:
     assert shown["answers"] == {"codes": "s,d"}
     assert shown["question"]["detail"]["proof"] == [{"what": "system", "command": "x"}]
     assert "abc" not in str(shown)
+
+
+def test_malformed_worker_evidence_is_withheld_not_served_whole() -> None:
+    from sortyard.api.handlers import _evidence
+
+    shown = _evidence(
+        {
+            "proof": [{"what": "tests", "output": "secret"}, "x"],
+            "answers": {"reasons": {"0": "secret"}},
+        }
+    )
+    assert shown == {"proof": [{"what": "tests"}], "answers": {}}
