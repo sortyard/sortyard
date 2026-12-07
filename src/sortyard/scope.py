@@ -65,7 +65,7 @@ def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
     paths, file = scope.get("paths"), finding.get("file")
     if not paths or not isinstance(file, str) or not file.strip():
         return True
-    path = file.strip().lstrip("./")
+    path = file.strip().removeprefix("./")
     return any(_matches(path, str(p).strip().strip("/")) for p in paths)
 
 

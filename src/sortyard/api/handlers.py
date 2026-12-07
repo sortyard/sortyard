@@ -1714,6 +1714,9 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 for f in _listed(report.get("recorded"))
             ]
             entry["noticed"] = _listed(report.get("noticed"))
+        # Findings anchored outside the item's scope (plan item X1): noticed, never worked.
+        if outside := [*(detail.get("noticed") or []), *(report.get("outside") or [])]:
+            entry["noticed"] = [*entry.get("noticed", []), *_listed(outside)]
         if isinstance(dropped := detail.get("dropped"), int) and dropped > 0:
             entry["dropped"] = dropped
         rounds.append(entry)
