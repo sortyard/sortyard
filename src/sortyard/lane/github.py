@@ -755,9 +755,10 @@ class CiAdapter(_Adapter):
         self, call: Payload, token: Token, target: Target, names: list[str], output: Any
     ) -> dict[str, Any] | None:
         """The wait on the base when every check the head failed failed on the base branch's
-        head too, on the same tests (sy-red-on-base): where both reads name failed tests, every
-        test the head failed failed on the base as well, so a head failing a test of its own is
-        not held. None when the base is not red on them (or its head cannot be read)."""
+        head too, on the same tests (sy-red-on-base): both reads are readable and name each
+        check's failed tests, and every test the head failed failed on the base as well, so a
+        head failing a test of its own (or a compiler error with no test named) is not held. None
+        when the base is not red on them (or its head cannot be read)."""
         base = base_head(self._port, token, target)
         if base is None:
             return None
@@ -767,9 +768,13 @@ class CiAdapter(_Adapter):
             return None
         read = getattr(self._port, "failed_output", None)
         said = read(token, target.repository, base, names, call) if read else None
+        if not readable(output) or not readable(said):
+            return None  # an unread head is the output-unavailable path's, not this one's
         ours, theirs = failed_tests(output), failed_tests(said)
         for name in names:
-            if ours.get(name) and name in theirs and not ours[name] <= theirs[name]:
+            # The same check's name is no evidence of the same failure: both reads must name
+            # the failed tests, and every one the head failed must have failed on the base.
+            if not ours.get(name) or not theirs.get(name) or not ours[name] <= theirs[name]:
                 return None
         why = (
             f"the checks {', '.join(names)} failed on the base {target.base} at {base} too: "

@@ -297,3 +297,21 @@ def test_a_base_green_again_on_the_same_commit_sends_no_fix_on_the_old_failure()
         fresh = {**stay, BASE_GREEN: {"head": "f" * 40}}
         red = ci({**call, "dispatch": 6, "cause": "outcome", "detail": fresh})
         assert red is not None and red["outcome"] == "red"
+
+
+def test_a_head_failure_naming_no_test_is_not_matched_to_the_base_by_the_check_name() -> None:
+    """The same check's name is no evidence of the same failure: a head whose log names no
+    failed test (a compiler error) is red, not red-on-base, though the base fails that check."""
+    compiler = b"error[E0308]: mismatched types\nerror: could not compile\n"
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "read"
+        base = w.repo.refs["refs/heads/main"]
+        said = {"title": "T", "summary": "S"}
+        w.fake.check(w.repo, base, "test", "failure", output=said, log=LOG)
+        head = w.open().head
+        w.fake.check(w.repo, head, "test", "failure", output=said, log=compiler)
+        ci = CiAdapter(w.port, w.target_of)
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        red = ci({**call, "cause": "outcome", "detail": stay})
+        assert red is not None and red["outcome"] == "red"
