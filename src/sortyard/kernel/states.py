@@ -47,7 +47,17 @@ _DEFAULT_KEYS = frozenset(
 #: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
 RULES_IN_TABLE = 9
 _RULE_KEYS = frozenset(
-    {"review", "probe", "history", "progress", "slot", "not-by-table", "always-person", "answers"}
+    {
+        "review",
+        "probe",
+        "history",
+        "progress",
+        "slot",
+        "not-by-table",
+        "always-person",
+        "running",
+        "answers",
+    }
 )
 
 
@@ -126,7 +136,12 @@ class State:
     #: `unchanged_by` names the outcomes whose head may not come back here; `release`: entering
     #: gives the lane slot back; on a decision state, `not_by_table` (outcomes and causes the
     #: table never answers itself) and `always_person` (causes a person answers, whatever else
-    #: does).
+    #: does). `running` (on a probe state, sy-checking-limit-from-history): a run the owner
+    #: reports in progress at the limit is not late; the stay is extended, a limit at a time,
+    #: until it has lasted this long (the ceiling). None: the limit is final, as before.
+    #: `start` (set by `with_history_limit` when it raises the limit above the table's): the start
+    #: window, the table's own limit, at which a head is first probed, so a head no run started
+    #: for is found out then, not at the longer limit worked out from history.
     review: tuple[str, ...] | None = None
     probe: bool = False
     history: bool = False
@@ -135,6 +150,8 @@ class State:
     release: bool = False
     not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     always_person: tuple[str, ...] = ()
+    running: timedelta | None = None
+    start: timedelta | None = None
     #: On a decision state (D3): by the cause of a question, the answers a person may give it.
     #: Empty: the table names none, and any of its answers is asked for as before.
     answers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
@@ -351,6 +368,19 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         if not isinstance(always, Mapping) or set(always) != {"causes"}:
             raise _fail(name, "always-person is { causes = [...] }")
         rules["always_person"] = _words(name, "always-person.causes", always["causes"])
+    if "running" in raw:
+        if not rules.get("probe", state.probe) or not isinstance(raw["running"], str):
+            raise _fail(name, 'running = "<duration>" is the ceiling of a probe = true state')
+        try:
+            rules["running"] = parse_duration(raw["running"])
+        except ValueError as error:
+            raise _fail(name, f"running: {error}") from None
+        limit = state.limit
+        if limit is None or limit.kind != "duration" or limit.duration is None:
+            raise _fail(name, "running is the ceiling of a state whose limit is a duration")
+        if rules["running"] < limit.duration:
+            why = f"running ({raw['running']}) is shorter than its limit ({limit.text})"
+            raise _fail(name, why)
     if "answers" in raw:
         offered = raw["answers"]
         if not isinstance(offered, Mapping) or not offered:
@@ -546,6 +576,9 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 "release": state.release,
                 "not_by_table": {k: list(v) for k, v in state.not_by_table.items()},
                 "always_person": list(state.always_person),
+                # Only when set, so a record made before the key reads back the same.
+                **({"running": _seconds(state.running)} if state.running is not None else {}),
+                **({"start": _seconds(state.start)} if state.start is not None else {}),
             }
             if state.answers:  # D3; a record without it is what it always was
                 states[state.name]["rules"]["answers"] = {
@@ -572,6 +605,8 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "release": bool(raw.get("release")),
         "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
         "always_person": tuple(raw.get("always_person") or ()),
+        "running": _duration(raw.get("running")),
+        "start": _duration(raw.get("start")),
         "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
     }
 
@@ -632,6 +667,38 @@ def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTabl
             continue
         assert state.limit is not None and state.limit.kind == "duration"
         states[name] = replace(state, limit=replace(state.limit, text=text, duration=limit))
+    return replace(table, states=states)
+
+
+#: The margin a checking limit from history gives the longest recent run, and what it is
+#: rounded up to (sy-checking-limit-from-history).
+HISTORY_MARGIN, HISTORY_STEP = 1.5, 60
+
+
+def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
+    """`table` with the limit of each state that has a `running` ceiling (checking and
+    checking-after-fix in the shipped table) worked out from `longest`, the seconds the
+    repository's longest recent check run took: that with `HISTORY_MARGIN`, rounded up to a
+    whole minute, no shorter than the state's own limit (the floor) and no longer than its
+    ceiling. The table itself with no history, and a state without the key is unchanged (a
+    table adopted before it keeps its limits). A lane's check-limit is applied instead of this
+    (`with_checking_limit`), never on top."""
+    if longest is None or longest <= 0:
+        return table
+    step = HISTORY_STEP
+    wanted = timedelta(seconds=-(-int(longest * HISTORY_MARGIN) // step) * step)
+    states = dict(table.states)
+    for name, state in table.states.items():
+        limit = state.limit
+        if state.running is None or limit is None or limit.duration is None:
+            continue
+        chosen = min(max(wanted, limit.duration), state.running)
+        if chosen == limit.duration:
+            continue
+        text = f"{int(chosen.total_seconds())}s"
+        longer = replace(limit, text=text, duration=chosen)
+        # The table's own limit stays the start window: a head no run started for is probed then.
+        states[name] = replace(state, limit=longer, start=limit.duration)
     return replace(table, states=states)
 
 

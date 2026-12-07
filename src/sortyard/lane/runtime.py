@@ -242,6 +242,9 @@ def build(
             target,
             ci_outage,
             count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+            durations=lambda repository, base, head, runs: items.record_durations(
+                repository, base, head, runs
+            ),
         ),
         MergeAdapter(
             github,

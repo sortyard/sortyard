@@ -426,8 +426,12 @@ class FakeGitHub:
         output: Mapping[str, str | None] | None = None,
         log: bytes | None = None,
         steps: Sequence[tuple[str, str | None]] = (),
+        took: int = 0,
+        queued: bool = False,
     ) -> None:
-        """A check run reports on a commit; with no conclusion it is still in progress.
+        """A check run reports on a commit; with no conclusion it is still in progress (or
+        `queued`: not started).
+        `took` is the seconds it ran: it started that long before it completed.
         `output` is the run's output (title, summary), `log` the log of its job, `steps` its
         job's steps (name, conclusion); the run's `id` is the job id they are read by.
 
@@ -441,9 +445,12 @@ class FakeGitHub:
             "log": log,
             "steps": list(steps),
             "name": name,
-            "status": "in_progress" if conclusion is None else "completed",
+            "status": "completed" if conclusion else ("queued" if queued else "in_progress"),
             "conclusion": conclusion,
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
+            "started": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count - took)
+            ),
         }
         runs = [each for each in repo.runs.get(sha, []) if again or each["name"] != name]
         repo.runs[sha] = [run, *runs] if listed_first else [*runs, run]
@@ -772,7 +779,7 @@ class FakeGitHub:
                 "details_url": None,
                 "status": run["status"],
                 "conclusion": run["conclusion"],
-                "started_at": run["at"],
+                "started_at": run.get("started", run["at"]),
                 "completed_at": run["at"] if run["conclusion"] else None,
                 "external_id": None,
                 "check_suite": {"id": 1},
