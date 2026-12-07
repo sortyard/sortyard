@@ -75,12 +75,17 @@ from sortyard.lane.jobs import (
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
 # What the worker does in each state, and the outcomes it may report there.
-MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIEW}
+# `fixing-checks`: the one-pass workflow's fix of a red check before the review (SY-DEC-043).
+MODES: Mapping[str, str] = {
+    "building": BUILD,
+    "fixing": FIX,
+    "fixing-checks": FIX,
+    "reviewing": REVIEW,
+}
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
-    "fixing": frozenset(
-        {"fixed", "replied", "unresolved-blocking", "no-change", "stuck", CAPACITY}
-    ),
+    "fixing": frozenset({"fixed", "replied", "unresolved", "no-change", "stuck", CAPACITY}),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -110,20 +115,23 @@ PROOF_RULE = (
     "same command as the tests; docker is not available), and start the changed system (the "
     "service, command or page the change touches) and exercise the changed behaviour. Never "
     "use a deployed environment for this. Then end your answer with one line holding a single "
-    'JSON object: {"proof":[{"command":"<what you ran>","output":"<the lines of its output that '
-    'show the result>"}]}, the tests first. A build without that proof is not taken as built.'
+    'JSON object: {"proof":[{"what":"tests","command":"<what you ran>","output":"<the lines of '
+    'its output that show the result>"},{"what":"system","command":"<how you started and '
+    'exercised it>","output":"<what it showed>"}]}. Both kinds are required, each with its '
+    "output; a build without that proof is not taken as built."
 )
 ANSWER_RULE = (
     "Answer every finding below by its key, and change code only for those you fix. End your "
     "answer with one line holding a single JSON object: "
     '{"answers":{"<finding key>":{"answer":"<fixed|already-fixed|stale|disagree|conflicts-with>",'
-    '"reason":"<why; for already-fixed or stale quote the current code>","with":"<for '
-    'conflicts-with: the key of the finding it conflicts with>"}}}. fixed: you committed its '
-    "fix. already-fixed or stale: the code at this head already does it, or the finding no "
-    "longer applies. disagree: the finding is wrong; say why. conflicts-with: fixing it would "
-    "undo the fix of another finding; name that one and do not change code for it. A finding "
-    'of kind "security" or "data-loss" that you do not fix goes to a person; every other answer '
-    "is recorded on the item."
+    '"reason":"<why>","with":"<for conflicts-with: the key of the finding it conflicts with>"}}}. '
+    "fixed: you committed its fix in this round. already-fixed or stale: the code at this head "
+    "already does it, or the finding no longer applies; quote that code as the reason. "
+    "disagree: the finding is wrong; say why. conflicts-with: fixing it would undo the fix of "
+    "another finding listed here; name that one, say why, and do not change code for it. A "
+    'finding with no valid answer, or one of kind "security" or "data-loss" that you do not '
+    "fix (or show already fixed or stale), goes to a person; every other answer is recorded on "
+    "the item."
 )
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
@@ -344,8 +352,8 @@ def brief(
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
-    takes = call.get("outcomes")
-    takes = set(map(str, takes)) if isinstance(takes, list) else set()
+    given = detail.pop("outcomes", None)  # the outcomes the stay takes (SY-DEC-043)
+    takes = set(map(str, given)) if isinstance(given, list) else set()
     if mode == BUILD and "unproven" in takes:  # the one-pass workflow (SY-DEC-043)
         made["proof"] = True
         lines.append(PROOF_RULE)
@@ -450,7 +458,8 @@ def brief(
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
-        return brief(mode, work, {**call, "detail": detail | marker}, config, agent)
+        again = detail | marker | ({"outcomes": given} if given is not None else {})
+        return brief(mode, work, {**call, "detail": again}, config, agent)
     return made
 
 
@@ -598,9 +607,25 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     for key in ("proof", "answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
-    if result["outcome"] == "unproven" and "proof" in detail:
-        return None  # proof given is built, never unproven
-    return {"outcome": result["outcome"], "detail": detail}
+    outcome = str(result["outcome"])
+    # The stay's contract (SY-DEC-043), whatever worker image ran it: a build its state asks
+    # for proof is built only with proof, and a fix its state asks for answers ends with an
+    # answer per finding, or a person sees what is left.
+    takes = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
+    takes = set(map(str, takes)) if isinstance(takes, list) else set()
+    if state == "building" and "unproven" in takes and outcome == "built" and "proof" not in detail:
+        outcome = "unproven"
+    handed = (stay or {}).get("findings") if isinstance(stay, Mapping) else None
+    if (
+        state == "fixing"
+        and "replied" in takes
+        and isinstance(handed, list)
+        and outcome in ("fixed", "no-change")
+        and "answers" not in detail
+    ):
+        outcome = "unresolved"
+        detail["unresolved"] = list(range(len(handed)))
+    return {"outcome": outcome, "detail": detail}
 
 
 class Launcher:

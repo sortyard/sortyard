@@ -2034,24 +2034,25 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
 
 
 def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per_finding() -> None:
-    """SY-DEC-043: the call names the outcomes the state takes. A build whose state takes
-    unproven is told to prove the change locally (never in a deployed environment); a fix whose
-    state takes replied is handed the findings' keys and kinds and told to answer each. A call
-    that names no outcomes (an older table) is briefed as before."""
+    """SY-DEC-043: the stay's detail names the outcomes its state takes. A build whose state
+    takes unproven is told to prove the change locally (never in a deployed environment); a fix
+    whose state takes replied is handed the findings' keys and kinds and told to answer each.
+    A stay that names no outcomes (an older table) is briefed as before; the names are not
+    shown to the agent."""
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
-    fixing = {"head": HEAD, "finding": "naming", "findings": findings}
     building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
-    fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved-blocking"]
+    fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
+    fixing = {"head": HEAD, "finding": "naming", "findings": findings}
     with world() as w:
         launcher = w.launcher()
-        for item, state, dispatch, over in (
+        for item, state, dispatch, detail in (
             ("ITEM-1", "building", 1, {"outcomes": building_takes}),
             ("ITEM-2", "building", 2, {}),
-            ("ITEM-3", "fixing", 3, {"outcomes": fixing_takes, "detail": fixing}),
-            ("ITEM-4", "fixing", 4, {"detail": fixing}),
+            ("ITEM-3", "fixing", 3, {**fixing, "outcomes": fixing_takes}),
+            ("ITEM-4", "fixing", 4, fixing),
         ):
             w.repositories[item] = "walwarden/app"
-            launcher.launch(call(item, state, dispatch, **over))
+            launcher.launch(call(item, state, dispatch, detail=detail))
         proven, plain, answering, old = (
             json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
             for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
@@ -2061,19 +2062,28 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
     assert "proof" not in plain and PROOF_RULE not in plain["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
+    assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
     assert "answers" not in old and ANSWER_RULE not in old["text"]
 
 
-def test_a_fix_s_answers_and_a_build_s_proof_ride_on_the_outcome() -> None:
-    answers = {"naming": {"answer": "stale", "reason": "already so"}}
-    got = outcome_of("fixing", result("replied", answers=answers), 0.0)
-    assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
-    blocked = outcome_of("fixing", result("unresolved-blocking", unresolved=["leak"]), 0.0)
-    assert blocked is not None and blocked["detail"]["unresolved"] == ["leak"]
-    proof = [{"command": "pytest -q", "output": "3 passed"}]
-    built = outcome_of("building", result("built", proof=proof), 0.0)
-    assert built is not None and built["detail"]["proof"] == proof
-    assert outcome_of("building", result("unproven"), 0.0) == {
+def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
+    """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
+    that takes unproven a bare built is unproven, and on one that takes replied a fix without
+    answers leaves every finding to a person."""
+    proof = [{"what": "tests", "command": "pytest -q", "output": "3 passed"}]
+    building = {"outcomes": ["built", "unproven"]}
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t"}]
+    fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}
+    assert outcome_of("building", result("built"), 0.0, building) == {
         "outcome": "unproven",
         "detail": {"head": HEAD},
     }
+    built = outcome_of("building", result("built", proof=proof), 0.0, building)
+    assert built is not None and built["outcome"] == "built" and built["detail"]["proof"] == proof
+    assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
+    bare = outcome_of("fixing", result("fixed"), 0.0, fixing)
+    assert bare == {"outcome": "unresolved", "detail": {"head": HEAD, "unresolved": [0, 1]}}
+    answers = {"codes": "s,d", "reasons": {"0": "already so", "1": "no"}}
+    got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
+    assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
+    assert outcome_of("fixing", result("fixed"), 0.0, {})["outcome"] == "fixed"  # type: ignore[index]

@@ -68,7 +68,7 @@ def test_findings_get_one_fix_round_then_checks_and_merge_with_no_second_review(
                           "merged"]  # fmt: skip
     assert len(fakes.calls_for("reviewing")) == 1
     fix = fakes.calls_for("fixing")[0]
-    assert "replied" in fix["outcomes"]  # the fixer is asked for an answer per finding
+    assert "replied" in fix["detail"]["outcomes"]  # the fixer is asked for an answer per finding
     assert [f["key"] for f in fix["detail"]["findings"]] == ["naming", "leak"]
 
 
@@ -109,28 +109,28 @@ def test_a_red_check_after_the_fix_goes_to_a_fix_that_must_commit() -> None:
     assert entered_on(fakes, "decision", "no-change")
 
 
-def test_only_an_unfixed_blocking_finding_goes_to_a_person() -> None:
+def test_an_unresolved_finding_goes_to_a_person() -> None:
     fakes = Fakes(
         script={
             "checking": [green()],
             "reviewing": [review(first("leak", "security"))],
             "fixing": [
                 {
-                    "outcome": "unresolved-blocking",
+                    "outcome": "unresolved",
                     "detail": {"head": D, "unresolved": ["leak"]},
                 }
             ],
         }
     )
     assert walk(fakes)[-2:] == ["decision", "escalated"]
-    assert entered_on(fakes, "decision", "unresolved-blocking")
+    assert entered_on(fakes, "decision", "unresolved")
 
 
 def test_a_build_without_proof_is_not_built() -> None:
     fakes = Fakes(script={"building": [{"outcome": "unproven", "detail": {"head": D}}]})
     states = walk(fakes)
     assert states[2:4] == ["building", "decision"]
-    assert "unproven" in fakes.calls_for("building")[0]["outcomes"]
+    assert "unproven" in fakes.calls_for("building")[0]["detail"]["outcomes"]
 
 
 def test_a_lanes_check_limit_applies_to_the_checks_after_the_fix_too() -> None:
@@ -140,3 +140,34 @@ def test_a_lanes_check_limit_applies_to_the_checks_after_the_fix_too() -> None:
     for name in ("checking", "checking-after-fix"):
         limit = limited.states[name].limit
         assert limit is not None and limit.duration == timedelta(minutes=45), name
+
+
+def test_a_red_check_before_the_review_is_fixed_then_checked_and_still_reviewed() -> None:
+    fakes = Fakes(
+        script={
+            "checking": [red(), green(E)],
+            "fixing-checks": [{"outcome": "fixed", "detail": {"head": E}}],
+        }
+    )
+    states = walk(fakes)
+    assert states[3:] == ["checking", "fixing-checks", "checking", "reviewing", "merging",
+                          "merged"]  # fmt: skip
+    assert "unproven" not in fakes.calls_for("fixing-checks")[0]["detail"]["outcomes"]
+
+
+def test_proof_output_and_answer_reasons_are_not_served() -> None:
+    """What a command printed and what a fixer wrote stay on the item's record; the API serves
+    what was run and the answers' codes (getItem, getItemTimeline)."""
+    from sortyard.api.handlers import _evidence
+
+    detail = {
+        "head": D,
+        "proof": [{"what": "tests", "command": "pytest -q", "output": "TOKEN=abc 3 passed"}],
+        "answers": {"codes": "s,d", "reasons": {"0": "quote", "1": "why"}},
+        "question": {"detail": {"proof": [{"what": "system", "command": "x", "output": "y"}]}},
+    }
+    shown = _evidence(detail)
+    assert shown["proof"] == [{"what": "tests", "command": "pytest -q"}]
+    assert shown["answers"] == {"codes": "s,d"}
+    assert shown["question"]["detail"]["proof"] == [{"what": "system", "command": "x"}]
+    assert "abc" not in str(shown)

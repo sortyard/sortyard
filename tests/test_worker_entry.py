@@ -1651,41 +1651,52 @@ def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_ru
 
 # --- The one-pass workflow (SY-DEC-043): a build's local proof, a fix's answer per finding ---
 
-PROOF = {"proof": [{"command": "pytest -q", "output": "12 passed"}, {"command": "app --serve"}]}
+PROOF = {
+    "proof": [
+        {"what": "tests", "command": "pytest -q", "output": "12 passed"},
+        {"what": "system", "command": "app --serve & curl :8080/x", "output": "200 ok"},
+    ]
+}
 
 
 def test_a_build_asked_for_proof_is_built_with_it_and_unproven_without(
     tmp_path: pathlib.Path,
 ) -> None:
     bare = make_remote(tmp_path)
-    proven = brief(bare, "build", agent_command(tmp_path, "commit-say:a.txt:" + json.dumps(PROOF)))
+    # The estate wrapper may print a notice after the model's answer: the proof line is found.
+    said = json.dumps(PROOF) + "\nestate-agent: committed 1 file"
+    proven = brief(bare, "build", agent_command(tmp_path, "commit-say:a.txt:" + said))
     status, text = run_worker(tmp_path / "job", {**proven, "proof": True})
     result = json.loads(text)
-    assert (
-        status == 0 and result["outcome"] == "built" and result["head"] == remote_head(bare, BRANCH)
-    )
-    assert result["proof"] == [
-        {"command": "pytest -q", "output": "12 passed"},
-        {"command": "app --serve", "output": ""},
-    ]
+    assert status == 0 and result["outcome"] == "built"
+    assert result["head"] == remote_head(bare, BRANCH) and result["proof"] == PROOF["proof"]
     bare2 = make_remote(tmp_path / "two")
-    bare_build = brief(bare2, "build", agent_command(tmp_path, "commit-say:b.txt:built it"))
-    status, text = run_worker(tmp_path / "job2", {**bare_build, "proof": True})
-    assert (status, json.loads(text)["outcome"]) == (0, "unproven")
+    short = [
+        {"proof": [{"what": "tests", "command": "pytest", "output": "ok"}]},  # no system run
+        {"proof": [{"what": "tests", "command": "true"}, PROOF["proof"][1]]},  # no output
+        {"proof": [{"command": "x", "output": "y"}, PROOF["proof"][1]]},  # no kind
+    ]
+    for n, given in enumerate(["built it", *map(json.dumps, short)]):
+        build = brief(bare2, "build", agent_command(tmp_path, f"commit-say:b{n}.txt:{given}"))
+        status, text = run_worker(tmp_path / f"job-{n}", {**build, "proof": True})
+        assert (status, json.loads(text)["outcome"]) == (0, "unproven"), given
     assert remote_head(bare2, BRANCH) is not None  # its work is pushed all the same
     # A brief that asks for no proof (an older table) is built as before.
-    status, text = run_worker(tmp_path / "job3", bare_build)
+    status, text = run_worker(tmp_path / "job3", build)
     assert json.loads(text) == {"outcome": "built", "head": remote_head(bare2, BRANCH)}
 
 
-HANDED = [{"key": "naming"}, {"key": "leak", "kind": "security"}]
+HANDED = [{"key": "naming"}, {"key": "leak", "kind": "security"}, {"key": "order"}]
 
 
 def answered(**answers: Any) -> str:
     return json.dumps({"answers": answers})
 
 
-def test_a_fix_answers_each_finding_and_only_an_unfixed_blocking_one_reaches_a_person(
+STALE = {"answer": "stale", "reason": "already `x = 1` at this head"}
+
+
+def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
     bare = make_remote(tmp_path)
@@ -1698,33 +1709,71 @@ def test_a_fix_answers_each_finding_and_only_an_unfixed_blocking_one_reaches_a_p
         assert status == 0, text
         return dict(json.loads(text))
 
-    # Answers alone, every one: replied, nothing pushed.
-    stale = {"answer": "stale", "reason": "already `x = 1` at this head"}
-    conflict = {"answer": "conflicts-with", "with": "naming", "reason": "undoes naming"}
-    said = run("a", "say:" + answered(naming=conflict, leak=stale))
+    conflict = {"answer": "conflicts-with", "with": "order", "reason": "undoes order"}
+    disagree = {"answer": "disagree", "reason": "the spec asks for it"}
+    # Answers alone, every one valid: replied, nothing pushed; codes by the brief's order.
+    said = run("a", "say:" + answered(naming=conflict, leak=STALE, order=disagree))
     assert said["outcome"] == "replied" and said["head"] == before
-    assert said["answers"]["naming"] == conflict and said["answers"]["leak"] == stale
-    # A security finding the fixer disagrees with goes to a person, whatever else it did.
-    disagree = {"answer": "disagree", "reason": "not reachable"}
-    said = run("b", "say:" + answered(naming={"answer": "fixed"}, leak=disagree))
-    assert said["outcome"] == "unresolved-blocking" and said["unresolved"] == ["leak"]
-    # A finding left unanswered, with no commit: no-change.
-    said = run("c", "say:" + answered(naming={"answer": "fixed"}))
-    assert said["outcome"] == "unresolved-blocking"  # leak, a security finding, unanswered
-    one = [{"key": "naming"}]
-    fix = brief(bare, "fix", agent_command(tmp_path, "say:nothing"), finding=detail, answers=one)
-    assert json.loads(run_worker(tmp_path / "d", fix)[1])["outcome"] == "no-change"
-    # A commit, every blocking finding settled: fixed, with the answers.
-    said = run("e", "commit-say:fix.txt:" + answered(naming={"answer": "fixed"}, leak=stale))
+    assert (
+        said["answers"]["codes"] == "c2,s,d" and said["answers"]["reasons"]["1"] == STALE["reason"]
+    )
+    # A security finding the fixer disagrees with goes to a person.
+    said = run("b", "say:" + answered(naming=conflict, leak=disagree, order=disagree))
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [1]
+    # Fixed with no commit is no answer; so is a disagree without a reason, or a conflict
+    # naming a finding not handed in.
+    bad = {"answer": "conflicts-with", "with": "elsewhere", "reason": "r"}
+    said = run("c", "say:" + answered(naming={"answer": "fixed"}, leak=STALE, order=bad))
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [0, 2]
+    said = run("d", "say:" + answered(naming={"answer": "disagree"}, leak=STALE, order=disagree))
+    assert said["unresolved"] == [0]
+    # A commit, every finding answered and every blocking one settled: fixed.
+    ok = answered(naming={"answer": "fixed"}, leak={"answer": "fixed"}, order=disagree)
+    said = run("e", "commit-say:fix.txt:" + ok + "\nestate-agent: committed")
     assert said["outcome"] == "fixed" and said["head"] == remote_head(bare, BRANCH) != before
+    assert said["answers"]["codes"] == "f,f,d"
+    # A commit that leaves a finding unanswered is unresolved all the same.
+    said = run("f", "commit-say:g.txt:" + answered(naming={"answer": "fixed"}, leak=STALE))
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [2]
 
 
-def test_a_long_proof_and_long_answers_still_fit_the_termination_message(
+def test_long_proof_and_many_answers_still_fit_the_termination_message(
     tmp_path: pathlib.Path,
 ) -> None:
     bare = make_remote(tmp_path)
-    proof = {"proof": [{"command": f"step {n}", "output": "漢" * 1500} for n in range(9)]}
+    proof = {
+        "proof": [
+            {"what": kind, "command": "c" * 900, "output": "漢" * 1500}
+            for kind in ("tests", "system", "tests", "system")
+        ]
+    }
     build = brief(bare, "build", agent_command(tmp_path, "commit-say:a.txt:" + json.dumps(proof)))
     status, text = run_worker(tmp_path / "job", {**build, "proof": True})
-    assert status == 0 and len(text.encode()) <= entry.RESULT_BUDGET
+    assert status == 0 and len(text.encode()) <= entry.RESULT_BUDGET, text
     assert json.loads(text)["outcome"] == "built"
+    handed = [{"key": f"{'k' * 75}{n:02}"} for n in range(25)]
+    said = {
+        f["key"]: {
+            "answer": "conflicts-with",
+            "with": handed[(n + 1) % 25]["key"],
+            "reason": "漢" * 500,
+        }
+        for n, f in enumerate(handed)
+    }
+    result = entry._fixed_result(
+        {"answers": handed}, json.dumps({"answers": said}), "f" * 40, False
+    )
+    assert result is not None and result["outcome"] == "replied"
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    assert result["answers"]["codes"].split(",")[:2] == ["c1", "c2"]
+
+
+def test_a_full_review_whose_blocking_findings_do_not_fit_carries_one_that_blocks_for_them() -> (
+    None
+):
+    found = [{"key": f"k{n}", "text": "x" * 500, "kind": "security"} for n in range(30)]
+    answer = json.dumps({"verdict": "findings", "findings": found})
+    result = entry._verdict(answer, "f" * 64)
+    assert result["dropped"] > 0
+    assert result["findings"][-1]["key"] == "more-blocking-findings"
+    assert result["findings"][-1]["kind"] == "security"

@@ -289,6 +289,11 @@ def _verdict(
     while not fits() and len(kept) > 1:
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
+    left = sum("kind" in f for f in found) - sum("kind" in f for f in kept)
+    if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
+        more = f"{left + ('kind' in kept[-1])} more {' or '.join(blocking)} findings did not fit"
+        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
+        result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
     return result
@@ -885,97 +890,115 @@ def _stuck(answer: str) -> str:
     return reason.strip()[:TEXT_LIMIT] if isinstance(reason, str) else ""
 
 
-ANSWERS = ("fixed", "already-fixed", "stale", "disagree", "conflicts-with")
-SETTLED = ("fixed", "already-fixed", "stale")  # a blocking finding answered so is not a person's
-PROOF_LIMIT = 4  # commands of a build's proof carried on the result
+# The one-pass workflow (SY-DEC-043): a fix's answer per finding, by code, and those that settle a
+# finding of a blocking kind. `fixed` counts only when the round committed.
+ANSWERS = {"fixed": "f", "already-fixed": "a", "stale": "s", "disagree": "d", "conflicts-with": "c"}
+SETTLED = ("fixed", "already-fixed", "stale")
+PROOF_KINDS = ("tests", "system")  # a build's proof shows both: the tests, and the system run
+PROOF_COMMAND = 200  # characters of a proof's command kept on the result
 
 
-def _said(answer: str) -> Mapping[str, Any]:
-    """The JSON object on the last line of an agent's answer, or an empty one."""
-    lines = [line for line in answer.splitlines() if line.strip()]
-    try:
-        said = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        return {}
-    return said if isinstance(said, Mapping) else {}
+def _said(answer: str, key: str) -> Any:
+    """`key` of the last line of the agent's answer that is a JSON object holding it. The
+    estate wrapper may print a notice after the model's answer: the line is looked for."""
+    for line in reversed(answer.splitlines()):
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, Mapping) and key in said:
+            return said[key]
+    return None
 
 
 def _proof(answer: str) -> list[dict[str, str]]:
-    """A build's local proof (SY-DEC-043): each command it ran and what it printed. Empty when
-    the answer gives none, or gives one without a command."""
-    given = _said(answer).get("proof")
+    """A build's local proof (SY-DEC-043): what it ran and what that printed, at least one of
+    each kind in PROOF_KINDS, every entry with its output. Empty when the proof falls short."""
+    given = _said(answer, "proof")
     if not isinstance(given, list):
         return []
-    proof = [
-        {"command": str(p["command"]).strip(), "output": str(p.get("output") or "").strip()}
-        for p in given
-        if isinstance(p, Mapping) and isinstance(p.get("command"), str) and p["command"].strip()
-    ]
-    return proof if len(proof) == len(given) else []
+    proof = []
+    for entry in given:
+        if not isinstance(entry, Mapping) or entry.get("what") not in PROOF_KINDS:
+            return []
+        command, output = entry.get("command"), entry.get("output")
+        if not (isinstance(command, str) and command.strip()):
+            return []
+        if not (isinstance(output, str) and output.strip()):
+            return []
+        proof.append(
+            {"what": entry["what"], "command": command.strip()[:PROOF_COMMAND], "output": output}
+        )
+    return proof if {p["what"] for p in proof} == set(PROOF_KINDS) else []
 
 
-def _answers(answer: str, handed: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
-    """A fixer's answer per finding handed in (SY-DEC-043): only the keys handed, only the
-    answers known; a finding left out has none."""
-    given = _said(answer).get("answers")
-    given = given if isinstance(given, Mapping) else {}
-    out: dict[str, dict[str, str]] = {}
-    for finding in handed:
-        said = given.get(finding["key"])
-        if isinstance(said, Mapping) and said.get("answer") in ANSWERS:
-            kept = {"answer": str(said["answer"])}
-            for part in ("reason", "with"):
-                if isinstance(said.get(part), str) and said[part].strip():
-                    kept[part] = said[part].strip()[:TEXT_LIMIT]
-            out[finding["key"]] = kept
-    return out
-
-
-def _bounded(result: dict[str, Any]) -> dict[str, Any]:
-    """`result` cut until it fits the termination message: proof outputs, then answers' texts,
-    then whole proof entries."""
+def _bounded_proof(result: dict[str, Any]) -> dict[str, Any]:
+    """`result` with its proof cut to fit the termination message: one entry of each kind
+    kept first, then outputs cut, each to at least its first line's start."""
+    proof = result["proof"]
+    firsts = [next(p for p in proof if p["what"] == kind) for kind in PROOF_KINDS]
+    result["proof"] = firsts + [p for p in proof if p not in firsts]
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and len(result["proof"]) > 2:
+        result["proof"].pop()
     while len(json.dumps(result).encode()) > RESULT_BUDGET:
-        texts = [p for p in result.get("proof", []) if p["output"]] + [
-            a for a in result.get("answers", {}).values() if a.get("reason")
-        ]
-        if texts:
-            longest = max(texts, key=lambda t: len(t.get("output") or t.get("reason") or ""))
-            part = "output" if longest.get("output") else "reason"
-            longest[part] = longest[part][: len(longest[part]) * 3 // 4]
-        elif result.get("proof"):
-            result["proof"].pop()
-        else:
+        longest = max(result["proof"], key=lambda p: len(p["output"]))
+        if len(longest["output"]) <= 40:
             break
+        longest["output"] = longest["output"][: len(longest["output"]) * 3 // 4]
     return result
 
 
 def _fixed_result(
     brief: Mapping[str, Any], answer: str, head: str, committed: bool
 ) -> dict[str, Any] | None:
-    """A fix's result when its brief asked for an answer per finding (SY-DEC-043), else None.
-    A finding of a blocking kind not answered fixed, already fixed or stale goes to a person
-    (unresolved-blocking); otherwise a commit is fixed, and answers alone are replied."""
+    """A fix's result when its brief handed findings to answer (SY-DEC-043), else None.
+
+    Every finding handed in needs a valid answer: `fixed` only with a commit this round,
+    `already-fixed` and `stale` with a reason (the code that does it), `disagree` with a reason,
+    `conflicts-with` naming another finding handed in and why. A finding without one, or of a
+    blocking kind answered other than fixed, already fixed or stale, is unresolved: a person
+    sees it. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
+    result by index in the brief's order (`answers.codes`, "c<n>" naming the other finding),
+    their reasons beside them, cut to fit the termination message."""
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
     if not handed:
         return None
-    answers = _answers(answer, handed)
-    unresolved = [
-        f["key"]
-        for f in handed
-        if f.get("kind") in BLOCKING and answers.get(f["key"], {}).get("answer") not in SETTLED
-    ]
-    if unresolved:
-        outcome = "unresolved-blocking"
-    elif committed:
-        outcome = "fixed"
-    elif answers and len(answers) == len(handed):
-        outcome = "replied"
-    else:
-        outcome = "no-change"
-    result: dict[str, Any] = {"outcome": outcome, "head": head, "answers": answers}
+    given = _said(answer, "answers")
+    given = given if isinstance(given, Mapping) else {}
+    keys = [str(f["key"]) for f in handed]
+    codes, reasons, unresolved = [], {}, []
+    for n, finding in enumerate(handed):
+        said = given.get(keys[n])
+        said = said if isinstance(said, Mapping) else {}
+        kind, reason = said.get("answer"), said.get("reason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        other = said.get("with")
+        valid = kind in ANSWERS and (
+            (kind == "fixed" and committed)
+            or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
+            or (kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n])
+        )
+        if not valid:
+            codes.append("-")
+            unresolved.append(n)
+            continue
+        code = ANSWERS[kind] + (str(keys.index(other)) if kind == "conflicts-with" else "")
+        codes.append(code)
+        if reason:
+            reasons[str(n)] = reason[:TEXT_LIMIT]
+        if finding.get("kind") in BLOCKING and kind not in SETTLED:
+            unresolved.append(n)
+    outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
+    result: dict[str, Any] = {"outcome": outcome, "head": head}
+    result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
     if unresolved:
         result["unresolved"] = unresolved
-    return _bounded(result)
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
+        longest = max(reasons, key=lambda n: len(reasons[n]))
+        reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
+        if not reasons[longest]:
+            del reasons[longest]
+    return result
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -1038,13 +1061,16 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
 
 def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
     """A build's result: built, or when its brief asked for local proof (SY-DEC-043) and the
-    answer gives none, unproven; the proof is carried."""
+    answer gives none (or too little), unproven; the proof is carried, cut to fit."""
     if not brief.get("proof"):
         return {"outcome": "built", "head": head}
     proof = _proof(answer)
     if not proof:
         return {"outcome": "unproven", "head": head}
-    return _bounded({"outcome": "built", "head": head, "proof": proof[:PROOF_LIMIT]})
+    result = _bounded_proof({"outcome": "built", "head": head, "proof": proof})
+    if len(json.dumps(result).encode()) > RESULT_BUDGET:
+        return {"outcome": "unproven", "head": head}
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
