@@ -34,7 +34,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
-from sortyard.kernel.capabilities import Lane
+from sortyard.kernel.capabilities import Lane, branch_name
 from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import (
     StateTable,
@@ -2683,6 +2683,8 @@ def admission_request(body: Doc) -> AdmissionRequest:
         raise unprocessable("scope must be an object or null")
     for key, default in _ADMIT_OPTIONAL.items():
         text[key] = body.get(key, default)
+        if key == "base":  # admission judges it: a malformed base is its 422 (malformed-base)
+            continue
         if text[key] is not None and not (isinstance(text[key], str) and text[key]):
             raise unprocessable(f"{key} must be a non-empty string")
     lists = {key: body.get(key, []) for key in _ADMIT_LISTS}
@@ -2768,6 +2770,12 @@ def checking_limit(
     between the table's limit and the ceiling; else the table's own."""
     if lane is not None and lane.check_limit is not None:
         return with_checking_limit(table, lane.check_limit)
+    # A base admission refuses (not a branch name, or one the lane excludes) has no history to
+    # read: admission answers 422 with its reasons, never the lookup an error (#229 review).
+    if not branch_name(asked.base) or (
+        lane is not None and lane.bases and asked.base not in lane.bases
+    ):
+        return table
     # Only the checks the base wants count: the lane's configured ones, else those the base
     # branch's latest heads ran (what the CI adapter kept, by base and head).
     repository = lane.repositories.get(asked.repository) if lane is not None else None
@@ -2875,11 +2883,17 @@ def admit(
     created = admit_under(req, asked, table, pinned)
     if created and fresh:
         keep_pin(req, asked, table, pinned)
+    # An identical retry of an item on a base its lane no longer takes is answered as admitted,
+    # and starts nothing: a workflow that runs goes on, one that is gone is not started again
+    # on an excluded base (#229 review).
+    lane = req.kernel.lanes.get(asked.lane)
+    excluded = lane is not None and bool(lane.bases) and asked.base not in lane.bases
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
         started_on = table if table is not None else shipped()
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
+        if created or not excluded:
+            req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
     except ValueError:  # started by an earlier admission of the same item
         if created and fresh:  # one that pinned nothing: it runs on what the release before gave
             req.conn.execute("ROLLBACK TO SAVEPOINT admission")
