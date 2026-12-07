@@ -2278,7 +2278,8 @@ def test_a_refused_owed_writer_settles_no_deferred_claim_on_the_cleanups_thread(
 ) -> None:
     """A poll deferred its claim to the cleanup's owed write, and no thread is to be had for
     the writer nor for a reclaim: settling the refused write makes no ledger call on the
-    cleanup's thread; the deferred claim waits for a reclaiming thread instead."""
+    cleanup's thread; the deferred claim waits for a reclaiming thread instead, which the
+    sweep timer's retry starts once threads are to be had."""
     ledger = FakeLedger()
     label = item_label("ws-a", "ITEM-9")
     name = f"sy-{label}-3"
@@ -2286,9 +2287,13 @@ def test_a_refused_owed_writer_settles_no_deferred_claim_on_the_cleanups_thread(
     cleanup_threads: list[int] = []
     on_cleanup: list[str] = []
 
+    reclaimed: list[str] = []
+
     def connect() -> Any:
         if threading.get_ident() in cleanup_threads:
             on_cleanup.append(name)
+        if threading.current_thread().name == "job-reclaim":
+            reclaimed.append(name)
         return ledger()
 
     telemetry = KernelTelemetry()
@@ -2325,6 +2330,12 @@ def test_a_refused_owed_writer_settles_no_deferred_claim_on_the_cleanups_thread(
         telemetry._owner("worker-launcher", cleanup, connect)(stay)
     assert not on_cleanup
     assert [n for n, _, _ in telemetry._reclaims] == [name]  # waiting, never counted unclaimed
+    # Threads to be had again: the sweep timer's retry starts the reclaim nothing else would.
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    telemetry.retry_owed()  # what the sweep timer does
+    assert telemetry.reclaimed(5)
+    assert not telemetry._reclaims
+    assert reclaimed == [name]  # asked of the ledger on a reclaiming thread of its own
 
 
 def test_a_job_a_cleanup_owes_and_counts_is_not_counted_again_by_the_sweep() -> None:

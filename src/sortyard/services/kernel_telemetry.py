@@ -508,7 +508,10 @@ class KernelTelemetry:
     def retry_owed(self) -> None:
         """Retry every count owed (a transition whose count failed): those this process holds,
         then those the ledger holds unclaimed, so none is lost to a restart or to the
-        in-process list's bound."""
+        in-process list's bound. Jobs left waiting to be claimed again because no reclaiming
+        thread could start (refused on a cleanup's thread, say) get one here, so none waits
+        for a claim nothing would ever start."""
+        self._start_reclaimer()
         with self._lock:
             keys = list(self._owed)
         for key in keys:
