@@ -22,6 +22,9 @@ from importlib import resources
 from typing import Any
 
 ORIGIN = "@origin"
+#: A decision answer that sends the item back to the state of the question a person answers
+#: (the one an escalation recorded), not to the stay the request interrupted (SY-DEC-040 I117, D3).
+ASKED = "@asked"
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -37,7 +40,7 @@ _DEFAULT_KEYS = frozenset(
 #: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
 RULES_IN_TABLE = 9
 _RULE_KEYS = frozenset(
-    {"review", "probe", "history", "progress", "slot", "not-by-table", "always-person"}
+    {"review", "probe", "history", "progress", "slot", "not-by-table", "always-person", "answers"}
 )
 
 
@@ -125,6 +128,9 @@ class State:
     release: bool = False
     not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     always_person: tuple[str, ...] = ()
+    #: On a decision state (D3): by the cause of a question, the answers a person may give it.
+    #: Empty: the table names none, and any of its answers is asked for as before.
+    answers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def kind(self) -> str:
@@ -282,6 +288,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
     if not flags["decision"] and ORIGIN in transitions.values():
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
+    if not flags["decision"] and ASKED in transitions.values():
+        raise _fail(name, f"only a decision state may send an item back to {ASKED}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
     return State(
@@ -335,13 +343,21 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         if not isinstance(always, Mapping) or set(always) != {"causes"}:
             raise _fail(name, "always-person is { causes = [...] }")
         rules["always_person"] = _words(name, "always-person.causes", always["causes"])
-    decides = {"not_by_table", "always_person"} & set(rules)
+    if "answers" in raw:
+        offered = raw["answers"]
+        if not isinstance(offered, Mapping) or not offered:
+            raise _fail(name, 'answers is { <cause> = ["<answer>", ...], ... }')
+        rules["answers"] = {str(k): _words(name, f"answers.{k}", v) for k, v in offered.items()}
+        for cause, words in rules["answers"].items():
+            if unknown := sorted(set(words) - set(state.next)):
+                raise _fail(name, f"answers.{cause} names {unknown}, which are not its answers")
+    decides = {"not_by_table", "always_person", "answers"} & set(rules)
     if decides and not state.decision:
-        raise _fail(name, "not-by-table and always-person are a decision state's rules")
+        raise _fail(name, "not-by-table, always-person and answers are a decision state's rules")
     if state.terminal and rules:
         raise _fail(name, "a terminal state has no rules")
     if state.decision and set(rules) - decides:
-        raise _fail(name, "a decision state takes only not-by-table and always-person")
+        raise _fail(name, "a decision state takes only not-by-table, always-person and answers")
     return replace(state, **rules)
 
 
@@ -406,9 +422,11 @@ def load(text: str) -> StateTable:
         raise StateTableError("the table has no terminal state")
     for state in states.values():
         for target in sorted(_targets(state)):
-            if target != ORIGIN and target not in states:
+            if target in (ORIGIN, ASKED):
+                continue
+            if target not in states:
                 raise _fail(state.name, f"leads to {target!r}, which is not a state")
-            if state.decision and target != ORIGIN and states[target].decision:
+            if state.decision and states[target].decision:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
                 )
@@ -417,7 +435,7 @@ def load(text: str) -> StateTable:
             # leads to a wait on a named need, which always has a limit.
             assert state.default is not None and state.default.on_repeat is not None
             repeat_target = state.next[state.default.on_repeat]
-            if repeat_target == ORIGIN or states[repeat_target].kind != "need":
+            if repeat_target in (ORIGIN, ASKED) or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
@@ -430,7 +448,7 @@ def load(text: str) -> StateTable:
     ends = {state.name for state in states.values() if state.terminal}
     for start, graph, why, skip in (
         (ends, leads_from, "has no exit: no path from it reaches a terminal state", set()),
-        ({initial[0]}, edges, "cannot be reached from the initial state", {ORIGIN}),
+        ({initial[0]}, edges, "cannot be reached from the initial state", {ORIGIN, ASKED}),
     ):
         seen, todo = set(start), list(start)
         while todo:
@@ -521,6 +539,10 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 "not_by_table": {k: list(v) for k, v in state.not_by_table.items()},
                 "always_person": list(state.always_person),
             }
+            if state.answers:  # D3; a record without it is what it always was
+                states[state.name]["rules"]["answers"] = {
+                    k: list(v) for k, v in state.answers.items()
+                }
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -542,6 +564,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "release": bool(raw.get("release")),
         "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
         "always_person": tuple(raw.get("always_person") or ()),
+        "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
     }
 
 

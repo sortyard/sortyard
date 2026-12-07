@@ -331,7 +331,20 @@ always-person = { causes = ["no-progress"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
-next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn" }
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "fixing", direct = "fixing", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "fixing", re-scope = "fixing", relink = "@asked", restart = "building" }
+
+# The answers a person may give a question, by its cause (D3; above the state table's own
+# answers). requestItemChange refuses any other (422); who may give which is the decision
+# policy's, by role.
+[states.decision.answers]
+unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+unresolved = ["continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+no-change = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+stuck = ["continue", "choose", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+unanswered = ["withdraw", "wait"]
+request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 
 [states.escalated]
 owner = "person"

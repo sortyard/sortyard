@@ -32,8 +32,9 @@ from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_fou
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, asks, ledger, states
+from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import Lane
-from sortyard.kernel.item import INPUT_SIGNAL, NO_PROGRESS, workflow_id
+from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
 from sortyard.kernel.store import inputs_ready, latest_input, pins_ready
 from sortyard.models import schema
@@ -1853,10 +1854,18 @@ def get_item(req: Request) -> Reply:
         found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
     assert found is not None
     entered = found["entered_at"]
+    pinned = None
+    if pins_ready(req.conn):
+        held = req.conn.execute(
+            "SELECT table_record FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+            (req.workspace_id, item_id),
+        ).fetchone()
+        pinned = held[0] if held is not None else None
     return Reply(
         200,
         {
             **found,
+            "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
             "detail": _evidence(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
@@ -1864,12 +1873,155 @@ def get_item(req: Request) -> Reply:
     )
 
 
+#: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,
+#: relink the new links. Each is written as a new input version (migration 0022).
+ANSWER_INPUTS = {"change-spec": "spec", "re-scope": "scope", "relink": "blocked_by"}
+
+_ASKED = (
+    "SELECT i.state, i.state_kind, r.detail, {table} AS table_record, {policy} AS policy,"
+    "       s.spec, s.item_id IS NOT NULL AS has_spec, i.project_id, s.lane, s.repository,"
+    "       s.base, s.needs, i.risk_tier, i.milestone_id, i.sequence,"
+    "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+    "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS links"
+    " FROM sortyard.item AS i"
+    " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " LEFT JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    "{pin}"
+    " WHERE i.workspace_id = %s AND i.id = %s"
+)
+
+
+def open_question(detail: Any) -> Doc | None:
+    """The question a person must answer, as the escalation recorded it on the item's stay
+    (the need "a different answer"), or None: no question is open."""
+    if not isinstance(detail, dict) or detail.get("need") != NEED:
+        return None
+    question = detail.get("question")
+    return question if isinstance(question, dict) else None
+
+
+def item_answers(table_record: Any) -> Mapping[str, Any]:
+    """The answers by cause the decision state of the item's pinned table lists (D3); empty for
+    an item on a table that lists none, or with no pinned table."""
+    if not isinstance(table_record, dict):
+        return {}
+    table = states.from_record(table_record)
+    return next((dict(s.answers) for s in table.states.values() if s.decision), {})
+
+
+def question_answers(table_record: Any, detail: Any) -> Doc | None:
+    """The item's open question as getItem lists it: its cause and the answers it takes (D3);
+    None when its table lists none."""
+    offered = item_answers(table_record)
+    if not offered:
+        return None
+    cause = policies.cause_of(open_question(detail))
+    return {"cause": cause, "answers": list(policies.offered(offered, cause))}
+
+
+def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Doc]:
+    """The findings an unresolved question leaves open: those its fix (the stay it came from)
+    was handed and did not settle (`unresolved`, their places in that stay's findings), each
+    with its place, key, text and kind."""
+    held = question.get("detail")
+    detail: Doc = held if isinstance(held, dict) else {}
+    places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
+    row = conn.execute(
+        "SELECT detail FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND state = %s ORDER BY sequence DESC LIMIT 1",
+        (tenant, item, question.get("state")),
+    ).fetchone()
+    handed = row[0].get("findings") if row and isinstance(row[0], dict) else None
+    handed = handed if isinstance(handed, list) else []
+    found = []
+    for n in places:
+        finding = handed[n] if 0 <= n < len(handed) and isinstance(handed[n], dict) else {}
+        kind = finding.get("kind")
+        found.append(
+            {
+                "index": n,
+                "key": str(finding.get("key") or f"finding-{n}")[:200],
+                "text": str(finding.get("text") or "")[:1000],
+                "kind": kind if isinstance(kind, str) else None,
+            }
+        )
+    return found
+
+
+def gravest(findings: Sequence[Doc]) -> str:
+    """The gravest kind of `findings` as the decision policy matches it (`kind`)."""
+    kinds = [f.get("kind") for f in findings]
+    return next((kind for kind in policies.GRAVE if kind in kinds), policies.OTHER)
+
+
+def admit_follow_up(
+    req: Request, item_id: str, found: Mapping[str, Any], closes: list[Doc], reason: str
+) -> str:
+    """Admit the follow-up item a defer opens (D3): the deferred findings as its spec, the
+    original's project, lane, repository, base, needs and risk tier, and a link to the original,
+    which it waits for. Admitted like any item; the same defer again admits nothing new."""
+    follow_up = f"{item_id}-defer-{found['sequence']}"
+    original = found["spec"] if isinstance(found["spec"], dict) else {}
+    tests = [
+        a["test"]
+        for a in original.get("acceptance") or []
+        if isinstance(a, dict) and isinstance(a.get("test"), str)
+    ]
+    said = "; ".join(f"{f['key']}: {f['text']}" if f["text"] else f["key"] for f in closes)
+    spec: Doc = {
+        "outcome": f"The findings deferred from {item_id} are fixed: {said}"[:4000],
+        "acceptance": [
+            {"name": f"the deferred finding {f['key']} is fixed"[:300], "test": tests[0]}
+            for f in closes
+        ]
+        if tests
+        else [],
+        "deferred": {"from": item_id, "reason": reason, "findings": closes},
+    }
+    repository = found["repository"]
+    needs = list(found["needs"] or [])  # as stored: admitting them again stores the same
+    text = {
+        "id": follow_up,
+        "project_id": found["project_id"],
+        "title": f"Deferred from {item_id}: {closes[0]['key']}"[:200],
+        "lane": found["lane"],
+        "repository": repository,
+        "base": found["base"],
+        "risk_tier": found["risk_tier"],
+        "milestone_id": found["milestone_id"],
+        "replaces": None,
+    }
+    in_project_scope(req.principal, found["project_id"])
+    admit(req, text, {"needs": needs, "blocked_by": [item_id]}, spec)
+    return follow_up
+
+
+def _asked_row(req: Request, item_id: str) -> dict[str, Any]:
+    """The item as a person's answer is checked against: its stay, pinned table and policy,
+    admitted inputs and links. Not locked: the item's workflow writes its row, and the
+    signal waits for the workflow."""
+    pinned = pins_ready(req.conn)
+    query = _ASKED.format(
+        table="p.table_record" if pinned else "NULL::jsonb",
+        policy="s.decision_policy" if pinned else "NULL::jsonb",
+        pin=" LEFT JOIN sortyard.item_pin AS p"
+        " ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+        if pinned
+        else "",
+    )
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
+    assert found is not None  # load_item found it
+    return found
+
+
 @handles("requestItemChange")
 def request_item_change(req: Request) -> Reply:
     item_id = load_item(req)
     body = req.body
-    if not isinstance(body, dict) or set(body) - {"answer", "reason"}:
-        raise unprocessable("the body is {answer, reason}")
+    if not isinstance(body, dict) or set(body) - {"answer", "reason", *ANSWER_INPUTS.values()}:
+        raise unprocessable("the body is {answer, reason}, and the input an answer brings")
     answer, reason = body.get("answer"), body.get("reason")
     if not isinstance(answer, str) or not answer.strip():
         raise unprocessable("answer names the decision asked for")
@@ -1880,15 +2032,20 @@ def request_item_change(req: Request) -> Reply:
             503, "Service Unavailable", "this service runs without a workflow engine", "engine"
         )
     request_id = store.new_id("req")
+    request: Doc = {"id": request_id, "answer": answer, "reason": reason}
+    reply: Doc = {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason}
+    row = _asked_row(req, item_id)
+    offered_by = item_answers(row["table_record"])
+    brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
+    if not offered_by and brought:
+        raise unprocessable("the body is {answer, reason}")
+    if offered_by:  # D3: the item's table lists the answers its questions take
+        request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
+        reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
     payload = {
         "kind": "request",
         # Who asked, with the role the token carries: the decision policy may grant by role.
-        "request": {
-            "id": request_id,
-            "answer": answer,
-            "reason": reason,
-            "by": {**req.actor, "role": req.principal.role},
-        },
+        "request": {**request, "by": {**req.actor, "role": req.principal.role}},
     }
     try:
         req.signal_item(workflow_id(req.workspace_id, item_id), INPUT_SIGNAL, payload)
@@ -1911,7 +2068,103 @@ def request_item_change(req: Request) -> Reply:
         {"item_id": item_id, "answer": answer},
         reason,
     )
-    return Reply(202, {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason})
+    return Reply(202, reply)
+
+
+def answer_checked(
+    req: Request,
+    item_id: str,
+    row: Mapping[str, Any],
+    offered_by: Mapping[str, Any],
+    answer: str,
+    reason: str,
+    brought: Doc,
+) -> Doc:
+    """A person's answer to the item's question, checked before it is sent (D3): it must be one
+    the question's cause lists (422), the decision policy must grant it to the sender's role
+    (403, naming the role it takes), and the input it brings is written. What the request
+    carries besides: the gravest kind of the findings it closes, the findings, the follow-up
+    item a defer admitted, the input version a change wrote."""
+    question = open_question(row["detail"])
+    cause = policies.cause_of(question)
+    fits = policies.offered(offered_by, cause)
+    if answer not in fits:
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            f"the answer {answer!r} does not fit the item's question (cause {cause}):"
+            f" it takes one of {list(fits)}",
+            "answer",
+            {"cause": cause, "answers": list(fits)},
+        )
+    needed = ANSWER_INPUTS.get(answer)
+    if needed is not None and needed not in brought:
+        raise unprocessable(f"the answer {answer} brings the item's new {needed}", "input")
+    if set(brought) - {needed}:
+        raise unprocessable(
+            f"the answer {answer} brings no {sorted(set(brought) - {needed})}", "input"
+        )
+    carried: Doc = {}
+    closes: list[Doc] = []
+    if answer in policies.CLOSING and question is not None:
+        closes = closed_findings(req.conn, req.workspace_id, item_id, question)
+        carried["kind"] = gravest(closes)
+        carried["closes"] = [f["index"] for f in closes]
+    rules = row["policy"]
+    policy = policies.from_record(rules) if rules else policies.shipped()
+    asked = {
+        "item": item_id,
+        "tenant": req.workspace_id,
+        "state": row["state"],
+        "cause": "request",
+        "outcome": None,
+        "default": None,
+        "action": None,
+        "request": {"answer": answer, **carried},
+        "detail": row["detail"] or {},
+    }
+    role = req.principal.role
+    if not policies.grants(policy, asked, answer, role):
+        roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
+        of = f" of a {carried['kind']} finding" if carried.get("kind") in policies.GRAVE else ""
+        takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"the decision policy does not grant the role {role} the answer {answer}{of}: " + takes,
+            "decision_policy",
+            {"answer": answer, "role": role, "roles": roles},
+        )
+    if needed is not None:
+        carried["input_version"] = answer_inputs(req, item_id, row, needed, brought, reason)
+    if answer == "defer" and closes:
+        carried["follow_up"] = admit_follow_up(req, item_id, row, closes, reason)
+    return carried
+
+
+def answer_inputs(
+    req: Request, item_id: str, row: Mapping[str, Any], key: str, brought: Doc, reason: str
+) -> int:
+    """Write the input a change-spec, re-scope or relink brings as the item's next input
+    version (migration 0022, as amendItem writes one); the version."""
+    if not row["has_spec"]:
+        raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
+    if not inputs_ready(req.conn):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "the database does not hold input versions yet (migration 0022)",
+            "migration",
+        )
+    if key == "blocked_by":
+        req.conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{req.workspace_id}",)
+        )
+    asked = amended_inputs({key: brought[key]})
+    version, _ = write_inputs(
+        req, item_id, asked, reason, row["spec"], row["links"], transition="answer"
+    )
+    return version
 
 
 # --- amending a queued item (SY-DEC-040 I117 amendment, P5; migration 0022) ---------------------
@@ -2069,6 +2322,23 @@ def amend_item(req: Request) -> Reply:
         )
     if not has_spec:
         raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
+    version, inputs = write_inputs(req, item_id, asked, reason, admitted_spec, links)
+    return Reply(200, {"item_id": item_id, "version": version, "inputs": inputs})
+
+
+def write_inputs(
+    req: Request,
+    item_id: str,
+    asked: Doc,
+    reason: str,
+    admitted_spec: Any,
+    links: Sequence[str],
+    transition: str = "amend",
+) -> tuple[int, Doc]:
+    """Write the item's inputs `asked` changes as a new input version (migration 0022), with its
+    Event (`transition`) and the previous values; the version of now and the inputs. The same
+    inputs again write nothing. The caller holds the tenant's link lock when links change."""
+    tenant = req.workspace_id
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
     previous: Doc = {
@@ -2084,7 +2354,7 @@ def amend_item(req: Request) -> Reply:
         key: value for key, value in changed.items() if _json(value["from"]) != _json(value["to"])
     }
     if not changed:  # the same inputs again: nothing is written
-        return Reply(200, {"item_id": item_id, "version": version, "inputs": previous})
+        return version, previous
     if "blocked_by" in changed:
         new_links = inputs["blocked_by"]
         if item_id in new_links:
@@ -2144,7 +2414,7 @@ def amend_item(req: Request) -> Reply:
         "item",
         item_id,
         action="update",
-        transition="amend",
+        transition=transition,
         before={"input_version": version, **previous},
         after={"input_version": version + 1, **inputs},
         reason=reason,
@@ -2156,7 +2426,7 @@ def amend_item(req: Request) -> Reply:
             "reason": reason,
         },
     )
-    return Reply(200, {"item_id": item_id, "version": version + 1, "inputs": inputs})
+    return version + 1, inputs
 
 
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")

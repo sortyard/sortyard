@@ -286,10 +286,11 @@ def test_sortyard_kernel_is_a_console_script_of_the_package() -> None:
 def test_the_decision_policy_answers_what_a_rule_covers_and_nothing_else() -> None:
     """The decision step answers from the first matching rule; a question no rule covers gets
     no answer, so the item's default and then the table's apply. The shipped policy has three
-    rules, for an operator's withdraw and recheck requests and for an escalated item nobody
-    answered by its limit (below), and answers nothing else.
+    rules first, for an operator's withdraw and recheck requests and for an escalated item nobody
+    answered by its limit (below), then a person's answers by role (D3), and answers nothing
+    else.
     A file that cannot be read in full is refused."""
-    assert len(policy.shipped().rules) == 3
+    assert len(policy.shipped().rules) == 27  # 3, and D3's: 11 answers an operator, 13 an admin
     assert policy.shipped().decide({"state": "building", "cause": "limit"}) is None
     loaded = policy.load(
         """
@@ -333,8 +334,10 @@ reverse = "ask to resume"
     granted = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="operator"))
     assert granted is not None and granted["answer"] == "withdraw" and granted["reverse"]
     assert verify_table().state("decision").next["withdraw"] == "withdrawn"
+    # An admin is granted every answer of a person (D3).
+    by_admin = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="admin"))
+    assert by_admin is not None and by_admin["answer"] == "withdraw"
     for refused in (
-        asked("withdraw", kind="operator", id="op-1", role="admin"),
         asked("withdraw", kind="agent", id="sa-1", role="conductor"),
         asked("withdraw", kind="operator", id="operator"),
         asked("resume", kind="operator", id="op-1", role="operator"),
@@ -347,7 +350,9 @@ reverse = "ask to resume"
     recheck = shipped_rule(asked("recheck", kind="operator", id="op-1", role="operator"))
     assert recheck is not None and recheck["answer"] == "recheck" and recheck["reverse"]
     assert verify_table().state("decision").next["recheck"] == "checking"
-    assert shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is None
+    assert (
+        shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is not None
+    )  # D3
     # The third (SY-V3-ESCALATION-FREES-SLOT): escalated past its limit is withdrawn; an
     # escalated item's other questions, and that action from another state, are not covered.
     unanswered = {"state": "escalated", "cause": "limit", "action": "unanswered"}

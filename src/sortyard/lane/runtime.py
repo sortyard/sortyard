@@ -354,7 +354,13 @@ def build(
         # Read by this step, not the workflow, so the workflow is unchanged.
         pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
         chosen = policies.from_record(pinned) if pinned else deployment_policy
-        return chosen.decide(question)
+        reply = chosen.decide(question)
+        # A person's answer (D3) carries what the item goes on with: the head, the findings it
+        # closes, a person's words for the fix. Only a table with those answers takes them.
+        if reply is None:
+            return None
+        extra = policies.detail(question, reply["answer"])
+        return reply if extra is None else {**reply, "detail": extra}
 
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

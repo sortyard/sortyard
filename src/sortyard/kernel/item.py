@@ -67,6 +67,7 @@ from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
 from sortyard.kernel.states import (
+    ASKED,
     ORIGIN,
     RULES_IN_TABLE,
     Default,
@@ -396,6 +397,19 @@ def rules_of(table: StateTable) -> Rules:
     )
 
 
+def asked_state(table: StateTable, question: Payload) -> str:
+    """The state a person's answer to `question` goes back to: the state of the question an
+    escalation recorded in the detail (`{"need": .., "question": {"state": ..}}`), when that is
+    a work state of the table; else `@origin`, the stay the decision came from."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    named = asked.get("state") if isinstance(asked, Mapping) else None
+    found = table.states.get(named) if isinstance(named, str) else None
+    if found is not None and not (found.decision or found.terminal or found.queue):
+        return found.name
+    return ORIGIN
+
+
 class _Inputs:
     """The item's input signals, in arrival order: outcomes for the current stay, and requests.
 
@@ -621,6 +635,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 },
             }
             back = origin if origin is not None else table.state(table.initial)
+            if target == ASKED:
+                # Back to the state of the question a person answers (D3): the one the
+                # escalation recorded, else the stay the decision came from. Only a table that
+                # names @asked has it, so an item on an older table replays as it ran.
+                target = asked_state(table, question)
             if target == ORIGIN and requested and interrupted is not None:
                 # The request changed nothing: the stay it interrupted carries on.
                 resume = interrupted

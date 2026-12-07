@@ -16833,6 +16833,29 @@
                     },
                     "definitions": {
                       "$ref": "#/components/schemas/ItemDefinitions"
+                    },
+                    "question": {
+                      "description": "The answers a person may give the item now (D3), when its state table lists them: the cause of its open question (unproven, unresolved, no-change, stuck, no-progress, limit, unanswered; request when none is open) and the answers it takes. requestItemChange refuses any other. Null on a table that lists none.",
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": false,
+                      "required": [
+                        "cause",
+                        "answers"
+                      ],
+                      "properties": {
+                        "cause": {
+                          "type": "string"
+                        },
+                        "answers": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -18344,7 +18367,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. Accepted means the engine has the signal, not that the answer was the one asked for: an answer the item's decision state does not have is not granted, and a request that arrives as the item finishes is not acted on. The shipped decision policy grants one request by itself: the answer `withdraw` sent with the role operator, which ends the item in the terminal state withdrawn (its worker Jobs and per-job secrets are deleted, its pull request is left open, its lane slot is freed). The request is written to the audit log.",
+        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. On an item whose state table lists the answers a person may give (D3; the shipped one-pass table does), the request is checked before it is sent, and an answer the workflow would not apply is refused, never accepted and dropped: the answer must be one the item's open question lists for its cause (getItem `question`: unproven, unresolved, no-change, stuck, no-progress, limit, unanswered, or request when no question is open), else 422 (`answer`, with `cause` and `answers`); and the decision policy must grant it to the token's role, else 403 (`decision_policy`, naming in `roles` the role it takes: an operator's waiver of a security or data-loss finding takes an admin). The answers are continue, choose, direct, waive, defer, accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait (and recheck for an item in work). change-spec brings `spec`, re-scope `scope` and relink `blocked_by`, each written as the item's next input version (as amendItem writes one) before the request is sent; the item goes to fixing on its branch (relink goes on where it was asked), and only restart sends it to a build that starts the branch again. waive, defer and accept-out-of-scope close the findings of an unresolved fix and send the item on to its checks and merge; defer also admits a follow-up item carrying them (`follow_up`), linked to wait for this one. On an item whose table lists no answers, accepted means only that the engine has the signal: an answer the item's decision state does not have is not granted. The request is written to the audit log.",
         "requestBody": {
           "required": true,
           "content": {
@@ -18359,7 +18382,7 @@
                 "properties": {
                   "answer": {
                     "x-sortyard-api-defined": true,
-                    "description": "The decision asked for. It is granted only if it is one of the answers of the decision state of the item's state table.",
+                    "description": "The decision asked for: one the item's open question lists (getItem `question.answers`), when its table lists them.",
                     "type": "string",
                     "minLength": 1
                   },
@@ -18368,6 +18391,27 @@
                     "description": "Why the change is asked for.",
                     "type": "string",
                     "minLength": 1
+                  },
+                  "spec": {
+                    "x-sortyard-api-defined": true,
+                    "description": "With change-spec: the item's new spec, whole (an `outcome` and at least one `acceptance` test).",
+                    "type": "object"
+                  },
+                  "scope": {
+                    "x-sortyard-api-defined": true,
+                    "description": "With re-scope: what the item may change, whole; null clears it.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "blocked_by": {
+                    "x-sortyard-api-defined": true,
+                    "description": "With relink: every item of this workspace this one is blocked by, from now on.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    }
                   }
                 }
               }
@@ -18400,6 +18444,14 @@
                     },
                     "reason": {
                       "type": "string"
+                    },
+                    "follow_up": {
+                      "description": "The follow-up item a defer admitted, carrying the deferred findings.",
+                      "$ref": "common.schema.json#/$defs/id"
+                    },
+                    "input_version": {
+                      "description": "The input version a change-spec, re-scope or relink wrote.",
+                      "type": "integer"
                     }
                   }
                 }

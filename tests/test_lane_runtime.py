@@ -345,10 +345,12 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             pull = w.repo.pull_of(branch_of("B"))
             assert pull.open and len(w.repo.pulls) == 1
 
-            # An admin asks: the shipped policy honours the operator role only. The request
-            # is decided (resume, the table's default) and A's build carries on untouched.
-            assert ask(w, "A", "admin").status == 202
-            await drive(w, service, lambda: len(decided(w, "A")) == 1, "the admin's request")
+            # A request the policy does not grant (resume): on a table that lists no answers
+            # (D3 refuses it on one that does) it is decided by the table's default, and A's
+            # build carries on untouched.
+            body = {"answer": "resume", "reason": "the lane moves back"}
+            assert w.api.ws("POST", "/items/A/requests", "operator", body).status == 202
+            await drive(w, service, lambda: len(decided(w, "A")) == 1, "the resume request")
             assert decided(w, "A") == [("resume", "table")]
             await drive(w, service, lambda: w.states()["A"] == "building", "A building again")
             assert left_in_cluster(w, "A") == running["A"]
