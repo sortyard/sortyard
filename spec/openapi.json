@@ -16682,7 +16682,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way.",
+        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with, served as listItemRuns serves a stay's: what a check printed (a red check's output, the base's, an unrelated-failure decision's check and fixer logs) and what a worker wrote are withheld, and credential-shaped text is masked; `question` is read from the stored detail. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way.",
         "responses": {
           "200": {
             "description": "OK",

@@ -62,7 +62,15 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RED_ON_BASE, RUNNING, Payload
+from sortyard.kernel.item import (
+    BASE_LOG,
+    LIMIT_STATUS,
+    OUTPUT_UNAVAILABLE,
+    RED_ON_BASE,
+    RUNNING,
+    Payload,
+    logged,
+)
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -787,7 +795,7 @@ class CiAdapter(_Adapter):
             "base": target.base,
             "base_head": base,
             "base_failed": list(names),
-            "base_output": said,
+            BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
 
