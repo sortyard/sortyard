@@ -431,8 +431,12 @@ class FakeCluster:
             for container in [*spec.get("initContainers", ()), *spec["containers"]]:
                 for variable in container.get("env") or ():
                     ref = (variable.get("valueFrom") or {}).get("secretKeyRef")
-                    if ref and ref["key"] not in self.objects.get(("secret", ref["name"]), {}).get(
-                        "data", {}
+                    # An optional reference to what is not there starts without the variable.
+                    if (
+                        ref
+                        and not ref.get("optional")
+                        and ref["key"]
+                        not in self.objects.get(("secret", ref["name"]), {}).get("data", {})
                     ):
                         missing.append(f"secret {ref['name']} key {ref['key']}")
             return missing

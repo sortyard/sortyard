@@ -710,7 +710,7 @@ def test_the_probes_exercise_a_named_secret_a_named_service_and_the_worker_image
     with world(WorkerConfig(agents=AGENTS, services=services)) as w:
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         made = probes(jobs, w.config, get=get, timeout=2.5)
-        assert set(made) == {"secret", "service", "worker-image"}
+        assert set(made) == {"secret", "service", "worker-image", "tool", "credential", "data"}
 
         present = made["secret"](Need("secret", "DEPLOY_TOKEN"), LANE)
         assert present.passed and LANE_SECRET_VALUE not in present.output

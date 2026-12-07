@@ -124,6 +124,7 @@ import pathlib
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -1075,6 +1076,48 @@ def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
     return result
 
 
+def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
+    """`sortyard-worker probe`: the needs found inside a worker (plan item G2), checked in a pod
+    of the lane's worker image with the lane's secrets (`sortyard.lane.worker.WorkerProbe`).
+
+    `tool:PROGRAM` passes when the program is on the PATH; `credential:VARIABLE` when the
+    variable is set and not empty (its value is never read into the result, only whether it is
+    there); `data:PATH` when the path exists and can be read. Each need gets `passed` and
+    `output`, what was found.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for text in brief.get("needs") or ():
+        kind, _, name = str(text).partition(":")
+        if kind == "tool":
+            where = shutil.which(name)
+            found[text] = {
+                "passed": where is not None,
+                "output": f"{name} is at {where}" if where else f"no {name} on the PATH",
+            }
+        elif kind == "credential":
+            readable = bool(os.environ.get(name))
+            found[text] = {
+                "passed": readable,
+                "output": f"{name} is set in the worker"
+                if readable
+                else f"{name} is not set in the worker (no secret of the lane gives it)",
+            }
+        elif kind == "data":
+            path = pathlib.Path(name)
+            readable = path.exists() and os.access(path, os.R_OK)
+            what = (
+                "can be read"
+                if readable
+                else "does not exist"
+                if not path.exists()
+                else ("cannot be read")
+            )
+            found[text] = {"passed": readable, "output": f"{name} {what} in the worker"}
+        else:
+            found[text] = {"passed": False, "output": f"{text!r} is not checked inside a worker"}
+    return {"outcome": "probed", "needs": found}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -1084,17 +1127,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = args[:1]
     result: dict[str, Any]
     try:
-        if step not in (["clone"], ["agent"], ["push"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push")
+        if step not in (["clone"], ["agent"], ["push"], ["probe"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|push|probe")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
-        if brief.get("mode") not in ("build", "fix", "review") or not brief.get("agent"):
+        if step == ["probe"]:
+            if brief.get("mode") != "probe":
+                raise WorkerError("the brief names no probe")
+            result = probe(brief)
+        elif brief.get("mode") not in ("build", "fix", "review") or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
-        work = pathlib.Path(os.environ[WORK_ENV])
-        if step == ["agent"]:
-            result = agent(brief, work)
+        elif step == ["agent"]:
+            result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
         else:
             run = clone if step == ["clone"] else push
-            result = run(brief, work, pathlib.Path(os.environ[STATE_ENV]))
+            result = run(
+                brief, pathlib.Path(os.environ[WORK_ENV]), pathlib.Path(os.environ[STATE_ENV])
+            )
     except Exception as error:
         try:
             token = _token()

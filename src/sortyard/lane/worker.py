@@ -40,7 +40,10 @@ can use it: an outcome the state has, a head commit, for findings one key, for a
 `fixed` and keyed `new` findings. Anything else, a failed or a vanished Job, is no reply: the
 state's limit and default apply. `capacity` (the model account is out of capacity) carries its
 reset time, which sets the wait on model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
-`probes` gives the preflight its `secret`, `service` and `worker-image` probes.
+`probes` gives the preflight its `secret`, `service` and `worker-image` probes, and its
+`tool`, `credential` and `data` probe (`WorkerProbe`, plan item G2): one probe Job per preflight
+dispatch, in the lane's worker image with the lane's secrets, as a build's agent has them, so
+that what the image or the lane lacks is found before any build is dispatched.
 """
 
 from __future__ import annotations
@@ -56,7 +59,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
+from sortyard.kernel.capabilities import (
+    IN_WORKER,
+    REPOSITORY,
+    SECRET,
+    SERVICE,
+    WORKER_IMAGE,
+    Lane,
+    Need,
+)
 from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
@@ -70,6 +81,7 @@ from sortyard.lane.jobs import (
     SUCCEEDED,
     TOKEN_KEY,
     Jobs,
+    JobsError,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -949,4 +961,129 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    return {SECRET: secret, SERVICE: service, WORKER_IMAGE: worker_image}
+    in_worker = WorkerProbe(jobs, config)
+    return {
+        SECRET: secret,
+        SERVICE: service,
+        WORKER_IMAGE: worker_image,
+        **dict.fromkeys(IN_WORKER, in_worker),
+    }
+
+
+PROBE = "probe"  # the step, and the brief's mode, of a probe Job
+PROBE_DEADLINE = 300  # seconds a probe Job may run
+
+
+def probe_job_name(tenant: str, item: str, dispatch: int) -> str:
+    """The probe Job of one preflight dispatch of one item: not the name of any build's Job."""
+    return f"{job_name(tenant, item, dispatch)}-probe"
+
+
+def probe_manifest(name: str, lane: Lane, config: WorkerConfig, labels: Mapping[str, str]) -> Any:
+    """The probe Job: the agent container's image and environment (the lane's secrets, by
+    reference, as a build's agent gets them), running `sortyard-worker probe` as the result
+    container. A lane secret the cluster does not hold is optional here, so that the pod starts
+    and reports it unread rather than never starting."""
+    job = manifest(name, lane, config, PROBE_DEADLINE, labels)
+    pod = job["spec"]["template"]["spec"]
+    agent = next(c for c in pod["containers"] if c["name"] == AGENT)
+    env = []
+    for variable in agent["env"]:
+        if variable["name"] == LIMIT_ENV:
+            continue
+        ref = (variable.get("valueFrom") or {}).get("secretKeyRef")
+        if ref is not None:
+            variable = {"name": variable["name"], "valueFrom": {"secretKeyRef": {**ref}}}
+            variable["valueFrom"]["secretKeyRef"]["optional"] = True
+        env.append(variable)
+    brief = next(m for m in agent["volumeMounts"] if m["name"] == "brief")
+    del pod["initContainers"]
+    pod["containers"] = [
+        {
+            **agent,
+            "name": RESULT_CONTAINER,
+            "command": [*config.command, PROBE],
+            "env": env,
+            "volumeMounts": [brief],
+        }
+    ]
+    pod["volumes"] = [v for v in pod["volumes"] if v["name"] == "brief"]
+    return job
+
+
+class WorkerProbe:
+    """The `tool`, `credential` and `data` probe: what only a worker can see, seen by one.
+
+    `many` launches one probe Job for a preflight dispatch with every such need of the item,
+    waits for it (polling the jobs port, `wait` seconds at most) and reads each need's result
+    from its termination message; then the Job is deleted. A Job that does not report, fails,
+    or reports nothing for a need fails that need, with why. Launching is idempotent by name,
+    so a retried preflight step reads the Job the first try made. Nothing a probe returns holds
+    a credential's value: the pod reports only whether a variable is set.
+    """
+
+    def __init__(
+        self,
+        jobs: Jobs,
+        config: WorkerConfig,
+        *,
+        wait: float = PROBE_DEADLINE,
+        interval: float = 2.0,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._jobs, self._config = jobs, config
+        self._wait, self._interval, self._sleep, self._clock = wait, interval, sleep, clock
+
+    def __call__(self, need: Need, lane: Lane) -> ProbeResult:
+        """One need, in a Job of its own (no item to name it by)."""
+        key = ("", f"need-{hashlib.sha256(need.text.encode()).hexdigest()[:12]}", 0)
+        return self.many([need], lane, key)[need]
+
+    def many(
+        self, needs: Sequence[Need], lane: Lane, key: tuple[str, str, int]
+    ) -> dict[Need, ProbeResult]:
+        tenant, item, dispatch = key
+        name = probe_job_name(tenant, item, dispatch)
+        labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(int(dispatch))}
+        job = probe_manifest(name, lane, self._config, labels)
+        made = {"version": 1, "mode": PROBE, "needs": [need.text for need in needs]}
+
+        def failed(why: str) -> dict[Need, ProbeResult]:
+            return {need: ProbeResult(False, why) for need in needs}
+
+        try:
+            self._jobs.launch(
+                job, brief=json.dumps(made), token=lambda: "", stamp=datetime.now(UTC).isoformat()
+            )
+        except JobsError as error:
+            return failed(f"the probe Job {name} could not be launched: {error}")
+        until = self._clock() + self._wait
+        try:
+            while True:
+                status = self._jobs.status(name)
+                if status is None:
+                    return failed(f"the probe Job {name} is gone before it reported")
+                if status.phase != RUNNING:
+                    break
+                if self._clock() >= until:
+                    return failed(f"the probe Job {name} did not finish in {self._wait:g}s")
+                self._sleep(self._interval)
+        finally:
+            if (current := self._jobs.status(name)) is None or current.phase != RUNNING:
+                self._jobs.delete(name)
+        try:
+            reported = json.loads(status.message).get("needs")
+        except (ValueError, AttributeError):
+            reported = None
+        if not isinstance(reported, Mapping):
+            why = f"the probe Job {name} ended {status.phase} without reporting"
+            return failed(f"{why} (is sortyard-worker in {lane.worker_image.reference}?)")
+        results: dict[Need, ProbeResult] = {}
+        for need in needs:
+            entry = reported.get(need.text)
+            if not isinstance(entry, Mapping) or not isinstance(entry.get("passed"), bool):
+                results[need] = ProbeResult(False, f"the probe Job {name} did not report it")
+            else:
+                results[need] = ProbeResult(entry["passed"], str(entry.get("output", ""))[:500])
+        return results

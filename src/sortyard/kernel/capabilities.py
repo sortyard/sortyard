@@ -12,10 +12,12 @@ turned into typed values here, and refused when it breaks one of the section's t
 - **No optional credentials.** A secret marked optional cannot be declared.
 
 A task lists its needs against the file as references (`secret:NAME`, `repository:owner/name`,
-`service:NAME`, `runner-pool`, `worker-image`). A need the lane does not declare is refused:
-`Lane.check` refuses one need, and `Lane.needs_for` turns a task's whole list into the needs to
-exercise, lane defaults first. `sortyard.kernel.preflight` exercises them; it checks a task's
-needs one at a time with `Lane.check`, so that a refused need is named in a gap item.
+`service:NAME`, `runner-pool`, `worker-image`), and the needs found inside a worker
+(`tool:PROGRAM`, `credential:VARIABLE`, `data:PATH`), which naming declares. A need the lane
+does not declare is refused: `Lane.check` refuses one need, and `Lane.needs_for` turns a
+task's whole list into the needs to exercise, lane defaults first. `sortyard.kernel.preflight`
+exercises them; it checks a task's needs one at a time with `Lane.check`, so that a refused
+need is named in a gap item.
 
 Loading is a pure function of the text, as the state table's is. `lane_example.toml`, shipped
 next to this module, shows the format.
@@ -38,14 +40,27 @@ RUNNER_POOL = "runner-pool"
 REPOSITORY = "repository"
 SECRET = "secret"
 SERVICE = "service"
+# Needs found inside a worker (plan item G2, I116): a program on the image's PATH, a credential
+# variable the worker can read, a path it can read. Naming one declares it: whether the lane
+# has it is what the probe, run in a pod of the lane's worker image with the lane's secrets,
+# finds out (`sortyard.lane.worker.WorkerProbe`).
+TOOL = "tool"
+CREDENTIAL = "credential"
+DATA = "data"
+IN_WORKER = (TOOL, CREDENTIAL, DATA)
 # Every kind of need. The first two have one instance per lane and take no name.
-KINDS = (WORKER_IMAGE, RUNNER_POOL, REPOSITORY, SECRET, SERVICE)
+KINDS = (WORKER_IMAGE, RUNNER_POOL, REPOSITORY, SECRET, SERVICE, *IN_WORKER)
 _UNNAMED = frozenset({WORKER_IMAGE, RUNNER_POOL})
 
 _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+# A data need names a path: absolute or relative, no `..` part, no empty part.
+_PATH = re.compile(r"/?(?!\.\.(/|$))[A-Za-z0-9._-]+(/(?!\.\.(/|$))[A-Za-z0-9._-]+)*")
+_CREDENTIAL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # a variable in the worker's environment
+_PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
+_FORMS = {REPOSITORY: "owner/name", DATA: "a path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
     | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}
@@ -85,8 +100,8 @@ class Need:
 
     @classmethod
     def parse(cls, text: object) -> Need:
-        """`"secret:NAME"`, `"repository:owner/name"`, `"service:NAME"`, `"runner-pool"` or
-        `"worker-image"`."""
+        """`"secret:NAME"`, `"repository:owner/name"`, `"service:NAME"`, `"tool:PROGRAM"`,
+        `"credential:VARIABLE"`, `"data:PATH"`, `"runner-pool"` or `"worker-image"`."""
         if not isinstance(text, str):
             raise CapabilityError("malformed-need", f"a need is a string, not {text!r}")
         kind, separator, name = text.partition(":")
@@ -98,9 +113,8 @@ class Need:
             if separator:
                 raise CapabilityError("malformed-need", f"{text!r}: {kind} takes no name")
             return cls(kind)
-        pattern = _REPOSITORY_NAME if kind == REPOSITORY else _NAME
-        if not pattern.fullmatch(name):
-            form = "owner/name" if kind == REPOSITORY else "a name"
+        if not _PATTERNS.get(kind, _NAME).fullmatch(name):
+            form = _FORMS.get(kind, "a name")
             raise CapabilityError("malformed-need", f"{text!r}: {kind} needs {form} after ':'")
         return cls(kind, name)
 
@@ -147,6 +161,8 @@ class Lane:
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
 
     def declares(self, need: Need) -> bool:
+        if need.kind in IN_WORKER:
+            return bool(need.name)  # naming it declares it; the probe finds whether it is there
         named = {REPOSITORY: self.repositories, SECRET: self.secrets, SERVICE: self.services}
         return not need.name if need.kind in _UNNAMED else need.name in named.get(need.kind, ())
 
@@ -394,7 +410,9 @@ def load_set(raw: Mapping[str, Any]) -> DependencySet:
     needs: dict[Need, None] = {}
     for text in defaults:
         need = Need.parse(text)
-        if need.kind not in _UNNAMED and need.name not in named[need.kind]:
+        if need.kind in IN_WORKER:
+            pass  # naming it declares it: the in-worker probe finds whether the lane has it
+        elif need.kind not in _UNNAMED and need.name not in named[need.kind]:
             raise CapabilityError(
                 "undeclared-need", f"{_SET}: defaults name {need.text!r}, which it does not declare"
             )
