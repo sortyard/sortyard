@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import pathlib
 import time
@@ -2120,8 +2121,8 @@ def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -
 
     def run(exit_tests: Any = 0, exit_system: Any = 0, head: str = HEAD) -> list[dict[str, Any]]:
         return [
-            {"what": "tests", "command": "t", "exit": exit_tests, "head": head, "output": "o"},
-            {"what": "system", "command": "s", "exit": exit_system, "head": head, "output": "o"},
+            {"what": "tests", "command": "t", "digest": "d", "exit": exit_tests, "head": head},
+            {"what": "system", "command": "s", "digest": "d", "exit": exit_system, "head": head},
         ]
 
     printed = [
@@ -2181,12 +2182,28 @@ def test_a_job_that_proves_runs_the_proof_in_a_container_with_no_secret_and_no_w
     assert [c["name"] for c in plain["containers"]] == ["agent", "push"]
 
 
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
     """T1: the launcher gives the kernel the commands the lane declares; a proof entry of any
     other command (or a repository that declares none) is unproven, whatever its exits."""
     proof = [
-        {"what": "tests", "command": "./test.sh", "exit": 0, "head": HEAD},
-        {"what": "system", "command": "./smoke.sh", "exit": 0, "head": HEAD},
+        {
+            "what": "tests",
+            "command": "./test.sh",
+            "digest": sha("./test.sh"),
+            "exit": 0,
+            "head": HEAD,
+        },
+        {
+            "what": "system",
+            "command": "./smoke.sh",
+            "digest": sha("./smoke.sh"),
+            "exit": 0,
+            "head": HEAD,
+        },
     ]
     stay = {"outcomes": ["built", "unproven"]}
     declared = {"tests": "./test.sh", "system": "./smoke.sh"}
@@ -2195,10 +2212,24 @@ def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
     other = {**declared, "tests": "true"}
     assert outcome_of("building", message, 0.0, stay, other)["outcome"] == "unproven"  # type: ignore[index]
     assert outcome_of("building", message, 0.0, stay, {})["outcome"] == "unproven"  # type: ignore[index]
-    # A model-printed entry (no exit) is not recorded as proof.
+    # A declared command longer than what an entry keeps of it: the whole command's digest, so
+    # an entry whose kept start matches but which ran another command is unproven.
+    whole = "./test.sh " + "x" * 300
+    cut = [{**proof[0], "command": whole[:200], "digest": sha(whole[:200])}, proof[1]]
+    longer = {**declared, "tests": whole}
+    got = outcome_of("building", result("built", proof=cut), 0.0, stay, longer)
+    assert got is not None and got["outcome"] == "unproven"
+    ran = [{**proof[0], "command": whole[:200], "digest": sha(whole)}, proof[1]]
+    got = outcome_of("building", result("built", proof=ran), 0.0, stay, longer)
+    assert got is not None and got["outcome"] == "built"
+    # A model-printed entry (no exit), a malformed one, or one kind twice is no proof at all.
     printed = [{"what": "tests", "command": "pytest", "output": "ok"}]
-    got = outcome_of("building", result("built", proof=printed), 0.0, stay, declared)
-    assert got is not None and got["detail"]["proof"] == []
+    twice = [proof[0], proof[0]]
+    odd = [{**proof[0], "what": ["tests"]}, proof[1]]
+    for bad in (printed, twice, odd, {"what": "tests"}, "green"):
+        got = outcome_of("building", result("built", proof=bad), 0.0, stay, declared)
+        assert got is not None and got["outcome"] == "unproven", bad
+        assert got["detail"]["proof"] == [], bad
 
 
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
@@ -2206,7 +2237,7 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     that takes unproven a bare built is unproven, and on one that takes replied a fix without
     answers leaves every finding to a person."""
     proof = [
-        {"what": kind, "command": "x", "exit": 0, "head": HEAD, "output": "ok"}
+        {"what": kind, "command": "x", "digest": "d", "exit": 0, "head": HEAD, "output": "ok"}
         for kind in ("tests", "system")
     ]
     building = {"outcomes": ["built", "unproven"]}

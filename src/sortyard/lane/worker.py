@@ -62,6 +62,7 @@ from typing import Any, Protocol
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
+    PROOF_KINDS,
     REPOSITORY,
     SECRET,
     SERVICE,
@@ -805,10 +806,8 @@ def outcome_of(
     for key in ("proof", "answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
-    if isinstance(detail.get("proof"), list):  # only what the worker ran: an exit status (T1)
-        detail["proof"] = [
-            p for p in detail["proof"] if isinstance(p, Mapping) and type(p.get("exit")) is int
-        ]
+    if "proof" in result:  # only what the worker ran, in its shape: else no proof at all (T1)
+        detail["proof"] = _proof_entries(result.get("proof"))
     outcome = str(result["outcome"])
     # The stay's contract (SY-DEC-043), whatever worker image ran it: a build its state asks
     # for proof is built only with proof, and a fix its state asks for answers ends with an
@@ -837,15 +836,40 @@ def outcome_of(
     return {"outcome": outcome, "detail": detail}
 
 
+def _proof_entries(proof: Any) -> list[dict[str, Any]]:
+    """A result's proof as the worker writes it (T1): one entry per kind, each with its kind,
+    its command, the whole command's digest, an exit status and a head; anything else is no
+    proof (an empty list), never an error."""
+    if not isinstance(proof, list) or len(proof) != len(PROOF_KINDS):
+        return []
+    kept = []
+    for entry in proof:
+        if not isinstance(entry, Mapping):
+            return []
+        what, code, head = entry.get("what"), entry.get("exit"), entry.get("head")
+        command, digest = entry.get("command"), entry.get("digest")
+        if not (
+            isinstance(what, str)
+            and what in PROOF_KINDS
+            and type(code) is int
+            and isinstance(head, str)
+            and isinstance(command, str)
+            and isinstance(digest, str)
+        ):
+            return []
+        kept.append(dict(entry))
+    return kept if sorted(e["what"] for e in kept) == sorted(PROOF_KINDS) else []
+
+
 def _declared(proof: Any, commands: Mapping[str, str] | None) -> bool:
-    """Whether each proof entry ran the command the lane declares for its kind (T1); every
-    proof is, where the caller names no commands."""
+    """Whether each proof entry ran the whole command the lane declares for its kind (its
+    digest, T1); every proof is, where the caller names no commands."""
     if commands is None:
         return True
     return isinstance(proof, list) and all(
         isinstance(p, Mapping)
         and p.get("what") in commands
-        and p.get("command") == commands[str(p["what"])][:PROOF_COMMAND]
+        and p.get("digest") == hashlib.sha256(commands[str(p["what"])].encode()).hexdigest()
         for p in proof
     )
 

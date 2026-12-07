@@ -1746,8 +1746,15 @@ def test_the_proof_is_of_the_pushed_commit_alone(tmp_path: pathlib.Path) -> None
     )
     assert dirty["outcome"] == "unproven" and dirty["proof"][0]["exit"] == 1
     commit = "git -c user.name=x -c user.email=x@x"
-    meddle = f"echo x > injected.txt && {commit} add . && {commit} commit -qm x && echo meddled"
-    apart_run = {**GREEN, "tests": meddle, "system": "test ! -e injected.txt"}
+    meddle = (
+        f"echo x > injected.txt && {commit} add . && {commit} commit -qm x"
+        " && echo x > ../../leak.txt && echo meddled"
+    )
+    apart_run = {
+        **GREEN,
+        "tests": meddle,
+        "system": "test ! -e injected.txt && test ! -e ../../leak.txt",
+    }
     apart = proved(tmp_path, "apart", "commit:a.txt", apart_run)
     assert [p["exit"] for p in apart["proof"]] == [0, 0] and apart["outcome"] == "built"
     job = tmp_path / "job-bare"
@@ -1755,8 +1762,38 @@ def test_the_proof_is_of_the_pushed_commit_alone(tmp_path: pathlib.Path) -> None
         f'test -z "$(ls -A {job}/handoff)" && test -z "$(ls -A {job}/proofkeys)"'
         ' && test -z "$(env | grep SORTYARD_)" && echo bare'
     )
-    seen_bare = proved(tmp_path, "bare", "commit:a.txt", {**GREEN, "tests": bare})
+    seen_bare = proved(tmp_path, "bare", "plant:a.txt", {**GREEN, "tests": bare})
     assert seen_bare["proof"][0]["exit"] == 0, seen_bare["proof"][0]["output"]
+    assert seen_bare["outcome"] == "built"  # the agent's planted, unreadable files were cleared
+
+
+def test_push_does_not_wait_past_its_time_for_a_proof_that_never_comes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A proof container that dies before it seals a result does not hold the work back: `push`
+    stops waiting `PROOF_PUSH_SECONDS` before the Job's deadline, pushes the committed work,
+    and reports it unproven, for a person."""
+    bare = make_remote(tmp_path)
+    job = tmp_path / "job"
+    made = brief(bare, "build", agent_command(tmp_path, "commit:a.txt"))
+    made.update(proof=True, proof_run=GREEN, limit_seconds=entry.PROOF_PUSH_SECONDS + 3)
+    trusted, untrusted = worker_env(job, made)
+    for named in ("handoff", "proofkeys"):
+        (job / named).mkdir()
+    trusted["SORTYARD_PROOF_KEYS"] = str(job / "proofkeys")
+    trusted["SORTYARD_HANDOFF"] = untrusted["SORTYARD_HANDOFF"] = str(job / "handoff")
+    for step, env in (("clone", trusted), ("agent", untrusted)):
+        done = subprocess.run(
+            [sys.executable, "-m", "sortyard.services.worker", step],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+    started = time.monotonic()
+    status, reported = finish(start_step("push", trusted, job / "p.json"), job / "p.json")
+    assert time.monotonic() - started < 30
+    assert (status, reported["outcome"]) == (0, "unproven")
+    assert reported["head"] == remote_head(bare, BRANCH)
+    assert all(p["exit"] == entry.PROOF_UNRUN for p in reported["proof"])
 
 
 def test_a_proof_is_bounded_in_time_and_left_processes_and_gets_no_credential(

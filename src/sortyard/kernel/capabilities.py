@@ -187,10 +187,12 @@ def proven(proof: Any, head: str) -> bool:
     for entry in proof:
         if not isinstance(entry, Mapping):
             return False
-        code = entry.get("exit")
+        code, what = entry.get("exit"), entry.get("what")
         if type(code) is not int or code != 0 or entry.get("head") != head:
             return False
-        kinds.add(entry.get("what"))
+        if not isinstance(what, str) or what in kinds:  # one entry of each kind
+            return False
+        kinds.add(what)
     return kinds >= set(PROOF_KINDS)
 
 

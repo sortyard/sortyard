@@ -523,6 +523,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         _put(work / CHANGES, _continued(brief, origin, base, seen))
     key = secrets.token_hex(32)
     record = {"before": before, "seen": seen, "key": key, "continued": continued}
+    record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
     # A Job that proves (T1): the agent seals its hand-off with one key, and the proof container
     # its result with another, which `push` reads here; the proof container's copies are in a
     # volume only it and this container mount.
@@ -948,6 +949,9 @@ HANDOFF_ENV, PROOF_KEYS_ENV, PROOF_WORK_ENV = (
     "SORTYARD_PROOF_WORK",
 )
 HAND_KEY, BUNDLE, READY, PROVED = "hand-key", "head.bundle", "ready", "proof.json"
+# The seconds before the Job's deadline from which `push` no longer waits for the proof: what it
+# keeps to push the work all the same (half the launcher's PUSH_MARGIN).
+PROOF_PUSH_SECONDS = 150
 # The end of each command's output that is kept (characters, masked with the one redaction of S1
 # before it is cut), the bytes held of it as it runs, the exit status given a command stopped when
 # the proof's seconds ran out (as timeout(1) gives it) or one that could not be run.
@@ -962,14 +966,23 @@ def _handoff_dir() -> pathlib.Path | None:
     return pathlib.Path(handoff) if handoff else None
 
 
-def _wipe(directory: pathlib.Path) -> None:
-    """Empty `directory` of whatever is in it, links not followed."""
+def _wipe(directory: pathlib.Path) -> bool:
+    """Empty `directory` of whatever is in it, links not followed, directories made writable
+    first (what a command left read-only); whether it is empty after."""
     for entry in list(directory.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
+            with contextlib.suppress(OSError):
+                os.chmod(entry, stat.S_IRWXU)  # before it is walked: one left unreadable
+            for root, dirs, _ in os.walk(entry):
+                for name in [root, *(os.path.join(root, d) for d in dirs)]:
+                    with contextlib.suppress(OSError):
+                        if not os.path.islink(name):
+                            os.chmod(name, stat.S_IRWXU)
             shutil.rmtree(entry, ignore_errors=True)
         else:
             with contextlib.suppress(OSError):
                 entry.unlink()
+    return not any(directory.iterdir())
 
 
 def _hand_off(work: pathlib.Path, handoff: pathlib.Path, hand_key: str, status: str) -> None:
@@ -1042,13 +1055,10 @@ def prove(brief: Mapping[str, Any]) -> dict[str, Any]:
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     while not _sealed_by(hand_key, ready := _read_json(handoff / READY)):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
-    origin = scratch / "head.git"
     proof: list[dict[str, Any]] = []
     head = str(ready.get("head") or "")
-    if ready.get("status") != "0" or not head:
-        proof = []  # the agent did not end well: nothing to prove, and `push` fails it anyway
-    else:
-        proof = _proof_of(spec, handoff, scratch, origin, head, ready)
+    if ready.get("status") == "0" and head:  # else nothing to prove: `push` fails it anyway
+        proof = _proof_of(spec, handoff, scratch, scratch / "head.git", head, ready)
     result = {"proof": proof, "head": head}
     _put(handoff / PROVED, json.dumps({**result, "seal": _mac(proof_key, result)}))
     return {"outcome": "proved", "head": head, "kinds": [p["what"] for p in proof]}
@@ -1064,35 +1074,41 @@ def _proof_of(
 ) -> list[dict[str, Any]]:
     """The proof of the handed-off head; a failure of the proof itself is unproven, sealed all
     the same, so `push` never waits on a proof that will not come."""
-    proof: list[dict[str, Any]] = []
     try:
-        try:
-            data = (handoff / BUNDLE).read_bytes()
-            if hashlib.sha256(data).hexdigest() != ready.get("bundle"):
-                raise WorkerError("the handed-off bundle is not the one sealed")
-            git("init", "--quiet", "--bare", str(origin), cwd=scratch)
-            (scratch / BUNDLE).write_bytes(data)
-            git("fetch", "--quiet", "--no-tags", str(scratch / BUNDLE), "HEAD", cwd=origin)
-            if git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin) != head:
-                raise WorkerError("the bundle's head is not the one sealed")
-            git("update-ref", "refs/heads/proven", head, cwd=origin)
-        except (WorkerError, OSError) as error:
-            proof = [_unrun(kind, spec, f"no checkout: {error}", head) for kind in PROOF_KINDS]
-        _wipe(handoff)  # nothing of the agent's is left where a command could read it
-        if not proof:
-            proof = _run_proof(spec, origin, scratch, head)
+        data = (handoff / BUNDLE).read_bytes()  # held here: each command's checkout is made anew
+        if hashlib.sha256(data).hexdigest() != ready.get("bundle"):
+            raise WorkerError("the handed-off bundle is not the one sealed")
+        return _run_proof(spec, data, handoff, scratch, head)
     except Exception as error:  # the proof failed itself: unproven, never a lost result
-        proof = [_unrun(kind, spec, f"not run: {type(error).__name__}: {error}", head)
-                 for kind in PROOF_KINDS]  # fmt: skip
-    return proof
+        why = f"not run: {type(error).__name__}: {error}"
+        return [_unrun(kind, spec, why, head) for kind in PROOF_KINDS]
+
+
+def _checkout(data: bytes, place: pathlib.Path, head: str) -> None:
+    """A checkout of `head` at `place`, made from the bundle's bytes alone."""
+    origin = place / "head.git"
+    origin.mkdir(parents=True)
+    git("init", "--quiet", "--bare", ".", cwd=origin)
+    (place / BUNDLE).write_bytes(data)
+    git("fetch", "--quiet", "--no-tags", str(place / BUNDLE), "HEAD", cwd=origin)
+    if git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin) != head:
+        raise WorkerError("the bundle's head is not the one sealed")
+    git("update-ref", "refs/heads/proven", head, cwd=origin)
+    git("clone", "--quiet", "--no-hardlinks", "--no-checkout", str(origin), str(place / "tree"),
+        cwd=place)  # fmt: skip
+    git("checkout", "--quiet", "--detach", head, cwd=place / "tree")
+    shutil.rmtree(origin)
+    (place / BUNDLE).unlink()
 
 
 def _run_proof(
-    spec: Mapping[str, Any], origin: pathlib.Path, scratch: pathlib.Path, head: str
+    spec: Mapping[str, Any], data: bytes, handoff: pathlib.Path, scratch: pathlib.Path, head: str
 ) -> list[dict[str, Any]]:
-    """Each proof command in a checkout of `head` of its own (one cannot change what the next
-    runs on), with a home and temporary directory of its own and only `PROOF_ENV` of this
-    environment, within the proof's seconds together."""
+    """Each proof command in a checkout of `head` made for it alone from the bundle held in
+    memory, after the handoff and this container's directory are emptied (one command, or what
+    the agent put in the handoff, cannot change what the next runs on), with a home and
+    temporary directory of its own and only `PROOF_ENV` of this environment, within the proof's
+    seconds together."""
     seconds = spec.get("seconds")
     seconds = seconds if type(seconds) is int and seconds > 0 else PROOF_SECONDS
     until = time.monotonic() + seconds
@@ -1102,21 +1118,23 @@ def _run_proof(
         if not isinstance(command, str) or not command.strip():
             proof.append(_unrun(kind, spec, "the lane declares no command for it", head))
             continue
+        if not (_wipe(handoff) and _wipe(scratch)):
+            proof.append(_unrun(kind, spec, "what was left before it could not be cleared", head))
+            continue
         place = scratch / kind
         try:
-            git("clone", "--quiet", "--no-hardlinks", "--no-checkout", str(origin), str(place),
-                cwd=scratch)  # fmt: skip
-            git("checkout", "--quiet", "--detach", head, cwd=place)
-        except WorkerError as error:
+            _checkout(data, place, head)
+        except (WorkerError, OSError) as error:
             proof.append(_unrun(kind, spec, f"no checkout: {error}", head))
             continue
-        home = scratch / f"{kind}-home"
-        (home / "tmp").mkdir(parents=True, exist_ok=True)
+        home = place / "home"
+        (home / "tmp").mkdir(parents=True)
         env = {name: os.environ[name] for name in PROOF_ENV if name in os.environ}
         env.update(HOME=str(home), TMPDIR=str(home / "tmp"))
-        code, output = _proof_run(command, place, env, _left(until))
+        code, output = _proof_run(command, place / "tree", env, _left(until))
         tail = redaction.masked(output)[-PROOF_TAIL:]  # masked whole, then cut (S1)
         entry = {"what": kind, "command": command[:PROOF_COMMAND], "exit": code, "head": head}
+        entry["digest"] = hashlib.sha256(command.encode()).hexdigest()  # the whole command
         proof.append({**entry, "output": tail})
     return proof
 
@@ -1163,18 +1181,29 @@ def _proof_run(
     return (128 - code if code < 0 else code), text
 
 
-def _proved(state: pathlib.Path, proof_key: str) -> list[Any] | None:
-    """The proof the `proof` container sealed (T1), waited for; anything else at that path is
-    passed over (the real one replaces it), and the Job's deadline bounds the wait."""
+def _proved(brief: Mapping[str, Any], record: Mapping[str, Any]) -> list[Any]:
+    """The proof the `proof` container sealed (T1), waited for until the time kept to push
+    (`PROOF_PUSH_SECONDS` before the Job's deadline, counted from when `clone` began); anything
+    else at that path is passed over (the real one replaces it). None by then: a proof that did
+    not come, unproven, so committed work is still pushed and a person decides."""
     handoff = _handoff_dir()
+    given = brief.get("proof_run")
+    spec: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
     if handoff is None:
-        raise WorkerError("the Job has no handoff volume: the proof could not be read")
-    while True:
+        return [_unrun(kind, spec, "the Job has no handoff volume") for kind in PROOF_KINDS]
+    deadline = brief.get("limit_seconds")
+    began = record.get("began")
+    stop = None
+    if type(deadline) is int and isinstance(began, int | float):
+        stop = float(began) + deadline - PROOF_PUSH_SECONDS
+    while stop is None or time.time() < stop:
         said = _read_json(handoff / PROVED)
         good = isinstance(said, Mapping) and isinstance(said.get("proof"), list)
-        if good and _sealed_by(proof_key, said):
+        if good and _sealed_by(str(record["proof_key"]), said):
             return list(said["proof"])
         time.sleep(POLL_SECONDS)
+    return [_unrun(kind, spec, "the proof container gave no sealed result in time")
+            for kind in PROOF_KINDS]  # fmt: skip
 
 
 def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
@@ -1377,7 +1406,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     # asks for it and a Job that runs it (`clone` gave it a key).
     proof: list[Any] | None = None
     if status == "0" and record.get("proof_key") and mode in ("build", "fix"):
-        proof = _proved(state, str(record["proof_key"]))
+        proof = _proved(brief, record)
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)

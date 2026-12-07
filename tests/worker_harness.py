@@ -117,6 +117,15 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
     answer_the_brief()
+elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
+    handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
+    stash = handoff / "stash"
+    stash.mkdir()
+    (stash / "left.txt").write_text("left by the agent\n")
+    stash.chmod(0)
+    (handoff / "head.bundle").write_text("not a bundle")
+    commit(action.split(":", 1)[1])
+    answer_the_brief()
 elif action.startswith("commit-dirty:"):  # commit one file, leave another uncommitted
     _, name, left = action.split(":", 2)
     commit(name)
