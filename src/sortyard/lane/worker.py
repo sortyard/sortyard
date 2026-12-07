@@ -622,6 +622,17 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
+        # A finding's kind blocks only when the stay's table says so (level 9 `blocking`): a
+        # worker image that tags by its own list cannot make another kind a person's.
+        pinned = (stay or {}).get("blocking") if isinstance(stay, Mapping) else None
+        if isinstance(pinned, list):
+            allowed = set(map(str, pinned))
+            findings = [
+                {k: v for k, v in f.items() if k != "kind" or v in allowed}
+                if isinstance(f, Mapping)
+                else f
+                for f in findings
+            ]
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
@@ -645,18 +656,45 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         state == "fixing"
         and "replied" in takes
         and isinstance(handed, list)
-        and outcome in ("fixed", "no-change")
-        and "answers" not in detail
+        and handed
+        and outcome in ("fixed", "replied", "unresolved", "no-change")
     ):
-        # No answers at all: the blocking findings (security, data loss) are a person's (I118);
-        # the rest were not answered, which does not hold the item.
-        blocking = [
-            n for n, f in enumerate(handed) if isinstance(f, Mapping) and f.get("kind") in BLOCKING
-        ]
-        if blocking:
-            outcome = "unresolved"
-            detail["unresolved"] = blocking
+        outcome = _answered(outcome, detail, handed, (stay or {}).get("head"))
     return {"outcome": outcome, "detail": detail}
+
+
+# A fix's answers as the worker writes them (SY-DEC-043): one code per finding handed in.
+_CODES = re.compile(r"(?:[fasd-]|c\d{1,4})(?:,(?:[fasd-]|c\d{1,4}))*")
+_SETTLED = frozenset("fas")  # fixed, already-fixed, stale
+
+
+def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: Any) -> str:
+    """A fix round's outcome on a stay that asked for an answer per finding, whatever worker
+    image ran it (SY-DEC-043, amended for I118): only a security or data-loss finding not
+    settled (fixed, already-fixed or stale) is a person's (unresolved); a finding of another
+    kind without a valid answer is recorded unanswered ("-") and does not hold the item. A
+    commit is fixed, answers alone (or none) are replied."""
+    answers = detail.get("answers")
+    codes = answers.get("codes") if isinstance(answers, Mapping) else None
+    given = codes.split(",") if isinstance(codes, str) and _CODES.fullmatch(codes) else []
+    given = (given + ["-"] * len(handed))[: len(handed)]
+    blocking = [
+        n
+        for n, found in enumerate(handed)
+        if isinstance(found, Mapping)
+        and found.get("kind") in BLOCKING
+        and given[n][:1] not in _SETTLED
+    ]
+    reasons = answers.get("reasons") if isinstance(answers, Mapping) else None
+    detail["answers"] = {"codes": ",".join(given)} | (
+        {"reasons": reasons} if isinstance(reasons, Mapping) else {}
+    )
+    detail.pop("unresolved", None)
+    if blocking:
+        detail["unresolved"] = blocking
+        return "unresolved"
+    committed = isinstance(began, str) and detail.get("head") != began
+    return "fixed" if committed or outcome == "fixed" else "replied"
 
 
 class Launcher:

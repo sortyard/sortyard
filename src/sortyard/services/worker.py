@@ -979,10 +979,16 @@ def _fixed_result(
         kind, reason = said.get("answer"), said.get("reason")
         reason = reason.strip() if isinstance(reason, str) else ""
         other = said.get("with")
-        valid = kind in ANSWERS and (
-            (kind == "fixed" and committed)
-            or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
-            or (kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n])
+        valid = (
+            isinstance(kind, str)
+            and kind in ANSWERS
+            and (
+                (kind == "fixed" and committed)
+                or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
+                or (
+                    kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n]
+                )
+            )
         )
         if not valid:
             codes.append("-")

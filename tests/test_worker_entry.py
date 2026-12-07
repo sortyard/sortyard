@@ -1749,6 +1749,8 @@ def test_a_fix_answers_each_finding_and_only_an_unsettled_blocking_one_reaches_a
     assert "unresolved" not in said
     said = run("d", "say:" + answered(naming={"answer": "disagree"}, leak=STALE, order=disagree))
     assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,d"
+    said = run("d1", "say:" + answered(naming={"answer": []}, leak=STALE, order=disagree))
+    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,d"  # malformed: "-"
     said = run("d2", "say:" + answered(naming=conflict, leak={"answer": "stale"}, order=disagree))
     assert said["outcome"] == "unresolved" and said["unresolved"] == [1]  # no reason: no answer
     # A commit, every finding answered and every blocking one settled: fixed.
