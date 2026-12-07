@@ -49,6 +49,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
+from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane, with_set
 from sortyard.kernel.item import (
@@ -202,8 +203,12 @@ def build(
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
-        declared = lane_of(tenant, item, spec).repositories[spec.repository]
-        return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
+        lane = lane_of(tenant, item, spec)
+        declared = lane.repositories[spec.repository]
+        resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
+        return Target(
+            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
+        )
 
     launcher = Launcher(
         choose=choose,
@@ -229,9 +234,15 @@ def build(
     )
 
     scheduler = Scheduler(connect, lanes, table)
-    # The merge adapter's refusal count lives in the merging stay's saved detail.
+    # The merge adapter's refusal count lives in the merging stay's saved detail, and the CI
+    # adapter's count of looks that could not read a red head's output in the checking stay's.
     ci, merge = (
-        CiAdapter(github, target, ci_outage),
+        CiAdapter(
+            github,
+            target,
+            ci_outage,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+        ),
         MergeAdapter(
             github,
             target,
@@ -314,7 +325,15 @@ def build(
                 with connect() as conn:
                     conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
             if person and not transition["resumed"]:  # the person owner: asked by an Event
-                ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
+                to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
+                ledger.escalate(
+                    transition,
+                    {
+                        **transition["detail"],
+                        "person_must_answer": True,
+                        **({"asked": [to], "resolver": to} if to else {}),
+                    },
+                )
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)
                 lane = items.spec(tenant, item).lane
