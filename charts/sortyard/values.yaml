@@ -11,6 +11,13 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+# Items (SY-DEC-040, the I117 amendment, P5).
+items:
+  # Whether a queued item may be amended in place (input versions, migration 0022). Set false
+  # while the release this one can be rolled back to does not read input versions: it would
+  # dispatch an amended item on its first spec.
+  amendInPlace: true
+
 # The definition registry (SY-DEC-040).
 definitions:
   # The highest rules level a stored state table may be adopted at. Empty: every level the

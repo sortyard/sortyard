@@ -45,6 +45,35 @@ def pins_ready(conn: Conn) -> bool:
     return _PINS_READY
 
 
+_INPUTS_READY = False
+
+
+def inputs_ready(conn: Conn) -> bool:
+    """Whether the database holds amended input versions (migration 0022, `sortyard.item_input`).
+    Until then an item's inputs are what it was admitted with, as in the release before; once
+    seen, it is kept."""
+    global _INPUTS_READY
+    if not _INPUTS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.item_input') IS NOT NULL").fetchone()
+        _INPUTS_READY = bool(row and row[0])
+    return _INPUTS_READY
+
+
+def latest_input(alias: str, ready: bool) -> str:
+    """The SQL of a LEFT JOIN, as `v`, of the item's latest amended input version (migration
+    0022; `alias` its item_spec), or of no row before that migration."""
+    if not ready:
+        return (
+            " LEFT JOIN (SELECT NULL::jsonb AS spec, NULL::jsonb AS scope,"
+            " NULL::integer AS priority, NULL::integer AS version) AS v ON false"
+        )
+    return (
+        " LEFT JOIN LATERAL (SELECT spec, scope, priority, version FROM sortyard.item_input AS n"
+        f"   WHERE (n.workspace_id, n.item_id) = ({alias}.workspace_id, {alias}.item_id)"
+        "   ORDER BY version DESC LIMIT 1) AS v ON true"
+    )
+
+
 def merged_of(alias: str, ready: bool) -> str:
     """The SQL for an item's merged states, `alias` its item_spec: its pinned table's, else the
     image's (the one parameter it takes)."""
@@ -53,7 +82,7 @@ def merged_of(alias: str, ready: bool) -> str:
 
 @dataclass(frozen=True)
 class ItemSpec:
-    """What an item was admitted with."""
+    """What an item runs with: what it was admitted with, its spec the latest amended one."""
 
     tenant: str
     item: str
@@ -73,9 +102,10 @@ class Items:
         """The item's spec, or `LookupError` for an item that was not admitted with one."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT i.title, s.lane, s.repository, s.base, s.needs, s.spec"
+                "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec)"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
+                f"{latest_input('s', inputs_ready(conn))}"
                 " WHERE s.workspace_id = %s AND s.item_id = %s",
                 (tenant, item),
             ).fetchone()

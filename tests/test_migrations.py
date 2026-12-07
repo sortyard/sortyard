@@ -39,7 +39,9 @@ FIRST = ["installation", "workspace"]
 # stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
 # which stored credentials are out of capacity (migration 0014), each failed check run's
 # read (migration 0016), and principals, their memberships, acting identities, invites and
-# sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018).
+# sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018),
+# and a queued item's amended input
+# versions (migration 0022).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -47,6 +49,7 @@ INFRASTRUCTURE = {
     "item_link",
     "item_spec",
     "item_pin",
+    "item_input",
     "item_slot",
     "capability_gap",
     "capability_gap_item",

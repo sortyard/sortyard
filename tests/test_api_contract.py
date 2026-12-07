@@ -211,6 +211,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
     }
     if op_id == "getDefinitionVersion":
         ids = {**ids, "version": "1"}
+    if op_id == "amendItem":  # a queued item admitted with a spec
+        ids = {**ids, "item_id": "item-admitted"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
@@ -240,6 +242,7 @@ BODIES: dict[str, Any] = {
         },
     },
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
+    "amendItem": {"priority": 5, "reason": "the contract test amends"},
     "createBacklogEntry": {
         "id": "bl-contract",
         "project_id": "proj-a",
@@ -399,6 +402,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listItemRuns", "grooming-agent", 200),
     ("requestItemChange", "operator", 202),
     ("admitItem", "grooming-agent", 201),
+    ("amendItem", "operator", 200),
     ("createBacklogEntry", "grooming-agent", 201),
     ("listBacklog", "viewer", 200),
     ("getBacklogEntry", "conductor", 200),

@@ -102,6 +102,8 @@ _OPERATIONS = [
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
+    # A queued item's inputs amended in place (P5, migration 0022).
+    _op("amendItem", "POST", "/items/{item_id}/inputs", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),
     # The backlog (SY-DEC-021): entries written, ranked and read before they are admitted.

@@ -221,6 +221,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `admitBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `amendItem` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/inputs` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | implemented | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
 | `listViews` | GET | `/v1/workspaces/{workspace_id}/views` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |

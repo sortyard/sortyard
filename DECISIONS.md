@@ -7114,3 +7114,42 @@ a build entry settles is listed as its open points; this record does not settle 
    and proven (OIDC `prompt=login` and `max_age` with `auth_time`, Entra claims
    challenges, Google and WorkOS behaviour, Firebase re-authentication on the client),
    and whether `max_age` is honoured by every listed issuer.
+
+## SY-DEC-043 — The one-pass workflow: local proof, one review, one fix round that answers every finding (2026-12-07)
+
+- **Context:** overnight 2026-12-06 to 12-07 no Sortyard item merged. All four queue items were stuck in review loops:
+  - two hit no-progress at green on an unchanged head (sy-queued-amend, sy-review-verdict-recorded-40);
+  - one had a stale finding re-raised for three rounds although the fixer quoted the code that already did it (sy-held-first-and-ask);
+  - one had two findings where fixing one reopened the other (sy-observability-export).
+
+  On 12-06 one or two hand-driven Claude Code instances merged 13 pull requests while the three-slot queue merged 4. Owner intent I118 (12-07): "change the workflow to work as you would ... the only difference is that the system has to work locally". Owner intent I119: a shortfall is the job workflow or its parameters.
+- **Choice:** a level 9 state table, `src/sortyard/kernel/item_states_one_pass.toml` (`states.one_pass_text`). It ships in the image beside the default and is adopted through the definition registry (SY-DEC-040) by the workspace or a project. The shipped default stays `item_states.toml` until the plan's A1 makes this one the default. The flow (the file's header has each transition):
+  - **Build with local proof.** A build ends with proof made in the worker, never in a deployed environment. The proof is `{what, command, output}` for both the tests and the changed system started and exercised (Postgres 16 and helm via `estate-ci-services start`; no docker), and it is recorded on the item. Without both, the build is `unproven`, and a person decides.
+  - **A red check before the review** goes to `fixing-checks`, a fix that must commit, and then back to `checking`, so the review is never skipped.
+  - **One full review.** Green checks go to one full review. A full review names each finding's kind. When blocking findings do not all fit the result, one entry blocks for them.
+  - **One fix round that answers every finding.** The fixer answers each finding:
+    - `fixed`, only with a commit this round;
+    - `already-fixed` or `stale`, with the code that does it;
+    - `disagree`, with why;
+    - `conflicts-with`, naming another finding handed in.
+
+    A commit is `fixed`, and answers alone are `replied`; both go to `checking-after-fix`, then merging, with no verify review. A finding without a valid answer, or a security or data-loss finding not answered fixed, already fixed or stale, is `unresolved`, and a person decides. Every other answer is recorded on the item and does not block.
+  - **Red after the fix.** A red check after the fix goes back to `fixing`. A fix with no commit and nothing to answer is `no-change`, and a person decides.
+- **Not by the table:**
+  - An operator's `recheck` or `rebuild` after the review leads where it always did, so checks and a review run again; that is the operator's choice. The table's own answer is `resume`.
+  - A capacity wait in a fix goes back through the build, whose next review is a verify round of the recorded findings.
+  - `moved` in merging (the branch brought up to date) goes to CI after the fix, then merging.
+- **What it took in code:**
+  - From level 9 an executor stay's detail names the outcomes its state takes (`outcomes`), and a Job started again on another credential is asked the same. The launcher asks a build for proof only when `unproven` is taken, and a fix for answers only when `replied` is taken; an older table is briefed as before.
+  - The observer holds the stay's contract whatever worker image ran it: a bare `built` is `unproven`, and a fix without answers is `unresolved`.
+  - The entry point reads the proof and the answers from the last line of the agent's answer that holds them (the estate wrapper may print a notice after). The answers travel as codes by the brief's order (`c<n>` names the other finding) with reasons beside them, cut to fit the termination message.
+  - The API serves a proof as what was run and the answers as their codes: what a command printed and what a fixer wrote stay on the item's record.
+  - The lane's check-limit applies to every CI state.
+  - No rule moved into code: the flow is the table's.
+- **Adopting it:** adopt this table at the workspace (or a project) once a release that carries it, and a worker image built on that release, are installed. Adopt more widely once the release before them is no longer a rollback target, because that release does not read `unproven`, `replied` or `unresolved`: after a rollback, an item on this table whose stay reports one of them waits out its limit and goes to a decision. Canary first.
+- **Supersedes in PLAN-2026-12-06:**
+  - R3 (verify scoped) is dropped, since there are no verify rounds.
+  - R1 is reduced to recording findings and answers for history and the convergence measure.
+  - A1 becomes "this table is the shipped default".
+  - L2 (level 10 forms) is parked unless a later item needs it.
+- **How to reverse:** adopt another table version for the workspace or project. Items already admitted keep the table they were pinned to.
