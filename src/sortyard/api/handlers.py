@@ -2014,20 +2014,20 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
-    # The current stay's detail is `redacted` as every item read serves it (audit S1); the rest
-    # of the item (its spec and inputs as a person gave them) has credential-shaped text masked,
-    # as the timeline's amendment Events have. `question` is read from the stored detail.
+    # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
+    # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
+    # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
+    # `question` is read from the stored detail.
     return Reply(
         200,
-        _masked(
-            {
-                **found,
-                "question": question_answers(pinned, found["detail"]),
-                "entered_at": entered.isoformat() if entered else None,
-                "detail": redacted(found["detail"] or {}),
-                "workflow_id": workflow_id(req.workspace_id, item_id),
-            }
-        ),
+        {
+            **found,
+            **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
+            "question": question_answers(pinned, found["detail"]),
+            "entered_at": entered.isoformat() if entered else None,
+            "detail": redacted(found["detail"] or {}),
+            "workflow_id": workflow_id(req.workspace_id, item_id),
+        },
     )
 
 
