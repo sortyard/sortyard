@@ -724,34 +724,37 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 
 
 # A fix's answers as the worker writes them (SY-DEC-043): one code per finding handed in.
-_CODES = re.compile(r"(?:[fasd-]|c\d{1,4})(?:,(?:[fasd-]|c\d{1,4}))*")
+_CODES = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
 _SETTLED = frozenset("fas")  # fixed, already-fixed, stale
 
 
 def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: Any) -> str:
     """A fix round's outcome on a stay that asked for an answer per finding, whatever worker
-    image ran it (SY-DEC-043, amended for I118): only a security or data-loss finding not
-    settled (fixed, already-fixed or stale) is a person's (unresolved); a finding of another
-    kind without a valid answer is recorded unanswered ("-") and does not hold the item. A
-    commit is fixed, answers alone (or none) are replied."""
+    image ran it (SY-DEC-043): a finding without a valid answer (missing or malformed codes are
+    "-") and a security or data-loss finding not settled (fixed, already-fixed or stale) are a
+    person's (unresolved; the audit of 2026-12-07 reverted #224's rule that let an unanswered
+    finding pass). Otherwise a commit is fixed, and answers alone are replied."""
     answers = detail.get("answers")
     codes = answers.get("codes") if isinstance(answers, Mapping) else None
     given = codes.split(",") if isinstance(codes, str) and _CODES.fullmatch(codes) else []
     given = (given + ["-"] * len(handed))[: len(handed)]
-    blocking = [
+    unresolved = [
         n
         for n, found in enumerate(handed)
-        if isinstance(found, Mapping)
-        and found.get("kind") in BLOCKING
-        and given[n][:1] not in _SETTLED
+        if given[n] == "-"
+        or (
+            isinstance(found, Mapping)
+            and found.get("kind") in BLOCKING
+            and given[n][:1] not in _SETTLED
+        )
     ]
     reasons = answers.get("reasons") if isinstance(answers, Mapping) else None
     detail["answers"] = {"codes": ",".join(given)} | (
         {"reasons": reasons} if isinstance(reasons, Mapping) else {}
     )
     detail.pop("unresolved", None)
-    if blocking:
-        detail["unresolved"] = blocking
+    if unresolved:
+        detail["unresolved"] = unresolved
         return "unresolved"
     committed = isinstance(began, str) and detail.get("head") != began
     return "fixed" if committed or outcome == "fixed" else "replied"
