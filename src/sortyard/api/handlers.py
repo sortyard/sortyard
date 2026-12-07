@@ -42,7 +42,14 @@ from sortyard.kernel.states import (
     with_checking_limit,
     with_history_limit,
 )
-from sortyard.kernel.store import inputs_ready, latest_input, longest_check, pins_ready
+from sortyard.kernel.store import (
+    inputs_ready,
+    latest_input,
+    longest_check,
+    pins_ready,
+    scope_of,
+    scope_ready,
+)
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1732,7 +1739,7 @@ def get_item_findings(req: Request) -> Reply:
 
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
-    "       s.base, s.needs, COALESCE(v.spec, s.spec) AS spec, v.scope, v.priority,"
+    "       s.base, s.needs, COALESCE(v.spec, s.spec) AS spec, {scope} AS scope, v.priority,"
     "       CASE WHEN s.item_id IS NOT NULL THEN COALESCE(v.version, 1) END AS input_version,"
     "       {definitions} AS definitions, i.state, i.state_kind, i.owner,"
     "       i.limit_text AS limit,"
@@ -1909,6 +1916,7 @@ def get_item(req: Request) -> Reply:
         query = _ITEM.format(
             definitions="s.definitions" if pins_ready(req.conn) else "NULL::jsonb",
             inputs=latest_input("s", inputs_ready(req.conn)),
+            scope=scope_of("s", scope_ready(req.conn)),
         )
         found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
     assert found is not None
@@ -2416,6 +2424,17 @@ def amend_item(req: Request) -> Reply:
     return Reply(200, {"item_id": item_id, "version": version, "inputs": inputs})
 
 
+def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
+    """The scope an item was admitted with (migration 0025), or None (its own repository)."""
+    if not scope_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT scope FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
 def write_inputs(
     req: Request,
     item_id: str,
@@ -2433,7 +2452,7 @@ def write_inputs(
     version = latest[0] if latest is not None else 1
     previous: Doc = {
         "spec": latest[1] if latest is not None else admitted_spec,
-        "scope": latest[2] if latest is not None else None,
+        "scope": latest[2] if latest is not None else admitted_scope(req.conn, tenant, item_id),
         "blocked_by": sorted(links),
         "priority": latest[4] if latest is not None else None,
     }

@@ -26,9 +26,18 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
-from sortyard.kernel.store import Conn, inputs_ready, latest_input, merged_of, pins_ready
+from sortyard.kernel.store import (
+    Conn,
+    inputs_ready,
+    latest_input,
+    merged_of,
+    pins_ready,
+    scope_of,
+    scope_ready,
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,9 @@ class Admission:
     risk_tier: str = "medium"
     milestone: str | None = None
     replaces: str | None = None
+    #: The repositories (and optionally paths) it may change (plan item X1); None: its own
+    #: repository. Every repository named must be one of the lane's.
+    scope: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +164,8 @@ def check(
                 f"unknown-lane-project: lane {asked.lane!r} takes no item of project "
                 f"{asked.project!r} (its projects: {list(lane.projects)})"
             )
+        if asked.scope is not None:
+            reasons.extend(scopes.reasons(asked.scope, list(lane.repositories)))
         needs: list[Need | str] = [Need(REPOSITORY, asked.repository), *asked.needs]
         for need in needs:
             try:
@@ -210,6 +224,9 @@ def admit(
         asked.replaces,
     )
     ready = pins_ready(conn)
+    # The scope it is recorded with (plan item X1): the one given, else its own repository.
+    scope = scopes.of(asked.scope, asked.repository)
+    scoped = scope_ready(conn)
     # One admission of an id at a time, so two cannot both find it absent.
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
@@ -220,7 +237,8 @@ def admit(
         "         FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)),"
         "       s.replaces, i.state_kind = 'terminal'"
-        f"       AND NOT i.state = ANY({merged_of('s', ready)}), i.state"
+        f"       AND NOT i.state = ANY({merged_of('s', ready)}), i.state,"
+        f"       {'s.scope' if scoped else 'NULL::jsonb'}"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE i.workspace_id = %s AND i.id = %s",
@@ -229,7 +247,9 @@ def admit(
     if stored is not None:  # compared with what it was admitted with, not its links of now
         if stored[11]:
             raise Refused([f"ended-item: {asked.item!r} is {stored[12]}; admit it under a new id"])
-        if tuple(stored[:11]) != wanted:
+        if tuple(stored[:11]) != wanted or (
+            scoped and scopes.of(stored[13], asked.repository) != scope
+        ):
             raise Different(
                 [f"different-item: {asked.item!r} is already admitted with other content"]
             )
@@ -238,6 +258,8 @@ def admit(
     reasons = check(conn, lanes, asked, table)
     if reasons:
         raise Refused(reasons)
+    if asked.scope is not None and not scoped:  # a scope it cannot record is not dropped
+        raise Refused(["no-scope-column: the database does not record a scope yet (0025)"])
     conn.execute(
         "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier, milestone_id)"
         " VALUES (%s, %s, %s, %s, %s, %s)",
@@ -272,13 +294,15 @@ def admit(
         return True
     conn.execute(
         "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base, needs,"
-        " spec, admitted_links, replaces, definitions, merged_states, decision_policy)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " spec, admitted_links, replaces, definitions, merged_states, decision_policy"
+        + (", scope) VALUES (%s, " if scoped else ") VALUES (")
+        + "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             *spec,
             Jsonb(dict(pinned.definitions)) if pinned else None,
             list(pinned.merged_states) if pinned else None,
             Jsonb(dict(pinned.decision_policy)) if pinned and pinned.decision_policy else None,
+            *([Jsonb(scope)] if scoped else []),
         ),
     )
     return True
@@ -308,7 +332,8 @@ def relinked(conn: Conn, tenant: str, item: str, by: Mapping[str, Any], reason: 
     if not inputs_ready(conn):
         return
     row = conn.execute(
-        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec), v.scope, v.priority,"
+        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec),"
+        f" {scope_of('s', scope_ready(conn))}, v.priority,"
         "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (s.workspace_id, s.item_id) ORDER BY 1)"
         " FROM sortyard.item_spec AS s"

@@ -145,6 +145,7 @@ TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+ANCHOR_LIMIT = 160  # characters of a finding's repository and file kept on the result
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
 # and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
@@ -321,6 +322,10 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     kept = {"key": slug, "text": text.strip()[:limit]}
     if isinstance(finding, Mapping) and finding.get("kind") in blocking:
         kept["kind"] = finding["kind"]
+    for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
+        said = finding.get(anchor) if isinstance(finding, Mapping) else None
+        if isinstance(said, str) and said.strip():
+            kept[anchor] = said.strip()[:ANCHOR_LIMIT]
     return kept
 
 

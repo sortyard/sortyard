@@ -199,7 +199,8 @@ def build(
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
-        return Work(lane_of(tenant, item, spec), spec.repository, spec.spec, spec.base)
+        lane = lane_of(tenant, item, spec)
+        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
