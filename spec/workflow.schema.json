@@ -3,12 +3,26 @@
   "$id": "https://sortyard.ai/spec/workflow.schema.json",
   "title": "Workflow",
   "description": "One adopted version of a workflow definition in the definition registry (owner intent I112; DECISIONS.md SY-DEC-040): the item state table (`state-table`, the format of src/sortyard/kernel/item_states.toml) or the decision policy its decision step consults (`decision-policy`, the format of decision_policy.toml), or the dependencies a lane's work runs with (`dependency-set`: the lane capability file's defaults, repositories, secrets, services and check-limit; plan item G1, migration 0023), in the scope of a workspace or, with project_id, of one project. `text` is the TOML as adopted; `record` is the checked record the item workflow runs on. Versions are numbered per scope and kind from 1 and are never changed. A project resolves to its latest version, else its workspace's, else the image's file. An item pins the state table it was admitted under for its whole life. The pre-kernel stage-list shape of this object had no reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain objects' `workflow` references (versioned_ref) belong to the Task surface SY-DEC-039 retires and are not resolved against this store; the design-only /workflows operations that materialised the stage list from git are replaced by the registry's /definitions operations.",
-  "x-sortyard-design-ref": "§3.4; SY-DEC-040",
+  "x-sortyard-design-ref": "\u00a73.4; SY-DEC-040",
   "x-sortyard-store": "definition",
   "type": "object",
   "allOf": [
     {
       "$ref": "common.schema.json#/$defs/definition_base"
+    },
+    {
+      "if": {
+        "required": [
+          "follow"
+        ]
+      },
+      "else": {
+        "properties": {
+          "text": {
+            "minLength": 1
+          }
+        }
+      }
     }
   ],
   "required": [
@@ -41,9 +55,12 @@
       "$ref": "common.schema.json#/$defs/ref"
     },
     "text": {
-      "description": "The definition's TOML text, as adopted.",
-      "type": "string",
-      "minLength": 1
+      "description": "The definition's TOML text, as adopted: never empty (`$defs/text`, what a request gives), except on a version that follows the default, whose text is empty.",
+      "type": "string"
+    },
+    "follow": {
+      "description": "On a version that holds no text: what its scope follows instead (sy-definitions-follow-default). `default`: the image's definition, as the running release ships it; such a version's text is empty and its record {}.",
+      "const": "default"
     },
     "record": {
       "description": "The checked record: for a state table, sortyard.kernel.states.to_record; for a decision policy, {version, rules}.",
@@ -85,5 +102,12 @@
       "kind": "state-table",
       "name": "item"
     }
-  ]
+  ],
+  "$defs": {
+    "text": {
+      "description": "A definition's TOML text as a request gives it (checkDefinition, adoptDefinitionVersion): never empty.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
 }

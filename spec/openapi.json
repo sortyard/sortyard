@@ -21531,7 +21531,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it).",
         "security": [
           {
             "operatorSession": [
@@ -21550,7 +21550,7 @@
         ],
         "x-sortyard-idempotency": {
           "replay": "returns-existing",
-          "key": "the scope (kind and project_id), the text, the adopter and the reason, compared with the scope's latest version",
+          "key": "the scope (kind and project_id), the text or follow, the adopter and the reason, compared with the scope's latest version",
           "status": "200"
         },
         "requestBody": {
@@ -21560,12 +21560,12 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": [
-                  "text"
-                ],
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
+                  },
+                  "follow": {
+                    "$ref": "workflow.schema.json#/properties/follow"
                   },
                   "project_id": {
                     "$ref": "workflow.schema.json#/properties/project_id"
@@ -21573,7 +21573,19 @@
                   "reason": {
                     "$ref": "workflow.schema.json#/properties/reason"
                   }
-                }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "follow"
+                    ]
+                  }
+                ]
               }
             }
           }
@@ -21766,7 +21778,7 @@
                 ],
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
                   }
                 }
               }
@@ -22652,7 +22664,9 @@
           "text",
           "adopted_by",
           "adopted_at",
-          "reason"
+          "reason",
+          "follow",
+          "followed_by"
         ],
         "properties": {
           "kind": {
@@ -22686,7 +22700,7 @@
           },
           "text": {
             "type": "string",
-            "description": "The TOML text, as adopted (for a default, the image's file byte for byte)."
+            "description": "The TOML text, as adopted (for a default, the image's file byte for byte). Empty on a version that follows the default."
           },
           "adopted_by": {
             "type": [
@@ -22707,6 +22721,75 @@
               "string",
               "null"
             ]
+          },
+          "follow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              null
+            ],
+            "description": "On a version that holds no text (`text` empty): what its scope follows, `default` (sy-definitions-follow-default). Null otherwise."
+          },
+          "followed_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "On the image's definition as a scope resolves to it (getEffectiveDefinition): the version that chose to follow the default, with who adopted it, when and why; null when no version did (nothing adopted) and on every other definition.",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "scope",
+              "project_id",
+              "version",
+              "adopted_by",
+              "adopted_at",
+              "reason"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "workspace"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "adopted_by": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "adopted_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       },

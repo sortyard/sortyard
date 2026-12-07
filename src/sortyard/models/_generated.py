@@ -1704,8 +1704,13 @@ class Workflow(Model):
     name: str | None = None
     #: The project whose definition this is; absent for the workspace's own.
     project_id: str | None = None
-    #: The definition's TOML text, as adopted.
+    #: The definition's TOML text, as adopted: never empty (`$defs/text`, what a request gives),
+    #: except on a version that follows the default, whose text is empty.
     text: str
+    #: On a version that holds no text: what its scope follows instead (sy-definitions-follow-
+    #: default). `default`: the image's definition, as the running release ships it; such a
+    #: version's text is empty and its record {}.
+    follow: Literal["default"] | None = None
     #: The checked record: for a state table, sortyard.kernel.states.to_record; for a decision
     #: policy, {version, rules}.
     record: dict[str, Any]
