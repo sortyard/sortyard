@@ -75,6 +75,12 @@ _OPERATIONS = [
         "admin operator viewer conductor grooming-agent",
     ),
     _op(
+        "listProjectAsks",
+        "GET",
+        "/projects/{project_id}/asks",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    _op(
         "listItems",
         "GET",
         "/projects/{project_id}/items",

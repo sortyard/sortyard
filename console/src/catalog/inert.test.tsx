@@ -546,11 +546,11 @@ test("a binding to /constructor renders nothing from it and keeps every sibling,
   }
 });
 
-// Table cells: hostile row values in every column kind (text, link, state, count, age) are text,
+// Table cells: hostile row values in every column kind (text, link, state, count, age, list) are text,
 // checked per kind, and each cell's DOM structure equals that of a benign value's.
 describe("Table cells", () => {
   const entry = REGISTRY.find((e) => e.name === "Table")!;
-  const KINDS = ["text", "link", "state", "count", "age"];
+  const KINDS = ["text", "link", "state", "count", "age", "list"];
   // Tags and attribute names of an element tree, with every text node dropped.
   const skeleton = (el: Element): string =>
     `<${el.tagName.toLowerCase()} ${el.getAttributeNames().sort().join(",")}>${Array.from(el.children).map(skeleton).join("")}</>`;

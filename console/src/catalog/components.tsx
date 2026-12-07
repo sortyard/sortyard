@@ -614,7 +614,12 @@ function ageText(v: unknown): string {
 const num = (v: unknown, kind: string, now: number): number | null =>
   kind === "age" ? seconds(v, now) : typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? (Number.isFinite(+v) ? +v : null) : null;
 
+// A list cell: a list's text values joined by commas (anything else in it is left out); a value
+// that is not a list is shown as it came.
+const listText = (v: unknown): string => (Array.isArray(v) ? v.map(literal).filter((t) => t !== "").join(", ") : literal(v));
+
 function compare(a: unknown, b: unknown, kind: string, now: number): number {
+  if (kind === "list") return listText(a).localeCompare(listText(b));
   const x = num(a, kind, now);
   const y = num(b, kind, now);
   // Counts and ages: numbers in numeric order, then everything else in text order (one total order).
@@ -660,6 +665,7 @@ function TableView({ p }: { p: Resolved }) {
   );
 
   const cell = (c: Col, row: Row) => {
+    if (c.kind === "list") return <InertText value={listText(own(row, c.key))} />;
     const v = scalar(own(row, c.key));
     if (c.kind === "age") return <InertText value={ageText(v)} />;
     if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-600 dark:text-slate-200"><InertText value={v} /></Badge>;

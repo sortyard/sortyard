@@ -10,7 +10,7 @@
         "updateComponents": {
           "surfaceId": "project",
           "components": [
-            {"id": "root", "component": "Column", "children": ["title", "open"]},
+            {"id": "root", "component": "Column", "children": ["title", "open", "asks_title", "asks"]},
             {"id": "title", "component": "Heading", "text": "Items", "level": 1},
             {
               "id": "open",
@@ -24,6 +24,22 @@
                 {"key": "entered_at", "header": "In state", "kind": "age"}
               ],
               "empty": "No items in this project"
+            },
+            {"id": "asks_title", "component": "Heading", "text": "Open asks", "level": 2},
+            {
+              "id": "asks",
+              "component": "Table",
+              "rows": {"@path": "/asks/asks"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "text"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "asked", "header": "Asked", "kind": "list"},
+                {"key": "held", "header": "Items waiting", "kind": "count"},
+                {"key": "held_ids", "header": "Waiting items", "kind": "list"},
+                {"key": "entered_at", "header": "Asked for", "kind": "age"}
+              ],
+              "empty": "Nothing waits on a person in this project"
             }
           ]
         }
@@ -33,6 +49,12 @@
       {
         "path": "/items",
         "operation": "listItems",
+        "params": {"project_id": "{project_id}"},
+        "refresh_seconds": 30
+      },
+      {
+        "path": "/asks",
+        "operation": "listProjectAsks",
         "params": {"project_id": "{project_id}"},
         "refresh_seconds": 30
       }

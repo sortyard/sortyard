@@ -51,6 +51,15 @@ describe("Table", () => {
     expect(col(container, 0)).toEqual(["a", "c", "b"]);
   });
 
+  test("a list column shows a list's text values joined by commas, and sorts by that text", () => {
+    const columns = [{ key: "who", header: "Asked", kind: "list" }];
+    const rows = [{ who: ["operator", "admin"] }, { who: [] }, { who: ["b", { x: 1 }, 2] }, { who: "as it came" }];
+    const { container } = table({ columns }, { rows });
+    expect(col(container, 0)).toEqual(["operator, admin", "", "b, 2", "as it came"]);
+    fireEvent.click(container.querySelector("th button") as HTMLElement);
+    expect(col(container, 0)).toEqual(["", "as it came", "b, 2", "operator, admin"]);
+  });
+
   test("an empty or missing list shows 'no rows', or the empty text, never an error", () => {
     for (const data of [{ rows: [] }, {}, { rows: "nope" }, { rows: [null, 3] }]) {
       const { container } = table({}, data);

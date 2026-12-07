@@ -15981,6 +15981,153 @@
         "x-sortyard-mcp-tool": "get_project_queue"
       }
     },
+    "/v1/workspaces/{workspace_id}/projects/{project_id}/asks": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "project_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listProjectAsks",
+        "summary": "A project's open asks, the one most items wait on first",
+        "tags": [
+          "Work"
+        ],
+        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "asks"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "asks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "item_id",
+                          "title",
+                          "state",
+                          "reason",
+                          "entered_at",
+                          "asked",
+                          "held",
+                          "held_ids"
+                        ],
+                        "properties": {
+                          "item_id": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "description": "The person-owned state the item is in.",
+                            "type": "string"
+                          },
+                          "reason": {
+                            "description": "The state's typed reason.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "entered_at": {
+                            "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as.",
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "asked": {
+                            "description": "The roles asked by now, in route order: operator, then admin after two hours unanswered.",
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "operator",
+                                "admin"
+                              ]
+                            },
+                            "minItems": 1
+                          },
+                          "held": {
+                            "description": "How many items of the project not ended wait on this one, transitively.",
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "held_ids": {
+                            "description": "The ids of the items that wait on this one, sorted.",
+                            "type": "array",
+                            "items": {
+                              "$ref": "common.schema.json#/$defs/id"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_project_asks"
+      }
+    },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/items": {
       "parameters": [
         {
