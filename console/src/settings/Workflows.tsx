@@ -217,24 +217,33 @@ export function Workflows({ session }: { session: Session }) {
       setBusy(false);
       return;
     }
-    setBusy(false);
-    if (getEpoch() !== epoch || current.current !== from) return;
+    if (getEpoch() !== epoch || current.current !== from) {
+      setBusy(false);
+      return;
+    }
     setNotice({
       ok: true,
       text: `Saved as version ${adopted.version}, by ${who(adopted.adopted_by)}: it follows the default. The next item admitted here runs under the default of the release then running; items already running keep theirs.`,
     });
     setReason("");
     setHistory((h) => [adopted, ...h.filter((v) => v.version !== adopted.version)]);
-    load().then(
-      ({ now, versions }) => {
-        if (current.current !== from) return;
-        setEffective(now);
-        setHistory(versions);
+    // The editor stays read-only (busy) until the default it now shows has been read: an edit
+    // begun before then would be replaced by it. An edit that still gets in is kept.
+    const before = drafted.current;
+    try {
+      const { now, versions } = await load();
+      if (current.current !== from) return;
+      setEffective(now);
+      setHistory(versions);
+      if (drafted.current === before) {
         setDraft(now.text);
         drafted.current++;
-      },
-      () => undefined, // the saved version is already listed; the rest reloads next time
-    );
+      }
+    } catch {
+      // the saved version is already listed; the rest reloads next time
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function open(version: number) {

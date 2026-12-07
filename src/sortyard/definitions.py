@@ -90,6 +90,9 @@ OBJECT_KIND = "workflow"
 #: What a version that holds no text may follow instead: the image's default.
 FOLLOW_DEFAULT = "default"
 FOLLOWS = (FOLLOW_DEFAULT,)
+#: The kinds a scope can follow the default of: the table and the policy. The image's dependency
+#: set is no set at all (the lane's file), which no stored text says to an earlier release.
+FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
 
 
 class Refused(ValueError):
@@ -351,16 +354,31 @@ def definition_id(kind: str, workspace: str, project: str | None) -> str:
     return f"{kind}/project/{project}" if project is not None else f"{kind}/workspace/{workspace}"
 
 
+def _stored(kind: str, text: str, record: Doc, follow: str | None) -> Doc:
+    """What a version's row keeps of its text. A version that follows the default keeps, beside
+    `follow`, the default's text and record as they are when it is adopted: a release before
+    follow (an older replica in a rollout, or after a rollback) ignores `follow` and reads the
+    row as a copy of that default, which it admits under, rather than an empty text it refuses.
+    This release resolves such a version to the default as it is now and never reads the copy."""
+    if follow is None:
+        return {"text": text, "record": record}
+    now = default(kind)
+    return {"text": now.text, "record": dict(now.record), "follow": follow}
+
+
 def _definition(row: Mapping[str, Any]) -> Definition:
     doc = row["doc"]
     project = doc.get("project_id")
+    follows = doc.get("follow") is not None
     return Definition(
         doc["kind"],
         "project" if project is not None else "workspace",
         project,
         int(doc["version"]),
-        doc.get("text", ""),
-        doc.get("record", {}),
+        # A version that follows the default holds no text of its own: what its row keeps under
+        # text and record is the copy an earlier release reads (see `_adopt`), not this one's.
+        "" if follows else doc["text"],
+        {} if follows else doc["record"],
         doc["adopted_by"],
         row["recorded_at"],
         doc.get("reason"),
@@ -432,6 +450,8 @@ def adopt(
             raise Refused(
                 [f"follow is one of {list(FOLLOWS)}, and a version that follows holds no text"]
             )
+        if kind not in FOLLOWABLE:
+            raise Refused([f"a {kind} does not follow the default: {list(FOLLOWABLE)} do"])
         text, record = "", {}
     else:
         if text is None:
@@ -480,9 +500,7 @@ def _adopt(
         "kind": kind,
         "name": NAME,
         **({"project_id": project} if project is not None else {}),
-        "text": text,
-        "record": record,
-        **({"follow": follow} if follow is not None else {}),
+        **_stored(kind, text, record, follow),
         "adopted_by": dict(actor),
         **({"reason": reason} if reason else {}),
     }

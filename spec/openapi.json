@@ -21562,7 +21562,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
                   },
                   "follow": {
                     "$ref": "workflow.schema.json#/properties/follow"
@@ -21778,7 +21778,7 @@
                 ],
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
                   }
                 }
               }

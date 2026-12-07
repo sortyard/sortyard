@@ -236,3 +236,36 @@ def test_a_decision_policy_follows_the_default_too(api: Api) -> None:
     assert reply.status == 201 and reply.body["follow"] == "default", reply.body
     effective = read(api, "/definitions/decision-policy", "getEffectiveDefinition")
     assert effective["scope"] == "default" and effective["followed_by"]["version"] == 2
+
+
+@requires_postgres
+def test_a_release_before_follow_reads_a_followed_scope_as_a_copy_of_the_default(
+    api: Api, release: Any
+) -> None:
+    """A rollout's older replica, or the release before after a rollback, ignores `follow`: it
+    reads the row's text and record, which are the default's as it was when followed (not an
+    empty text it refuses at admission). This release reads the default as it is now."""
+    adopt(api, {"text": THIRTY})
+    adopt(api, FOLLOW)
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT doc FROM sortyard.workflow WHERE doc ->> 'version' = '2'"
+        ).fetchone()
+    assert row is not None
+    doc = row[0]
+    assert doc["follow"] == "default" and doc["text"] == TABLE
+    assert doc["record"] == states.to_record(states.shipped())
+    assert d.check(d.STATE_TABLE, doc["text"], d.READ) == ([], doc["record"])
+    release()
+    with api.db() as conn:
+        assert d.resolve(conn, WS, d.STATE_TABLE, "proj-a").text == NEXT
+
+
+@requires_postgres
+def test_a_dependency_set_does_not_follow_and_requests_hold_a_text(api: Api) -> None:
+    reply = api.ws("POST", "/definitions/dependency-set/versions", "operator", FOLLOW)
+    assert reply.status == 422, reply.body
+    for path in (f"{BASE}/versions", f"{BASE}/check"):
+        found = CONTRACT.find("POST", f"/v1/workspaces/{WS}{path}")
+        assert found is not None
+        assert CONTRACT.request_errors(found[0], {"text": ""}), path

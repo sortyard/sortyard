@@ -224,3 +224,41 @@ test("a project that holds a copy follows the default again, and its versions sa
   const post = fn.mock.calls.find(([url, init]) => init?.method === "POST" && String(url).endsWith("/versions"));
   expect(JSON.parse(String(post?.[1]?.body))).toEqual({ follow: "default", project_id: "proj-a", reason: "track the release" });
 });
+
+test("the editor stays read-only until the default it is to show has been read, and no edit is lost", async () => {
+  const inner = fakeApi("operator");
+  let release: () => void = () => undefined;
+  let held = false;
+  const hold = new Promise<void>((r) => (release = r));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const answer = await inner(url, init);
+      if (init?.method === "POST" && String(url).endsWith("/versions")) held = true;
+      else if (held && (init?.method ?? "GET") === "GET") await hold;
+      return answer;
+    }),
+  );
+  stored.push({
+    kind: "state-table",
+    scope: "workspace",
+    project_id: null,
+    version: 1,
+    text: DEFAULT_TABLE.replace('medium = "1h"', 'medium = "3h"'),
+    adopted_by: { kind: "operator", id: "op-operator" },
+    adopted_at: "2026-12-01T12:00:00Z",
+    reason: null,
+    follow: null,
+  });
+  await openWorkflows();
+  await waitFor(() => expect(editor().value).toContain('medium = "3h"'));
+  fireEvent.click(screen.getByRole("button", { name: "Follow the default for the workspace" }));
+  await screen.findByText(/Saved as version 2/);
+  // The refresh is still pending: the editor takes no edit that it would overwrite.
+  expect(editor().readOnly).toBe(true);
+  release();
+  await waitFor(() => expect(editor().value).toBe(DEFAULT_TABLE));
+  expect(editor().readOnly).toBe(false);
+  fireEvent.change(editor(), { target: { value: DEFAULT_TABLE + "# mine\n" } });
+  expect(editor().value).toBe(DEFAULT_TABLE + "# mine\n");
+});
