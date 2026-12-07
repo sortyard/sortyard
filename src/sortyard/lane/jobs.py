@@ -85,7 +85,8 @@ class Jobs(Protocol):
         """The Job's status, or nothing when no Job has the name."""
 
     def delete_secret(self, name: str) -> None:
-        """Delete the per-job secret of the Job; one that is gone already is not an error."""
+        """Delete the per-job secret of the Job; one that is gone already is not an error, and
+        a Secret of the name the Job does not own is not deleted."""
 
     def delete(self, name: str) -> None:
         """Delete the Job with its pods, brief and per-job secret."""
@@ -153,7 +154,7 @@ class KubeJobs:
         path: str,
         body: Mapping[str, Any] | None = None,
         *,
-        absent: int | None = None,
+        absent: int | tuple[int, ...] | None = None,
         accept: str = "application/json",
         content: str = "application/json",
     ) -> dict[str, Any] | None:
@@ -174,7 +175,7 @@ class KubeJobs:
                 answer = json.loads(response.read())
         except urllib.error.HTTPError as error:
             with error:
-                if error.code == absent:
+                if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
                 raise JobsError(f"{what} answered {error.code} {error.reason}") from None
         except (OSError, ValueError) as error:
@@ -235,7 +236,19 @@ class KubeJobs:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
 
     def delete_secret(self, name: str) -> None:
-        self._delete(f"{self._core}/secrets/{name}")
+        # Only the Job's own: a Secret of that name the Job does not own (one made by hand, or
+        # for a Job that made none, as a probe's) is left. Its uid is the delete's precondition,
+        # so a Secret made again under the name in between is not deleted either.
+        path = f"{self._core}/secrets/{name}"
+        found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+        if found is None:
+            return
+        owners = found["metadata"].get("ownerReferences") or ()
+        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+            return
+        uid = found["metadata"]["uid"]
+        options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
+        self._call("DELETE", path, options, absent=(404, 409))
 
     def delete(self, name: str) -> None:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
