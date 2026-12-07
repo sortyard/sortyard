@@ -21252,7 +21252,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           }
         }
@@ -21333,7 +21334,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           }
         }
@@ -21403,7 +21405,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           }
         }
@@ -21586,7 +21589,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           }
         },
@@ -21675,7 +21679,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           }
         }
@@ -22597,7 +22602,7 @@
       "Definition": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A definition of the registry (SY-DEC-040): the item state table or the decision policy, as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
+        "description": "A definition of the registry (SY-DEC-040): the item state table, the decision policy or the dependency set (`dependency-set`, plan item G1: the lane file's defaults, repositories, secrets, services and check-limit; its default's text is empty, the item's lane file being its set), as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
         "required": [
           "kind",
           "scope",
@@ -22613,7 +22618,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "dependency-set"
             ]
           },
           "scope": {
@@ -22668,7 +22674,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null) is the lane file itself; absent for an item admitted before dependency sets.",
         "additionalProperties": false,
         "required": [
           "state-table",
@@ -22692,7 +22698,8 @@
                 "type": "string",
                 "enum": [
                   "state-table",
-                  "decision-policy"
+                  "decision-policy",
+                  "dependency-set"
                 ]
               },
               "scope": {
@@ -22734,7 +22741,51 @@
                 "type": "string",
                 "enum": [
                   "state-table",
-                  "decision-policy"
+                  "decision-policy",
+                  "dependency-set"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "workspace",
+                  "default"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          },
+          "dependency-set": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "scope",
+              "project_id",
+              "version"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "state-table",
+                  "decision-policy",
+                  "dependency-set"
                 ]
               },
               "scope": {

@@ -33,6 +33,11 @@ the item's spec (`incident`) and read back through the API (`getProjectQueue`, `
 admits it once. What it remembers between passes (requests it sent, until they show on the
 timeline) only saves a repeat. A repository that is in no watched lane is never read.
 
+A watched lane's repositories are those of the dependency set its project resolves to (plan
+item G1; `getEffectiveDefinition`), read each pass: a repository added by an adoption is
+watched from the next pass, and one removed is no longer read. With no set adopted they are
+the lane capability file's.
+
 It talks to the API as an operator: each watched lane names a role binding (an operator bound
 to the lane's project), and the service issues itself a short-lived token for it from the
 database, as `sortyard-api --issue-operator-token` does.
@@ -88,6 +93,7 @@ from typing import Any
 import psycopg
 
 from sortyard.api import auth
+from sortyard.kernel import capabilities
 from sortyard.kernel.capabilities import Lane
 from sortyard.lane.github import GitHubError, Token
 from sortyard.services import api as api_service
@@ -296,6 +302,11 @@ class KernelApi:
         """201 admitted, 200 the same item was admitted before; anything else as answered."""
         return self._call("POST", "/items", dict(body))
 
+    def dependency_set(self, project: str) -> dict[str, Any]:
+        """The dependency set `project` resolves to (getEffectiveDefinition; plan item G1)."""
+        query = urllib.parse.urlencode({"project_id": project})
+        return dict(self._ok("GET", f"/definitions/dependency-set?{query}"))
+
     def request(self, item: str, answer: str, reason: str) -> None:
         path = f"/items/{urllib.parse.quote(item, safe='')}/requests"
         self._ok("POST", path, {"answer": answer, "reason": reason}, ok=(202,))
@@ -452,10 +463,11 @@ class Observer:
             api = self.apis[watch.lane]
             try:
                 opened = self.open_items(api, watch)
+                repositories = self.watched(api, watch)
             except unread as error:
                 acts.append(Act("unread", "", detail=f"lane {watch.lane}: {error}"))
                 continue
-            for repository in watch.repositories:
+            for repository in repositories:
                 try:
                     acts += self.repository(api, watch, repository, opened)
                 except unread as error:
@@ -463,6 +475,16 @@ class Observer:
         for act in acts:
             log.info("%s %s %s %s %s", act.what, act.repository, act.workflow, act.item, act.detail)
         return acts
+
+    def watched(self, api: KernelApi, watch: Watch) -> tuple[str, ...]:
+        """The repositories watched for a lane's project this pass: those of the dependency set
+        the project resolves to (plan item G1), read again each pass so an adoption takes effect
+        without a restart; with none adopted (scope default), the lane file's."""
+        found = api.dependency_set(watch.project)
+        if found.get("scope") == "default":
+            return watch.repositories
+        record = capabilities.set_record(str(found.get("text", "")))
+        return tuple(sorted(capabilities.load_set(record).repositories))
 
     def open_items(self, api: KernelApi, watch: Watch) -> dict[tuple[str, str], Open]:
         """The open triage items of the lane, by (repository, workflow), read from their
