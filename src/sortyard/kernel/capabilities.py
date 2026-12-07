@@ -56,11 +56,12 @@ _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
-# A data need names a path: absolute or relative, no `..` part, no empty part.
-_PATH = re.compile(r"/?(?!\.\.(/|$))[A-Za-z0-9._-]+(/(?!\.\.(/|$))[A-Za-z0-9._-]+)*")
+# A data need names an absolute path, no `..` part, no empty part: the probe has no clone, and
+# the agent runs in one, so a relative path would be read from two places.
+_PATH = re.compile(r"/(?!\.\.(/|$))[A-Za-z0-9._-]+(/(?!\.\.(/|$))[A-Za-z0-9._-]+)*")
 _CREDENTIAL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # a variable in the worker's environment
 _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
-_FORMS = {REPOSITORY: "owner/name", DATA: "a path", CREDENTIAL: "a variable name"}
+_FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
     | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}

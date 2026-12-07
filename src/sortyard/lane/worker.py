@@ -689,7 +689,15 @@ class Launcher:
         if name in self._pinned:  # its credential as of now: one marked since is not run on
             self._pinned[name] = self._recheck(self._pinned[name])
             return self._pinned[name]
-        mode = MODES[state]
+        made = self.choice(tenant, MODES[state])
+        while len(self._pinned) >= PINNED:  # oldest first: a pin outlives its launch only
+            self._pinned.pop(next(iter(self._pinned)))  # when the launch never came
+        self._pinned[name] = made
+        return made
+
+    def choice(self, tenant: str, mode: str) -> dict[str, Any]:
+        """What a Job of `mode` would run if made now (provider, model, argv, secrets and
+        stored credential), pinned for no Job; `LookupError` (or `Exhausted`) as `chosen`."""
         provider, model, effort = self._choose(tenant, mode)
         if template := self._config.providers.get(provider):
             argv, secrets = template(model, effort, mode)
@@ -704,9 +712,6 @@ class Launcher:
             made = {"agent": list(agents), "secrets": []}
         else:
             raise LookupError(f"no kernel.worker.providers.{provider} template or agents.{mode}")
-        while len(self._pinned) >= PINNED:  # oldest first: a pin outlives its launch only
-            self._pinned.pop(next(iter(self._pinned)))  # when the launch never came
-        self._pinned[name] = made
         return made
 
     def _credential(self, provider: str, kinds: Sequence[str]) -> dict[str, str] | None:
@@ -924,6 +929,7 @@ def probes(
     *,
     get: Callable[[str, float], int] = _http_status,
     timeout: float = 5.0,
+    choose: Callable[[str], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Probe]:
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
@@ -961,7 +967,7 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    in_worker = WorkerProbe(jobs, config)
+    in_worker = WorkerProbe(jobs, config, choose=choose)
     return {
         SECRET: secret,
         SERVICE: service,
@@ -972,6 +978,10 @@ def probes(
 
 PROBE = "probe"  # the step, and the brief's mode, of a probe Job
 PROBE_DEADLINE = 300  # seconds a probe Job may run
+# Seconds one preflight attempt waits for its probe Job: under the owner step's timeout
+# (`sortyard.kernel.item.STEP_TIMEOUT`, 60 s), so that an attempt is over before its retry
+# begins, and the retry reads the same Job.
+PROBE_WAIT = 40
 
 
 def probe_job_name(tenant: str, item: str, dispatch: int) -> str:
@@ -979,12 +989,19 @@ def probe_job_name(tenant: str, item: str, dispatch: int) -> str:
     return f"{job_name(tenant, item, dispatch)}-probe"
 
 
-def probe_manifest(name: str, lane: Lane, config: WorkerConfig, labels: Mapping[str, str]) -> Any:
-    """The probe Job: the agent container's image and environment (the lane's secrets, by
-    reference, as a build's agent gets them), running `sortyard-worker probe` as the result
-    container. A lane secret the cluster does not hold is optional here, so that the pod starts
-    and reports it unread rather than never starting."""
-    job = manifest(name, lane, config, PROBE_DEADLINE, labels)
+def probe_manifest(
+    name: str,
+    lane: Lane,
+    config: WorkerConfig,
+    labels: Mapping[str, str],
+    chosen: Mapping[str, Any] | None = None,
+) -> Any:
+    """The probe Job: the agent container's image and environment (the lane's secrets, and the
+    secrets and stored credential of `chosen`, the build's choice, by reference, as a build's
+    agent gets them), running `sortyard-worker probe` as the result container. A secret the
+    cluster does not hold is optional here, so that the pod starts and reports it unread rather
+    than never starting. It mounts no per-job secret: a probe holds no token."""
+    job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen)
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []
@@ -996,7 +1013,7 @@ def probe_manifest(name: str, lane: Lane, config: WorkerConfig, labels: Mapping[
             variable = {"name": variable["name"], "valueFrom": {"secretKeyRef": {**ref}}}
             variable["valueFrom"]["secretKeyRef"]["optional"] = True
         env.append(variable)
-    brief = next(m for m in agent["volumeMounts"] if m["name"] == "brief")
+    mounts = [m for m in agent["volumeMounts"] if m["name"] in ("brief", "credential")]
     del pod["initContainers"]
     pod["containers"] = [
         {
@@ -1004,10 +1021,13 @@ def probe_manifest(name: str, lane: Lane, config: WorkerConfig, labels: Mapping[
             "name": RESULT_CONTAINER,
             "command": [*config.command, PROBE],
             "env": env,
-            "volumeMounts": [brief],
+            "volumeMounts": mounts,
         }
     ]
-    pod["volumes"] = [v for v in pod["volumes"] if v["name"] == "brief"]
+    pod["volumes"] = [v for v in pod["volumes"] if v["name"] in ("brief", "credential")]
+    for volume in pod["volumes"]:
+        if "secret" in volume:  # a stored credential the cluster no longer holds: read as absent
+            volume["secret"] = {**volume["secret"], "optional": True}
     return job
 
 
@@ -1015,11 +1035,15 @@ class WorkerProbe:
     """The `tool`, `credential` and `data` probe: what only a worker can see, seen by one.
 
     `many` launches one probe Job for a preflight dispatch with every such need of the item,
-    waits for it (polling the jobs port, `wait` seconds at most) and reads each need's result
-    from its termination message; then the Job is deleted. A Job that does not report, fails,
-    or reports nothing for a need fails that need, with why. Launching is idempotent by name,
-    so a retried preflight step reads the Job the first try made. Nothing a probe returns holds
-    a credential's value: the pod reports only whether a variable is set.
+    rendered with what the item's build would run on (`choose`, given the tenant: the build's
+    provider secrets and stored credential; none, or a `LookupError`, the lane's secrets
+    alone), waits for it (polling the jobs port, `wait` seconds at most: under an owner
+    attempt's timeout) and reads each need's result from its termination message. A Job that
+    does not report, fails, or reports nothing for a need fails that need, with why. Launching
+    is idempotent by name, and the Job is not deleted on reading: a retried preflight step
+    reads the Job the first try made, which goes with the item's next launch
+    (`Jobs.delete_earlier`) or its TTL. Nothing a probe returns holds a credential's value: the
+    pod reports only whether a variable is set.
     """
 
     def __init__(
@@ -1027,12 +1051,13 @@ class WorkerProbe:
         jobs: Jobs,
         config: WorkerConfig,
         *,
-        wait: float = PROBE_DEADLINE,
+        choose: Callable[[str], Mapping[str, Any] | None] | None = None,
+        wait: float = PROBE_WAIT,
         interval: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._jobs, self._config = jobs, config
+        self._jobs, self._config, self._choose = jobs, config, choose
         self._wait, self._interval, self._sleep, self._clock = wait, interval, sleep, clock
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
@@ -1040,13 +1065,21 @@ class WorkerProbe:
         key = ("", f"need-{hashlib.sha256(need.text.encode()).hexdigest()[:12]}", 0)
         return self.many([need], lane, key)[need]
 
+    def _chosen(self, tenant: str) -> Mapping[str, Any] | None:
+        if self._choose is None:
+            return None
+        try:
+            return self._choose(tenant)
+        except LookupError:  # no choice now (or every credential out of capacity)
+            return None
+
     def many(
         self, needs: Sequence[Need], lane: Lane, key: tuple[str, str, int]
     ) -> dict[Need, ProbeResult]:
         tenant, item, dispatch = key
         name = probe_job_name(tenant, item, dispatch)
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(int(dispatch))}
-        job = probe_manifest(name, lane, self._config, labels)
+        job = probe_manifest(name, lane, self._config, labels, self._chosen(tenant))
         made = {"version": 1, "mode": PROBE, "needs": [need.text for need in needs]}
 
         def failed(why: str) -> dict[Need, ProbeResult]:
@@ -1059,19 +1092,15 @@ class WorkerProbe:
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")
         until = self._clock() + self._wait
-        try:
-            while True:
-                status = self._jobs.status(name)
-                if status is None:
-                    return failed(f"the probe Job {name} is gone before it reported")
-                if status.phase != RUNNING:
-                    break
-                if self._clock() >= until:
-                    return failed(f"the probe Job {name} did not finish in {self._wait:g}s")
-                self._sleep(self._interval)
-        finally:
-            if (current := self._jobs.status(name)) is None or current.phase != RUNNING:
-                self._jobs.delete(name)
+        while True:
+            status = self._jobs.status(name)
+            if status is None:
+                return failed(f"the probe Job {name} is gone before it reported")
+            if status.phase != RUNNING:
+                break
+            if self._clock() >= until:
+                return failed(f"the probe Job {name} did not finish in {self._wait:g}s")
+            self._sleep(self._interval)
         try:
             reported = json.loads(status.message).get("needs")
         except (ValueError, AttributeError):

@@ -1076,46 +1076,55 @@ def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
     return result
 
 
+PROBE_OUTPUT = 160  # characters of one need's output
+
+
 def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
     """`sortyard-worker probe`: the needs found inside a worker (plan item G2), checked in a pod
     of the lane's worker image with the lane's secrets (`sortyard.lane.worker.WorkerProbe`).
 
-    `tool:PROGRAM` passes when the program is on the PATH; `credential:VARIABLE` when the
-    variable is set and not empty (its value is never read into the result, only whether it is
-    there); `data:PATH` when the path exists and can be read. Each need gets `passed` and
-    `output`, what was found.
+    `tool:PROGRAM` passes when the program is on the PATH (where it is is not said: a PATH
+    could come from a secret); `credential:VARIABLE` when the variable is set and not empty
+    (its value is never read into the result, only whether it is there); `data:PATH` when the
+    absolute path exists and can be read. Each need gets `passed` and `output`, what was found.
+    The result stays within `RESULT_BUDGET` bytes, under the 4096 the kubelet keeps of a
+    termination message, so that it is never cut into what does not parse: outputs are cut,
+    and a need that does not fit is left out (the lane reports it unreported, a gap).
     """
     found: dict[str, dict[str, Any]] = {}
     for text in brief.get("needs") or ():
-        kind, _, name = str(text).partition(":")
+        text = str(text)
+        kind, _, name = text.partition(":")
         if kind == "tool":
-            where = shutil.which(name)
-            found[text] = {
-                "passed": where is not None,
-                "output": f"{name} is at {where}" if where else f"no {name} on the PATH",
-            }
+            there = shutil.which(name) is not None
+            output = f"{name} is on the PATH" if there else f"no {name} on the PATH"
         elif kind == "credential":
-            readable = bool(os.environ.get(name))
-            found[text] = {
-                "passed": readable,
-                "output": f"{name} is set in the worker"
-                if readable
-                else f"{name} is not set in the worker (no secret of the lane gives it)",
-            }
-        elif kind == "data":
-            path = pathlib.Path(name)
-            readable = path.exists() and os.access(path, os.R_OK)
-            what = (
-                "can be read"
-                if readable
-                else "does not exist"
-                if not path.exists()
-                else ("cannot be read")
+            there = bool(os.environ.get(name))
+            output = (
+                f"{name} is set in the worker"
+                if there
+                else f"{name} is not set in the worker (no secret of the lane gives it)"
             )
-            found[text] = {"passed": readable, "output": f"{name} {what} in the worker"}
+        elif kind == "data" and name.startswith("/"):
+            path = pathlib.Path(name)
+            there = path.exists() and os.access(path, os.R_OK)
+            what = (
+                "can be read" if there else "cannot be read" if path.exists() else "does not exist"
+            )
+            output = f"{name} {what} in the worker"
+        elif kind == "data":
+            there, output = False, f"{name} is not an absolute path"
         else:
-            found[text] = {"passed": False, "output": f"{text!r} is not checked inside a worker"}
+            there, output = False, f"{text!r} is not checked inside a worker"
+        entry = {"passed": there, "output": output[:PROBE_OUTPUT]}
+        if _size({"outcome": "probed", "needs": {**found, text: entry}}) > RESULT_BUDGET:
+            continue
+        found[text] = entry
     return {"outcome": "probed", "needs": found}
+
+
+def _size(result: Mapping[str, Any]) -> int:
+    return len(json.dumps(result, separators=(",", ":")).encode())
 
 
 def main(argv: Sequence[str] | None = None) -> int:

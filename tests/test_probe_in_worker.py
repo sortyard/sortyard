@@ -37,7 +37,14 @@ from sortyard.kernel.capabilities import (
 )
 from sortyard.kernel.preflight import Preflight, Probe, ProbeRecord, ProbeResult, TaskNeeds
 from sortyard.lane.jobs import JOB_LABEL, KubeJobs
-from sortyard.lane.worker import WorkerConfig, WorkerProbe, probe_job_name, probes
+from sortyard.lane.worker import (
+    PROBE_WAIT,
+    WorkerConfig,
+    WorkerProbe,
+    item_label,
+    probe_job_name,
+    probes,
+)
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
 
@@ -120,10 +127,12 @@ class World:
             message = (self.scratch / "result").read_text()
             self.cluster.finish(job, message, exit_code=status, container=container["name"])
 
-    def preflight(self, lane: Any, needs: tuple[str, ...] = ()) -> tuple[Preflight, Any]:
+    def preflight(
+        self, lane: Any, needs: tuple[str, ...] = (), choose: Any = None
+    ) -> tuple[Preflight, Any]:
         jobs = KubeJobs(self.cluster.url, self.cluster.namespace, token=lambda: self.cluster.token)
         config = WorkerConfig(agents={"build": ["agent"], "fix": ["agent"], "review": ["agent"]})
-        in_worker = WorkerProbe(jobs, config, sleep=self.kubelet, interval=0)
+        in_worker = WorkerProbe(jobs, config, choose=choose, sleep=self.kubelet, interval=0)
 
         def passes(need: Need, lane: Any) -> ProbeResult:
             return ProbeResult(True, "ok")
@@ -179,8 +188,9 @@ def test_a_set_naming_tool_ssh_on_an_image_with_no_ssh_is_a_gap_before_any_build
         assert reply["detail"]["needs"] == ["tool:ssh"]
         (gap,) = gaps.for_item(TENANT, ITEM)
         assert (gap.lane, gap.need, gap.output) == ("rove", "tool:ssh", "no ssh on the PATH")
-        # One Job ran, the probe's, in the lane's worker image; no build was dispatched, and
-        # the probe Job is gone once read.
+        # One Job ran, the probe's, in the lane's worker image; no build was dispatched. The
+        # probe Job stays once read (a retried attempt reads it again); the item's next launch
+        # deletes it with its earlier dispatches.
         probe_job = probe_job_name(TENANT, ITEM, 1)
         assert w.ran == [probe_job]
         created = [
@@ -196,6 +206,9 @@ def test_a_set_naming_tool_ssh_on_an_image_with_no_ssh_is_a_gap_before_any_build
         )
         (container,) = posted["spec"]["template"]["spec"]["containers"]
         assert container["image"] == LANE.worker_image.reference
+        assert w.cluster.names("job") == [probe_job]
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        jobs.delete_earlier(item_label(TENANT, ITEM), 2)
         assert w.cluster.names("job") == []
 
         # The image gains ssh: the next dispatch's probe passes and the item is ready.
@@ -288,7 +301,7 @@ def test_a_probe_job_that_never_reports_fails_its_needs_not_the_preflight(
         ("tool:ssh", True),
         ("credential:JUMP_BOX_KEY", True),
         ("data:/srv/frames", True),
-        ("data:frames/today", True),
+        ("data:frames/today", False),  # relative: read from the clone by the agent
         ("data:/srv/../etc", False),
         ("credential:jump-box", False),
         ("tool:", False),
@@ -318,3 +331,110 @@ def test_the_probe_step_never_writes_a_credential_value(
     assert found["needs"]["credential:JUMP_BOX_KEY"]["passed"] is True
     assert KEY_VALUE not in json.dumps(found)
     assert os.environ["PATH"] == str(tmp_path)
+
+
+def test_a_tool_found_on_a_path_from_a_secret_says_not_where(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sortyard.services import worker
+
+    secret_dir = tmp_path / "secret-dir-5be1"
+    secret_dir.mkdir()
+    (secret_dir / "ssh").write_text("#!/bin/sh\n")
+    (secret_dir / "ssh").chmod(0o755)
+    monkeypatch.setenv("PATH", str(secret_dir))  # as a lane secret named PATH would set it
+    found = worker.probe({"mode": "probe", "needs": ["tool:ssh"]})
+    assert found["needs"]["tool:ssh"] == {"passed": True, "output": "ssh is on the PATH"}
+    assert "secret-dir-5be1" not in json.dumps(found)
+
+
+def test_the_probe_result_fits_a_termination_message_whole() -> None:
+    from sortyard.services import worker
+
+    needs = [f"data:/{'d' * 180}/{n}" for n in range(60)]
+    found = worker.probe({"mode": "probe", "needs": needs})
+    text = json.dumps(found, separators=(",", ":"))
+    assert len(text.encode()) <= worker.RESULT_BUDGET < 4096
+    assert json.loads(text)["needs"]  # what fits is reported; the rest is left out, a gap
+    assert set(found["needs"]) < set(needs)
+    for entry in found["needs"].values():
+        assert entry["passed"] is False
+
+
+def test_a_relative_data_path_is_refused_not_read_from_the_probe_s_directory() -> None:
+    from sortyard.services import worker
+
+    with pytest.raises(CapabilityError, match="absolute path"):
+        Need.parse("data:frames/today")
+    found = worker.probe({"mode": "probe", "needs": ["data:frames"]})
+    assert found["needs"]["data:frames"] == {
+        "passed": False,
+        "output": "frames is not an absolute path",
+    }
+
+
+def test_a_probe_leaves_a_secret_of_its_job_s_name_it_does_not_own(tmp_path: pathlib.Path) -> None:
+    with world(tmp_path) as w:
+        name = probe_job_name(TENANT, ITEM, 1)
+        w.cluster.add_secret(name, {"unrelated": "kept-3c1f"})
+        preflight, _ = w.preflight(with_set(["tool:git"]))
+        assert check(preflight)["outcome"] == "ready"
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        jobs.delete_earlier(item_label(TENANT, ITEM), 2)
+        jobs.delete(name)
+        assert w.cluster.names("job") == []
+        assert name in w.cluster.names("secret")  # not the Job's: left as it was
+
+
+def test_the_probe_runs_with_the_build_s_provider_secrets_and_stored_credential(
+    tmp_path: pathlib.Path,
+) -> None:
+    with world(tmp_path) as w:
+        w.cluster.add_secret("openai-api-key", {"OPENAI_API_KEY": "sk-9e0a"})
+        w.cluster.add_secret("stored-1", {"token": "stored-77d2"})
+        chosen = {
+            "provider": "openai",
+            "agent": ["codex"],
+            "secrets": ["OPENAI_API_KEY"],
+            "kinds": ["other"],
+            "credential": {"secret": "stored-1", "key": "token", "file": "STORED_TOKEN"},
+        }
+        asked: list[str] = []
+
+        def choose(tenant: str) -> dict[str, Any]:
+            asked.append(tenant)
+            return chosen
+
+        lane = with_set(["credential:OPENAI_API_KEY", "credential:STORED_TOKEN"])
+        preflight, _ = w.preflight(lane, choose=choose)
+        reply = check(preflight)
+        assert reply["outcome"] == "ready", probed(reply)
+        assert asked == [TENANT]
+        everywhere = json.dumps([[e.request, e.response] for e in w.cluster.exchanges])
+        assert "sk-9e0a" not in everywhere and "stored-77d2" not in everywhere
+
+        # With no choice to be had, the lane's secrets alone: the provider's is a gap.
+        def none(tenant: str) -> dict[str, Any]:
+            raise LookupError("no template")
+
+        preflight, _ = w.preflight(lane, choose=none)
+        assert check(preflight, dispatch=2)["outcome"] == "gap"
+
+
+def test_a_retried_attempt_reads_the_result_the_first_one_waited_for(
+    tmp_path: pathlib.Path,
+) -> None:
+    from sortyard.kernel.item import STEP_TIMEOUT
+
+    # An attempt is over before the owner step's timeout lets its retry begin.
+    assert STEP_TIMEOUT.total_seconds() > PROBE_WAIT
+    with world(tmp_path) as w:
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        need = Need.parse("tool:git")
+        first = WorkerProbe(jobs, config, sleep=w.kubelet, interval=0)
+        assert first.many([need], LANE, (TENANT, ITEM, 3))[need].passed
+        # The retry finds the first attempt's Job, finished and still there, and reads it.
+        retry = WorkerProbe(jobs, config, sleep=lambda s: None, interval=0)
+        assert retry.many([need], LANE, (TENANT, ITEM, 3))[need].passed
+        assert w.ran == [probe_job_name(TENANT, ITEM, 3)]

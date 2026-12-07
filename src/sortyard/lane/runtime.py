@@ -82,7 +82,14 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.jobs import Jobs, JobsError
-from sortyard.lane.worker import EXECUTOR_OWNER, REVIEWER_OWNER, Launcher, Work, WorkerConfig
+from sortyard.lane.worker import (
+    BUILD,
+    EXECUTOR_OWNER,
+    REVIEWER_OWNER,
+    Launcher,
+    Work,
+    WorkerConfig,
+)
 from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
@@ -198,17 +205,6 @@ def build(
         declared = lane_of(tenant, item, spec).repositories[spec.repository]
         return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
 
-    preflight = Preflight(
-        lookup=needs,
-        probes={
-            REPOSITORY: RepositoryProbe(github),
-            **worker_probes(jobs, config, credentials),
-            **probes,
-        },
-        gaps=gaps,
-        sink=items.record_probe,
-    )
-
     launcher = Launcher(
         choose=choose,
         jobs=jobs,
@@ -219,6 +215,19 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
     )
+    preflight = Preflight(
+        lookup=needs,
+        probes={
+            REPOSITORY: RepositoryProbe(github),
+            **worker_probes(
+                jobs, config, credentials, choose=lambda tenant: launcher.choice(tenant, BUILD)
+            ),
+            **probes,
+        },
+        gaps=gaps,
+        sink=items.record_probe,
+    )
+
     scheduler = Scheduler(connect, lanes, table)
     # The merge adapter's refusal count lives in the merging stay's saved detail.
     ci, merge = (
