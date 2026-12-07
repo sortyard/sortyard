@@ -438,6 +438,7 @@ class Target:
     base: str
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
+    resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
 
 
 # From (tenant, item) to the item's repository and base branch.
@@ -555,14 +556,23 @@ class _Adapter:
 
 
 def readable(output: Any) -> bool:
-    """Whether a red head's `output` (a port's `failed_output`) carries a failed check's log as
-    read, so a fix can see what failed: an entry whose job was read has its `failure` (the
-    failed steps and tests). Text alone (not read, no room) or entries that only say why their
-    read failed are not."""
+    """Whether a red head's `output` (a port's `failed_output`) carries every failed check's log
+    as read, so a fix can see what failed: each entry's job was read (it has its `failure`) and
+    says something (failed tests, failed steps or log text). Text alone (not read, no room), no
+    entries, an entry that only says why its read failed, or a read that came back empty, and
+    so one failed check's output read while another's was not, are not."""
     checks = output.get("checks") if isinstance(output, Mapping) else None
-    return isinstance(checks, list) and any(
-        isinstance(entry, Mapping) and isinstance(entry.get("failure"), Mapping) for entry in checks
-    )
+    if not isinstance(checks, list) or not checks:
+        return False
+    for entry in checks:
+        failure = entry.get("failure") if isinstance(entry, Mapping) else None
+        if not isinstance(failure, Mapping):
+            return False
+        log = entry.get("log")
+        said = failure.get("failed_tests") or failure.get("failed_steps")
+        if not said and not (isinstance(log, str) and log.strip()):
+            return False
+    return True
 
 
 class CiAdapter(_Adapter):
@@ -577,7 +587,9 @@ class CiAdapter(_Adapter):
     At a checking limit (the call's cause is `limit`) it reads the CI provider's status first.
     Down: the observation is dependency-unavailable. Not read: nothing is observed, so the limit
     does what it does without this read. Operational: the head is read as usual, and a head with
-    no check run at all is red. No write to GitHub restarts CI; the fix pushes a commit.
+    no check run at all is red (output-unavailable on a stay that takes it: there is no output
+    for a fix). A red head first seen unread at the limit is read once more there, the limit
+    being the stay's last look. No write to GitHub restarts CI; the fix pushes a commit.
     """
 
     def __init__(
@@ -613,19 +625,51 @@ class CiAdapter(_Adapter):
             and self._updated(token, target.repository, pull)
         ):
             return _waiting("red: branch updated from its base", failed=names, **named, **seen)
+        stay = call.get("detail") or {}
+        offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
+        takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
+        if takes and target.resolver:  # an output-unavailable decision is put to the resolver
+            seen = {**seen, "resolver": target.resolver}
         if state == "red":
             red = self._red(call, token, target, pull, names)
-            stay = call.get("detail") or {}
-            offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
-            takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
             if takes and not readable(red["output"]):
-                return self._unread(call, stay, pull, {**seen, **named, **red})
+                unread = self._unread(call, stay, pull, {**seen, **named, **red})
+                if unread.outcome is not None or not call.get("runless"):
+                    return unread
+                # The look at the limit is the stay's last: its look once more is now, so a
+                # head first seen unread there is read again rather than left to a new stay.
+                red = self._red(call, token, target, pull, names)
+                if not readable(red["output"]):
+                    stay = {**stay, UNREAD: unread.detail[UNREAD]}  # what a store would hold
+                    return self._unread(call, stay, pull, {**seen, **named, **red})
             return Observation("red", {**seen, **named, **red})
         if state == "pending":
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
+                if takes:  # no check run, so no output to read: no fix is sent without one
+                    return self._runless(call, pull, seen)
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
+
+    def _runless(self, call: Payload, pull: Pull, seen: dict[str, Any]) -> Observation:
+        """A head no check run started for, at the limit, on a stay that takes output-unavailable:
+        it has no failed check whose output a fix could see, a fault of the pipeline."""
+        why = (
+            f"no check run started for head {pull.head} by the checking limit, so there is no "
+            "output of a failed check to read: a fault of the pipeline, not the change; no fix "
+            "is sent"
+        )
+        return Observation(
+            OUTPUT_UNAVAILABLE,
+            {
+                **seen,
+                "finding": NO_RUN + pull.head,
+                "failed": [],
+                "cause": OUTPUT_UNAVAILABLE,
+                "fault": "pipeline",
+                "reason": why,
+            },
+        )
 
     def _unread(
         self, call: Payload, stay: Mapping[str, Any], pull: Pull, red: dict[str, Any]

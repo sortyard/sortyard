@@ -19,9 +19,10 @@ from datetime import timedelta
 from typing import Any
 
 from sortyard import definitions as d
+from sortyard.kernel import asks
 from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE
 from sortyard.kernel.states import load, shipped_text
-from sortyard.lane.github import UNREAD, CiAdapter, branch_of, readable
+from sortyard.lane.github import UNREAD, CiAdapter, Target, branch_of, readable
 from sortyard.lane.worker import FIX, Work, WorkerConfig, brief
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, serving
 from tests.test_item_workflow import Fakes, kernel, stopped_or_merged, until
@@ -129,11 +130,13 @@ def test_an_unreadable_red_run_is_looked_at_once_more_then_one_decision_and_no_f
         w.fake.check(w.repo, head, "test", "failure", output=said, log=b"x" * 100)
         w.fake.short_logs = True  # every log GitHub gives is cut short: not readable
         reads = w.calls("actions/download-job-logs-for-workflow-run")
-        fakes = OnGitHub(ci=ci_on(w, Looks()))
+        # A policy and the item's own default would end the item: a person is asked anyway.
+        withdraw = {"answer": "withdraw", "reverse": "Start the item again."}
+        fakes = OnGitHub(ci=ci_on(w, Looks()), decisions=[dict(withdraw)])
 
         async def scenario() -> None:
             async with kernel(fakes, TABLE) as k:
-                identifier = await k.start(table=TABLE)
+                identifier = await k.start(table=TABLE, decision_default=withdraw)
                 await k.idle_in(identifier, "checking")
                 assert fakes.states()[-1] == "checking"  # the first unread look waits
                 await k.clock.advance(timedelta(minutes=10))  # the next look
@@ -151,17 +154,22 @@ def test_an_unreadable_red_run_is_looked_at_once_more_then_one_decision_and_no_f
         # Looked at twice: the dispatch, then once more (the next look, here at the limit).
         looks = fakes.calls_for("checking")
         assert [c["cause"] for c in looks] == ["outcome", LIMIT_STATUS]
-        # The log was asked for (a read that failed is kept by the port: SY check output).
-        assert w.calls("actions/download-job-logs-for-workflow-run") - reads == 1
+        # The log was asked for at each look: a read that failed is not kept, so it is retried.
+        assert w.calls("actions/download-job-logs-for-workflow-run") - reads == 2
         # One decision, with the cause output-unavailable, recorded against the pipeline.
         (question,) = fakes.questions
         assert question["state"] == "checking" and question["outcome"] == OUTPUT_UNAVAILABLE
+        assert question["cause"] == OUTPUT_UNAVAILABLE
         assert question["detail"]["cause"] == OUTPUT_UNAVAILABLE
         assert question["detail"]["fault"] == "pipeline"
         assert "not the change" in question["detail"]["reason"]
         assert question["detail"]["head"] == head and question["detail"]["failed"] == ["test"]
         decided = [e for e in fakes.events if e["state"] == "decision"]
         assert len(decided) == 1 and decided[0]["outcome"] == OUTPUT_UNAVAILABLE
+        # The CI stay's own run closes saying the fault is the pipeline's, not the change's.
+        left = decided[0]["left_detail"]
+        assert left["fault"] == "pipeline" and left["cause"] == OUTPUT_UNAVAILABLE
+        assert "not the change" in left["reason"] and left["waiting"] == left["reason"]
         # The table never answers it itself: a person does.
         answer = next(e for e in fakes.events if e["state"] == "escalated")["decision"]
         assert answer["answer"] == "escalate" and answer["source"] == "escalation"
@@ -226,3 +234,79 @@ def test_the_shipped_table_takes_output_unavailable_and_the_registry_accepts_it_
     errors, record = d.check(d.STATE_TABLE, shipped_text())
     assert errors == [] and record is not None
     assert d.check(d.STATE_TABLE, shipped_text(), (9,))[0] == []
+
+
+def test_a_download_that_failed_is_read_again_at_the_next_look() -> None:
+    """A transient short download is not kept for the run: the next look reads it again, and
+    once GitHub gives the whole log the head is red with its output."""
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=LOG)
+        w.fake.short_logs = True
+        ci = ci_on(w, Looks())
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        call = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
+        assert ci.observe({**call, "cause": "outcome", "detail": stay}).outcome is None
+        w.fake.short_logs = False
+        red = ci.observe({**call, "cause": "outcome", "detail": stay})
+        assert red.outcome == "red" and readable(red.detail["output"])
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 2
+
+
+def test_output_is_readable_only_when_every_failed_check_was_read_and_says_something() -> None:
+    read = {"index": 0, "log": "FAILED t - E", "failure": {"failed_tests": [{"test": "t"}]}}
+    lost = {"index": 1, "log": "output unavailable: the log was cut short"}
+    empty = {"index": 0, "log": "", "failure": {"failed_steps": [], "failed_tests": []}}
+    assert readable({"checks": [read]})
+    assert not readable({"checks": [read, lost]})  # one of two failed checks unread
+    assert not readable({"checks": [empty]})  # a reply that read nothing
+    assert not readable({"checks": []}) and not readable("output unavailable: not read")
+
+
+def test_a_head_first_seen_unread_at_the_limit_is_read_once_more_there() -> None:
+    """The look at the checking limit is the stay's last: a red head it first sees unread is
+    read again then, not left to a new stay whose count starts over."""
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=LOG)
+        w.fake.short_logs = True
+        ci = ci_on(w, Looks())
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        call = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
+        seen = ci.observe({**call, "cause": LIMIT_STATUS, "detail": stay})
+        assert seen.outcome == OUTPUT_UNAVAILABLE and seen.detail["fault"] == "pipeline"
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 2
+        # Without a store too.
+        plain = CiAdapter(w.port, w.target_of, lambda: False)
+        assert plain.observe({**call, "cause": LIMIT_STATUS, "detail": stay}).outcome == (
+            OUTPUT_UNAVAILABLE
+        )
+
+
+def test_a_runless_head_at_the_limit_is_output_unavailable_on_a_stay_that_takes_it() -> None:
+    with world() as w:
+        head = w.open().head
+        ci = ci_on(w, Looks())
+        call = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        seen = ci.observe({**call, "cause": LIMIT_STATUS, "detail": stay})
+        assert seen.outcome == OUTPUT_UNAVAILABLE and seen.detail["fault"] == "pipeline"
+        assert seen.detail["head"] == head and "not the change" in seen.detail["reason"]
+        # A stay whose table does not take it is answered red, as before.
+        before = ci.observe({**call, "cause": LIMIT_STATUS, "detail": {}})
+        assert before.outcome == "red"
+
+
+def test_the_output_unavailable_decision_is_put_to_the_lanes_resolver() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=LOG)
+        w.fake.short_logs = True
+        ci = CiAdapter(
+            w.port, lambda tenant, item: Target(REPO, "main", resolver="platform"), lambda: False
+        )
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        call = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
+        seen = ci.observe({**call, "cause": LIMIT_STATUS, "detail": stay})
+        assert seen.outcome == OUTPUT_UNAVAILABLE and seen.detail["resolver"] == "platform"
+    question = {"cause": OUTPUT_UNAVAILABLE, "detail": dict(seen.detail)}
+    assert asks.resolver_of({"need": "person", "question": question}) == "platform"
+    assert asks.resolver_of({"question": {**question, "cause": "outcome"}}) is None
+    assert asks.resolver_of({}) is None

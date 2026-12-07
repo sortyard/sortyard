@@ -49,6 +49,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
+from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
@@ -170,7 +171,10 @@ def build(
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
         declared = lanes[spec.lane].repositories[spec.repository]
-        return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
+        resolver = getattr(lanes[spec.lane], "resolver", None)  # a fault of the pipeline's
+        return Target(
+            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
+        )
 
     preflight = Preflight(
         lookup=needs,
@@ -285,7 +289,15 @@ def build(
                 with connect() as conn:
                     conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
             if person and not transition["resumed"]:  # the person owner: asked by an Event
-                ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
+                to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
+                ledger.escalate(
+                    transition,
+                    {
+                        **transition["detail"],
+                        "person_must_answer": True,
+                        **({"asked": [to], "resolver": to} if to else {}),
+                    },
+                )
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)
                 lane = items.spec(tenant, item).lane

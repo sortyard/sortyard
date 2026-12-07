@@ -25,7 +25,7 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
-from sortyard.kernel.item import PERSON_OWNER
+from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.store import Conn
 
@@ -74,6 +74,18 @@ def asked(entered_at: datetime, now: datetime) -> list[str]:
     return list(ROUTE[: min(len(ROUTE), 1 + int(waited / REROUTE))])
 
 
+def resolver_of(detail: Any) -> str | None:
+    """Who a person's stay is put to instead of the route: the lane's resolver, when the stay's
+    question is a fault of the pipeline (cause output-unavailable, sy-red-carries-failure) whose
+    detail names one. None otherwise: the route asks."""
+    question = detail.get("question") if isinstance(detail, dict) else None
+    if not isinstance(question, dict) or question.get("cause") != OUTPUT_UNAVAILABLE:
+        return None
+    said = question.get("detail")
+    to = said.get("resolver") if isinstance(said, dict) else None
+    return to if isinstance(to, str) and to else None
+
+
 def held(conn: Conn, tenant: str, item: str) -> list[str]:
     """The ids of the items of `item`'s project not ended that wait on it, transitively, sorted."""
     rows = conn.execute(
@@ -100,13 +112,16 @@ _OPEN = (
     "                    = (r.workspace_id, r.item_id, r.dispatch)"
     "                  WHERE (r.workspace_id, r.item_id, r.sequence)"
     "                      = (i.workspace_id, i.id, i.sequence)), i.entered_at) AS opened,"
-    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id) AS held_ids"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id) AS held_ids,"
+    "       (SELECT r.detail FROM sortyard.item_run AS r"
+    "         WHERE (r.workspace_id, r.item_id, r.sequence)"
+    "             = (i.workspace_id, i.id, i.sequence)) AS detail"
     " FROM sortyard.item AS i"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s AND i.owner = %(person)s"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
-    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id)"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb"
     " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " JOIN sortyard.event AS e"
@@ -118,7 +133,7 @@ _OPEN = (
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
-    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id)"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb"
     " FROM sortyard.item AS i JOIN sortyard.event AS e"
     "   ON (e.workspace_id, e.object_kind, e.object_id) = (i.workspace_id, 'item', i.id)"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
@@ -151,7 +166,8 @@ def open_asks(
             "state": row["state"],
             "reason": row["reason"],
             "entered_at": row["opened"].isoformat(),
-            "asked": asked(row["opened"], now),
+            # A fault of the pipeline is the lane's resolver's, not the route's.
+            "asked": [to] if (to := resolver_of(row["detail"])) else asked(row["opened"], now),
             "held": len(row["held_ids"]),
             "held_ids": list(row["held_ids"]),
         }

@@ -562,7 +562,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             return {**who, "state": state.name, "transitions": sequence}
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
-        here = {"from_state": state.name, "from_kind": state.kind}
+        here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
 
         if state.decision:
             question = {
@@ -740,6 +740,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
+                # A red head whose output was not read (sy-red-carries-failure): the decision's
+                # cause is output-unavailable, which the table puts to a person whatever a
+                # policy or the item's default would say, and the CI stay's own run closes
+                # saying the fault is the pipeline's, not the change's. Only a table that takes
+                # the outcome brings it, so an item on an older table replays unchanged.
+                fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
+                here["left_detail"] = {**fault, "waiting": fault.get("reason")}
+                move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
