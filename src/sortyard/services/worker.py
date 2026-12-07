@@ -982,7 +982,9 @@ def _fixed_result(
             codes.append("-")
             unresolved.append(n)
             continue
-        code = ANSWERS[kind] + (str(keys.index(other)) if kind == "conflicts-with" else "")
+        code = ANSWERS[str(kind)] + (
+            str(keys.index(str(other))) if kind == "conflicts-with" else ""
+        )
         codes.append(code)
         if reason:
             reasons[str(n)] = reason[:TEXT_LIMIT]
