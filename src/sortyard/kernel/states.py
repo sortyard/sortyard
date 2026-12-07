@@ -21,6 +21,8 @@ from datetime import timedelta
 from importlib import resources
 from typing import Any
 
+from sortyard.kernel.owners import ANSWER, MADE_NEW, SELF_NEW, manifest
+
 ORIGIN = "@origin"
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
@@ -39,6 +41,11 @@ RULES_IN_TABLE = 9
 _RULE_KEYS = frozenset(
     {"review", "probe", "history", "progress", "slot", "not-by-table", "always-person"}
 )
+#: The first rules level with the forms P1 to P3 rest on (SY-DEC-040, the I117 amendment): a
+#: transition can require something of its outcome (`requires`), a state can say what counts as
+#: new input (`enter`), and owners' manifests are checked.
+FORMS = 10
+_FORM_KEYS = frozenset({"requires", "enter"})
 
 
 class StateTableError(ValueError):
@@ -125,6 +132,12 @@ class State:
     release: bool = False
     not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     always_person: tuple[str, ...] = ()
+    #: Rules level 10. `requires`: by outcome, what the outcome must bring for the transition to
+    #: be taken (`{"new": "head"}`: a head the destination was not entered with since the last
+    #: decision; `{"answered": "all"}`: an answer to every finding handed in). `enter`: the data
+    #: keys that count as new input for this state; a stage is entered only on one of them.
+    requires: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    enter: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -399,6 +412,9 @@ def load(text: str) -> StateTable:
         if state.release and not all(states[t].decision for t in _targets(state) if t in states):
             raise _fail(state.name, 'a slot = "release" state leads only to a decision')
 
+    if version >= FORMS and (found := _form_errors(states)):
+        raise FormErrors(found)
+
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:
         raise StateTableError(f"exactly one state must be initial; found {initial}")
@@ -450,8 +466,150 @@ def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> 
     keys = _RULE_KEYS & set(raw)
     if keys and version < RULES_IN_TABLE:
         raise _fail(name, f"{sorted(keys)}: rules level {RULES_IN_TABLE} keys (version = 9)")
-    state = _state(name, {k: v for k, v in raw.items() if k not in _RULE_KEYS}, reasons)
-    return _rules(name, raw, state) if keys else state
+    forms = _FORM_KEYS & set(raw)
+    if forms and version < FORMS:
+        raise _fail(name, f"{sorted(forms)}: rules level {FORMS} keys (version = {FORMS})")
+    plain = {k: v for k, v in raw.items() if k not in _RULE_KEYS | _FORM_KEYS}
+    state = _state(name, plain, reasons)
+    state = _rules(name, raw, state) if keys else state
+    return _forms(name, raw, state) if forms else state
+
+
+_REQUIRES = {"new": MADE_NEW, "answered": frozenset({"all"})}
+
+
+def _forms(name: str, raw: Mapping[str, Any], state: State) -> State:
+    """The level 10 forms of a state: `requires` and `enter`."""
+    found: dict[str, Any] = {}
+    if "requires" in raw:
+        requires = raw["requires"]
+        if not isinstance(requires, Mapping):
+            raise _fail(name, 'requires is { <outcome> = { new = "head" } or { answered = "all" } }')
+        kept: dict[str, Mapping[str, str]] = {}
+        for outcome, rule in requires.items():
+            if outcome not in state.next:
+                raise _fail(name, f"requires names {outcome!r}, which next does not handle")
+            if (
+                not isinstance(rule, Mapping)
+                or len(rule) != 1
+                or (form := next(iter(rule))) not in _REQUIRES
+                or rule[form] not in _REQUIRES[form]
+            ):
+                raise _fail(
+                    name,
+                    f"requires.{outcome} is {{ new = <one of {sorted(MADE_NEW)}> }} or "
+                    '{ answered = "all" }',
+                )
+            kept[str(outcome)] = {form: str(rule[form])}
+        found["requires"] = kept
+    if "enter" in raw:
+        enter = raw["enter"]
+        if not isinstance(enter, Mapping) or set(enter) != {"new"}:
+            raise _fail(name, 'enter is { new = ["<data key>", ...] }')
+        keys = _words(name, "enter.new", enter["new"])
+        if odd := sorted(set(keys) - SELF_NEW - MADE_NEW):
+            raise _fail(name, f"enter.new names {odd}; the keys are {sorted(SELF_NEW | MADE_NEW)}")
+        found["enter"] = keys
+    if state.terminal or state.decision:
+        raise _fail(name, "requires and enter are a work, queue or need state's forms")
+    return replace(state, **found)
+
+
+class FormErrors(StateTableError):
+    """Every rule of level 10 a table breaks across its states (`errors` lists them all)."""
+
+    def __init__(self, found: list[str]) -> None:
+        super().__init__("; ".join(found))
+        self.found = found
+
+
+def _form_errors(states: Mapping[str, State]) -> list[str]:
+    """The level 10 rules across states (P2, and the owners' manifests):
+
+    - every outcome a state's `next` names is one its owner reports, and every outcome its owner
+      reports is handled;
+    - a `requires = { new = k }` reads a key its outcome carries;
+    - a stage is entered only on input it has not seen: a transition into a state with
+      `enter.new` from another state's outcome brings one of those keys, either one new by its
+      nature or one its `requires` makes new. A decision's answer is a direction: it enters such
+      a state only when its `enter.new` names `direction`;
+    - every cycle made only of work states has a state with `enter.new`: without one, work can
+      go round on the same input with nothing to stop it.
+    """
+    found: list[str] = []
+    for state in states.values():
+        if state.terminal:
+            continue
+        reports = None if state.decision else manifest(state.owner, state.name)
+        if reports is not None:
+            for outcome in state.next:
+                if outcome not in reports:
+                    found.append(
+                        f"state {state.name!r}: next names {outcome!r}, which its owner "
+                        f"{state.owner!r} does not report"
+                    )
+            for outcome in reports:
+                if outcome not in state.next:
+                    found.append(
+                        f"state {state.name!r}: its owner {state.owner!r} reports {outcome!r}, "
+                        "which next does not handle"
+                    )
+        for outcome, rule in state.requires.items():
+            key = rule.get("new")
+            if key is not None and reports is not None and key not in reports.get(outcome, ()):
+                found.append(
+                    f"state {state.name!r}: requires.{outcome} reads {key!r}, which the outcome "
+                    "does not carry"
+                )
+        for outcome, target in state.next.items():
+            after = states.get(target)
+            if after is None or not after.enter:
+                continue
+            if state.decision:
+                carried, made = set(ANSWER), set()
+            else:
+                carried = set((reports or {}).get(outcome, ()))
+                rule = state.requires.get(outcome, {})
+                made = {rule["new"]} if "new" in rule else set()
+                if rule.get("answered") == "all":
+                    made.add("replies")
+            new = (carried & SELF_NEW) | made
+            if not new & set(after.enter):
+                found.append(
+                    f"state {state.name!r}: {outcome!r} leads to {target!r} on no new input: "
+                    f"{target!r} is entered on {list(after.enter)}, and {outcome!r} brings "
+                    f"{sorted(new) or 'nothing new'}"
+                )
+    found += _unguarded_cycles(states)
+    return found
+
+
+def _unguarded_cycles(states: Mapping[str, State]) -> list[str]:
+    """The cycles made only of work states with no state that has `enter.new`, one line each
+    (a strongly connected set of work states, in table order)."""
+    work = [name for name, state in states.items() if state.kind == "work"]
+    edges = {n: [t for t in states[n].next.values() if t in work] for n in work}
+    reach: dict[str, set[str]] = {}
+    for start in work:
+        seen, todo = set(), list(edges[start])
+        while todo:
+            at = todo.pop()
+            if at not in seen:
+                seen.add(at)
+                todo += edges[at]
+        reach[start] = seen
+    found, done = [], set()
+    for name in work:
+        if name in done or name not in reach[name]:
+            continue
+        ring = [n for n in work if n in reach[name] and name in reach[n]]
+        done |= set(ring)
+        if not any(states[n].enter for n in ring):
+            found.append(
+                f"states {ring}: a cycle of work states with no enter.new; work could go round "
+                "on the same input"
+            )
+    return found
 
 
 def errors(text: str) -> list[str]:
@@ -461,6 +619,8 @@ def errors(text: str) -> list[str]:
     passes on its own. Empty when `load` accepts the text."""
     try:
         load(text)
+    except FormErrors as error:
+        return list(error.found)
     except StateTableError as error:
         first = str(error)
     else:
@@ -521,6 +681,11 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 "not_by_table": {k: list(v) for k, v in state.not_by_table.items()},
                 "always_person": list(state.always_person),
             }
+        if table.version >= FORMS:
+            states[state.name]["rules"] |= {
+                "requires": {k: dict(v) for k, v in state.requires.items()},
+                "enter": list(state.enter),
+            }
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -542,6 +707,8 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "release": bool(raw.get("release")),
         "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
         "always_person": tuple(raw.get("always_person") or ()),
+        "requires": {k: dict(v) for k, v in (raw.get("requires") or {}).items()},
+        "enter": tuple(raw.get("enter") or ()),
     }
 
 
