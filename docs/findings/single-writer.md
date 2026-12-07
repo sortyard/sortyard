@@ -9,7 +9,8 @@ database credentials or cluster access, and no deployed environment may be used)
 rows themselves were not read here. What this change gives instead is the reading, from those
 records alone: `python -m sortyard.report.branch_movers --database <conninfo>` charges each
 review discarded as `moved` (a `reviewing` run followed by a run with `from_state = reviewing`
-and `cause = moved`) to:
+whose transition's ledger Event records `facts.outcome = moved`; the run itself has
+`cause = outcome`) to:
 
 - `earlier-stay`, naming the stays: an earlier stay of the item whose owner writes the branch
   (`executor`: building, fixing, fixing-checks) and whose deadline (its Job's deadline is the
@@ -34,3 +35,18 @@ Residual: the kubelet copies a changed Secret into a running pod at its next syn
 deleted Secret's last content, so a pod that pushes within that window is not refused by the
 file; the lease on the head `clone` saw still refuses a push over anything that moved. Revoking
 the earlier Job's installation token at GitHub would close the window; not done (scope).
+
+Open (left for a person, not closed by this change):
+
+- The race above is real: a pod that read `stay = open` and a live token before the patch
+  reaches its volume can push after the review started, the lease accepts it when the branch is
+  still at the reviewed head, and the review ends `moved`. The test supplies `closed` before the
+  push, so it does not cover the race. A synchronous fix: create the later stay's Job
+  suspended (`spec.suspend`) while any pod of an earlier dispatch of the item still exists
+  (pods would carry the item label), and resume it from `observe` once none does; a pod object
+  is gone only after its containers stopped. It needs a Job PATCH vendored into
+  `tests/contracts/kubernetes/openapi.json` and a fake that keeps a pod past its Job's delete.
+- The actor in the 39 production reviews is still unnamed: the records were not read, and the
+  report's deadline test names only a stay whose pod could have pushed, not one that did. A
+  person with database access runs the report against production and puts its output in the
+  pull request.
