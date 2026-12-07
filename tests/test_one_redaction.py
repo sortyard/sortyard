@@ -32,8 +32,13 @@ PAT = "github_pat_" + "11ABCDEFG0" * 4 + "_" + "x9Y8z7W6v5" * 5
 AWS = "AKIAIOSFODNN7EXAMPLE"
 DB_SECRET = "hunter2-probe-db-pass"
 DB = f"DB_PASSWORD={DB_SECRET}"
-SECRETS = (GHP, PAT, AWS, DB_SECRET)
-SAID = f"export GITHUB_TOKEN={GHP}\nGH_PAT {PAT}\naws {AWS}\n{DB}\n"
+QUOTED_SECRET = "quoted probe pass"  # a quoted value with spaces: masked whole
+QUOTED = f'DB_PASSWORD="{QUOTED_SECRET}"'
+# Text a check printed that no credential pattern recognises: withheld as printed text.
+OPAQUE = "opaque-7f3c1e9a-printed-by-a-check"
+BASE_CHECK = "base-check-zqx"  # a check name GitHub reported, not configured: withheld
+SECRETS = (GHP, PAT, AWS, DB_SECRET, QUOTED_SECRET, OPAQUE, BASE_CHECK)
+SAID = f"export GITHUB_TOKEN={GHP}\nGH_PAT {PAT}\naws {AWS}\n{DB}\n{QUOTED}\n{OPAQUE}\n"
 H, B = "a" * 40, "b" * 40
 
 FINDINGS = [
@@ -42,8 +47,12 @@ FINDINGS = [
 ]
 # The stays of one item, in order: each state and the detail it entered with.
 STAYS: list[tuple[str, dict[str, Any]]] = [
-    ("building", {"head": None, "note": f"started with {DB}"}),
-    ("checking", {"head": H, "proof": [{"what": f"ran {GHP}", "command": f"make {DB}"}]}),
+    ("building", {"head": None, "note": f"started with {DB}", f"key-{GHP}": 1}),
+    ("checking", {"head": H, "proof": [{"what": f"ran {GHP}", "command": f"make {QUOTED}"}]}),
+    (
+        "waiting",
+        {"need": "base-green", "base_head": B, "base_failed": [BASE_CHECK], "output": OPAQUE},
+    ),
     ("reviewing", {"head": H, "finding": "checks failed: test", "output": SAID, "failed": [AWS]}),
     ("fixing", {"head": H, "finding": FINDINGS[0]["key"], "findings": FINDINGS, "dropped": 0}),
     (
@@ -75,26 +84,27 @@ def record(ledger: Ledger, item: str) -> None:
     for n, (state, detail) in enumerate(STAYS, 1):
         declared = table.state(state)
         question = detail.get("question")
-        ledger.record(
-            {
-                "item": item,
-                "tenant": WS,
-                "sequence": n,
-                "state": state,
-                "state_kind": declared.kind,
-                "lifecycle": declared.lifecycle,
-                "owner": declared.owner,
-                "limit": declared.limit.text if declared.limit else None,
-                "reason": declared.reason,
-                "entered_at": (at + timedelta(minutes=n)).isoformat(),
-                "from_state": before,
-                "from_kind": None,
-                "cause": "start" if before is None else "outcome",
-                "outcome": None if before is None else "findings",
-                "decision": {"answer": "escalate", "question": question} if question else None,
-                "detail": detail,
-            }
-        )
+        transition = {
+            "item": item,
+            "tenant": WS,
+            "sequence": n,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": (at + timedelta(minutes=n)).isoformat(),
+            "from_state": before,
+            "from_kind": None,
+            "cause": "start" if before is None else "outcome",
+            "outcome": None if before is None else "findings",
+            "decision": {"answer": "escalate", "question": question} if question else None,
+            "detail": detail,
+        }
+        ledger.record(transition)
+        if declared.owner == "person":  # asked by an Event, as the lane runtime asks
+            ledger.escalate(transition, {**detail, "person_must_answer": True})
         before = state
 
 
@@ -131,7 +141,17 @@ def test_no_read_of_an_item_serves_a_probe_secret(api: Api) -> None:
     # stay, the open question, and the review's findings by place and blocking kind.
     runs = api.ws("GET", reads["listItemRuns"], "viewer").body["items"]
     assert [r["state"] for r in runs] == [state for state, _ in STAYS]
-    assert runs[2]["detail"]["head"] == H and "output" not in runs[2]["detail"]
+    reviewing = runs[[r["state"] for r in runs].index("reviewing")]["detail"]
+    assert reviewing["head"] == H and "output" not in reviewing
+    # The escalation Event carries the escalated stay's detail as its facts: redacted as the
+    # stay is, its typed facts kept.
+    (asked,) = [
+        e
+        for e in api.ws("GET", reads["getItemTimeline"], "viewer").body["items"]
+        if e["transition"]["name"] == "escalation"
+    ]
+    assert asked["facts"]["person_must_answer"] is True and asked["facts"]["unresolved"] == [1]
+    assert "reason" not in asked["facts"] and "output" not in asked["facts"]["question"]["detail"]
     timeline = api.ws("GET", reads["getItemTimeline"], "viewer").body["items"]
     assert len(timeline) >= len(STAYS)
     item = api.ws("GET", reads["getItem"], "viewer").body
@@ -140,3 +160,43 @@ def test_no_read_of_an_item_serves_a_probe_secret(api: Api) -> None:
     found = api.ws("GET", reads["getItemFindings"], "viewer").body
     (review,) = [r for r in found["rounds"] if r["kind"] == "review"]
     assert review["findings"] == [{"index": 0, "kind": "security"}, {"index": 1, "kind": None}]
+
+
+def test_a_persons_inputs_on_the_timeline_are_kept_whole_and_masked() -> None:
+    """An amendment's or an answer's input Event (a spec, a scope, links, previous and new) is
+    a person's words, not workflow evidence: kept as given, `detail` keys and all, with
+    credential-shaped text masked."""
+    spec = {"outcome": "o", "detail": {"reason": "why the spec says so"}, "note": GHP}
+    for name in ("amend", "answer"):
+        entry = {"transition": {"name": name}, "facts": {"previous": {"spec": spec}}}
+        served = handlers._served(entry)
+        shown = served["facts"]["previous"]["spec"]
+        assert shown["detail"] == {"reason": "why the spec says so"} and not leaked(served)
+
+
+def test_a_quoted_or_keyed_credential_is_masked_whole() -> None:
+    masked = handlers._masked({f"k-{GHP}": f"run {QUOTED} then", "x": "TOKEN='a b c'"})
+    assert not leaked(masked) and "a b c" not in json.dumps(masked)
+
+
+@requires_postgres
+def test_get_item_masks_a_credential_in_the_items_spec() -> None:
+    """A spec a person gave with a credential in it: getItem masks it, as the timeline does."""
+    from tests.api_harness import FakeStarts
+    from tests.kernel_db import SPEC
+    from tests.worker_harness import LANE
+
+    kernel = handlers.Kernel({LANE.name: LANE}, FakeStarts())
+    for api in running_api(kernel=kernel):
+        spec = {**SPEC, "outcome": f"rotate {GHP} and {AWS}"}
+        asked = {
+            "id": "SPEC-1",
+            "project_id": "proj-a",
+            "title": "t",
+            "lane": LANE.name,
+            "repository": "walwarden/app",
+            "spec": spec,
+        }
+        assert api.ws("POST", "/items", "operator", asked).status == 201
+        reply = api.ws("GET", "/items/SPEC-1", "viewer")
+        assert reply.status == 200 and not leaked(reply.body), reply.body

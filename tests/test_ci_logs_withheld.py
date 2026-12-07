@@ -6,10 +6,13 @@ repeat any credential a check printed:
 1. getItem served the current stay's detail through `_evidence` only, so a red stay's `output`,
    a red-on-base wait's base log and an unrelated-failure decision's check and fixer logs were
    returned. It now serves the detail as listItemRuns does.
-2. A rollback to fee0fc9 (the rollback floor) serves stored records with that release's filter,
-   which withholds `output` at any depth but not the key names 358f800 added. The raw logs are
-   now stored nested under an `output` key; the readers (the fix brief, the decision) take both
-   that shape and the flat one 358f800 wrote.
+2. A rollback to fee0fc9 serves stored records with that release's listItemRuns filter, which
+   withholds `output` at any depth but not the key names 358f800 added. The raw logs are now
+   stored nested under an `output` key; the readers (the fix brief, the decision) take both
+   that shape and the flat one 358f800 wrote. This covers fee0fc9's listItemRuns only: its
+   getItem and getItemTimeline serve `output` (as they did for its own red stays), so once the
+   one redaction (audit S1) is installed, the release that carries it is the rollback floor for
+   item reads (estate-gitops README).
 """
 
 from __future__ import annotations
