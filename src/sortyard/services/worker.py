@@ -896,8 +896,18 @@ def _stuck(answer: str) -> str:
 
 # The one-pass workflow (SY-DEC-043): a fix's answer per finding, by code, and those that settle a
 # finding of a blocking kind. `fixed` counts only when the round committed.
-ANSWERS = {"fixed": "f", "already-fixed": "a", "stale": "s", "disagree": "d", "conflicts-with": "c"}
+# `unrelated-failure` answers a failing check, not a review finding (sy-red-on-base, plan C3):
+# the check's failure is not the change's; a person decides with both outputs.
+ANSWERS = {
+    "fixed": "f",
+    "already-fixed": "a",
+    "stale": "s",
+    "disagree": "d",
+    "conflicts-with": "c",
+    "unrelated-failure": "u",
+}
 SETTLED = ("fixed", "already-fixed", "stale")
+UNRELATED = "unrelated-failure"
 PROOF_KINDS = ("tests", "system")  # a build's proof shows both: the tests, and the system run
 PROOF_COMMAND = 200  # characters of a proof's command kept on the result
 
@@ -1007,6 +1017,38 @@ def _fixed_result(
     return result
 
 
+def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any] | None:
+    """A failing check's fix that committed nothing and answered a failed check the brief handed
+    (`unrelated`) unrelated-failure with a reason (sy-red-on-base): its result, the answers by
+    index in the brief's order ("u", or "-" for a check not so answered) and their reasons, cut
+    to fit the termination message. None when the brief hands none or none is so answered."""
+    handed = [str(name) for name in brief.get("unrelated") or [] if isinstance(name, str)]
+    given = _said(answer, "answers") if handed else None
+    if not isinstance(given, Mapping):
+        return None
+    codes, reasons = [], {}
+    for n, name in enumerate(handed):
+        said = given.get(name)
+        said = said if isinstance(said, Mapping) else {}
+        reason = said.get("reason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        if said.get("answer") == UNRELATED and reason:
+            codes.append(ANSWERS[UNRELATED])
+            reasons[str(n)] = reason[:TEXT_LIMIT]
+        else:
+            codes.append("-")
+    if not reasons:
+        return None
+    result: dict[str, Any] = {"outcome": UNRELATED, "head": head}
+    result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
+        longest = max(reasons, key=lambda n: len(reasons[n]))
+        reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
+        if not reasons[longest]:
+            del reasons[longest]
+    return result
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the agent to end, then report: push its commits, or read its review."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
@@ -1051,6 +1093,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             return _built(brief, answer, before)
         if mode == "fix" and (answered := _fixed_result(brief, answer, before, False)):
             return answered
+        if mode == "fix" and (unrelated := _unrelated_result(brief, answer, before)):
+            return unrelated
         return {"outcome": "no-change", "head": before}
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)

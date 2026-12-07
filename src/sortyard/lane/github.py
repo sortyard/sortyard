@@ -61,7 +61,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, Payload
+from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RED_ON_BASE, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -92,6 +92,10 @@ UNREAD_LOOKS = 2
 # the API's history of an item's stays withholds them (listItemRuns).
 CHECKS_CONFIGURED = "checks_configured"
 DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Actions is down
+# The need an item waits on while the checks its head failed are red on its base's head too
+# (sy-red-on-base, plan C3): the wait polls the base head and ends (operational) once those
+# checks have passed there. Its detail names the repository, the base and the checks.
+BASE_GREEN = "base-green"
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # How many merges of the base on top of the reviewed commit are followed before giving up.
@@ -575,6 +579,46 @@ def readable(output: Any) -> bool:
     return True
 
 
+def failed_tests(output: Any) -> dict[str, set[str]]:
+    """The failed tests each failed check's read `output` names, by check (none when unread)."""
+    checks = output.get("checks") if isinstance(output, Mapping) else None
+    found: dict[str, set[str]] = {}
+    for entry in checks if isinstance(checks, list) else []:
+        failure = entry.get("failure") if isinstance(entry, Mapping) else None
+        tests = failure.get("failed_tests") if isinstance(failure, Mapping) else None
+        if isinstance(tests, list):
+            named = {str(t.get("test")) for t in tests if isinstance(t, Mapping) and t.get("test")}
+            found[str(entry.get("check"))] = named
+    return found
+
+
+def base_head(port: GitHub, token: Token, target: Target) -> str | None:
+    """The commit the base branch is at, or None when GitHub does not list it."""
+    ref = f"refs/heads/{target.base}"
+    listed = port.refs(token, target.repository, f"heads/{target.base}")
+    return next((r.sha for r in listed if r.name == ref), None)
+
+
+def base_green(port: GitHub, target: Target, detail: Mapping[str, Any]) -> bool | None:
+    """The wait on `BASE_GREEN` (sy-red-on-base): True once every check the wait names has
+    passed on the base branch's current head, False while one is still red there, None while one
+    is pending (or the base cannot be read). No check is re-run (SY-DEC-040: rerun 0)."""
+    names = detail.get("base_failed")
+    if not isinstance(names, list) or not names:
+        return None
+    token = port.token(target.repository, {"contents": "read", "checks": "read"})
+    base = base_head(port, token, target)
+    if base is None:
+        return None
+    runs = port.checks(token, target.repository, base)
+    latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+    if any(str(n) in latest and latest[str(n)].failed for n in names):
+        return False
+    if all(str(n) in latest and latest[str(n)].done for n in names):
+        return True
+    return None
+
+
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch.
 
@@ -632,6 +676,10 @@ class CiAdapter(_Adapter):
             seen = {**seen, "resolver": target.resolver}
         if state == "red":
             red = self._red(call, token, target, pull, names)
+            if isinstance(offered, list) and RED_ON_BASE in offered:
+                on_base = self._on_base(call, token, target, names, red["output"])
+                if on_base is not None:  # no fix: the item waits on the base going green
+                    return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
             if takes and not readable(red["output"]):
                 unread = self._unread(call, stay, pull, {**seen, **named, **red})
                 if unread.outcome is not None or not call.get("runless"):
@@ -650,6 +698,41 @@ class CiAdapter(_Adapter):
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
+
+    def _on_base(
+        self, call: Payload, token: Token, target: Target, names: list[str], output: Any
+    ) -> dict[str, Any] | None:
+        """The wait on the base when every check the head failed failed on the base branch's
+        head too, on the same tests (sy-red-on-base): where both reads name failed tests, every
+        test the head failed failed on the base as well, so a head failing a test of its own is
+        not held. None when the base is not red on them (or its head cannot be read)."""
+        base = base_head(self._port, token, target)
+        if base is None:
+            return None
+        runs = self._port.checks(token, target.repository, base)
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+        if not names or not all(n in latest and latest[n].failed for n in names):
+            return None
+        read = getattr(self._port, "failed_output", None)
+        said = read(token, target.repository, base, names, call) if read else None
+        ours, theirs = failed_tests(output), failed_tests(said)
+        for name in names:
+            if ours.get(name) and name in theirs and not ours[name] <= theirs[name]:
+                return None
+        why = (
+            f"the checks {', '.join(names)} failed on the base {target.base} at {base} too: "
+            "not this change's failure; no fix is sent, the item waits for the base to go "
+            "green, then is brought up to date and checked again"
+        )
+        return {
+            "need": BASE_GREEN,
+            "repository": target.repository,
+            "base": target.base,
+            "base_head": base,
+            "base_failed": list(names),
+            "base_output": said,
+            "reason": why,
+        }
 
     def _runless(self, call: Payload, pull: Pull, seen: dict[str, Any]) -> Observation:
         """A head no check run started for, at the limit, on a stay that takes output-unavailable:

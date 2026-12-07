@@ -43,7 +43,10 @@ PERSON_ANSWERS = (
     "continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec",
     "re-scope", "relink", "restart", "withdraw", "wait",
 )  # fmt: skip
-CAUSES = ("unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered")
+CAUSES = (
+    "unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered",
+    "unrelated-failure",
+)  # fmt: skip
 NEW_SPEC = {
     "outcome": "the changed outcome",
     "acceptance": [{"name": "the changed test", "test": "tests/test_changed.py"}],

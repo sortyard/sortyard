@@ -1567,11 +1567,17 @@ def list_item_runs(req: Request) -> Reply:
 # (SY-DEC-043) are the detail of the stay the fix left for. Served as the listItemRuns rules
 # allow: each finding by its place and its blocking kind, an answer by its code, never a key,
 # a text or a reason a worker wrote.
-ANSWER_CODES = {"f": "fixed", "a": "already-fixed", "s": "stale", "d": "disagree"}
+ANSWER_CODES = {
+    "f": "fixed",
+    "a": "already-fixed",
+    "s": "stale",
+    "d": "disagree",
+    "u": "unrelated-failure",  # a failing check's, not a finding's (sy-red-on-base)
+}
 SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.worker.SETTLED
 CONFLICTS = re.compile(r"c(\d+)")
 # A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
-ANSWER_TEXT = re.compile(r"(?:[fasd-]|c\d{1,4})(?:,(?:[fasd-]|c\d{1,4}))*")
+ANSWER_TEXT = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
 _FINDING_RUNS = (
     "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
     " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"

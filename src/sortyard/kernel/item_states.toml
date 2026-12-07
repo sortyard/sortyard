@@ -27,6 +27,16 @@
 #                       answers itself, puts it to a person (sy-red-carries-failure): its cause
 #                       is output-unavailable, always a person's, whatever a policy or the item's
 #                       default says. A head no check run started for by the limit is too.
+#                       Red on the base too (sy-red-on-base, plan C3): a red head whose failed
+#                       checks are red on the base branch's head as well is red-on-base, not red:
+#                       no fix is sent, and the item waits (waiting, or waiting-after-fix) on the
+#                       need base-green, which polls the base head's checks; green there, it goes
+#                       back to the checks, where a red head behind its base is first brought up
+#                       to date, and is checked again. No check is re-run (SY-DEC-040: rerun 0).
+#   fixing, fixing-checks
+#                       a fixer may answer a failing check unrelated-failure (with why): nothing
+#                       is pushed, and one decision, which the table never answers itself, carries
+#                       both outputs, the failed checks' and the fixer's (sy-red-on-base).
 #   merging             conflict: fixing; moved (the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #
@@ -275,7 +285,7 @@ probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision" }
+next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision", red-on-base = "waiting" }
 
 [states.checking-after-fix]
 owner = "ci-adapter"
@@ -283,7 +293,7 @@ probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision" }
+next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision", red-on-base = "waiting-after-fix" }
 
 [states.reviewing]
 owner = "reviewer"
@@ -299,7 +309,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -307,7 +317,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "decision", stuck = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
@@ -333,7 +343,7 @@ next = { closed = "checking-after-fix", operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
@@ -351,6 +361,7 @@ unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart"
 unresolved = ["continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 no-change = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 stuck = ["continue", "choose", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+unrelated-failure = ["recheck", "continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unanswered = ["withdraw", "wait"]
