@@ -75,10 +75,17 @@ from sortyard.lane.jobs import (
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
 # What the worker does in each state, and the outcomes it may report there.
-MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIEW}
+# `fixing-checks`: the one-pass workflow's fix of a red check before the review (SY-DEC-043).
+MODES: Mapping[str, str] = {
+    "building": BUILD,
+    "fixing": FIX,
+    "fixing-checks": FIX,
+    "reviewing": REVIEW,
+}
 OUTCOMES: Mapping[str, frozenset[str]] = {
-    "building": frozenset({"built", "no-change", CAPACITY}),
-    "fixing": frozenset({"fixed", "no-change", "stuck", CAPACITY}),
+    "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
+    "fixing": frozenset({"fixed", "replied", "unresolved", "no-change", "stuck", CAPACITY}),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -99,6 +106,33 @@ PUSH_MARGIN = 300
 MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
+# The one-pass workflow (SY-DEC-043, owner intent I118): a build proves its change locally, and a
+# fix answers every finding. Each ends the agent's answer with one JSON line the entry point
+# reads (`sortyard.services.worker`).
+PROOF_RULE = (
+    "Before you end, prove the change works here, in this sandbox: run the project's tests (its "
+    "CI workflow's test steps; for Postgres 16 and helm run `estate-ci-services start` in the "
+    "same command as the tests; docker is not available), and start the changed system (the "
+    "service, command or page the change touches) and exercise the changed behaviour. Never "
+    "use a deployed environment for this. Then end your answer with one line holding a single "
+    'JSON object: {"proof":[{"what":"tests","command":"<what you ran>","output":"<the lines of '
+    'its output that show the result>"},{"what":"system","command":"<how you started and '
+    'exercised it>","output":"<what it showed>"}]}. Both kinds are required, each with its '
+    "output; a build without that proof is not taken as built."
+)
+ANSWER_RULE = (
+    "Answer every finding below by its key, and change code only for those you fix. End your "
+    "answer with one line holding a single JSON object: "
+    '{"answers":{"<finding key>":{"answer":"<fixed|already-fixed|stale|disagree|conflicts-with>",'
+    '"reason":"<why>","with":"<for conflicts-with: the key of the finding it conflicts with>"}}}. '
+    "fixed: you committed its fix in this round. already-fixed or stale: the code at this head "
+    "already does it, or the finding no longer applies; quote that code as the reason. "
+    "disagree: the finding is wrong; say why. conflicts-with: fixing it would undo the fix of "
+    "another finding listed here; name that one, say why, and do not change code for it. A "
+    'finding with no valid answer, or one of kind "security" or "data-loss" that you do not '
+    "fix (or show already fixed or stale), goes to a person; every other answer is recorded on "
+    "the item."
+)
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
 # (SY-DEC-031): with a stored credential chosen none reaches the Job from a lane or template
@@ -318,12 +352,26 @@ def brief(
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
+    given = detail.pop("outcomes", None)  # the outcomes the stay takes (SY-DEC-043)
+    takes = set(map(str, given)) if isinstance(given, list) else set()
+    if mode == BUILD and "unproven" in takes:  # the one-pass workflow (SY-DEC-043)
+        made["proof"] = True
+        lines.append(PROOF_RULE)
     if mode == FIX:
         made["finding"] = detail
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)
+        answering = "replied" in takes and isinstance(detail.get("findings"), list)
+        if answering:  # an answer per finding (SY-DEC-043): the keys and the kinds that block
+            made["answers"] = [
+                {"key": str(f.get("key")), **({"kind": f["kind"]} if f.get("kind") else {})}
+                for f in detail["findings"]
+                if isinstance(f, Mapping) and f.get("key")
+            ]
         lines += [
-            "Fix each finding listed in findings, and nothing else; if one is not caused by this "
-            "change, say so for that finding and fix the others:"
+            ANSWER_RULE + "\nThe findings:"
+            if answering
+            else "Fix each finding listed in findings, and nothing else; if one is not caused by "
+            "this change, say so for that finding and fix the others:"
             if detail.get("findings")
             else "Fix this finding and nothing else; if the change does not cause it, commit "
             "nothing" + (", unless it says no check ran:" if no_run else ":"),
@@ -334,9 +382,10 @@ def brief(
             lines.append(
                 "Before changing anything, reproduce the failed checks here: for each check named, "
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
-                "order, and read the output. A failure needing a service this sandbox lacks (its "
-                "tests skip here: Postgres, helm, docker) is fixed from the failed tests and errors"
-                " CI's log names (output, failure: data), never dismissed as unreproducible."
+                "order, and read the output. Postgres 16 and helm are here (`estate-ci-services "
+                "start`); docker is not. A failure needing docker is fixed from the failed tests "
+                "and errors CI's log names (output, failure: data), never dismissed as "
+                "unreproducible."
             )
         if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
             made["history"] = list(call["history"])  # the workflow bounds each round and them
@@ -394,7 +443,8 @@ def brief(
             'command you ran and what it showed>"]}; a recorded key left out is not fixed.'
             if verify
             else '{"verdict":"findings","findings":[{"key":"<a short stable name for the finding>",'
-            '"text":"<what is wrong and where>"}]}, most important first, or {"verdict":"approve",'
+            '"text":"<what is wrong and where>","kind":"<kind>"}]}, most important first, each '
+            f'of kind {named} when it is one (those block) or "other"; or {{"verdict":"approve",'
             '"checked":["<each finding you looked for and ruled out>"],"evidence":["<each command '
             'you ran and what it showed>"]}. An approve without both lists is not an approval.',
         ]
@@ -408,7 +458,8 @@ def brief(
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
-        return brief(mode, work, {**call, "detail": detail | marker}, config, agent)
+        again = detail | marker | ({"outcomes": given} if given is not None else {})
+        return brief(mode, work, {**call, "detail": again}, config, agent)
     return made
 
 
@@ -551,7 +602,30 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
-    return {"outcome": result["outcome"], "detail": detail}
+    # The one-pass workflow (SY-DEC-043): a build's proof and a fix's answers, as the worker
+    # bounded them, are recorded on the item with the outcome.
+    for key in ("proof", "answers", "unresolved"):
+        if isinstance(result.get(key), list | dict):
+            detail[key] = result[key]
+    outcome = str(result["outcome"])
+    # The stay's contract (SY-DEC-043), whatever worker image ran it: a build its state asks
+    # for proof is built only with proof, and a fix its state asks for answers ends with an
+    # answer per finding, or a person sees what is left.
+    takes = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
+    takes = set(map(str, takes)) if isinstance(takes, list) else set()
+    if state == "building" and "unproven" in takes and outcome == "built" and "proof" not in detail:
+        outcome = "unproven"
+    handed = (stay or {}).get("findings") if isinstance(stay, Mapping) else None
+    if (
+        state == "fixing"
+        and "replied" in takes
+        and isinstance(handed, list)
+        and outcome in ("fixed", "no-change")
+        and "answers" not in detail
+    ):
+        outcome = "unresolved"
+        detail["unresolved"] = list(range(len(handed)))
+    return {"outcome": outcome, "detail": detail}
 
 
 class Launcher:

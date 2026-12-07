@@ -310,6 +310,7 @@ def _verified(
 
 
 CHECKING, REVIEWING = "checking", "reviewing"
+EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
@@ -521,6 +522,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         sent = detail
         if state.name in rules.review and table.version > 8:
             sent = {**detail, "blocking": list(rules.review[state.name])}
+        if table.version > 8 and state.owner == EXECUTOR:
+            # The outcomes the state takes: a build asked for proof, a fix asked for an answer
+            # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
+            # credential is asked the same.
+            sent = {**sent, "outcomes": sorted(state.next)}
         await ctx.step(
             RECORD_STEP,
             {

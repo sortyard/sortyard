@@ -89,7 +89,11 @@ def condition(text):
     return re.sub(r"[0-9a-f]{40}([0-9a-f]{24})?", "<head>", str(text))
 
 
-if action.startswith("commit:"):
+if action.startswith("commit-say:"):  # commit the file, then answer the rest
+    _, name, said = action.split(":", 2)
+    commit(name)
+    print(said)
+elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
 elif action.startswith("fix-or-stuck:"):
     # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by

@@ -1297,7 +1297,7 @@ def get_item_timeline(req: Request) -> Reply:
     return Reply(
         200,
         {
-            "items": ledger.timeline(req.conn, req.workspace_id, item_id) or [],
+            "items": _evidence(ledger.timeline(req.conn, req.workspace_id, item_id) or []),
             "definitions": pinned[0] if pinned is not None else None,
         },
     )
@@ -1363,7 +1363,7 @@ def _masked(value: Any) -> Any:
 # reviewer runs the branch's code, so what either writes can repeat any credential those
 # printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
 # required check or the branch's code put in it.
-PRINTED = frozenset({"output", "reason", "said"})
+PRINTED = frozenset({"output", "reason", "said", "reasons"})
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
 # is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
@@ -1458,6 +1458,30 @@ def _named(value: Any) -> Any:
         for key, inner in value.items()
         if key not in NAMES
     }
+
+
+def _evidence(value: Any) -> Any:
+    """`value` (an item's detail, or a timeline entry) with a build's proof shown as what was
+    run (each command, masked) and a fix's answers as their codes (SY-DEC-043), at any depth:
+    what a command printed and what a fixer wrote can repeat a credential, and are kept on the
+    item's record, not served."""
+    if isinstance(value, list):
+        return [_evidence(inner) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    shown: dict[str, Any] = {}
+    for key, inner in value.items():
+        if key == "proof" and isinstance(inner, list):
+            shown[key] = [
+                {k: _masked(p[k]) for k in ("what", "command") if k in p}
+                for p in inner
+                if isinstance(p, dict)
+            ]
+        elif key == "answers" and isinstance(inner, dict):
+            shown[key] = {"codes": inner["codes"]} if isinstance(inner.get("codes"), str) else {}
+        else:
+            shown[key] = _evidence(inner)
+    return shown
 
 
 def _when(value: datetime | None) -> str | None:
@@ -1671,7 +1695,7 @@ def get_item(req: Request) -> Reply:
         {
             **found,
             "entered_at": entered.isoformat() if entered else None,
-            "detail": found["detail"] or {},
+            "detail": _evidence(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

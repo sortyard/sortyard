@@ -274,7 +274,8 @@ def _verdict(
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
+    found = [_finding(finding, TEXT_LIMIT, blocking) for finding in findings]
+    kept = _unique(sorted(found, key=lambda f: "kind" not in f), ())  # blocking ones kept first
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -288,6 +289,11 @@ def _verdict(
     while not fits() and len(kept) > 1:
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
+    left = sum("kind" in f for f in found) - sum("kind" in f for f in kept)
+    if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
+        more = f"{left + ('kind' in kept[-1])} more {' or '.join(blocking)} findings did not fit"
+        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
+        result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
     return result
@@ -884,6 +890,119 @@ def _stuck(answer: str) -> str:
     return reason.strip()[:TEXT_LIMIT] if isinstance(reason, str) else ""
 
 
+# The one-pass workflow (SY-DEC-043): a fix's answer per finding, by code, and those that settle a
+# finding of a blocking kind. `fixed` counts only when the round committed.
+ANSWERS = {"fixed": "f", "already-fixed": "a", "stale": "s", "disagree": "d", "conflicts-with": "c"}
+SETTLED = ("fixed", "already-fixed", "stale")
+PROOF_KINDS = ("tests", "system")  # a build's proof shows both: the tests, and the system run
+PROOF_COMMAND = 200  # characters of a proof's command kept on the result
+
+
+def _said(answer: str, key: str) -> Any:
+    """`key` of the last line of the agent's answer that is a JSON object holding it. The
+    estate wrapper may print a notice after the model's answer: the line is looked for."""
+    for line in reversed(answer.splitlines()):
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, Mapping) and key in said:
+            return said[key]
+    return None
+
+
+def _proof(answer: str) -> list[dict[str, str]]:
+    """A build's local proof (SY-DEC-043): what it ran and what that printed, at least one of
+    each kind in PROOF_KINDS, every entry with its output. Empty when the proof falls short."""
+    given = _said(answer, "proof")
+    if not isinstance(given, list):
+        return []
+    proof = []
+    for entry in given:
+        if not isinstance(entry, Mapping) or entry.get("what") not in PROOF_KINDS:
+            return []
+        command, output = entry.get("command"), entry.get("output")
+        if not (isinstance(command, str) and command.strip()):
+            return []
+        if not (isinstance(output, str) and output.strip()):
+            return []
+        proof.append(
+            {"what": entry["what"], "command": command.strip()[:PROOF_COMMAND], "output": output}
+        )
+    return proof if {p["what"] for p in proof} == set(PROOF_KINDS) else []
+
+
+def _bounded_proof(result: dict[str, Any]) -> dict[str, Any]:
+    """`result` with its proof cut to fit the termination message: one entry of each kind
+    kept first, then outputs cut, each to at least its first line's start."""
+    proof = result["proof"]
+    firsts = [next(p for p in proof if p["what"] == kind) for kind in PROOF_KINDS]
+    result["proof"] = firsts + [p for p in proof if p not in firsts]
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and len(result["proof"]) > 2:
+        result["proof"].pop()
+    while len(json.dumps(result).encode()) > RESULT_BUDGET:
+        longest = max(result["proof"], key=lambda p: len(p["output"]))
+        if len(longest["output"]) <= 40:
+            break
+        longest["output"] = longest["output"][: len(longest["output"]) * 3 // 4]
+    return result
+
+
+def _fixed_result(
+    brief: Mapping[str, Any], answer: str, head: str, committed: bool
+) -> dict[str, Any] | None:
+    """A fix's result when its brief handed findings to answer (SY-DEC-043), else None.
+
+    Every finding handed in needs a valid answer: `fixed` only with a commit this round,
+    `already-fixed` and `stale` with a reason (the code that does it), `disagree` with a reason,
+    `conflicts-with` naming another finding handed in and why. A finding without one, or of a
+    blocking kind answered other than fixed, already fixed or stale, is unresolved: a person
+    sees it. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
+    result by index in the brief's order (`answers.codes`, "c<n>" naming the other finding),
+    their reasons beside them, cut to fit the termination message."""
+    handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
+    if not handed:
+        return None
+    given = _said(answer, "answers")
+    given = given if isinstance(given, Mapping) else {}
+    keys = [str(f["key"]) for f in handed]
+    codes, reasons, unresolved = [], {}, []
+    for n, finding in enumerate(handed):
+        said = given.get(keys[n])
+        said = said if isinstance(said, Mapping) else {}
+        kind, reason = said.get("answer"), said.get("reason")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        other = said.get("with")
+        valid = kind in ANSWERS and (
+            (kind == "fixed" and committed)
+            or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
+            or (kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n])
+        )
+        if not valid:
+            codes.append("-")
+            unresolved.append(n)
+            continue
+        code = ANSWERS[str(kind)] + (
+            str(keys.index(str(other))) if kind == "conflicts-with" else ""
+        )
+        codes.append(code)
+        if reason:
+            reasons[str(n)] = reason[:TEXT_LIMIT]
+        if finding.get("kind") in BLOCKING and kind not in SETTLED:
+            unresolved.append(n)
+    outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
+    result: dict[str, Any] = {"outcome": outcome, "head": head}
+    result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
+    if unresolved:
+        result["unresolved"] = unresolved
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
+        longest = max(reasons, key=lambda n: len(reasons[n]))
+        reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
+        if not reasons[longest]:
+            del reasons[longest]
+    return result
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the agent to end, then report: push its commits, or read its review."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
@@ -925,7 +1044,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if record.get("continued"):  # the earlier work it continued is the build: on the remote
             if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [before]:
                 raise WorkerError(f"the remote branch {branch} moved since the build began")
-            return {"outcome": "built", "head": before}
+            return _built(brief, answer, before)
+        if mode == "fix" and (answered := _fixed_result(brief, answer, before, False)):
+            return answered
         return {"outcome": "no-change", "head": before}
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
@@ -935,7 +1056,23 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         raise WorkerError(
             f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
         )
-    return {"outcome": "built" if mode == "build" else "fixed", "head": head}
+    if mode == "build":
+        return _built(brief, answer, head)
+    return _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
+
+
+def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
+    """A build's result: built, or when its brief asked for local proof (SY-DEC-043) and the
+    answer gives none (or too little), unproven; the proof is carried, cut to fit."""
+    if not brief.get("proof"):
+        return {"outcome": "built", "head": head}
+    proof = _proof(answer)
+    if not proof:
+        return {"outcome": "unproven", "head": head}
+    result = _bounded_proof({"outcome": "built", "head": head, "proof": proof})
+    if len(json.dumps(result).encode()) > RESULT_BUDGET:
+        return {"outcome": "unproven", "head": head}
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:

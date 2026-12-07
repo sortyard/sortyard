@@ -199,7 +199,7 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # gives (`sortyard.lane.worker.MODES`).
     workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
     decider = next(s.owner for s in image.states.values() if s.decision)
-    modes = {name: image.states[name].owner for name in MODES}
+    modes = {name: ("reviewer" if mode == "review" else "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
             continue

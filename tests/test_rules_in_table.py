@@ -121,6 +121,10 @@ def _seen(fakes: Fakes) -> tuple[list[Any], list[Any], list[Any]]:
     # report by: they are the version 8 kinds, and set aside for the comparison.
     blocking = [c["detail"].pop("blocking") for c in fakes.calls if "blocking" in c["detail"]]
     assert all(kinds == ["security", "data-loss"] for kinds in blocking), blocking
+    # A level 9 executor call names the outcomes its state takes (SY-DEC-043): set aside too.
+    for c in fakes.calls:
+        if "outcomes" in c["detail"]:
+            assert c["detail"].pop("outcomes") == sorted(V9.states[c["state"]].next)
     calls = [
         (c["state"], c["cause"], c.get("action"), c["detail"], c.get("history"))
         for c in fakes.calls
