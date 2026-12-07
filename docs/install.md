@@ -309,7 +309,13 @@ one-pass contract (its agent is asked for the proof and the answers, and a build
 is `unproven`, a decision), or adopt the earlier table at the workspace through the definition
 registry (`POST .../definitions/state-table/versions`) to keep the verify-round flow.
 `definitions.adoptLevel` governs only which rules level an adoption may store; it does not pick
-the default. Items already admitted keep the table they were pinned to; after a rollback to a
+the default. **Proof the worker runs (SY-DEC-043 amendment T1).** From the release that
+carries it, the proof is no longer what the agent prints: each repository a lane pushes to
+declares `proof = { tests = "...", system = "...", seconds = N }` on its `[[repositories]]`
+entry (`lane_example.toml`), and the worker runs both in a container of its own (no secret, no
+view of the agent's workspace) on the committed head. A repository without it has every build
+`unproven`: declare the proof of each repository before admitting work on that release, and
+rebuild every lane's worker image on it (the Job gains the `proof` container). Items already admitted keep the table they were pinned to; after a rollback to a
 release before the one-pass contract (sortyard 00a0eb5 and earlier read it; 1a1ce46 and
 earlier do not), an item pinned to the one-pass table whose stay reports `unproven`,
 `replied` or `unresolved` waits out its limit and goes to a decision. Remove: `helm uninstall sortyard -n sortyard`; the

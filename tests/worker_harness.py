@@ -37,6 +37,7 @@ name = "walwarden/app"
 [[repositories]]
 name = "walwarden/infra"
 workflow-files = true
+proof = {{ tests = "./test.sh", system = "./smoke.sh", seconds = 600 }}
 
 [[secrets]]
 name = "DEPLOY_TOKEN"
@@ -115,6 +116,20 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
     print(said)
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+    answer_the_brief()
+elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
+    handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
+    stash = handoff / "stash"
+    stash.mkdir()
+    (stash / "left.txt").write_text("left by the agent\n")
+    stash.chmod(0)
+    (handoff / "head.bundle").write_text("not a bundle")
+    commit(action.split(":", 1)[1])
+    answer_the_brief()
+elif action.startswith("commit-dirty:"):  # commit one file, leave another uncommitted
+    _, name, left = action.split(":", 2)
+    commit(name)
+    pathlib.Path(left).write_text("left uncommitted by the agent\n")
     answer_the_brief()
 elif action.startswith("fix-or-stuck:"):
     # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by
@@ -254,7 +269,26 @@ def run_worker(
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
-    for step in ("clone", "agent", "push"):
+    # A Job that proves (T1) has the `proof` container, which `push` waits for: run between.
+    proving = bool(brief.get("proof")) and isinstance(brief.get("proof_run"), dict)
+    if proving:
+        for named in ("handoff", "proofkeys", "proofwork"):
+            (root / named).mkdir(exist_ok=True)
+        keys = {"SORTYARD_PROOF_KEYS": str(root / "proofkeys")}
+        handoff = {"SORTYARD_HANDOFF": str(root / "handoff")}
+        trusted, untrusted = {**trusted, **handoff, **keys}, {**untrusted, **handoff}
+    for step in ("clone", "agent", "proof", "push") if proving else ("clone", "agent", "push"):
+        if step == "proof":
+            done = subprocess.run(
+                [sys.executable, "-m", "sortyard.services.worker", "proof"],
+                env=proof_env(root),
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            assert done.returncode == 0, "the proof container always exits 0"
+            continue
         done = subprocess.run(
             [sys.executable, "-m", "sortyard.services.worker", step],
             env=untrusted if step == "agent" else trusted,
@@ -275,6 +309,21 @@ def run_worker(
 
 def _block_sigterm() -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+
+def proof_env(root: pathlib.Path) -> dict[str, str]:
+    """The `proof` container's environment as the manifest gives it: the brief, the handoff,
+    its keys and its own directory; no lane secret, no workspace, no token."""
+    return {
+        **{k: os.environ[k] for k in ("PATH", "LANG", "PYTHONPATH") if k in os.environ},
+        "SORTYARD_BRIEF": str(root / "brief.json"),
+        "SORTYARD_HANDOFF": str(root / "handoff"),
+        "SORTYARD_PROOF_KEYS": str(root / "proofkeys"),
+        "SORTYARD_PROOF_WORK": str(root / "proofwork"),
+        "SORTYARD_RESULT": str(root / "proof-result.json"),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
 
 
 def worker_env(

@@ -4,10 +4,12 @@
 # 2026-12-07; the shipped default since sy-change-one-pass-default): it works the way a lead
 # works, with the proof that the change works made locally in the worker.
 #
-#   building            the executor ends with local proof made in the worker: the project's
-#                       tests, and the changed system started and exercised (Postgres 16 and
-#                       helm are there, docker is not), each as {what, command, output};
-#                       recorded on the item. No proof: unproven, a person decides.
+#   building            the executor ends with local proof made in the worker: the worker
+#                       itself (never the model) runs the repository's declared proof commands,
+#                       its tests and the changed system started and exercised (Postgres 16 and
+#                       helm are there, docker is not), in a fresh checkout of the head it
+#                       pushes, and records each as {what, command, exit, head, output}. Both
+#                       must exit 0 on that head (T1). Otherwise: unproven, a person decides.
 #   checking            CI. Green: the one full review. Red: fixing-checks, a fix that must
 #                       commit (no-change: a person decides), then checking again; the review
 #                       is never skipped.
@@ -15,7 +17,9 @@
 #   fixing              one fix round. The fixer answers every finding: fixed (committed this
 #                       round), already-fixed or stale (with the code that does it), disagree
 #                       (why), conflicts-with (the other finding). A commit is fixed, answers
-#                       alone are replied; both go to checking-after-fix. A finding without a
+#                       alone are replied; both go to checking-after-fix, each only with the
+#                       worker's proof green on its head as a build's (T1), else unproven, a
+#                       person decides (fixing-checks too). A finding without a
 #                       valid answer, or a security or data-loss finding not fixed, already fixed
 #                       or stale, is unresolved: a person decides. Every other answer is recorded
 #                       on the item and does not block.
@@ -322,7 +326,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", unproven = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -330,7 +334,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking", no-change = "decision", unproven = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
