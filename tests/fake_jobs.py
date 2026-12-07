@@ -247,6 +247,12 @@ class FakeCluster:
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
         if method == "DELETE":
+            # A uid precondition, as the API server holds it: 409 Conflict on another object.
+            uid = ((request or {}).get("preconditions") or {}).get("uid")
+            if uid is not None and uid != current["metadata"].get("uid"):
+                return self._status(
+                    409, "Conflict", f'{resource}s "{name}": the precondition on uid failed'
+                )
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
@@ -431,8 +437,12 @@ class FakeCluster:
             for container in [*spec.get("initContainers", ()), *spec["containers"]]:
                 for variable in container.get("env") or ():
                     ref = (variable.get("valueFrom") or {}).get("secretKeyRef")
-                    if ref and ref["key"] not in self.objects.get(("secret", ref["name"]), {}).get(
-                        "data", {}
+                    # An optional reference to what is not there starts without the variable.
+                    if (
+                        ref
+                        and not ref.get("optional")
+                        and ref["key"]
+                        not in self.objects.get(("secret", ref["name"]), {}).get("data", {})
                     ):
                         missing.append(f"secret {ref['name']} key {ref['key']}")
             return missing

@@ -89,6 +89,11 @@ class ProbeResult:
 # Exercises one need of a lane: push a scratch ref, read the named secret, call the API.
 Probe = Callable[[Need, Lane], ProbeResult]
 
+# A probe that may also have a method `many(needs, lane, (tenant, item, dispatch))` giving a
+# result for each of several needs at once: the preflight then calls it once for every need of
+# the item it probes (the in-worker probe runs one Job for them all, not one each).
+MANY = "many"
+
 
 @dataclass(frozen=True)
 class ProbeRecord:
@@ -244,6 +249,34 @@ class Preflight:
             return ProbeResult(False, f"the probe returned no result: {result!r}")
         return ProbeResult(result.passed, str(result.output))
 
+    def _batched(
+        self, texts: list[str], lane: Lane, key: tuple[str, str, int]
+    ) -> dict[str, ProbeResult]:
+        """The results of the needs whose probe takes many at once, one call per probe."""
+        groups: dict[int, tuple[Any, dict[str, Need]]] = {}
+        for text in texts:
+            try:
+                need = lane.check(text)
+            except CapabilityError:
+                continue  # `_probe` names why
+            probe = self._probes[need.kind]
+            if callable(getattr(probe, MANY, None)):
+                groups.setdefault(id(probe), (probe, {}))[1][text] = need
+        results: dict[str, ProbeResult] = {}
+        for probe, needs in groups.values():
+            try:
+                found = getattr(probe, MANY)(list(needs.values()), lane, key)
+            except Exception as error:
+                why = f"the probe raised {type(error).__name__}: {error}"
+                results.update(dict.fromkeys(needs, ProbeResult(False, why)))
+                continue
+            for text, need in needs.items():
+                result = found.get(need) if isinstance(found, Mapping) else None
+                if not isinstance(result, ProbeResult) or not isinstance(result.passed, bool):
+                    result = ProbeResult(False, f"the probe returned no result: {result!r}")
+                results[text] = ProbeResult(result.passed, str(result.output))
+        return results
+
     def check(self, call: Payload) -> Payload:
         """The capability-checker: one probe per need; `ready`, or `gap` and no build.
 
@@ -267,7 +300,11 @@ class Preflight:
             texts = dict.fromkeys([need.text for need in lane.defaults])
             for listed in task.needs:
                 texts.setdefault(listed if isinstance(listed, str) else repr(listed))
-            results = {text: self._probe(text, lane) for text in texts}
+            batched = self._batched(list(texts), lane, (tenant, item, dispatch))
+            results = {
+                text: batched[text] if text in batched else self._probe(text, lane)
+                for text in texts
+            }
         records = [
             ProbeRecord(tenant, item, lane_name, dispatch, need, found.passed, found.output)
             for need, found in results.items()

@@ -49,6 +49,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
+from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane, with_set
 from sortyard.kernel.item import (
@@ -82,7 +83,14 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.jobs import Jobs, JobsError
-from sortyard.lane.worker import EXECUTOR_OWNER, REVIEWER_OWNER, Launcher, Work, WorkerConfig
+from sortyard.lane.worker import (
+    BUILD,
+    EXECUTOR_OWNER,
+    REVIEWER_OWNER,
+    Launcher,
+    Work,
+    WorkerConfig,
+)
 from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
@@ -195,19 +203,12 @@ def build(
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
-        declared = lane_of(tenant, item, spec).repositories[spec.repository]
-        return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
-
-    preflight = Preflight(
-        lookup=needs,
-        probes={
-            REPOSITORY: RepositoryProbe(github),
-            **worker_probes(jobs, config, credentials),
-            **probes,
-        },
-        gaps=gaps,
-        sink=items.record_probe,
-    )
+        lane = lane_of(tenant, item, spec)
+        declared = lane.repositories[spec.repository]
+        resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
+        return Target(
+            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
+        )
 
     launcher = Launcher(
         choose=choose,
@@ -219,10 +220,29 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
     )
+    preflight = Preflight(
+        lookup=needs,
+        probes={
+            REPOSITORY: RepositoryProbe(github),
+            **worker_probes(
+                jobs, config, credentials, choose=lambda tenant: launcher.choice(tenant, BUILD)
+            ),
+            **probes,
+        },
+        gaps=gaps,
+        sink=items.record_probe,
+    )
+
     scheduler = Scheduler(connect, lanes, table)
-    # The merge adapter's refusal count lives in the merging stay's saved detail.
+    # The merge adapter's refusal count lives in the merging stay's saved detail, and the CI
+    # adapter's count of looks that could not read a red head's output in the checking stay's.
     ci, merge = (
-        CiAdapter(github, target, ci_outage),
+        CiAdapter(
+            github,
+            target,
+            ci_outage,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+        ),
         MergeAdapter(
             github,
             target,
@@ -305,7 +325,15 @@ def build(
                 with connect() as conn:
                     conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
             if person and not transition["resumed"]:  # the person owner: asked by an Event
-                ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
+                to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
+                ledger.escalate(
+                    transition,
+                    {
+                        **transition["detail"],
+                        "person_must_answer": True,
+                        **({"asked": [to], "resolver": to} if to else {}),
+                    },
+                )
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)
                 lane = items.spec(tenant, item).lane

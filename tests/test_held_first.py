@@ -354,3 +354,22 @@ def test_a_capacity_wait_escalated_to_the_operator_is_an_open_ask_that_reaches_t
     enter(connect, "A", "preflight")  # the wait ended: nothing is asked
     with connect() as conn:
         assert open_asks(conn, WS, PROJECT) == []
+
+
+@requires_postgres
+def test_an_output_unavailable_ask_is_put_to_the_lanes_resolver_not_the_route(
+    connect: Connect,
+) -> None:
+    """A fault of the pipeline (sy-red-carries-failure): the escalated stay's question has the
+    cause output-unavailable and names the lane's resolver, who is asked, however long it waits;
+    the escalation's facts say so too."""
+    queued(connect, "A")
+    for state in ("preflight", "building", "checking", "decision"):
+        enter(connect, "A", state)
+    question = {"cause": "output-unavailable", "detail": {"resolver": "platform"}}
+    detail = {"need": "person", "question": question}
+    enter(connect, "A", "escalated", detail=detail)
+    with connect() as conn:
+        now = conn.execute("SELECT now()").fetchone()[0]  # type: ignore[index]
+        for at in (now, now + 10 * REROUTE):
+            assert [a["asked"] for a in open_asks(conn, WS, PROJECT, at)] == [["platform"]]
