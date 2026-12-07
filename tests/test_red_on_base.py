@@ -20,7 +20,7 @@ from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import BASE_GREEN, CiAdapter, base_green
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
 from sortyard.services import worker as entry
-from tests.test_item_workflow import Fakes, kernel, stopped_or_merged, until
+from tests.test_item_workflow import Fakes, kernel, stopped_or_merged
 from tests.test_lane_github import LANE, REPO, TENANT, World
 from tests.test_red_carries_failure import LOG, TEST, Looks, OnGitHub, world
 
