@@ -2069,10 +2069,10 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
     that takes unproven a bare built is unproven, and on one that takes replied a fix without
-    answers leaves every finding to a person."""
+    answers leaves its blocking findings to a person (I118)."""
     proof = [{"what": "tests", "command": "pytest -q", "output": "3 passed"}]
     building = {"outcomes": ["built", "unproven"]}
-    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t"}]
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}
     assert outcome_of("building", result("built"), 0.0, building) == {
         "outcome": "unproven",
@@ -2081,8 +2081,14 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     built = outcome_of("building", result("built", proof=proof), 0.0, building)
     assert built is not None and built["outcome"] == "built" and built["detail"]["proof"] == proof
     assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
+    # Only the blocking finding is left to a person (I118); without one, a bare fix is fixed.
     bare = outcome_of("fixing", result("fixed"), 0.0, fixing)
-    assert bare == {"outcome": "unresolved", "detail": {"head": HEAD, "unresolved": [0, 1]}}
+    assert bare == {"outcome": "unresolved", "detail": {"head": HEAD, "unresolved": [1]}}
+    plain = {**fixing, "findings": findings[:1]}
+    assert outcome_of("fixing", result("fixed"), 0.0, plain) == {
+        "outcome": "fixed",
+        "detail": {"head": HEAD},
+    }
     answers = {"codes": "s,d", "reasons": {"0": "already so", "1": "no"}}
     got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
     assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}

@@ -959,9 +959,11 @@ def _fixed_result(
 
     Every finding handed in needs a valid answer: `fixed` only with a commit this round,
     `already-fixed` and `stale` with a reason (the code that does it), `disagree` with a reason,
-    `conflicts-with` naming another finding handed in and why. A finding without one, or of a
-    blocking kind answered other than fixed, already fixed or stale, is unresolved: a person
-    sees it. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
+    `conflicts-with` naming another finding handed in and why. Only a finding of a blocking kind
+    (security, data loss) not answered fixed, already fixed or stale is unresolved: a person
+    sees it (owner intent I118: only an unfixed security or data-loss finding goes to a person).
+    Any other finding without a valid answer is recorded as unanswered ("-") and does not hold
+    the item. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
     result by index in the brief's order (`answers.codes`, "c<n>" naming the other finding),
     their reasons beside them, cut to fit the termination message."""
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
@@ -984,7 +986,8 @@ def _fixed_result(
         )
         if not valid:
             codes.append("-")
-            unresolved.append(n)
+            if finding.get("kind") in BLOCKING:
+                unresolved.append(n)
             continue
         code = ANSWERS[str(kind)] + (
             str(keys.index(str(other))) if kind == "conflicts-with" else ""

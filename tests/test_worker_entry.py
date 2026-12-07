@@ -1715,7 +1715,7 @@ def answered(**answers: Any) -> str:
 STALE = {"answer": "stale", "reason": "already `x = 1` at this head"}
 
 
-def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
+def test_a_fix_answers_each_finding_and_only_an_unsettled_blocking_one_reaches_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
     bare = make_remote(tmp_path)
@@ -1742,18 +1742,26 @@ def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person
     # Fixed with no commit is no answer; so is a disagree without a reason, or a conflict
     # naming a finding not handed in.
     bad = {"answer": "conflicts-with", "with": "elsewhere", "reason": "r"}
+    # Only a blocking finding (security, data loss) left so goes to a person (I118); the others
+    # are recorded unanswered ("-") and do not hold the item.
     said = run("c", "say:" + answered(naming={"answer": "fixed"}, leak=STALE, order=bad))
-    assert said["outcome"] == "unresolved" and said["unresolved"] == [0, 2]
+    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,-"
+    assert "unresolved" not in said
     said = run("d", "say:" + answered(naming={"answer": "disagree"}, leak=STALE, order=disagree))
-    assert said["unresolved"] == [0]
+    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,d"
+    said = run("d2", "say:" + answered(naming=conflict, leak={"answer": "stale"}, order=disagree))
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [1]  # no reason: no answer
     # A commit, every finding answered and every blocking one settled: fixed.
     ok = answered(naming={"answer": "fixed"}, leak={"answer": "fixed"}, order=disagree)
     said = run("e", "commit-say:fix.txt:" + ok + "\nestate-agent: committed")
     assert said["outcome"] == "fixed" and said["head"] == remote_head(bare, BRANCH) != before
     assert said["answers"]["codes"] == "f,f,d"
-    # A commit that leaves a finding unanswered is unresolved all the same.
+    # A commit that leaves a non-blocking finding unanswered is fixed, the finding recorded "-";
+    # one that leaves the security finding unanswered is unresolved.
     said = run("f", "commit-say:g.txt:" + answered(naming={"answer": "fixed"}, leak=STALE))
-    assert said["outcome"] == "unresolved" and said["unresolved"] == [2]
+    assert said["outcome"] == "fixed" and said["answers"]["codes"] == "f,s,-"
+    said = run("g", "commit-say:h.txt:" + answered(naming={"answer": "fixed"}, order=disagree))
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [1]
 
 
 def test_long_proof_and_many_answers_still_fit_the_termination_message(

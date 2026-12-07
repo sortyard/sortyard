@@ -648,8 +648,14 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         and outcome in ("fixed", "no-change")
         and "answers" not in detail
     ):
-        outcome = "unresolved"
-        detail["unresolved"] = list(range(len(handed)))
+        # No answers at all: the blocking findings (security, data loss) are a person's (I118);
+        # the rest were not answered, which does not hold the item.
+        blocking = [
+            n for n, f in enumerate(handed) if isinstance(f, Mapping) and f.get("kind") in BLOCKING
+        ]
+        if blocking:
+            outcome = "unresolved"
+            detail["unresolved"] = blocking
     return {"outcome": outcome, "detail": detail}
 
 
