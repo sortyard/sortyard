@@ -1,8 +1,9 @@
 """The lane runtime: every owner of the shipped table, and how each one's work is observed.
 
 `build` puts the pieces of a lane together on one database, one GitHub port and one jobs port
-(HARNESS-V3 section 6, phase 1): the scheduler, the preflight with its probes and its gap
-registry and result sink in Postgres, the worker launcher, the ci-adapter and the
+(HARNESS-V3 section 6, phase 1): the scheduler, the planner (the preflight too, for items on a
+table with it; G3) with its probes and its gap registry and result sink in Postgres, the worker
+launcher, the ci-adapter and the
 merge-adapter, the decision policy and the ledger recorder. Each owner finds an item's lane,
 repository, base branch, needs and spec in what admission stored. The result registers on an
 engine worker (`Runtime.register`, which refuses a table owner it has no function for) and
@@ -17,7 +18,8 @@ Three things happen here that no single adapter owns:
   checking or merging is opened again in that pass, once; closed again or refused, a finding.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
-  stopped between closing the gap item and telling the item) still returns to preflight.
+  stopped between closing the gap item and telling the item) still returns to planning (to
+  preflight, on a table before G3).
 - **A model account out of capacity.** Entering a wait on model-capacity writes one escalation
   Event for the lane's capacity episode (its lane and the reset its worker gave, or the hour the
   wait ends when none was given), naming the reset, whichever of the lane's items records it

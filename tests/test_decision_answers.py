@@ -46,6 +46,7 @@ PERSON_ANSWERS = (
 CAUSES = (
     "unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered",
     "unrelated-failure",
+    "unknown-need",  # the planning stage's question (G3): add-to-set, re-scope or proceed
 )  # fmt: skip
 NEW_SPEC = {
     "outcome": "the changed outcome",

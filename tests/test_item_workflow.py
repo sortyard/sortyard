@@ -1085,7 +1085,7 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
         return [entry for entry in entries if entry["item"] == item]
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, table) as k:
             ended = {}
             for state, script in parked.items():
                 item = f"FROM-{state}"

@@ -594,7 +594,13 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
             api = next(serving)
             registry = Registry()
             by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
-            register(registry, owners=by_owner, decide=grant, record=books(api).record)
+            register(
+                registry,
+                owners=by_owner,
+                decide=grant,
+                record=books(api).record,
+                table=verify_table(),
+            )
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
             try:
                 return await requested(api, skipping.engine)

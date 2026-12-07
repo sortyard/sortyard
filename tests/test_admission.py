@@ -33,7 +33,7 @@ from sortyard.kernel.admission import ref_safe
 from sortyard.kernel.capabilities import Lane, load
 from sortyard.kernel.item import register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import StateTable
+from sortyard.kernel.states import StateTable, shipped
 from sortyard.kernel.store import Items
 from sortyard.services import api as api_service
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, project, running_api
@@ -272,7 +272,9 @@ def test_an_admitted_item_has_its_spec_lane_and_needs_stored_and_its_workflow_st
             # A worker that comes up finds it and records its first state: the queue.
             owners = Owners(script={"admitted": [SILENT]})
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
+            # Admitted with no adopted table: the shipped one, which plans first (G3).
+            planned = [*verify_table().states.values(), *shipped().states.values()]
+            by_owner = {s.owner: owners.owner for s in planned if s.owner}
             register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
@@ -281,14 +283,17 @@ def test_an_admitted_item_has_its_spec_lane_and_needs_stored_and_its_workflow_st
                     lambda stays: [stay["item"] for stay in stays] == ["ITEM-1"],
                     "ITEM-1 in the queue",
                 )
-                # Recorded first, then the queue's owner is asked.
+                # Recorded first, then planned, then the queue's owner is asked.
                 await until(
-                    lambda: asyncio.sleep(0, list(owners.calls)), bool, "the scheduler asked"
+                    lambda: asyncio.sleep(0, [c["state"] for c in owners.calls]),
+                    lambda states: "admitted" in states,
+                    "the scheduler asked",
                 )
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-            (call,) = owners.calls
+            planning, call = owners.calls
+            assert (planning["item"], planning["state"]) == ("ITEM-1", "planning")
             assert (call["item"], call["tenant"], call["state"]) == ("ITEM-1", WS, "admitted")
             # Admission is the caller's act: it is in the audit log.
             with connect() as conn:
@@ -342,13 +347,18 @@ def test_get_item_returns_the_spec_lane_repository_links_and_state_of_an_item() 
             )
             owners = Owners(script={"admitted": [SILENT, SILENT]})
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
+            # Admitted with no adopted table: the shipped one, which plans first (G3).
+            planned = [*verify_table().states.values(), *shipped().states.values()]
+            by_owner = {s.owner: owners.owner for s in planned if s.owner}
             register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
                 await until(
                     lambda: asyncio.to_thread(Items(connect).open_stays),
-                    lambda stays: {stay["item"] for stay in stays} == {"ITEM-1", "ITEM-2"},
+                    lambda stays: (
+                        {(stay["item"], stay["state"]) for stay in stays}
+                        == {("ITEM-1", "admitted"), ("ITEM-2", "admitted")}
+                    ),
                     "both items in the queue",
                 )
             finally:
@@ -656,14 +666,10 @@ def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathl
         fakes = Fakes(script={"checking": [QUIET, QUIET]})
         registry = Registry()
         async with local_engine() as local:
-            owners = {s.owner: fakes.owner for s in verify_table().states.values() if s.owner}
-            register(
-                registry,
-                owners=owners,
-                decide=fakes.decide,
-                record=fakes.record,
-                table=verify_table(),
-            )
+            # Admitted with no adopted table: the shipped one, planning first (G3).
+            states = [*verify_table().states.values(), *shipped().states.values()]
+            owners = {s.owner: fakes.owner for s in states if s.owner}
+            register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
             worker = asyncio.create_task(local.engine.run_worker(registry))
             try:
                 for seeded in running_api(kernel=None):

@@ -102,7 +102,9 @@ class World:
         """The shipped policy, with what a person's answer carries, as the runtime decides."""
         self.questions.append(question)
         reply = policies.shipped().decide(question)
-        extra = None if reply is None else policies.detail(question, reply["answer"])
+        if reply is None:
+            return None
+        extra = policies.detail(question, reply["answer"])
         return reply if extra is None else {**reply, "detail": extra}
 
     def record(self, event: Mapping[str, Any]) -> None:
