@@ -287,7 +287,12 @@ def build(
         if detail.get("need") == BASE_GREEN:  # red on the base too: green there ends it
             tenant, item = str(stay["tenant"]), str(stay["item"])
             green = base_green(github, target(tenant, item), detail)
-            return {"outcome": "operational", "detail": {}} if green else None
+            if not green:
+                return None
+            # The next checking stay is told which head waited (sy-red-on-base): a head still
+            # there, not brought up to date, has no fresh check, so no fix is sent on it.
+            waited = {k: detail[k] for k in ("head", "base_head") if k in detail}
+            return {"outcome": "operational", "detail": {BASE_GREEN: waited}}
         if detail.get("need") != DEPENDENCY:
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None

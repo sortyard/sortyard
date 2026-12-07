@@ -694,23 +694,36 @@ class CiAdapter(_Adapter):
         # Every wanted check's run counts, not only the ones that say red: a slow check that
         # passed beside a quick failure is the one the limit must fit.
         self._keep(target.repository, pull, list(ran.values()))
+        stay = call.get("detail") or {}
+        offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
+        takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
+        red: dict[str, Any] | None = None
+        if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
+            # Compared with the base before the branch is brought up to date (sy-red-on-base,
+            # C3): red on the base too, no update starts a new check while the base is red;
+            # the item waits on the base going green and is brought up to date after.
+            red = self._red(call, token, target, pull, names)
+            on_base = self._on_base(call, token, target, names, red["output"])
+            if on_base is not None:  # no fix: the item waits on the base going green
+                return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
         if (
             state == "red"
             and not call.get("runless")
             and self._updated(token, target.repository, pull)
         ):
             return _waiting("red: branch updated from its base", failed=names, **named, **seen)
-        stay = call.get("detail") or {}
-        offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
-        takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
+        waited = stay.get(BASE_GREEN) if isinstance(stay, Mapping) else None
+        if state == "red" and isinstance(waited, Mapping) and waited.get("head") == pull.head:
+            # Back from the base-green wait with the base at the commit it was red on (a run
+            # there went green) and the head as it was: its failure is the one read before the
+            # base went green, not a fresh check's. No fix is sent on it and no check is re-run
+            # (SY-DEC-040: rerun 0): the stay waits, and its limit does what it does.
+            said = "red: the head's checks failed before the base went green; no fresh check"
+            return _waiting(said, failed=names, **named, **seen)
         if takes and target.resolver:  # an output-unavailable decision is put to the resolver
             seen = {**seen, "resolver": target.resolver}
         if state == "red":
-            red = self._red(call, token, target, pull, names)
-            if isinstance(offered, list) and RED_ON_BASE in offered:
-                on_base = self._on_base(call, token, target, names, red["output"])
-                if on_base is not None:  # no fix: the item waits on the base going green
-                    return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
+            red = red or self._red(call, token, target, pull, names)
             if takes and not readable(red["output"]):
                 unread = self._unread(call, stay, pull, {**seen, **named, **red})
                 if unread.outcome is not None or not call.get("runless"):

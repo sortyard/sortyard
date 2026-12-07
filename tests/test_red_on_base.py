@@ -16,9 +16,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
+
 from sortyard.api.handlers import _served
 from sortyard.kernel.item import RED_ON_BASE, UNRELATED, send_outcome
 from sortyard.kernel.ledger import event_for
+from sortyard.kernel.preflight import NEED_OWNER
 from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import BASE_GREEN, CiAdapter, base_green
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
@@ -40,19 +43,43 @@ OTHER = (
 
 @dataclass
 class Waits(OnGitHub):
-    """The CI states on the CI adapter, and the base-green wait on `base_green`, as the
-    kernel service's need owner looks it up."""
+    """The CI states on the CI adapter, and the base-green wait on the lane runtime's own need
+    owner (`runtime.build`'s, the one the kernel service dispatches and its observer polls)."""
 
-    world: World | None = None
+    need: Any = None
 
     def owner(self, call: Mapping[str, Any]) -> Any:
         detail = call.get("detail") or {}
         if call["state"].startswith("waiting") and detail.get("need") == BASE_GREEN:
             self.calls.append(call)
-            assert self.world is not None
-            green = base_green(self.world.port, self.world.target_of(TENANT, "ITEM-1"), detail)
-            return {"outcome": "operational", "detail": {}} if green else None
+            return self.need.owners[NEED_OWNER](dict(call))
         return super().owner(call)
+
+
+def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The lane runtime as the kernel service builds it, on the strict GitHub fake."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.lane import runtime
+
+    declared = SimpleNamespace(workflow_files=False, checks=None)
+    lane: Any = SimpleNamespace(repositories={REPO: declared})
+    spec = SimpleNamespace(
+        lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+    )
+    items = SimpleNamespace(spec=lambda t, i: spec, record_probe=None, reviewed_head=None)
+    monkeypatch.setattr(runtime, "Items", lambda connect: items)
+    return runtime.build(
+        connect=MagicMock(),
+        lanes={"l": lane},
+        github=w.port,
+        jobs=MagicMock(),
+        config=MagicMock(),
+        probes={"runner-pool": MagicMock()},
+        choose=MagicMock(),
+        ci_outage=lambda: False,
+    )
 
 
 def red_on_base(w: World, base_log: bytes = LOG) -> tuple[str, str]:
@@ -65,11 +92,14 @@ def red_on_base(w: World, base_log: bytes = LOG) -> tuple[str, str]:
     return base, head
 
 
-def test_red_on_base_waits_with_no_fix_round_and_resumes_when_the_base_is_green() -> None:
+def test_red_on_base_waits_with_no_fix_round_and_resumes_when_the_base_is_green(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with world() as w:
         base, head = red_on_base(w)
         ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
-        fakes = Waits(ci=ci, world=w)
+        built = lane_runtime(w, monkeypatch)
+        fakes = Waits(ci=ci, need=built)
 
         async def scenario() -> Any:
             async with kernel(fakes, TABLE) as k:
@@ -78,9 +108,15 @@ def test_red_on_base_waits_with_no_fix_round_and_resumes_when_the_base_is_green(
                 # The base goes green: a new commit on main whose check passed.
                 green = w.fake.push(w.repo, "main")
                 w.fake.check(w.repo, green, "test", "success")
-                detail = fakes.calls_for("waiting")[-1]["detail"]
-                assert base_green(w.port, w.target_of(TENANT, "ITEM-1"), detail) is True
-                await send_outcome(k.engine, identifier, state="waiting", outcome="operational")
+                # The observer's poll of the wait: the runtime's look, its reply delivered.
+                wait = {**fakes.calls_for("waiting")[-1], "owner": NEED_OWNER}
+                reply = built.looks[NEED_OWNER](dict(wait))
+                assert reply is not None and reply["outcome"] == "operational"
+                assert reply["detail"] == {BASE_GREEN: {"head": head, "base_head": base}}
+                await send_outcome(
+                    k.engine, identifier, state="waiting", outcome="operational",
+                    detail=reply["detail"],
+                )  # fmt: skip
                 # Checked again: the red head is brought up to date from the green base.
                 await k.idle_in(identifier, "checking")
                 updated = w.repo.pull_of("sortyard/ITEM-1")
@@ -219,3 +255,45 @@ def test_an_unrelated_failure_answer_beside_a_commit_is_not_dropped(tmp_path: pa
         "head": pushed,
         "answers": {"codes": "-,u", "reasons": {"1": "red on main too"}},
     }
+
+
+def test_a_behind_head_red_on_a_red_base_is_not_brought_up_to_date_before_the_base_is_green() -> (
+    None
+):
+    """The comparison with the base comes before the branch update (C3): with both heads red on
+    the same test, no update starts a new check while the base is still red."""
+    with world() as w:
+        red_on_base(w)
+        ci = CiAdapter(w.port, w.target_of)
+        newer = w.fake.push(w.repo, "main")  # the base moves on, still red on the same test
+        w.fake.check(w.repo, newer, "test", "failure", output={"title": "T"}, log=LOG)
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        on_base = ci({**call, "cause": "outcome", "detail": stay})
+        assert on_base is not None and on_base["outcome"] == RED_ON_BASE
+        assert on_base["detail"]["base_head"] == newer
+        assert w.repo.pull_of("sortyard/ITEM-1").updates == 0
+
+
+def test_a_base_green_again_on_the_same_commit_sends_no_fix_on_the_old_failure() -> None:
+    """Back from the base-green wait with the base at the same commit (a run there went green)
+    and the head unchanged: its failure predates the base going green, so it is not sent to a
+    fixer; the stay waits for a fresh check (no re-run, SY-DEC-040)."""
+    with world() as w:
+        base, head = red_on_base(w)
+        ci = CiAdapter(w.port, w.target_of)
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+        on_base = ci({**call, "cause": "outcome", "detail": stay})
+        assert on_base is not None and on_base["outcome"] == RED_ON_BASE
+        w.fake.check(w.repo, base, "test", "success")  # the base's check goes green, same commit
+        detail = on_base["detail"]
+        assert base_green(w.port, w.target_of(TENANT, "ITEM-1"), detail) is True
+        back = {**stay, BASE_GREEN: {"head": head, "base_head": base}}
+        assert ci({**call, "dispatch": 5, "cause": "outcome", "detail": back}) is None
+        assert w.repo.pull_of("sortyard/ITEM-1").head == head
+        assert not w.fake.seen("checks/rerequest-run")
+        # A fresh check of the head, red again on its own: a fix is sent as usual.
+        fresh = {**stay, BASE_GREEN: {"head": "f" * 40}}
+        red = ci({**call, "dispatch": 6, "cause": "outcome", "detail": fresh})
+        assert red is not None and red["outcome"] == "red"
