@@ -99,6 +99,30 @@ def asked(detail: dict[str, Any]) -> dict[str, Any]:
     return {"need": NEED, "question": {**question, "detail": detail}}
 
 
+def record(ledger: Ledger, item: str, state: str, detail: dict[str, Any]) -> None:
+    """A new item whose one stay, in `state`, holds `detail`, as its workflow would record it."""
+    ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
+    declared = verify_table().state(state)
+    ledger.record(
+        {
+            "item": item,
+            "tenant": WS,
+            "sequence": 1,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": datetime(2026, 12, 7, 9, 0, tzinfo=UTC).isoformat(),
+            "from_state": None,
+            "from_kind": None,
+            "cause": "start",
+            "detail": detail,
+        }
+    )
+
+
 @pytest.fixture
 def api() -> Iterator[Api]:
     yield from running_api()
@@ -107,7 +131,7 @@ def api() -> Iterator[Api]:
 @requires_postgres
 def test_get_item_serves_none_of_a_red_stays_base_or_decision_logs(api: Api) -> None:
     ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
-    held = {
+    held: dict[str, tuple[str, dict[str, Any]]] = {
         "RED": ("checking", RED),
         "BASE-NEW": ("waiting", BASE_WAIT_NEW),
         "BASE-OLD": ("waiting", BASE_WAIT_OLD),
@@ -115,26 +139,7 @@ def test_get_item_serves_none_of_a_red_stays_base_or_decision_logs(api: Api) -> 
         "ASKED-OLD": ("escalated", asked(DECIDED_OLD)),
     }
     for item, (state, detail) in held.items():
-        ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
-        declared = verify_table().state(state)
-        ledger.record(
-            {
-                "item": item,
-                "tenant": WS,
-                "sequence": 1,
-                "state": state,
-                "state_kind": declared.kind,
-                "lifecycle": declared.lifecycle,
-                "owner": declared.owner,
-                "limit": declared.limit.text if declared.limit else None,
-                "reason": declared.reason,
-                "entered_at": datetime(2026, 12, 7, 9, 0, tzinfo=UTC).isoformat(),
-                "from_state": None,
-                "from_kind": None,
-                "cause": "start",
-                "detail": detail,
-            }
-        )
+        record(ledger, item, state, detail)
     for item, (state, _) in held.items():
         reply = api.ws("GET", f"/items/{item}", "viewer")
         assert reply.status == 200, reply.body
