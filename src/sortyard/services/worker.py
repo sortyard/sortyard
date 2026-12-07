@@ -39,7 +39,10 @@ GitHub token:
   configuration the agent never touched. A head with no commit beyond where the agent started
   is `no-change`, except for a build that continued earlier work: that work is its build, and
   it is `built` at the head it started from. Otherwise the branch `sortyard/<item id>` is
-  pushed with a lease on the head `clone` saw (nothing that moved since is replaced), the
+  pushed with a lease on the head `clone` saw (nothing that moved since is replaced), and only
+  while the Job's stay is current: the per-job secret says `closed` (file `stay` beside the
+  token) once a later dispatch of the item was launched, and a push then is refused, a failed
+  result, so a pod of an earlier stay cannot move the branch under a review (SY-DEC-040 P11). The
   remote is read back, and the result is `built` or `fixed` only when the remote branch is at
   that head. A build or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has
   its commits pushed the same way, and then reports a failed result naming the pushed head: it
@@ -144,6 +147,9 @@ WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
+# Beside the token, in the per-job secret: whether the Job's stay is still the item's current
+# one (SY-DEC-040 P11). Only the current stay of a state that writes may push to the branch.
+STAY_FILE, STAY_OPEN = "stay", "open"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
@@ -198,6 +204,19 @@ def _token() -> str:
     if os.environ.get(TOKEN_FILE_ENV):
         return pathlib.Path(os.environ[TOKEN_FILE_ENV]).read_text().strip()
     return os.environ.get(TOKEN_ENV, "")
+
+
+def _stay_closed() -> bool:
+    """Whether this Job's stay has closed: the per-job secret, mounted beside the token, says
+    `closed` once a later dispatch of the item was launched (`sortyard.lane.jobs`, `STAY_KEY`).
+    A secret without the key (a Job made before it was written) is a current stay, as before."""
+    if not os.environ.get(TOKEN_FILE_ENV):
+        return False
+    try:
+        said = (pathlib.Path(os.environ[TOKEN_FILE_ENV]).parent / STAY_FILE).read_text()
+    except OSError:
+        return False
+    return said.strip() != STAY_OPEN
 
 
 def _basic(token: str) -> str:
@@ -1049,6 +1068,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if mode == "fix" and (answered := _fixed_result(brief, answer, before, False)):
             return answered
         return {"outcome": "no-change", "head": before}
+    if _stay_closed():  # a pod left over from an earlier stay: it must not move the branch
+        raise WorkerError(
+            f"the stay of dispatch {brief.get('dispatch')} has closed; a later stay of the item "
+            f"holds {branch}, so nothing is pushed"
+        )
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
     if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:

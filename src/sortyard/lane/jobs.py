@@ -48,6 +48,10 @@ MINTED = "sortyard.dev/token-minted-at"
 RESULT_CONTAINER = "push"
 # The keys of the brief ConfigMap and the per-job Secret.
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
+# The per-job Secret's key that says whether the Job's stay is current (`OPEN`) or closed
+# (`CLOSED`): the right to push to the item's branch (SY-DEC-040 P11, plan item X2). It is mounted
+# beside the token, and the worker's push reads it just before it pushes.
+STAY_KEY, OPEN, CLOSED = "stay", "open", "closed"
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
@@ -93,6 +97,10 @@ class Jobs(Protocol):
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+
+    def close_secret(self, name: str) -> None:
+        """Mark the per-job secret's stay closed (`STAY_KEY`) and empty its token, when the
+        secret exists: the Job's push refuses to move the branch from then on."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
@@ -211,7 +219,7 @@ class KubeJobs:
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
-            secret["stringData"] = {TOKEN_KEY: token()}
+            secret["stringData"] = {TOKEN_KEY: token(), STAY_KEY: OPEN}
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         return created is not None
 
@@ -257,11 +265,20 @@ class KubeJobs:
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
 
+    def close_secret(self, name: str) -> None:
+        # Its stay is no longer current: the push it mounts it for refuses, and the token is
+        # emptied, before the Secret is deleted (a pod keeps a deleted Secret's last content).
+        patch = {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}}
+        self._call("PATCH", f"{self._core}/secrets/{name}", patch, absent=404, content=MERGE_PATCH)
+
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                self.delete(job["metadata"]["name"])
+                name = job["metadata"]["name"]
+                if _phase(job) == RUNNING:  # a pod of an earlier stay: its push is refused
+                    self.close_secret(name)
+                self.delete(name)
 
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
