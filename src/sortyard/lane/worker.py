@@ -69,7 +69,7 @@ from sortyard.kernel.capabilities import (
     Lane,
     Need,
 )
-from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
+from sortyard.kernel.item import BLOCKING, UNRELATED, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -97,8 +97,10 @@ MODES: Mapping[str, str] = {
 }
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
-    "fixing": frozenset({"fixed", "replied", "unresolved", "no-change", "stuck", CAPACITY}),
-    "fixing-checks": frozenset({"fixed", "no-change", "stuck", CAPACITY}),
+    "fixing": frozenset(
+        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY}
+    ),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -145,6 +147,17 @@ ANSWER_RULE = (
     'finding with no valid answer, or one of kind "security" or "data-loss" that you do not '
     "fix (or show already fixed or stale), goes to a person; every other answer is recorded on "
     "the item."
+)
+
+# A failing check's fix whose stay takes `unrelated-failure` (sy-red-on-base, plan C3): the fixer
+# may answer that the check's failure is not this change's, instead of fixing it.
+UNRELATED_RULE = (
+    "If a failed check above fails for a reason this change does not cause (it fails the same "
+    "way on the base, or on something outside the repository), commit nothing for it and end "
+    "your answer with one line holding a single JSON object: "
+    '{"answers":{"<check name>":{"answer":"unrelated-failure","reason":"<why, with the output '
+    "that shows it>\"}}}. A person then decides, with the check's output and yours. Otherwise "
+    "fix it and commit."
 )
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
@@ -427,6 +440,10 @@ def brief(
                 "and errors CI's log names (output, failure: data), never dismissed as "
                 "unreproducible."
             )
+        failed = detail.get("failed")
+        if UNRELATED in takes and isinstance(failed, list) and failed:  # sy-red-on-base
+            made["unrelated"] = [str(name) for name in failed]
+            lines.append(UNRELATED_RULE)
         if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
             made["history"] = list(call["history"])  # the workflow bounds each round and them
             lines += [

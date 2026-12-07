@@ -55,6 +55,8 @@ ONE_PASS = {
     "fixing-checks": "executor",
     "checking-after-fix": "ci-adapter",
     "waiting-after-fix": "need",
+    "waiting-on-base": "need",
+    "waiting-on-base-after-fix": "need",
 }
 
 
@@ -279,6 +281,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         ),
         **dict.fromkeys(["fixing-checks", "merging"], "work"),
         **dict.fromkeys(["waiting", "waiting-after-fix", "escalated"], "need"),
+        **dict.fromkeys(["waiting-on-base", "waiting-on-base-after-fix"], "need"),
         "decision": "decision",
         **dict.fromkeys(["merged", "withdrawn"], "terminal"),
     }
@@ -365,7 +368,11 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
     table = shipped()
     assert dispatched_without_bound(table) == []
     waits = [n for n, s in table.states.items() if s.default and s.default.kind == "redispatch"]
-    assert waits == []  # escalated, the last, ends at its limit since version 3
+    # escalated ends at its limit since version 3. The base-green waits (sy-red-on-base) are
+    # waits on a named need that the base going green ends: a red base is not the change's
+    # fault, so their limit dispatches the need owner again rather than ask a person.
+    assert waits == ["waiting-on-base", "waiting-on-base-after-fix"]
+    assert all(table.states[n].owner == "need" for n in waits)
     for state in table.states.values():
         if state.default is not None and state.default.kind == "retry":
             assert state.default.retries >= 1 and state.default.to != state.name, state.name
