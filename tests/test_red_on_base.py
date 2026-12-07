@@ -82,7 +82,11 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
         lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"
     )
     items = SimpleNamespace(
-        spec=lambda t, i: spec, record_probe=None, reviewed_head=None, open_stays=open_stays
+        spec=lambda t, i: spec,
+        record_probe=None,
+        reviewed_head=None,
+        reviewed_commit=None,
+        open_stays=open_stays,
     )
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
     return runtime.build(

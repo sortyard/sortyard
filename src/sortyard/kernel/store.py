@@ -255,6 +255,22 @@ class Items:
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
+    def reviewed_commit(self, tenant: str, item: str) -> str | None:
+        """The commit the item's last review gave its verdict on (trust T2): the head of the
+        stay a reviewing stay left for with the outcome approved or findings, as the ledger
+        recorded that transition. None when no review gave a verdict."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->>'head' FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
+                "   AND r.cause = 'outcome'"
+                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

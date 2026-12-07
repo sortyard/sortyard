@@ -199,6 +199,7 @@ def build(
         clock=clock,
         credentials=credentials,
         reviewed=items.reviewed_head,
+        reviewed_commit=items.reviewed_commit,
     )
     preflight = Preflight(
         lookup=needs,
@@ -230,6 +231,7 @@ def build(
             github,
             target,
             count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+            reviewed_of=items.reviewed_commit,
         ),
     )
 

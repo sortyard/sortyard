@@ -288,6 +288,7 @@ class FakeRepo:
     full_name: str
     refs: dict[str, str]
     commits: dict[str, list[str]] = field(default_factory=dict)  # a commit's parents
+    signed: set[str] = field(default_factory=set)  # the commits GitHub made and signed
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
@@ -347,10 +348,14 @@ class FakeGitHub:
 
     # What a test arranges.
 
-    def commit(self, repo: FakeRepo, parents: list[str], sha: str | None = None) -> str:
+    def commit(
+        self, repo: FakeRepo, parents: list[str], sha: str | None = None, by_github: bool = False
+    ) -> str:
         self._count += 1
         sha = sha or hashlib.sha1(str(self._count).encode()).hexdigest()
         repo.commits[sha] = parents
+        if by_github:  # made and signed by GitHub itself (a branch update's merge)
+            repo.signed.add(sha)
         return sha
 
     def repo(self, full_name: str, granted: Mapping[str, str] | None = None) -> FakeRepo:
@@ -403,7 +408,8 @@ class FakeGitHub:
     def land(self, repo: FakeRepo, pull: FakePull) -> str:
         """The branch update lands: a merge of the base into the branch becomes the head."""
         base = repo.refs[f"refs/heads/{pull.base}"]
-        pull.head = repo.refs[f"refs/heads/{pull.branch}"] = self.commit(repo, [pull.head, base])
+        merge = self.commit(repo, [pull.head, base], by_github=True)
+        pull.head = repo.refs[f"refs/heads/{pull.branch}"] = merge
         pull.synced, pull.pending = base, False
         return pull.head
 
@@ -806,22 +812,24 @@ class FakeGitHub:
         if sha not in repo.commits:
             raise Refused(404, "Not Found")
         who = {"date": WHEN, "email": "bot@example.test", "name": "bot"}
+        signed = sha in repo.signed
+        github = {"date": WHEN, "email": "noreply@github.com", "name": "GitHub"}
         return 200, {
             "sha": sha,
             "node_id": f"C_{sha[:8]}",
             "url": f"{url}/git/commits/{sha}",
             "html_url": f"{url}/commit/{sha}",
             "author": who,
-            "committer": who,
+            "committer": github if signed else who,
             "tree": {"sha": sha, "url": f"{url}/git/trees/{sha}"},
             "message": "a change",
             "parents": self._commit(repo, sha)["parents"],
             "verification": {
-                "verified": False,
-                "reason": "unsigned",
-                "signature": None,
-                "payload": None,
-                "verified_at": None,
+                "verified": signed,
+                "reason": "valid" if signed else "unsigned",
+                "signature": "-----BEGIN PGP SIGNATURE-----" if signed else None,
+                "payload": "tree" if signed else None,
+                "verified_at": WHEN if signed else None,
             },
         }
 

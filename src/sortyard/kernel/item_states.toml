@@ -42,7 +42,13 @@
 #                       a fixer may answer a failing check unrelated-failure (with why): nothing
 #                       is pushed, and one decision, which the table never answers itself, carries
 #                       both outputs, the failed checks' and the fixer's (sy-red-on-base).
-#   merging             conflict: fixing; moved (the branch was brought up to date): CI after the
+#   merging             only the commit the item's last review gave its verdict on is merged,
+#                       or that commit with merges of the base alone on top (trust T2; the
+#                       merge adapter reads it from the item's record, and the merge records
+#                       it). Anything else is unreviewed: back to reviewing, for the diff since
+#                       that commit only, a full verdict (approved: merging; findings: one fix
+#                       round). One review per new diff, never a verify round. conflict: fixing;
+#                       moved (an older table's: the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
@@ -341,7 +347,7 @@ owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix" }
+next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", unreviewed = "reviewing" }
 
 [states.waiting]
 owner = "need"

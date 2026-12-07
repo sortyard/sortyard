@@ -43,7 +43,7 @@ def test_the_table_passes_the_registrys_checks_at_level_9() -> None:
     # One full review: reviewing is entered from checking only, and the checks after the fix
     # lead to merging.
     into_review = {s.name for s in TABLE.states.values() if "reviewing" in s.next.values()}
-    assert into_review == {"checking"}
+    assert into_review == {"checking", "merging"}  # merging: an unreviewed diff (T2)
     assert TABLE.states["checking-after-fix"].next["green"] == "merging"
     assert TABLE.states["building"].next["unproven"] == "decision"
 
@@ -70,6 +70,28 @@ def test_findings_get_one_fix_round_then_checks_and_merge_with_no_second_review(
     fix = fakes.calls_for("fixing")[0]
     assert "replied" in fix["detail"]["outcomes"]  # the fixer is asked for an answer per finding
     assert [f["key"] for f in fix["detail"]["findings"]] == ["naming", "leak"]
+
+
+def test_commits_after_the_review_get_one_review_of_their_diff_not_a_verify_round() -> None:
+    """Trust T2: the merge adapter finds the head is not the reviewed commit and answers
+    unreviewed, naming that commit; the item goes back to reviewing for that diff, a full verdict
+    (not a verify round of the earlier findings), and then merges."""
+    fakes = Fakes(
+        script={
+            "checking": [green()],
+            "reviewing": [review(first("naming")), {"outcome": "approved", "detail": {"head": E}}],
+            "fixing": [{"outcome": "fixed", "detail": {"head": E}}],
+            "checking-after-fix": [green(E)],
+            "merging": [{"outcome": "unreviewed", "detail": {"head": E, "since": D}}],
+        }
+    )
+    states = walk(fakes)
+    assert states[3:] == ["checking", "reviewing", "fixing", "checking-after-fix", "merging",
+                          "reviewing", "merging", "merged"]  # fmt: skip
+    second = fakes.calls_for("reviewing")[1]["detail"]
+    assert second["since"] == D and second["head"] == E
+    assert second["recorded"] is None  # a full verdict on the diff, not a verify round
+    assert "unreviewed" in fakes.calls_for("merging")[0]["detail"]["outcomes"]
 
 
 def test_a_fix_that_answers_without_a_commit_goes_on_to_checks_and_merges() -> None:

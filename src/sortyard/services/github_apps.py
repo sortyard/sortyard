@@ -141,6 +141,9 @@ class Apps(Generic[C]):
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         return self.of(repository).parents(token, repository, sha)
 
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        return self.of(repository).made_by_github(token, repository, sha)
+
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         return self.of(repository).on_branch(token, repository, branch, sha)
 

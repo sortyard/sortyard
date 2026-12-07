@@ -113,6 +113,7 @@ class World:
     stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     pool: CredentialPool | None = None
     reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
+    verdicts: dict[str, str] = field(default_factory=dict)  # last verdict's commit (T2)
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -133,6 +134,7 @@ class World:
             choose=self.choose,
             credentials=self.pool,
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
+            reviewed_commit=lambda tenant, item: self.verdicts.get(item),
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -2230,6 +2232,26 @@ def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
         got = outcome_of("building", result("built", proof=bad), 0.0, stay, declared)
         assert got is not None and got["outcome"] == "unproven", bad
         assert got["detail"]["proof"] == [], bad
+
+
+def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_launched() -> None:
+    """Trust T2: a review launched after the item's last verdict (an unreviewed merge, or the
+    branch moving during that review and checks again) is told the commit that verdict saw,
+    read from the item's record, and reviews only the diff since; with no verdict yet, or a
+    verdict on this very head, it is the full review."""
+    with world() as w:
+        launcher = w.launcher()
+        w.verdicts["ITEM-2"] = "a" * 40
+        w.verdicts["ITEM-3"] = HEAD
+        for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3)):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", n, detail={"head": HEAD, "recorded": None}))
+        first, again, same = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3))
+        )
+    assert "since" not in first and "since" not in same
+    assert again["since"] == "a" * 40 and f"git diff {'a' * 40} HEAD" in again["text"]
 
 
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:

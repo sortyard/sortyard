@@ -316,6 +316,9 @@ EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
+# The head to merge is not the commit the item's last review saw, nor that commit with only merges
+# of the base on top (trust T2): the commits since go to a review of their own diff.
+UNREVIEWED = "unreviewed"
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 # The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
 # the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
@@ -615,6 +618,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             sent = {**detail, "blocking": list(rules.review[state.name])}
         # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
         offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
+        offers = offers or UNREVIEWED in state.next  # the merge adapter checks the review (T2)
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
@@ -890,6 +894,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == UNREVIEWED:
+                # Commits the last review did not see (T2): the next review is one of their diff
+                # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
+                # verify round of the earlier findings; its findings are the record from here.
+                recorded = None
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
                 # cause is output-unavailable, which the table puts to a person whatever a

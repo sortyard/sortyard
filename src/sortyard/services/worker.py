@@ -495,6 +495,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         except WorkerError:
             with contextlib.suppress(WorkerError):
                 git("fetch", "--quiet", "--no-tags", url, since, cwd=origin, url=url)
+        if not isinstance(brief.get("recorded"), list):  # a review of the diff since (T2)
+            try:  # its baseline is what it reviews against: without it, no review
+                git("cat-file", "-e", f"{since}^{{commit}}", cwd=origin)
+            except WorkerError as error:
+                raise WorkerError(f"the reviewed commit {since} cannot be read") from error
     # No hard links: the agent must not hold the bare clone's own object files.
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
