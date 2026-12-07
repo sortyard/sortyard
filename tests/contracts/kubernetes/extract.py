@@ -22,7 +22,7 @@ OPERATIONS = {
     "/api/v1/namespaces/{namespace}/configmaps/{name}": ("delete",),
     "/api/v1/namespaces/{namespace}/secrets": ("post",),
     "/api/v1/namespaces/{namespace}/secrets/{name}": ("get", "patch", "delete"),
-    "/api/v1/namespaces/{namespace}/pods": ("get",),
+    "/api/v1/namespaces/{namespace}/pods": ("get", "delete"),
 }
 PREFIX = "#/definitions/"
 

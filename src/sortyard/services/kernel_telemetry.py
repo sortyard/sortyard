@@ -1645,6 +1645,10 @@ class _CountedJobs:
         Secret is deleted again, whether the Job's delete (its ConfigMap's, say) succeeded or
         failed. A Secret that is gone already is no error, and nothing is read for it.
 
+        An ended Job kept because no owed write could even start (no thread to be had) has
+        its pods deleted, not the Job: one listed ended by a decided outcome may still have
+        pods running, and the Job itself is what the retry writes owed before deleting it.
+
         Each delete is tried whatever the one before it did; the first error is raised once
         all are tried, so the cleanup still fails (and is retried). An ended Job its first
         Secret delete failed for is not deleted: it is retried whole. Its outcome, when the
@@ -1713,10 +1717,16 @@ class _CountedJobs:
                 except Exception:  # telemetry never fails the cleanup it watches
                     log.exception("telemetry of the Jobs of %s", item)
             for name, _ in ended:
-                # No owed write could even start (no thread to be had): an ended Job, which
-                # runs nothing and whose Secret is revoked, is kept, so its outcome is not left
-                # only in this process; the cleanup fails and its retry writes it owed.
-                if name in revoked and not unwritten:
+                # No owed write could even start (no thread to be had): an ended Job is kept,
+                # so its outcome is not left only in this process; the cleanup fails and its
+                # retry writes it owed. Its pods are deleted now all the same: a Job listed
+                # ended by a decided outcome (`FailureTarget`, `SuccessCriteriaMet`) may still
+                # have pods running, and none may outlive the cleanup that cancels it.
+                if unwritten:
+                    deletes.submit(
+                        _Deletes.JOB, functools.partial(attempt, self._inner.delete_pods, name)
+                    )
+                elif name in revoked:
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
             deletes.wait()
         finally:
@@ -1725,6 +1735,9 @@ class _CountedJobs:
             raise failed[0]
         if unwritten and ended:
             raise RuntimeError(f"no thread for the owed outcomes of the Jobs of {item}")
+
+    def delete_pods(self, name: str) -> None:
+        self._inner.delete_pods(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

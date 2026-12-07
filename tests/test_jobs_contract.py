@@ -92,6 +92,7 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         assert jobs.status("sy-two-1") == JobStatus(
             FAILED, reason="DeadlineExceeded"
         )  # the cluster's reason
+        jobs.delete_pods("sy-two-1")
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)
@@ -264,6 +265,21 @@ def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_c
         assert sorted(name.rsplit("-", 1)[0] for name in cluster.names("pod")) == left
         jobs.delete_earlier("three", 10)  # an item with no Jobs: nothing to do
         assert cluster.names("job") == left and cluster.violations == []
+
+
+def test_a_jobs_pods_are_deleted_by_label_and_the_job_is_kept() -> None:
+    """Deleting a Job's pods removes them (none left is no error) and keeps the Job, its brief,
+    its Secret and every other Job's pods."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        for name in ("sy-one-1", "sy-one-2"):
+            jobs.launch(job(name), brief="{}", token=mint, stamp="100")
+        jobs.delete_pods("sy-one-1")
+        jobs.delete_pods("sy-one-1")  # none left: no error
+        assert [name.rsplit("-", 1)[0] for name in cluster.names("pod")] == ["sy-one-2"]
+        assert cluster.names("job") == ["sy-one-1", "sy-one-2"]
+        assert cluster.names("configmap") == ["sy-one-1", "sy-one-2"]
+        assert "sy-one-1" in cluster.names("secret") and cluster.violations == []
 
 
 def test_the_earlier_dispatches_are_listed_with_how_each_ended_from_its_own_conditions() -> None:

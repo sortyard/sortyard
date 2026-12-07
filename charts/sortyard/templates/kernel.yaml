@@ -88,7 +88,7 @@ rules:
     verbs: ["create", "get", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["list"]
+    verbs: ["list", "deletecollection"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete"]
