@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
-from sortyard.kernel.store import Conn, merged_of, pins_ready
+from sortyard.kernel.store import Conn, inputs_ready, latest_input, merged_of, pins_ready
 
 
 @dataclass(frozen=True)
@@ -109,6 +109,20 @@ def _named(test: Any) -> bool:
     )
 
 
+def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason a spec is not one an item runs on: an outcome and a named acceptance test
+    (admission, and an amended spec)."""
+    reasons: list[str] = []
+    outcome, acceptance = spec.get("outcome"), spec.get("acceptance")
+    if not isinstance(outcome, str) or not outcome.strip():
+        reasons.append("no-outcome: the spec states no outcome")
+    if not isinstance(acceptance, list) or not acceptance or not all(map(_named, acceptance)):
+        reasons.append(
+            "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
+        )
+    return reasons
+
+
 def check(
     conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
 ) -> list[str]:
@@ -125,13 +139,7 @@ def check(
             ).fetchone()
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
-    outcome, acceptance = asked.spec.get("outcome"), asked.spec.get("acceptance")
-    if not isinstance(outcome, str) or not outcome.strip():
-        reasons.append("no-outcome: the spec states no outcome")
-    if not isinstance(acceptance, list) or not acceptance or not all(map(_named, acceptance)):
-        reasons.append(
-            "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
-        )
+    reasons.extend(spec_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
@@ -241,10 +249,19 @@ def admit(
             " VALUES (%s, %s, %s)",
             (asked.tenant, asked.item, blocker),
         )
-    conn.execute(  # what waited on the replaced item waits on this one
-        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s",
+    waiting = conn.execute(  # what waited on the replaced item waits on this one
+        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s"
+        " RETURNING item_id",
         (asked.item, asked.tenant, asked.replaces),
-    )
+    ).fetchall()
+    for (other,) in sorted(set(waiting)):  # each a new input version: its links changed
+        relinked(
+            conn,
+            asked.tenant,
+            other,
+            {"admission": asked.item, "replaces": asked.replaces},
+            f"{asked.item} replaces {asked.replaces}",
+        )
     spec = (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:])
     if not ready:  # the database before migration 0021: the item pins nothing, as before
         conn.execute(
@@ -265,3 +282,55 @@ def admit(
         ),
     )
     return True
+
+
+def relink(conn: Conn, tenant: str, item: str, blocked_by: list[str]) -> None:
+    """Make `item`'s blocked_by links exactly `blocked_by` (an amendment of a queued item). The
+    caller holds the tenant's link lock and has refused a cycle."""
+    conn.execute(
+        "DELETE FROM sortyard.item_link"
+        " WHERE workspace_id = %s AND item_id = %s AND NOT blocked_by = ANY(%s)",
+        (tenant, item, blocked_by),
+    )
+    for link in blocked_by:
+        conn.execute(
+            "INSERT INTO sortyard.item_link (workspace_id, item_id, blocked_by)"
+            " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, link),
+        )
+
+
+def relinked(conn: Conn, tenant: str, item: str, by: Mapping[str, Any], reason: str) -> None:
+    """Append an input version of `item` holding its links of now (sortyard.item_link) and its
+    latest other inputs, after a link writer other than amendItem changed them, so that no
+    version is read with links it was not written with. Nothing for an item admitted without a
+    spec, or before migration 0022."""
+    if not inputs_ready(conn):
+        return
+    row = conn.execute(
+        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec), v.scope, v.priority,"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (s.workspace_id, s.item_id) ORDER BY 1)"
+        " FROM sortyard.item_spec AS s"
+        f"{latest_input('s', True)}"
+        " WHERE s.workspace_id = %s AND s.item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    if row is None:
+        return
+    version, spec, scope, priority, links = row
+    conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item,
+            version + 1,
+            Jsonb(spec),
+            Jsonb(scope) if scope is not None else None,
+            list(links),
+            priority,
+            Jsonb(dict(by)),
+            reason,
+        ),
+    )

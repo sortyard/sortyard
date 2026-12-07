@@ -16594,9 +16594,30 @@
                       }
                     },
                     "spec": {
-                      "description": "The spec as admitted.",
+                      "description": "The item's spec of now: as admitted, or as its latest amendment (amendItem) set it.",
                       "type": [
                         "object",
+                        "null"
+                      ]
+                    },
+                    "scope": {
+                      "description": "What the item may change, as its latest amendment set it; null when none was set.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "priority": {
+                      "description": "The item's priority, as its latest amendment set it; null when none was set.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "input_version": {
+                      "description": "The version of the item's inputs: 1 as admitted, one more for each amendment; null for an item that was not admitted with a spec.",
+                      "type": [
+                        "integer",
                         "null"
                       ]
                     },
@@ -17934,6 +17955,189 @@
           "replay": "repeats",
           "key": null,
           "status": "202"
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/inputs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "amendItem",
+        "summary": "Amend a queued item's inputs in place: its spec, scope, links and priority",
+        "tags": [
+          "Work"
+        ],
+        "description": "Changes the inputs of an item that has not started work (its state is a queue state, or it has none yet, no lane slot was granted to it, and it was never in a work state: an item queued again after an escalation has started work): its `spec`, its `scope`, its `blocked_by` links and its `priority`. The item keeps its id, its workflow and its place in the queue. Each change is a new input version of the item (the admitted spec is version 1, kept as written); the version before it is kept, never overwritten. Every input given replaces that input whole; one not given keeps its value. The item's timeline gets one Event, transition `amend`, with who amended (and the role their token carried), the reason, and for each changed input its previous value and its new one (`facts.changed`); the change is in the audit log as well. An amended spec must state an outcome and name an acceptance test, as at admission. Links must name items of this workspace, and a link change that would make the items wait on each other is refused (422, `cycle`) naming the cycle (`cycle`: the ids along it, from this item back to it; a link to itself is the item's id twice). The same inputs again write nothing. An item in work refuses the request (409, `in_work`): an amendment in flight is a decision answer, asked for with requestItemChange.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Why the inputs are changed.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "spec": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The item's new spec, whole: an `outcome` and at least one `acceptance` test, each {test, name}.",
+                    "type": "object"
+                  },
+                  "scope": {
+                    "x-sortyard-api-defined": true,
+                    "description": "What the item may change (DECISIONS.md SY-DEC-040, P10: `repositories`, `paths`), whole; null clears it.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "blocked_by": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Every item of this workspace this one is blocked by, from now on.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    }
+                  },
+                  "priority": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The item's priority, an integer; null clears it. Recorded with the item's inputs; links alone order the queue.",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The item's inputs as they now are, with their version. The same inputs again write nothing and answer the same: what changed, with each previous value, is on the item's timeline (the `amend` Event's `facts.changed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item_id",
+                    "version",
+                    "inputs"
+                  ],
+                  "properties": {
+                    "item_id": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "inputs": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "spec",
+                        "scope",
+                        "blocked_by",
+                        "priority"
+                      ],
+                      "properties": {
+                        "spec": {
+                          "type": "object"
+                        },
+                        "scope": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "blocked_by": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          }
+                        },
+                        "priority": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "The database does not hold input versions yet: an upgrade's migration has not run.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the item and the inputs given: the same inputs again write nothing and answer the item's inputs as they are",
+          "status": "200"
         }
       }
     },

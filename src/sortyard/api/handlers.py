@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -34,7 +35,7 @@ from sortyard.kernel import admission, ledger, states
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
-from sortyard.kernel.store import pins_ready
+from sortyard.kernel.store import inputs_ready, latest_input, pins_ready
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1484,7 +1485,9 @@ def list_item_runs(req: Request) -> Reply:
 
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
-    "       s.base, s.needs, s.spec, {definitions} AS definitions, i.state, i.state_kind, i.owner,"
+    "       s.base, s.needs, COALESCE(v.spec, s.spec) AS spec, v.scope, v.priority,"
+    "       CASE WHEN s.item_id IS NOT NULL THEN COALESCE(v.version, 1) END AS input_version,"
+    "       {definitions} AS definitions, i.state, i.state_kind, i.owner,"
     "       i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
@@ -1493,6 +1496,7 @@ _ITEM = (
     "         WHERE (l.workspace_id, l.blocked_by) = (i.workspace_id, i.id) ORDER BY 1) AS blocks"
     " FROM sortyard.item AS i"
     " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    "{inputs}"
     " LEFT JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " WHERE i.workspace_id = %s AND i.id = %s"
@@ -1655,7 +1659,10 @@ def get_item(req: Request) -> Reply:
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         # Before migration 0021 an item has no pinned definitions to show.
-        query = _ITEM.format(definitions="s.definitions" if pins_ready(req.conn) else "NULL::jsonb")
+        query = _ITEM.format(
+            definitions="s.definitions" if pins_ready(req.conn) else "NULL::jsonb",
+            inputs=latest_input("s", inputs_ready(req.conn)),
+        )
         found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
     assert found is not None
     entered = found["entered_at"]
@@ -1718,6 +1725,238 @@ def request_item_change(req: Request) -> Reply:
         reason,
     )
     return Reply(202, {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason})
+
+
+# --- amending a queued item (SY-DEC-040 I117 amendment, P5; migration 0022) ---------------------
+#
+# An item that has not started work is amended in place: it keeps its id, its row and its place
+# in the queue, and each amendment is a new input version (sortyard.item_input) beside the
+# write-once item_spec, which stays version 1. A version holds every amendable input whole; the
+# item's timeline gets one Event per amendment naming who changed what and the previous value.
+# An item in work takes an amendment only as a decision answer (requestItemChange), never here.
+
+#: The inputs an amendment may change.
+AMENDABLE = ("spec", "scope", "blocked_by", "priority")
+
+_INPUTS = (
+    "SELECT v.version, v.spec, v.scope, v.blocked_by, v.priority FROM sortyard.item_input AS v"
+    " WHERE v.workspace_id = %s AND v.item_id = %s ORDER BY v.version DESC LIMIT 1"
+)
+
+
+def amended_inputs(body: Doc) -> Doc:
+    """The inputs an amendItem body changes, each checked."""
+    asked = {key: body[key] for key in AMENDABLE if key in body}
+    if not asked:
+        raise unprocessable(f"name at least one input to change: {list(AMENDABLE)}")
+    if "spec" in asked:
+        spec = asked["spec"]
+        if not isinstance(spec, dict):
+            raise unprocessable("spec must be an object")
+        reasons = admission.spec_reasons(spec)
+        if reasons:
+            raise ApiError(
+                422, "Unprocessable Content", "; ".join(reasons), "amendment", {"reasons": reasons}
+            )
+    if "scope" in asked and asked["scope"] is not None and not isinstance(asked["scope"], dict):
+        raise unprocessable("scope must be an object or null")
+    if "priority" in asked:
+        priority = asked["priority"]
+        if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)):
+            raise unprocessable("priority must be an integer or null")
+        if priority is not None and not -(2**31) <= priority < 2**31:
+            raise unprocessable("priority is out of range")
+    if "blocked_by" in asked:
+        links = asked["blocked_by"]
+        if not isinstance(links, list) or not all(
+            isinstance(each, str) and re.match(store.ID_PATTERN, each) for each in links
+        ):
+            raise unprocessable("blocked_by must be a list of ids")
+        asked["blocked_by"] = sorted(set(links))
+    return asked
+
+
+def link_cycle(conn: Any, tenant: str, item: str, blocked_by: Iterable[str]) -> list[str] | None:
+    """The cycle `item` blocked by `blocked_by` would close, as the ids along it from `item`
+    back to `item`, or None. The caller holds the tenant's link lock."""
+    edges: dict[str, set[str]] = {}
+    rows = conn.execute(
+        "SELECT item_id, blocked_by FROM sortyard.item_link"
+        " WHERE workspace_id = %s AND item_id <> %s",
+        (tenant, item),
+    ).fetchall()
+    for waiting, blocker in rows:
+        edges.setdefault(waiting, set()).add(blocker)
+    edges[item] = set(blocked_by)
+    # Depth first without recursion, so a chain of any length is walked: each frame is a node
+    # and the blockers of it still to try.
+    path = [item]
+    stack = [iter(sorted(edges.get(item, ())))]
+    seen: set[str] = set()
+    while stack:
+        nxt = next(stack[-1], None)
+        if nxt is None:
+            stack.pop()
+            path.pop()
+            continue
+        if nxt == item:
+            return [*path, item]
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        path.append(nxt)
+        stack.append(iter(sorted(edges.get(nxt, ()))))
+    return None
+
+
+def _json(value: Any) -> str:
+    """`value` as canonical JSON text, the form two inputs are compared in."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+@handles("amendItem")
+def amend_item(req: Request) -> Reply:
+    item_id = load_item(req)
+    body = object_body(req)
+    closed(body, {*AMENDABLE, "reason"}, ("reason",))
+    reason = non_empty_string(body, "reason")
+    asked = amended_inputs(body)
+    if not inputs_ready(req.conn):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "the database does not hold input versions yet (migration 0022)",
+            "migration",
+        )
+    tenant = req.workspace_id
+    # The lock every link writer takes (Ledger.link, admission's replaces), then the item row,
+    # which its workflow's record step updates: a start recorded first refuses the amendment, an
+    # amendment committed first is what the start reads.
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{tenant}",))
+    # Then its lane's lock, which the scheduler holds from reading readiness (the links) to
+    # granting the slot: a grant is either seen here (409) or made after this commits, on the
+    # amended links. The lane is written once, at admission.
+    lane = req.conn.execute(
+        "SELECT lane FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item_id),
+    ).fetchone()
+    if lane is not None:
+        req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane[0]}",))
+    item = req.conn.execute(
+        "SELECT i.state, i.state_kind, s.spec, s.item_id IS NOT NULL,"
+        "       EXISTS (SELECT 1 FROM sortyard.item_slot AS t"
+        "               WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
+        # A stay in work before (an escalation frees the slot and a recheck queues it again):
+        # it has started work, so it is not amended here either.
+        "       OR EXISTS (SELECT 1 FROM sortyard.item_run AS r"
+        "               WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
+        "                 AND r.state_kind = 'work'),"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE i.workspace_id = %s AND i.id = %s FOR UPDATE OF i",
+        (tenant, item_id),
+    ).fetchone()
+    assert item is not None
+    state, kind, admitted_spec, has_spec, worked, links = item
+    if (kind is not None and kind != "queue") or worked:
+        raise conflict(
+            f"item {item_id!r} is in work (state {state}): it is amended here only while it is"
+            " queued; an amendment in flight is a decision answer, asked for with"
+            " requestItemChange",
+            "in_work",
+        )
+    if not has_spec:
+        raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
+    latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
+    version = latest[0] if latest is not None else 1
+    previous: Doc = {
+        "spec": latest[1] if latest is not None else admitted_spec,
+        "scope": latest[2] if latest is not None else None,
+        "blocked_by": sorted(links),
+        "priority": latest[4] if latest is not None else None,
+    }
+    inputs = {**previous, **asked}
+    changed = {key: {"from": previous[key], "to": inputs[key]} for key in AMENDABLE}
+    # Compared as JSON, not as Python values: true is not 1, nor 1.0 the same text as 1.
+    changed = {
+        key: value for key, value in changed.items() if _json(value["from"]) != _json(value["to"])
+    }
+    if not changed:  # the same inputs again: nothing is written
+        return Reply(200, {"item_id": item_id, "version": version, "inputs": previous})
+    if "blocked_by" in changed:
+        new_links = inputs["blocked_by"]
+        if item_id in new_links:
+            loop = [item_id, item_id]
+            raise ApiError(
+                422,
+                "Unprocessable Content",
+                f"{item_id} cannot be blocked by itself: {' -> '.join(loop)}",
+                "cycle",
+                {"cycle": loop},
+            )
+        known = {
+            row[0]
+            for row in req.conn.execute(
+                "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
+                (tenant, new_links),
+            )
+        }
+        unknown = [link for link in new_links if link not in known]
+        if unknown:
+            reasons = [
+                f"unknown-link: {link!r} is not an item of this workspace" for link in unknown
+            ]
+            raise ApiError(
+                422, "Unprocessable Content", "; ".join(reasons), "amendment", {"reasons": reasons}
+            )
+        cycle = link_cycle(req.conn, tenant, item_id, new_links)
+        if cycle is not None:
+            raise ApiError(
+                422,
+                "Unprocessable Content",
+                f"blocked_by {new_links} would make a cycle: {' -> '.join(cycle)}",
+                "cycle",
+                {"cycle": cycle},
+            )
+        admission.relink(req.conn, tenant, item_id, new_links)
+    by = {**req.actor, "role": req.principal.role}
+    req.conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item_id,
+            version + 1,
+            Jsonb(inputs["spec"]),
+            Jsonb(inputs["scope"]) if inputs["scope"] is not None else None,
+            inputs["blocked_by"],
+            inputs["priority"],
+            Jsonb(by),
+            reason,
+        ),
+    )
+    store.record(
+        req.conn,
+        tenant,
+        req.actor,
+        "item",
+        item_id,
+        action="update",
+        transition="amend",
+        before={"input_version": version, **previous},
+        after={"input_version": version + 1, **inputs},
+        reason=reason,
+        facts={
+            "version": version + 1,
+            "previous_version": version,
+            "changed": changed,
+            "by": by,
+            "reason": reason,
+        },
+    )
+    return Reply(200, {"item_id": item_id, "version": version + 1, "inputs": inputs})
 
 
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")
