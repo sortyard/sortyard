@@ -82,6 +82,26 @@ def commit(name):
     git("commit", "-q", "-m", "add " + name)
 
 
+def brief():
+    path = os.environ.get("SORTYARD_BRIEF")
+    return json.loads(pathlib.Path(path).read_text()) if path else {}
+
+
+def answer_the_brief():
+    # What the one-pass workflow (SY-DEC-043) asks of a build and a fix, answered as a real
+    # agent would on its last line: the local proof, and an answer per finding handed in.
+    asked, said = brief(), {}
+    if asked.get("proof"):
+        said["proof"] = [
+            {"what": "tests", "command": "pytest -q", "output": "3 passed"},
+            {"what": "system", "command": "./run.sh", "output": "started; GET /healthz 200"},
+        ]
+    if asked.get("answers"):
+        said["answers"] = {f["key"]: {"answer": "fixed"} for f in asked["answers"]}
+    if said:
+        print(json.dumps(said))
+
+
 def condition(text):
     # The failure a finding names, without the head it was found at: a check that never
     # ran is reported against the current head, and every repair moves the head, so the
@@ -95,12 +115,13 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
     print(said)
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+    answer_the_brief()
 elif action.startswith("fix-or-stuck:"):
     # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by
     # the finding it is given now, it answers stuck; until then it commits a repair.
-    brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
-    now = brief["finding"].get("finding")
-    rounds = brief.get("history") or []
+    handed = brief()
+    now = (handed.get("finding") or {}).get("finding")
+    rounds = handed.get("history") or []
     if any(
         r.get("state") == "fixing" and condition(r.get("finding")) == condition(now)
         for r in rounds
@@ -108,6 +129,7 @@ elif action.startswith("fix-or-stuck:"):
         print(json.dumps({"outcome": "stuck", "reason": "the same finding came back after a fix"}))
     else:
         commit(action.split(":", 1)[1])
+        answer_the_brief()
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")
@@ -116,9 +138,9 @@ elif action == "hook":
 elif action == "review":
     # Approves once the fix is in, as a reviewer reading the branch would.
     print("I read the change.")
-    brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
-    if "recorded" in brief:  # a verify round: each recorded finding fixed once the fix is in
-        fixed = {key: pathlib.Path("fix.txt").exists() for key in brief["recorded"]}
+    handed = brief()
+    if "recorded" in handed:  # a verify round: each recorded finding fixed once the fix is in
+        fixed = {key: pathlib.Path("fix.txt").exists() for key in handed["recorded"]}
         print(json.dumps({"verdict": "verify", "fixed": fixed, "new": [],
                           "evidence": ["ls: fix.txt"]}))
     elif pathlib.Path("fix.txt").exists():

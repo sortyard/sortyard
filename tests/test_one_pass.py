@@ -183,3 +183,13 @@ def test_malformed_worker_evidence_is_withheld_not_served_whole() -> None:
         }
     )
     assert shown == {"proof": [{"what": "tests"}], "answers": {}}
+
+
+def test_the_one_pass_workflow_is_the_shipped_default() -> None:
+    """A1 (sy-change-one-pass-default): an item of a workspace that adopted nothing runs the
+    one-pass workflow; the table before it is a test fixture (tests/item_states_verify.toml)."""
+    from sortyard.kernel.states import shipped, shipped_text
+
+    assert shipped_text() == one_pass_text()
+    assert shipped().states["checking-after-fix"].next["green"] == "merging"
+    assert "checking-after-fix" in d.table_of(d.default(d.STATE_TABLE)).states  # the registry's

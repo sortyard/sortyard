@@ -18,9 +18,9 @@ from sortyard.kernel.states import (
     StateTable,
     from_record,
     parse_duration,
-    shipped,
     to_record,
 )
+from tests.verify_table import verify_table
 
 ITEM_WORKFLOW = "sortyard.item"
 OWNER_STEP = "sortyard.item.owner"
@@ -68,7 +68,7 @@ def register(
     Every owner `table` names (the shipped table unless given) must be in `owners`: a worker
     that cannot do a state's work is refused here, not found out by an item waiting in it.
     """
-    table = table or shipped()
+    table = table or verify_table()
     missing = sorted(
         {state.owner for state in table.states.values() if state.owner and not state.decision}
         - set(owners)
@@ -116,7 +116,7 @@ async def start_item(
     `{"answer": ..., "reverse": ...}`; one that no decision state of the table could give is
     refused here.
     """
-    table = table or shipped()
+    table = table or verify_table()
     for state in table.states.values():
         if state.limit and state.limit.by_tier and risk_tier not in state.limit.by_tier:
             raise ValueError(f"state {state.name!r} has no limit for risk tier {risk_tier!r}")

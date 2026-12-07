@@ -33,9 +33,10 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
-from sortyard.kernel.states import StateTable, load, shipped, shipped_text
+from sortyard.kernel.states import StateTable, load
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
 from tests.old_tables import old_table
+from tests.verify_table import verify_table, verify_table_text
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -47,6 +48,8 @@ HAPPY: dict[str, Reply] = {
     "preflight": {"outcome": "ready"},
     "building": {"outcome": "built"},
     "checking": {"outcome": "green"},
+    "checking-after-fix": {"outcome": "green"},  # the one-pass workflow (SY-DEC-043)
+    "fixing-checks": {"outcome": "fixed"},
     "reviewing": {"outcome": "approved"},
     "fixing": {"outcome": "fixed"},
     "merging": {"outcome": "merged"},
@@ -107,7 +110,9 @@ class Kernel:
     fakes: Fakes
 
     async def start(self, item: str = "ITEM-1", **options: Any) -> str:
-        return await start_item(self.engine, item, tenant="acme", **options)
+        return await start_item(
+            self.engine, item, tenant="acme", **{"table": verify_table(), **options}
+        )
 
     async def result(self, identifier: str) -> Any:
         return await asyncio.wait_for(self.engine.result(identifier), DEADLINE)
@@ -141,7 +146,7 @@ async def until(read: Callable[[], Awaitable[T]], accept: Callable[[T], bool], w
 
 @asynccontextmanager
 async def kernel(fakes: Fakes, table: StateTable | None = None) -> AsyncIterator[Kernel]:
-    states = (table or shipped()).states.values()
+    states = (table or verify_table()).states.values()
     owners = {state.owner: fakes.owner for state in states if state.owner is not None}
     registry = Registry()
     register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
@@ -211,7 +216,7 @@ def test_an_item_passes_admitted_to_merged_through_fake_owner_steps() -> None:
         "merged",
     ]
     # Every event names the state's owner, limit and reason, as the table declares them.
-    table = shipped()
+    table = verify_table()
     for event in fakes.events:
         state = table.state(event["state"])
         assert event["item"] == "ITEM-1" and event["tenant"] == "acme"
@@ -584,7 +589,7 @@ def test_a_request_that_asks_for_a_move_is_granted_by_the_decision_not_by_the_se
 
 
 def test_a_new_state_is_added_by_editing_only_the_data_file() -> None:
-    text = shipped_text().replace(
+    text = verify_table_text().replace(
         'next = { built = "checking", no-change = "decision", capacity = "waiting", '
         'unrunnable = "decision" }',
         'next = { built = "linting", no-change = "decision", capacity = "waiting", '
@@ -762,7 +767,7 @@ def test_an_item_started_on_a_table_without_capacity_keeps_todays_path() -> None
     """Items admitted before the release keep the table they started with (SY-DEC-017): a
     `capacity` outcome is one their building state does not have, so it is not acted on and the
     limit, the retry and the decision apply as before, with no defect."""
-    old = shipped_text().replace(', capacity = "waiting"', "")
+    old = verify_table_text().replace(', capacity = "waiting"', "")
     assert "capacity" not in "".join(line for line in old.splitlines() if line.startswith("next"))
     table = load(old)
     fakes = Fakes(script={"building": [SILENT, SILENT]})
@@ -954,7 +959,7 @@ def test_replies_that_are_not_understood_never_stop_an_item() -> None:
 
 def test_a_worker_or_an_item_that_cannot_run_the_table_is_refused_at_the_start() -> None:
     fakes = Fakes()
-    owners = {state.owner: fakes.owner for state in shipped().states.values() if state.owner}
+    owners = {state.owner: fakes.owner for state in verify_table().states.values() if state.owner}
     del owners["reviewer"]
     with pytest.raises(ValueError, match=r"no owner registered for \['reviewer'\]"):
         register(Registry(), owners=owners, decide=fakes.decide, record=fakes.record)
@@ -1011,7 +1016,7 @@ async def withdraw(k: Kernel, identifier: str, request_id: str, by: Mapping[str,
 def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn() -> None:
     """An operator withdraw request takes an item from any state to withdrawn and nothing
     drives it afterwards."""
-    stays = {s.name for s in shipped().states.values() if not (s.terminal or s.decision)}
+    stays = {s.name for s in verify_table().states.values() if not (s.terminal or s.decision)}
     assert set(PARKED) == stays  # any state: a state added to the table must be added here
     fakes = Ruled()
 
@@ -1057,7 +1062,7 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
             # Afterwards: what the owners report late, a second withdrawal, another request
             # and every limit passing reach nothing. The workflows have ended.
             for identifier, (state, _, _) in ended.items():
-                late = next(iter(shipped().state(state).next))
+                late = next(iter(verify_table().state(state).next))
                 with pytest.raises(WorkflowNotFound):
                     await send_outcome(k.engine, identifier, state=state, outcome=late)
                 with pytest.raises(WorkflowNotFound):
@@ -1335,7 +1340,7 @@ def test_a_decision_from_the_wait_on_a_different_answer_is_not_resumed_by_the_ta
     whose on-repeat answer is still wait, as items started before the escalated state have)
     reaches its limit. The decision does not answer resume from the table: that went round
     every 24 hours for ever. It gives the on-repeat answer, with the escalation as its source."""
-    table = load(shipped_text().replace('on-repeat = "escalate"', 'on-repeat = "wait"'))
+    table = load(verify_table_text().replace('on-repeat = "escalate"', 'on-repeat = "wait"'))
     no_change: Reply = {"outcome": "no-change"}
     rebuild = {"answer": "rebuild", "reverse": "Send the item another answer."}
     fakes = Fakes(script={"building": [no_change] * 2}, decisions=[rebuild, rebuild])
@@ -1433,7 +1438,7 @@ V1_TABLE = old_table(
 @asynccontextmanager
 async def serving(engine: Engine, fakes: Fakes, code: Any) -> AsyncIterator[None]:
     """A worker running the item workflow of `code` (a module with `register`)."""
-    owners = {s.owner: fakes.owner for s in shipped().states.values() if s.owner is not None}
+    owners = {s.owner: fakes.owner for s in verify_table().states.values() if s.owner is not None}
     registry = Registry()
     code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
     worker = asyncio.create_task(engine.run_worker(registry))
@@ -2144,7 +2149,7 @@ def test_a_workflow_on_the_version_6_table_replays_without_change_and_a_new_one_
                 )
             async with serving(engine, fakes, current_item):
                 await send_outcome(engine, old, state="fixing", outcome="fixed")
-                new = await start_item(engine, "NEW", tenant="acme")
+                new = await start_item(engine, "NEW", tenant="acme", table=verify_table())
                 return [await replayed_to_the_end(engine, w) for w in (old, new)]
 
     ends = asyncio.run(scenario())

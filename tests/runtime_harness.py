@@ -45,6 +45,7 @@ from sortyard.services.api import load_lanes
 from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 from tests.fake_jobs import FakeCluster
+from tests.verify_table import verify_table_text
 from tests.worker_harness import DIGEST, agent_command, make_remote, remote_head, run_worker
 
 REPO = "walwarden/app"
@@ -83,6 +84,9 @@ def spec(outcome: str = "the widget counts to ten") -> dict[str, Any]:
         "outcome": outcome,
         "acceptance": [{"test": "tests/test_widget.py", "name": "the widget counts to ten"}],
     }
+
+
+VERIFY_TABLE = verify_table_text()
 
 
 @dataclass
@@ -236,7 +240,10 @@ async def drive(
 
 
 @asynccontextmanager
-async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
+async def world(tmp_path: pathlib.Path, adopted: str | None = VERIFY_TABLE) -> AsyncIterator[World]:
+    """A running world. Its workspace adopts `adopted` as its state table through the
+    registry, as a deployment would: the verify-round table these tests were written for
+    (tests/verify_table.py) unless a test asks for the shipped default (None)."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
@@ -255,6 +262,10 @@ async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
         try:
+            if adopted is not None:
+                body = {"text": adopted, "reason": "the table these tests run on"}
+                reply = api.ws("POST", "/definitions/state-table/versions", "operator", body)
+                assert reply.status == 201, reply.body
             with serving(fake) as github_url, FakeCluster() as cluster:
                 repo = fake.repo(REPO)
                 fake.protect(repo, "main", [CHECK])

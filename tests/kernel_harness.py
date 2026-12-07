@@ -18,6 +18,8 @@ HAPPY: dict[str, Reply] = {
     "preflight": {"outcome": "ready"},
     "building": {"outcome": "built"},
     "checking": {"outcome": "green"},
+    "checking-after-fix": {"outcome": "green"},  # the one-pass workflow (SY-DEC-043)
+    "fixing-checks": {"outcome": "fixed"},
     "reviewing": {"outcome": "approved"},
     "fixing": {"outcome": "fixed"},
     "merging": {"outcome": "merged"},
