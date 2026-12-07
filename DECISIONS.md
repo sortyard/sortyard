@@ -7114,3 +7114,26 @@ a build entry settles is listed as its open points; this record does not settle 
    and proven (OIDC `prompt=login` and `max_age` with `auth_time`, Entra claims
    challenges, Google and WorkOS behaviour, Firebase re-authentication on the client),
    and whether `max_age` is honoured by every listed issuer.
+
+## SY-DEC-043 — The one-pass workflow: local proof, one review, one fix round that answers every finding (2026-12-07)
+
+- **Context:** overnight 2026-12-06 to 12-07 no Sortyard item merged. All four queue items were stuck in review loops:
+  - two hit no-progress at green on an unchanged head (sy-queued-amend, sy-review-verdict-recorded-40);
+  - one had a stale finding re-raised for three rounds although the fixer quoted the code that already did it (sy-held-first-and-ask);
+  - one had two findings where fixing one reopened the other (sy-observability-export).
+
+  On 12-06 one or two hand-driven Claude Code instances merged 13 pull requests while the three-slot queue merged 4. Owner intent I118 (12-07): "change the workflow to work as you would ... the only difference is that the system has to work locally". Owner intent I119: a shortfall is the job workflow or its parameters.
+- **Choice:** a level 9 state table, `src/sortyard/kernel/item_states_one_pass.toml` (`states.one_pass_text`), shipped in the image for a workspace or project to adopt through the definition registry (SY-DEC-040). It works the way a lead works:
+  - **Build with local proof.** A build ends with proof made in the worker: the project's tests run, and the changed system is started and exercised there (Postgres 16 and helm via `estate-ci-services start`; no docker). The commands and what they printed are recorded on the item. A build without proof is `unproven`, a decision.
+  - **One full review.** Checks green go to one full review; `reviewing` is entered from `checking` only.
+  - **One fix round that answers every finding.** The fixer answers each finding with `fixed` (committed), `already-fixed`, `stale`, `disagree` or `conflicts-with` (naming the other finding), with a reason. Answers alone are `replied`. A conflict between two findings is answered, not fixed again.
+  - **No verify review.** After the fix, checks run in `checking-after-fix`, and green goes straight to merging. A red check goes to a fix that must commit: a fix with no commit and no finding to answer is `no-change`, a decision that a person answers.
+  - **Only an unfixed blocking finding stops the item.** A security or data-loss finding the fixer did not answer `fixed`, `already-fixed` or `stale` is `unresolved-blocking`, a decision a person answers. Every other answer is recorded on the item and does not block.
+- **What it took in code:**
+  - From level 9 an owner call names the outcomes its state takes (`outcomes`). From that the launcher's brief asks a build for proof only when `unproven` is taken, and a fix for answers only when `replied` is taken. A table that takes neither is briefed as before.
+  - The entry point reads the proof and the answers from the last line of the agent's answer, bounded to the termination message.
+  - A full review names each finding's kind, so a blocking finding is known.
+  - The lane's check-limit applies to every CI state.
+  - No rule moved into code: the flow is the table's.
+- **Supersedes in PLAN-2026-12-06:** R3 (verify scoped) is dropped, since there are no verify rounds. R1 is reduced to recording findings and answers for history and the convergence measure. A1 becomes "this table is the shipped default". L2 (level 10 forms) is parked; it is needed only if a later item needs it.
+- **How to reverse:** adopt another table version for the workspace or project. Items already admitted keep the table they were pinned to.

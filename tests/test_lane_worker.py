@@ -41,11 +41,13 @@ from sortyard.lane.jobs import (
     KubeJobs,
 )
 from sortyard.lane.worker import (
+    ANSWER_RULE,
     BRIEF_DIR,
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
     MIN_RUN,
+    PROOF_RULE,
     PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
@@ -407,7 +409,7 @@ def test_the_fix_brief_shows_the_failing_tests_and_fixes_a_missing_service_failu
             w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
         )
         assert test in brief["text"] and "pytest tests" in brief["text"]
-        assert "a service this sandbox lacks" in brief["text"]
+        assert "Postgres 16 and helm are here" in brief["text"] and "docker is not" in brief["text"]
         assert "never dismissed as unreproducible" in brief["text"]
 
 
@@ -2029,3 +2031,49 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
         brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
         assert brief["history"] == history
         assert "earlier build and fix rounds" in brief["text"]
+
+
+def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per_finding() -> None:
+    """SY-DEC-043: the call names the outcomes the state takes. A build whose state takes
+    unproven is told to prove the change locally (never in a deployed environment); a fix whose
+    state takes replied is handed the findings' keys and kinds and told to answer each. A call
+    that names no outcomes (an older table) is briefed as before."""
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
+    fixing = {"head": HEAD, "finding": "naming", "findings": findings}
+    building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
+    fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved-blocking"]
+    with world() as w:
+        launcher = w.launcher()
+        for item, state, dispatch, over in (
+            ("ITEM-1", "building", 1, {"outcomes": building_takes}),
+            ("ITEM-2", "building", 2, {}),
+            ("ITEM-3", "fixing", 3, {"outcomes": fixing_takes, "detail": fixing}),
+            ("ITEM-4", "fixing", 4, {"detail": fixing}),
+        ):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, state, dispatch, **over))
+        proven, plain, answering, old = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
+        )
+    assert proven["proof"] is True and PROOF_RULE in proven["text"]
+    assert "Never use a deployed environment" in proven["text"]
+    assert "proof" not in plain and PROOF_RULE not in plain["text"]
+    assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
+    assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
+    assert "answers" not in old and ANSWER_RULE not in old["text"]
+
+
+def test_a_fix_s_answers_and_a_build_s_proof_ride_on_the_outcome() -> None:
+    answers = {"naming": {"answer": "stale", "reason": "already so"}}
+    got = outcome_of("fixing", result("replied", answers=answers), 0.0)
+    assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
+    blocked = outcome_of("fixing", result("unresolved-blocking", unresolved=["leak"]), 0.0)
+    assert blocked is not None and blocked["detail"]["unresolved"] == ["leak"]
+    proof = [{"command": "pytest -q", "output": "3 passed"}]
+    built = outcome_of("building", result("built", proof=proof), 0.0)
+    assert built is not None and built["detail"]["proof"] == proof
+    assert outcome_of("building", result("unproven"), 0.0) == {
+        "outcome": "unproven",
+        "detail": {"head": HEAD},
+    }

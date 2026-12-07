@@ -1647,3 +1647,84 @@ def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_ru
     assert git("rev-parse", f"{head}^", cwd=bare) == earlier
     told = seen(tmp_path)["stdin"]
     assert "git diff main HEAD" in told and "unrelated work" in told
+
+
+# --- The one-pass workflow (SY-DEC-043): a build's local proof, a fix's answer per finding ---
+
+PROOF = {"proof": [{"command": "pytest -q", "output": "12 passed"}, {"command": "app --serve"}]}
+
+
+def test_a_build_asked_for_proof_is_built_with_it_and_unproven_without(
+    tmp_path: pathlib.Path,
+) -> None:
+    bare = make_remote(tmp_path)
+    proven = brief(bare, "build", agent_command(tmp_path, "commit-say:a.txt:" + json.dumps(PROOF)))
+    status, text = run_worker(tmp_path / "job", {**proven, "proof": True})
+    result = json.loads(text)
+    assert (
+        status == 0 and result["outcome"] == "built" and result["head"] == remote_head(bare, BRANCH)
+    )
+    assert result["proof"] == [
+        {"command": "pytest -q", "output": "12 passed"},
+        {"command": "app --serve", "output": ""},
+    ]
+    bare2 = make_remote(tmp_path / "two")
+    bare_build = brief(bare2, "build", agent_command(tmp_path, "commit-say:b.txt:built it"))
+    status, text = run_worker(tmp_path / "job2", {**bare_build, "proof": True})
+    assert (status, json.loads(text)["outcome"]) == (0, "unproven")
+    assert remote_head(bare2, BRANCH) is not None  # its work is pushed all the same
+    # A brief that asks for no proof (an older table) is built as before.
+    status, text = run_worker(tmp_path / "job3", bare_build)
+    assert json.loads(text) == {"outcome": "built", "head": remote_head(bare2, BRANCH)}
+
+
+HANDED = [{"key": "naming"}, {"key": "leak", "kind": "security"}]
+
+
+def answered(**answers: Any) -> str:
+    return json.dumps({"answers": answers})
+
+
+def test_a_fix_answers_each_finding_and_only_an_unfixed_blocking_one_reaches_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    detail = {"finding": "naming", "findings": HANDED}
+
+    def run(name: str, action: str) -> dict[str, Any]:
+        fix = brief(bare, "fix", agent_command(tmp_path, action), finding=detail, answers=HANDED)
+        status, text = run_worker(tmp_path / name, fix)
+        assert status == 0, text
+        return dict(json.loads(text))
+
+    # Answers alone, every one: replied, nothing pushed.
+    stale = {"answer": "stale", "reason": "already `x = 1` at this head"}
+    conflict = {"answer": "conflicts-with", "with": "naming", "reason": "undoes naming"}
+    said = run("a", "say:" + answered(naming=conflict, leak=stale))
+    assert said["outcome"] == "replied" and said["head"] == before
+    assert said["answers"]["naming"] == conflict and said["answers"]["leak"] == stale
+    # A security finding the fixer disagrees with goes to a person, whatever else it did.
+    disagree = {"answer": "disagree", "reason": "not reachable"}
+    said = run("b", "say:" + answered(naming={"answer": "fixed"}, leak=disagree))
+    assert said["outcome"] == "unresolved-blocking" and said["unresolved"] == ["leak"]
+    # A finding left unanswered, with no commit: no-change.
+    said = run("c", "say:" + answered(naming={"answer": "fixed"}))
+    assert said["outcome"] == "unresolved-blocking"  # leak, a security finding, unanswered
+    one = [{"key": "naming"}]
+    fix = brief(bare, "fix", agent_command(tmp_path, "say:nothing"), finding=detail, answers=one)
+    assert json.loads(run_worker(tmp_path / "d", fix)[1])["outcome"] == "no-change"
+    # A commit, every blocking finding settled: fixed, with the answers.
+    said = run("e", "commit-say:fix.txt:" + answered(naming={"answer": "fixed"}, leak=stale))
+    assert said["outcome"] == "fixed" and said["head"] == remote_head(bare, BRANCH) != before
+
+
+def test_a_long_proof_and_long_answers_still_fit_the_termination_message(
+    tmp_path: pathlib.Path,
+) -> None:
+    bare = make_remote(tmp_path)
+    proof = {"proof": [{"command": f"step {n}", "output": "漢" * 1500} for n in range(9)]}
+    build = brief(bare, "build", agent_command(tmp_path, "commit-say:a.txt:" + json.dumps(proof)))
+    status, text = run_worker(tmp_path / "job", {**build, "proof": True})
+    assert status == 0 and len(text.encode()) <= entry.RESULT_BUDGET
+    assert json.loads(text)["outcome"] == "built"

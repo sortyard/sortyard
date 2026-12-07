@@ -579,16 +579,30 @@ def shipped() -> StateTable:
     return load(shipped_text())
 
 
+def one_pass_text() -> str:
+    """The one-pass workflow's table (SY-DEC-043, owner intent I118), shipped beside the default
+    for a workspace or project to adopt: build with local proof, one review, one fix round that
+    answers every finding, then checks and merge."""
+    return resources.files("sortyard.kernel").joinpath("item_states_one_pass.toml").read_text()
+
+
 def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTable:
-    """`table` with the checking state's limit set to `limit` (its text kept in words); the
-    table itself when `limit` is None, a lane that declares none keeping the table's own."""
+    """`table` with the checks' limit set to `limit` (its text kept in words) on the checking
+    state and on every other state the CI adapter owns (the one-pass workflow's
+    checking-after-fix, SY-DEC-043) whose limit is a duration; the table itself when `limit` is
+    None, a lane that declares none keeping the table's own."""
     if limit is None:
         return table
-    state = table.states["checking"]
-    assert state.limit is not None and state.limit.kind == "duration"
     text = f"{int(limit.total_seconds())}s"  # lane limits are whole seconds, shown as such
-    changed = replace(state, limit=replace(state.limit, text=text, duration=limit))
-    return replace(table, states={**table.states, "checking": changed})
+    states = dict(table.states)
+    for name, state in table.states.items():
+        if name != "checking" and not (
+            state.owner == "ci-adapter" and state.limit and state.limit.kind == "duration"
+        ):
+            continue
+        assert state.limit is not None and state.limit.kind == "duration"
+        states[name] = replace(state, limit=replace(state.limit, text=text, duration=limit))
+    return replace(table, states=states)
 
 
 def merged_states(table: StateTable | None = None) -> list[str]:

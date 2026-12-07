@@ -664,6 +664,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "detail": sent,
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
+            # From level 9 the owner is told the outcomes the state takes, so it reports only
+            # those (a build asked for proof, a fix asked for an answer per finding: SY-DEC-043).
+            **({"outcomes": sorted(state.next)} if table.version > 8 else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
