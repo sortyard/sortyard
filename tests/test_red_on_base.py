@@ -15,7 +15,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from sortyard.api.handlers import _served
 from sortyard.kernel.item import RED_ON_BASE, UNRELATED, send_outcome
+from sortyard.kernel.ledger import event_for
 from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import BASE_GREEN, CiAdapter, base_green
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
@@ -133,7 +135,9 @@ def test_the_same_test_red_on_base_is_red_on_base_only_on_a_stay_that_takes_it()
 
 
 def test_an_unrelated_failure_answer_is_one_decision_carrying_both_outputs() -> None:
-    output = {"checks": [{"check": "test", "log": TEST, "failure": {"failed_tests": []}}]}
+    secret = "ghp_" + "x" * 36
+    log = f"{TEST}\nGITHUB_TOKEN={secret}"
+    output = {"checks": [{"check": "test", "log": log, "failure": {"failed_tests": []}}]}
     red = {"outcome": "red", "detail": {"head": H, "finding": "checks failed: test",
                                         "failed": ["test"], "output": output}}  # fmt: skip
     why = "test_counts_to_ten fails the same way on main; this change does not touch it"
@@ -152,6 +156,14 @@ def test_an_unrelated_failure_answer_is_one_decision_carrying_both_outputs() -> 
     assert detail["fixer_output"]["answers"]["reasons"] == {"0": why}
     assert detail["failed"] == ["test"]
     assert fakes.states()[-2:] == ["decision", "escalated"]
+    # The timeline serves the decision without either output (sy-red-on-base, security): what
+    # a check printed, and what a fixer wrote having read it, stay on the item's record.
+    assert any(secret in json.dumps(e, default=str) for e in fakes.events)
+    served = [_served(event_for(e)) for e in fakes.events if e.get("decision")]
+    assert served and all(secret not in json.dumps(e) for e in served)
+    assert all(why not in json.dumps(e) and TEST not in json.dumps(e) for e in served)
+    shown = served[-1]["facts"]["decision"]["question"]
+    assert shown["outcome"] == UNRELATED and shown["detail"]["answers"] == {"codes": "u"}
 
 
 def test_the_fixer_is_asked_for_and_the_worker_reads_an_unrelated_failure_answer() -> None:

@@ -1409,7 +1409,9 @@ def _masked(value: Any) -> Any:
 # reviewer runs the branch's code, so what either writes can repeat any credential those
 # printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
 # required check or the branch's code put in it.
-PRINTED = frozenset({"output", "reason", "said", "reasons"})
+PRINTED = frozenset(
+    {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
+)
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
 # is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
@@ -1536,11 +1538,28 @@ def _evidence(value: Any) -> Any:
 
 def _served(entry: Any) -> Any:
     """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
-    whole; any other with its worker evidence cut (`_evidence`)."""
+    whole; any other with its worker evidence cut (`_evidence`), and its decision's question
+    detail served as listItemRuns serves a stay's (`_questioned`)."""
     transition = entry.get("transition") if isinstance(entry, dict) else None
     if isinstance(transition, dict) and transition.get("name") == "amend":
         return entry
-    return _evidence(entry)
+    return _questioned(_evidence(entry))
+
+
+def _questioned(entry: Any) -> Any:
+    """`entry` (a timeline Event) with its decision's question detail as a stay's detail is
+    served: a decision carries the stay it came from, a red one's failed checks' raw output and
+    a fixer's reason among it (an unrelated-failure decision carries both, sy-red-on-base), which
+    may repeat any credential a check printed, so it is withheld as listItemRuns withholds it."""
+    facts = entry.get("facts") if isinstance(entry, dict) else None
+    decision = facts.get("decision") if isinstance(facts, dict) else None
+    question = decision.get("question") if isinstance(decision, dict) else None
+    if not isinstance(question, dict) or "detail" not in question:
+        return entry
+    assert isinstance(facts, dict) and isinstance(decision, dict)
+    shown = _masked(_named(_shown(question["detail"])))
+    question = {**question, "detail": shown}
+    return {**entry, "facts": {**facts, "decision": {**decision, "question": question}}}
 
 
 def _when(value: datetime | None) -> str | None:
