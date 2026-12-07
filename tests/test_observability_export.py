@@ -1318,9 +1318,9 @@ def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its
     def owe_while_retried(listed: Any) -> Any:
         finish = begin(listed)
 
-        def retried() -> None:
+        def retried() -> bool:
             jobs.secrets |= {ended, running}  # a concurrent launch retry put them back
-            finish()
+            return finish()
 
         return retried
 
@@ -2224,7 +2224,9 @@ def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
 ) -> None:
     """The owed writer's thread is refused every time (whatever the error): the cleanup never
     writes the owed rows on its own thread (a database that does not answer would hold its
-    deletes past the bounded wait), gives the writer's permit back, and counts the Job here."""
+    deletes past the bounded wait), gives the writer's permit back, and counts the Job here;
+    and it keeps the ended Job (its Secret revoked) and fails, so its retry writes the outcome
+    owed before deleting it, never leaving it only in this process."""
     ledger = FakeLedger()
     connect: Any = ledger
     label = item_label("ws-a", "ITEM-9")
@@ -2245,10 +2247,15 @@ def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
     monkeypatch.setattr(threading.Thread, "start", start)
     counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
-    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    jobs.secrets.add(name)
+    with pytest.raises(RuntimeError, match="owed outcomes"):
+        telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(
+            stay
+        )
     assert len(refused) == 2
     assert not ledger.jobs_owed
-    assert not jobs.jobs
+    assert name in jobs.jobs  # kept: no owed row was even attempted
+    assert name not in jobs.secrets  # its Secret revoked all the same
     for _ in range(_OWE_WRITERS):
         assert telemetry._writers.acquire(False)  # every permit given back
     assert telemetry.settled(5)
@@ -2258,6 +2265,60 @@ def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
         )
         == 1
     )
+
+
+def test_a_refused_owed_writer_settles_no_deferred_claim_on_the_cleanups_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A poll deferred its claim to the cleanup's owed write, and no thread is to be had for
+    the writer nor for a reclaim: settling the refused write makes no ledger call on the
+    cleanup's thread; the deferred claim waits for a reclaiming thread instead."""
+    ledger = FakeLedger()
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    cleanup_threads: list[int] = []
+    on_cleanup: list[str] = []
+
+    def connect() -> Any:
+        if threading.get_ident() in cleanup_threads:
+            on_cleanup.append(name)
+        return ledger()
+
+    telemetry = KernelTelemetry()
+    jobs = FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name in ("job-owe", "job-reclaim"):
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    begin = telemetry.owe_begin
+    labels = {**WHERE, "stage": "building", "outcome": "failed", "reason": "x"}
+    polled = {"tenant": "ws-a", "item": "ITEM-9", "_connect": connect}
+
+    def begin_deferring(listed: Any) -> Any:
+        finish = begin(listed)
+        telemetry._owings[name].then(
+            lambda w: telemetry._owing_ended(name, labels, w, polled)  # a poll's deferral
+        )
+        return finish
+
+    telemetry.owe_begin = begin_deferring  # type: ignore[method-assign, assignment]
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+
+    def cleanup(s: Any) -> None:
+        cleanup_threads.append(threading.get_ident())
+        counted.delete_earlier(label, 5)
+
+    with pytest.raises(RuntimeError, match="owed outcomes"):
+        telemetry._owner("worker-launcher", cleanup, connect)(stay)
+    assert not on_cleanup
+    assert [n for n, _, _ in telemetry._reclaims] == [name]  # waiting, never counted unclaimed
 
 
 def test_a_job_a_cleanup_owes_and_counts_is_not_counted_again_by_the_sweep() -> None:

@@ -175,6 +175,9 @@ _STAGE = (
 
 # The stay an owner or a look is answering, for the jobs port it calls.
 _STAY: contextvars.ContextVar[Payload | None] = contextvars.ContextVar("stay", default=None)
+# Set while a cleanup's thread settles an owed write that never started: no ledger call is
+# made inline there (a reclaim with no thread of its own waits for one instead).
+_NO_INLINE: contextvars.ContextVar[bool] = contextvars.ContextVar("no_inline", default=False)
 
 
 @dataclass(frozen=True)
@@ -790,10 +793,13 @@ class KernelTelemetry:
         """`owe_begin`, then what it returns: the owed write, waited for, then the counts."""
         self.owe_begin(ended)()
 
-    def owe_begin(self, ended: list[tuple[str, JobStatus]]) -> Callable[[], None]:
+    def owe_begin(self, ended: list[tuple[str, JobStatus]]) -> Callable[[], bool]:
         """Start the owed write of the Jobs `ended` on a thread of its own, and return what
         waits for it (`OWE_SECONDS` at most) and then counts them. What the caller does between
-        the two holds no ledger write: the write runs meanwhile.
+        the two holds no ledger write: the write runs meanwhile. What it returns is false only
+        when no thread could be had for the write, even when tried again: no owed row was even
+        attempted, so the caller must not delete those Jobs (their outcomes would then live
+        only in this process); a later cleanup lists them again and writes them owed.
 
         The Jobs `ended`, listed ended by a cleanup, are deleted next: their outcomes are
         written owed to the ledger first (one transaction, no label read), so a kernel that
@@ -862,7 +868,7 @@ class KernelTelemetry:
             started = start()
             began = time.monotonic()
 
-            def finish() -> None:
+            def finish() -> bool:
                 nonlocal began
                 if not started:
                     # The delete threads took the last slots: tried again once the Secret
@@ -870,11 +876,19 @@ class KernelTelemetry:
                     # same bounded wait (never run on the cleanup's thread, where a database
                     # that does not answer would hold the deletes past it). Refused again, no
                     # write is made: the permit is given back and each Job is counted here.
+                    # Refused again, the Jobs stay undeleted (the caller is told): the
+                    # settling's follow-ups (a poll's deferred claim) never run on this thread:
+                    # with no thread to be had they wait for a reclaiming thread instead.
                     began = time.monotonic()
                     if not start():
                         self._writers.release()
-                        owing.settle(False)
-                        began -= OWE_SECONDS
+                        token = _NO_INLINE.set(True)
+                        try:
+                            owing.settle(False)
+                        finally:
+                            _NO_INLINE.reset(token)
+                        count()
+                        return False
                 owed = stay.get("_owed")
                 left = max(0.0, OWE_SECONDS - (time.monotonic() - began))
                 if written.wait(left) and isinstance(owed, set):
@@ -889,11 +903,13 @@ class KernelTelemetry:
                     if isinstance(pending, dict):
                         pending.update((name, owing) for name, _ in ended)
                 count()
+                return True
 
         else:
 
-            def finish() -> None:
+            def finish() -> bool:
                 count()
+                return True
 
         def count() -> None:
             for name, status in ended:
@@ -1044,6 +1060,14 @@ class KernelTelemetry:
             threading.Thread(target=self._reclaiming_loop, name="job-reclaim", daemon=True).start()
         except Exception:
             log.exception("telemetry of an owed Job")
+            if _NO_INLINE.get():
+                # On a cleanup's thread: no ledger call here. The Jobs stay waiting for the
+                # next reclaiming thread to start (or for `drain`, which writes them owed).
+                with self._reclaimed:
+                    self._reclaiming -= 1
+                    self._reclaim_threads -= 1
+                    self._reclaimed.notify_all()
+                return
             self._reclaiming_loop()  # no thread: claimed here, each bounded by its deadline
 
     def _reclaiming_loop(self) -> None:
@@ -1661,7 +1685,8 @@ class _CountedJobs:
                     revoked.add(name)
 
         ended = [(name, status) for name, status in listed if status is not None]
-        finish: Callable[[], None] | None = None
+        finish: Callable[[], bool] | None = None
+        unwritten = False
         try:
             # The delete threads start first: the owed writer never takes a thread slot a
             # Secret's revocation or a Job's cancellation would have had. Submitting runs no
@@ -1684,17 +1709,22 @@ class _CountedJobs:
             deletes.wait(_Deletes.SECRET, serve=(_Deletes.JOB,))
             if finish is not None:
                 try:
-                    finish()
+                    unwritten = not finish()
                 except Exception:  # telemetry never fails the cleanup it watches
                     log.exception("telemetry of the Jobs of %s", item)
             for name, _ in ended:
-                if name in revoked:
+                # No owed write could even start (no thread to be had): an ended Job, which
+                # runs nothing and whose Secret is revoked, is kept, so its outcome is not left
+                # only in this process; the cleanup fails and its retry writes it owed.
+                if name in revoked and not unwritten:
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
             deletes.wait()
         finally:
             deletes.close()
         if failed:
             raise failed[0]
+        if unwritten and ended:
+            raise RuntimeError(f"no thread for the owed outcomes of the Jobs of {item}")
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)
