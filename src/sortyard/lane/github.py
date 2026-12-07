@@ -718,8 +718,8 @@ class CiAdapter(_Adapter):
             # there went green) and the head as it was: its failure is the one read before the
             # base went green, not a fresh check's. No fix is sent on it and no check is re-run
             # (SY-DEC-040: rerun 0): the stay waits, and its limit does what it does.
-            said = "red: the head's checks failed before the base went green; no fresh check"
-            return _waiting(said, failed=names, **named, **seen)
+            stale = "red: the head's checks failed before the base went green; no fresh check"
+            return _waiting(stale, failed=names, **named, **seen)
         if takes and target.resolver:  # an output-unavailable decision is put to the resolver
             seen = {**seen, "resolver": target.resolver}
         if state == "red":
