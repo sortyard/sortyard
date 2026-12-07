@@ -821,7 +821,9 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
                 "outcome",
                 "stuck",
             )
-            assert question["detail"]["reason"] == "the same finding came back after a fix"
+            # A stuck fixer's reason is what a worker wrote: withheld from the timeline as from
+            # every item read (audit of 2026-12-07, S1: one redaction).
+            assert "reason" not in question["detail"]
             answers = [
                 (e["facts"]["decision"]["answer"], e["facts"]["decision"]["source"])
                 for e in w.timeline("E")

@@ -69,7 +69,16 @@ from sortyard.kernel.capabilities import (
     Lane,
     Need,
 )
-from sortyard.kernel.item import BLOCKING, UNRELATED, VERDICTS, Owner, Payload
+from sortyard.kernel.item import (
+    BLOCKING,
+    CHECK_LOG,
+    FLAT_LOGS,
+    UNRELATED,
+    VERDICTS,
+    Owner,
+    Payload,
+    log_of,
+)
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -411,6 +420,12 @@ def brief(
         )
     if mode == FIX:
         detail.pop("noticed", None)  # outside the scope: recorded, never the fixer's
+        # The failed checks' log a decision carried (sy-ci-logs-withheld), nested or in 358f800's
+        # flat key: handed once, as the stay's `output`, which the brief cuts when it is too big.
+        check = log_of(detail, CHECK_LOG)
+        detail.pop(CHECK_LOG, None), detail.pop(FLAT_LOGS[CHECK_LOG], None)
+        if check is not None and detail.get("output") is None:
+            detail["output"] = check
         made["finding"] = detail
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)
         answering = "replied" in takes and isinstance(detail.get("findings"), list)

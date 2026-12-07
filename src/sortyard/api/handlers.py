@@ -1389,8 +1389,8 @@ _CREDENTIAL_PAIR = re.compile(
     r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
     r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
     r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+[\"']?)"
-    r"(?!\*\*\*)([^\s\"',;&]++)"
+    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+)"
+    r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|[^\s\"',;&]++)"
 )
 # A key naming a credential: its value is masked whatever it is.
 _CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
@@ -1402,7 +1402,9 @@ def _masked(value: Any) -> Any:
         return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
     if isinstance(value, dict):
         return {
-            key: MASK if _CREDENTIAL_KEY.search(str(key)) and value[key] else _masked(value[key])
+            _masked(key): MASK
+            if _CREDENTIAL_KEY.search(str(key)) and value[key]
+            else _masked(value[key])
             for key in value
         }
     if isinstance(value, list):
@@ -1416,7 +1418,9 @@ def _masked(value: Any) -> Any:
 # withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
 # reviewer runs the branch's code, so what either writes can repeat any credential those
 # printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
-# required check or the branch's code put in it.
+# required check or the branch's code put in it. The raw logs a decision or a red-on-base wait
+# carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
+# withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
 PRINTED = frozenset(
     {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
 )
@@ -1440,6 +1444,22 @@ BITS = re.compile(r"[01]*")
 COUNTS = frozenset({"dropped", "noticed_dropped"})
 
 
+def _closed(value: Any) -> Any:
+    """What a person's answer closed (D3: `{"answer", "findings", "follow_up"}`), in the shapes
+    the kernel writes it: the answer and the follow-up as text, the findings as their places."""
+    if not isinstance(value, dict):
+        return {}
+    shown: dict[str, Any] = {}
+    if isinstance(value.get("answer"), str):
+        shown["answer"] = value["answer"]
+    places = value.get("findings")
+    if isinstance(places, list):
+        shown["findings"] = [n for n in places if isinstance(n, int) and not isinstance(n, bool)]
+    if isinstance(value.get("follow_up"), str):
+        shown["follow_up"] = value["follow_up"]
+    return shown
+
+
 def _kept(key: str, inner: Any) -> bool:
     """Whether `inner`, a detail's entry under `key`, is shown at all."""
     if key in PRINTED:
@@ -1457,7 +1477,9 @@ def _shown(value: Any) -> Any:
     the CI adapter writes, and verify counts not in the worker's shapes."""
     if isinstance(value, dict):
         return {
-            key: _found(inner)
+            key: _closed(inner)
+            if key == "closed"
+            else _found(inner)
             if key in FOUND
             else _finding(inner)
             if key == "finding"
@@ -1496,7 +1518,7 @@ def _finding(value: Any) -> Any:
 # as they are in a detail that does not say (an older stay's, a fix history's round).
 CHECKS_CONFIGURED = "checks_configured"  # sortyard.lane.github.CHECKS_CONFIGURED
 CHECKS_FAILED = "checks failed: "  # sortyard.lane.github.CHECKS_FAILED
-NAMES = frozenset({"failed", "checks"})
+NAMES = frozenset({"failed", "checks", "base_failed"})
 NAMES_WITHHELD = CHECKS_FAILED + "names withheld (reported by GitHub, not configured)"
 
 
@@ -1553,30 +1575,54 @@ def _evidence(value: Any) -> Any:
     return shown
 
 
+def redacted(detail: Any) -> Any:
+    """A stored detail as every item read serves it: getItem, getItemTimeline, listItemRuns and
+    getItemFindings (audit of 2026-12-07, S1: one function, so no read serves less redacted
+    text than another). Worker evidence is cut to what may be served (`_evidence`); what a
+    check printed or a worker wrote is withheld at any depth (`_shown`: PRINTED, findings by
+    blocking kind, a `finding` not in the CI adapter's form); check names not configured are
+    withheld (`_named`); and every credential-shaped string left is masked (`_masked`)."""
+    return _masked(_named(_shown(_evidence(detail))))
+
+
+# The Events whose facts are a person's inputs (an amendment, and an answer's new input version:
+# spec, scope, links), previous and new, as given: masked, never cut as workflow evidence.
+_INPUT_EVENTS = frozenset({"amend", "answer"})
+
+
+def _questions(facts: dict[str, Any]) -> dict[str, Any]:
+    """A transition's facts with the detail of the question it carries `redacted`: a decision
+    (and a request) carries the stay it came from, a red one's failed checks' raw output and an
+    unrelated-failure decision's check and fixer logs among it."""
+    shown = dict(facts)
+    for key in ("decision", "request"):
+        held = shown.get(key)
+        if not isinstance(held, dict):
+            continue
+        question = held.get("question")
+        if isinstance(question, dict) and "detail" in question:
+            shown[key] = {**held, "question": {**question, "detail": redacted(question["detail"])}}
+    question = shown.get("question")
+    if isinstance(question, dict) and "detail" in question:
+        shown["question"] = {**question, "detail": redacted(question["detail"])}
+    return shown
+
+
 def _served(entry: Any) -> Any:
-    """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
-    whole; any other with its worker evidence cut (`_evidence`), and its decision's question
-    detail served as listItemRuns serves a stay's (`_questioned`)."""
+    """A timeline entry as served (audit S1). An Event of a person's inputs (an amendment, an
+    answer's input version) is served as recorded, credential-shaped text masked. An escalation
+    carries the stay's whole detail as its facts (sortyard.lane.runtime): its facts are
+    `redacted`, as the stay's detail is in every read. Any other has its worker evidence cut and
+    the detail of the question it carries `redacted`; credential-shaped text left is masked."""
     transition = entry.get("transition") if isinstance(entry, dict) else None
-    if isinstance(transition, dict) and transition.get("name") == "amend":
-        return entry
-    return _questioned(_evidence(entry))
-
-
-def _questioned(entry: Any) -> Any:
-    """`entry` (a timeline Event) with its decision's question detail as a stay's detail is
-    served: a decision carries the stay it came from, a red one's failed checks' raw output and
-    a fixer's reason among it (an unrelated-failure decision carries both, sy-red-on-base), which
-    may repeat any credential a check printed, so it is withheld as listItemRuns withholds it."""
-    facts = entry.get("facts") if isinstance(entry, dict) else None
-    decision = facts.get("decision") if isinstance(facts, dict) else None
-    question = decision.get("question") if isinstance(decision, dict) else None
-    if not isinstance(question, dict) or "detail" not in question:
-        return entry
-    assert isinstance(facts, dict) and isinstance(decision, dict)
-    shown = _masked(_named(_shown(question["detail"])))
-    question = {**question, "detail": shown}
-    return {**entry, "facts": {**facts, "decision": {**decision, "question": question}}}
+    name = transition.get("name") if isinstance(transition, dict) else None
+    if not isinstance(entry, dict) or name in _INPUT_EVENTS:
+        return _masked(entry)
+    facts = entry.get("facts")
+    if isinstance(facts, dict):
+        facts = redacted(facts) if name == "escalation" else _questions(_evidence(facts))
+        entry = {**entry, "facts": facts}
+    return _masked(entry)
 
 
 def _when(value: datetime | None) -> str | None:
@@ -1595,7 +1641,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(_evidence(row["detail"] or {})))),
+            "detail": redacted(row["detail"] or {}),
         }
         for row in rows
     ]
@@ -1767,7 +1813,9 @@ def get_item_findings(req: Request) -> Reply:
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
-    rounds = finding_rounds(rows)
+    # Read through the one redaction every item read uses (audit S1): the rounds are built
+    # from what listItemRuns would serve of each stay, never from more.
+    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
     known = [r["open"] for r in rounds if r["open"] is not None]
     return Reply(
         200,
@@ -1966,13 +2014,18 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
+    # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
+    # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
+    # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
+    # `question` is read from the stored detail.
     return Reply(
         200,
         {
             **found,
+            **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
             "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
-            "detail": _evidence(found["detail"] or {}),
+            "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )
