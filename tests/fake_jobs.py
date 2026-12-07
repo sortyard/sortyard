@@ -112,6 +112,8 @@ class FakeCluster:
     secret_data_answers: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
+    # Jobs whose pods outlive their delete, as through a grace period, until `release`.
+    linger: set[str] = field(default_factory=set)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -372,9 +374,20 @@ class FakeCluster:
         for (kind, other), owned in list(self.objects.items()):
             owners = owned["metadata"].get("ownerReferences") or ()
             if any(owner["uid"] == gone["metadata"]["uid"] for owner in owners):
+                if kind == "pod" and gone["metadata"]["name"] in self.linger:
+                    owned["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z"
+                    continue
                 self._remove(kind, other)
 
     # -- the test's hands ----------------------------------------------------------------
+
+    def release(self, job: str) -> None:
+        """The lingering pods of the deleted Job `job` have stopped and are gone."""
+        with self._lock:
+            self.linger.discard(job)
+            for (kind, name), pod in list(self.objects.items()):
+                if kind == "pod" and pod["metadata"]["ownerReferences"][0]["name"] == job:
+                    self.objects.pop((kind, name))
 
     def names(self, resource: str) -> list[str]:
         with self._lock:

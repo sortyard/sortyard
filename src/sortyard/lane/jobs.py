@@ -52,6 +52,8 @@ BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # (`CLOSED`): the right to push to the item's branch (SY-DEC-040 P11, plan item X2). It is mounted
 # beside the token, and the worker's push reads it just before it pushes.
 STAY_KEY, OPEN, CLOSED = "stay", "open", "closed"
+# How often closing a stay reads its Secret again after a conflicting write (a token refresh).
+CLOSE_ATTEMPTS, CONFLICT = 5, 409
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
@@ -59,7 +61,12 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
 class JobsError(Exception):
-    """A request to the cluster failed. The message never holds a request or response body."""
+    """A request to the cluster failed. The message never holds a request or response body;
+    `status` is the HTTP status the cluster answered, when it answered one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,10 @@ class Jobs(Protocol):
         """Mark the per-job secret's stay closed (`STAY_KEY`) and empty its token, when the
         secret exists and the Job owns it: the Job's push refuses to move the branch from then
         on. A Secret of the name the Job does not own is not changed."""
+
+    def earlier_pods(self, item: str, dispatch: int) -> list[str]:
+        """The pods labelled with the item whose dispatch is below `dispatch` and that have not
+        ended: a deleted Job's pod runs on through its grace period with the token it mounted."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
@@ -186,7 +197,8 @@ class KubeJobs:
             with error:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
-                raise JobsError(f"{what} answered {error.code} {error.reason}") from None
+                answered = f"{what} answered {error.code} {error.reason}"
+                raise JobsError(answered, error.code) from None
         except (OSError, ValueError) as error:
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
         if not isinstance(answer, dict):
@@ -271,19 +283,41 @@ class KubeJobs:
         # emptied, before the Secret is deleted (a pod keeps a deleted Secret's last content).
         # Only the Job's own, as `delete_secret`: a Secret of the name the Job does not own (an
         # operator's, or one beside a probe, which makes none) is left as it is. The version
-        # read is the patch's precondition, so one made again under the name is not touched.
+        # read is the patch's precondition, so one made again under the name is not touched; a
+        # conflict (a token refresh wrote the Secret in between) is read again and retried, and
+        # one that does not settle fails the call, so nothing is deleted or launched after a
+        # close that did not happen.
         path = f"{self._core}/secrets/{name}"
-        found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
-        if found is None:
+        for _ in range(CLOSE_ATTEMPTS):
+            found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+            if found is None:
+                return
+            owners = found["metadata"].get("ownerReferences") or ()
+            if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                return
+            version = found["metadata"].get("resourceVersion")
+            patch: dict[str, Any] = {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}}
+            if version:
+                patch["metadata"] = {"resourceVersion": version}
+            try:
+                self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+            except JobsError as error:
+                if error.status != CONFLICT:
+                    raise
+                continue
             return
-        owners = found["metadata"].get("ownerReferences") or ()
-        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
-            return
-        version = found["metadata"].get("resourceVersion")
-        patch: dict[str, Any] = {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}}
-        if version:
-            patch["metadata"] = {"resourceVersion": version}
-        self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH)
+        raise JobsError(f"the Secret {name} kept changing; its stay is not closed")
+
+    def earlier_pods(self, item: str, dispatch: int) -> list[str]:
+        # A pod is listed until its containers have stopped (a deleted one too, through its
+        # grace period), so none listed means no pod of an earlier stay can push any more.
+        alive = []
+        for pod in self._labelled(f"{self._core}/pods", ITEM_LABEL, item):
+            number = str((pod["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
+            ended = (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
+            if number.isdigit() and int(number) < dispatch and not ended:
+                alive.append(str(pod["metadata"]["name"]))
+        return alive
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):

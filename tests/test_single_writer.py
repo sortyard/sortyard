@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from sortyard.kernel.ledger import Ledger
-from sortyard.lane.jobs import CLOSED, OPEN, STAY_KEY, TOKEN_KEY
+from sortyard.lane.jobs import CLOSED, OPEN, STAY_KEY, TOKEN_KEY, JobsError
 from sortyard.lane.worker import job_name
 from sortyard.report.branch_movers import (
     EARLIER_STAY,
@@ -92,6 +92,53 @@ def test_closing_an_earlier_stay_leaves_a_secret_of_its_name_the_job_does_not_ow
             if e.path.endswith(f"/secrets/{fix}") and e.method in ("PATCH", "DELETE")
         ]
         assert not w.cluster.violations
+
+
+def test_the_review_is_launched_only_once_no_pod_of_the_earlier_stay_is_left() -> None:
+    """The secret volume of a running pod changes only at the kubelet's next sync, so a pod of
+    the earlier stay could still read `stay = open` and a live token. While any pod of an
+    earlier dispatch of the item is listed (a deleted Job's pod runs through its grace period),
+    the review's Job is not made and the launch fails, to be retried; once the pod is gone the
+    retried launch makes it, and no pod of the earlier stay can push under the review."""
+    with world() as w:
+        launcher = w.launcher()
+        launcher.launch(call("ITEM-1", "fixing", 3))
+        fix = job_name(TENANT, "ITEM-1", 3)
+        w.cluster.linger.add(fix)
+        review = job_name(TENANT, "ITEM-1", 4)
+        with pytest.raises(JobsError, match="earlier stay of the item still runs"):
+            launcher.launch(call("ITEM-1", "reviewing", 4, limit_seconds=1800.0))
+        assert fix not in w.cluster.names("job") and review not in w.cluster.names("job")
+        assert fix not in w.job_secrets()  # closed, then deleted, all the same
+        w.cluster.release(fix)
+        assert launcher.launch(call("ITEM-1", "reviewing", 4, limit_seconds=1800.0)) is None
+        assert review in w.cluster.names("job")
+        assert not w.cluster.violations
+
+
+def test_a_close_that_a_token_refresh_keeps_conflicting_with_fails_the_launch() -> None:
+    """A conflict on the close (a concurrent token refresh wrote the secret) is read again and
+    retried; one that does not settle fails the launch, and the earlier stay's secret, its Job
+    and the review are left as they were (nothing is deleted or launched after a close that
+    did not happen)."""
+    with world() as w:
+        launcher = w.launcher()
+        launcher.launch(call("ITEM-1", "fixing", 3))
+        fix, review = job_name(TENANT, "ITEM-1", 3), job_name(TENANT, "ITEM-1", 4)
+        w.cluster.refuse[("PATCH", "secret")] = 409
+        with pytest.raises(JobsError, match="kept changing"):
+            launcher.launch(call("ITEM-1", "reviewing", 4, limit_seconds=1800.0))
+        assert w.cluster.secret_value(fix, STAY_KEY) == OPEN
+        assert fix in w.cluster.names("job") and review not in w.cluster.names("job")
+        patches = [
+            e
+            for e in w.cluster.exchanges
+            if e.path.endswith(f"/secrets/{fix}") and e.method == "PATCH"
+        ]
+        assert len(patches) > 1  # retried
+        del w.cluster.refuse[("PATCH", "secret")]
+        assert launcher.launch(call("ITEM-1", "reviewing", 4, limit_seconds=1800.0)) is None
+        assert fix not in w.job_secrets() and review in w.cluster.names("job")
 
 
 def _late_fix(root: pathlib.Path, made: dict[str, Any], stay: str) -> tuple[int, dict[str, Any]]:

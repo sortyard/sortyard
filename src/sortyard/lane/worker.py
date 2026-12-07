@@ -749,13 +749,19 @@ class Launcher:
 
     def launch(self, call: Payload) -> Payload | None:
         """Launch the Job of this dispatch, unless it is there already, after deleting the
-        Jobs of the item's earlier dispatches. The outcome comes later, from `observe`, except
+        Jobs of the item's earlier dispatches and once no pod of theirs is left (`JobsError`
+        until then: the engine retries the launch). The outcome comes later, from `observe`, except
         for a stage with no command, which is answered at once. Safe to call again for the
         same dispatch: a Job already made keeps its own argv and secrets, whichever call made it."""
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
+        if alive := self._jobs.earlier_pods(item_label(tenant, item), dispatch):
+            # One writer per stay (SY-DEC-040 P11): a pod of an earlier stay may still push with
+            # the token it mounted (its volume shows `stay = closed` only at the kubelet's next
+            # sync), so this stay's Job is made only once none is left; the launch is retried.
+            raise JobsError(f"a pod of an earlier stay of the item still runs: {', '.join(alive)}")
         try:
             chosen = self.chosen(tenant, state, name)
         except Exhausted as every:
