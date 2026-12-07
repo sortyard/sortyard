@@ -61,7 +61,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import LIMIT_STATUS, Payload
+from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -80,6 +80,12 @@ MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
+# A red head whose failed checks' output could not be read (sy-red-carries-failure, plan C1): the
+# outcome (`OUTPUT_UNAVAILABLE`) is offered only to a stay whose table takes it (its `outcomes`).
+# The key of the stay's detail counting the looks that found it unread, per head, and how many
+# such looks end the stay.
+UNREAD = "output_unread"
+UNREAD_LOOKS = 2
 # The detail key saying whether the check names in it (`failed`, `checks`, a finding or wait that
 # lists them) are configured ones (`Target.checks`, the base's required checks): True. Otherwise
 # they are whatever names the head's check runs gave GitHub, text the branch's code chose, and
@@ -548,14 +554,42 @@ class _Adapter:
         return ("pending" if names is None and not wanted else "green"), wanted, named
 
 
+def readable(output: Any) -> bool:
+    """Whether a red head's `output` (a port's `failed_output`) carries a failed check's log as
+    read, so a fix can see what failed: an entry whose job was read has its `failure` (the
+    failed steps and tests). Text alone (not read, no room) or entries that only say why their
+    read failed are not."""
+    checks = output.get("checks") if isinstance(output, Mapping) else None
+    return isinstance(checks, list) and any(
+        isinstance(entry, Mapping) and isinstance(entry.get("failure"), Mapping) for entry in checks
+    )
+
+
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch.
+
+    A red head whose failed checks' output cannot be read is not red when the stay takes
+    `output-unavailable` (its detail's `outcomes`, from a table that has it): the look waits and
+    the next look reads it again; unread on `UNREAD_LOOKS` looks of the head (counted in the
+    stay's detail by `count`), the outcome is output-unavailable, a fault of the pipeline, not
+    the change, so no fix is sent. A stay whose table does not take it is answered red as before.
 
     At a checking limit (the call's cause is `limit`) it reads the CI provider's status first.
     Down: the observation is dependency-unavailable. Not read: nothing is observed, so the limit
     does what it does without this read. Operational: the head is read as usual, and a head with
     no check run at all is red. No write to GitHub restarts CI; the fix pushes a commit.
     """
+
+    def __init__(
+        self,
+        port: GitHub,
+        target_of: TargetLookup,
+        outage: Outage = lambda: None,
+        *,
+        count: Count = lambda call, key, head, said: None,
+    ) -> None:
+        super().__init__(port, target_of, outage)
+        self._count = count
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:
@@ -580,14 +614,45 @@ class CiAdapter(_Adapter):
         ):
             return _waiting("red: branch updated from its base", failed=names, **named, **seen)
         if state == "red":
-            return Observation(
-                "red", {**seen, **named, **self._red(call, token, target, pull, names)}
-            )
+            red = self._red(call, token, target, pull, names)
+            stay = call.get("detail") or {}
+            offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
+            takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
+            if takes and not readable(red["output"]):
+                return self._unread(call, stay, pull, {**seen, **named, **red})
+            return Observation("red", {**seen, **named, **red})
         if state == "pending":
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
+
+    def _unread(
+        self, call: Payload, stay: Mapping[str, Any], pull: Pull, red: dict[str, Any]
+    ) -> Observation:
+        """A red head whose output was not read: looked at again, then output-unavailable."""
+        said = str(red["output"])[:200] if isinstance(red["output"], str) else "no log was read"
+        looks = self._count(call, UNREAD, pull.head, said)
+        if looks is None:  # no store: the stay's detail as the call carries it, plus this look
+            looks, before = 1, stay.get(UNREAD)
+            if isinstance(before, Mapping) and before.get("head") == pull.head:
+                with suppress(TypeError, ValueError):
+                    looks += max(0, int(before.get("count") or 0))
+        if looks < UNREAD_LOOKS:
+            return _waiting(
+                "red, but the failed checks' output was not read; it is read again next",
+                **{key: red[key] for key in ("pull", "head", "failed", "finding") if key in red},
+                **{UNREAD: {"head": pull.head, "count": looks, "said": said}},
+            )
+        why = (
+            f"the CI adapter could not read the output of the failed checks "
+            f"{', '.join(red['failed'])} on head {pull.head} in {looks} looks: a fault of the "
+            "pipeline, not the change; no fix is sent"
+        )
+        return Observation(
+            OUTPUT_UNAVAILABLE,
+            {**red, "cause": OUTPUT_UNAVAILABLE, "fault": "pipeline", "reason": why},
+        )
 
 
 class MergeAdapter(_Adapter):

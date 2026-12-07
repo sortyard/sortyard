@@ -312,6 +312,7 @@ def _verified(
 CHECKING, REVIEWING = "checking", "reviewing"
 EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
+OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
@@ -522,10 +523,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         sent = detail
         if state.name in rules.review and table.version > 8:
             sent = {**detail, "blocking": list(rules.review[state.name])}
-        if table.version > 8 and state.owner == EXECUTOR:
+        offers = OUTPUT_UNAVAILABLE in state.next  # its table takes it (sy-red-carries-failure)
+        if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
-            # credential is asked the same.
+            # credential is asked the same. A CI stay whose table takes output-unavailable is
+            # told so too, so the CI adapter offers it only to a stay that takes it: an item on
+            # a table without it is sent the same as before and replays unchanged.
             sent = {**sent, "outcomes": sorted(state.next)}
         await ctx.step(
             RECORD_STEP,

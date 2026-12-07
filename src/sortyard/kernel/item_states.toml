@@ -20,6 +20,11 @@
 #                       or stale, is unresolved: a person decides. Every other answer is recorded
 #                       on the item and does not block.
 #   checking-after-fix  CI after the fix. Green: merging, no second review. Red: fixing.
+#                       Red is a red head with its failed tests and their output read: a red head
+#                       whose output the CI adapter cannot read is looked at once more, then is
+#                       output-unavailable, a fault of the pipeline (the stay's detail says so),
+#                       not the change: no fix is sent, and the decision, which the table never
+#                       answers itself, puts it to a person (sy-red-carries-failure).
 #   merging             conflict: fixing; moved (the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #
@@ -268,7 +273,7 @@ probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting" }
+next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision" }
 
 [states.checking-after-fix]
 owner = "ci-adapter"
@@ -276,7 +281,7 @@ probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix" }
+next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision" }
 
 [states.reviewing]
 owner = "reviewer"
@@ -326,7 +331,7 @@ next = { closed = "checking-after-fix", operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven"], causes = ["no-progress"] }
+not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable"], causes = ["no-progress"] }
 always-person = { causes = ["no-progress"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }

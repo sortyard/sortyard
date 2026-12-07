@@ -194,9 +194,15 @@ def build(
         reviewed=items.reviewed_head,
     )
     scheduler = Scheduler(connect, lanes, table)
-    # The merge adapter's refusal count lives in the merging stay's saved detail.
+    # The merge adapter's refusal count lives in the merging stay's saved detail, and the CI
+    # adapter's count of looks that could not read a red head's output in the checking stay's.
     ci, merge = (
-        CiAdapter(github, target, ci_outage),
+        CiAdapter(
+            github,
+            target,
+            ci_outage,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+        ),
         MergeAdapter(
             github,
             target,
