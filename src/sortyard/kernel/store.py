@@ -14,7 +14,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import astuple, dataclass
 from typing import Any
 
@@ -46,6 +46,68 @@ def pins_ready(conn: Conn) -> bool:
 
 
 _INPUTS_READY = False
+_DURATIONS_READY = False
+
+#: How many of a check's latest runs, and of how many days back, its checking limit is from; and
+#: the base branch's latest heads whose checks are the ones that count.
+RUNS_KEPT, RUNS_DAYS, HEADS_KEPT = 10, 30, 3
+
+
+def durations_ready(conn: Conn) -> bool:
+    """Whether the database keeps check run durations (migration 0024); once seen, kept."""
+    global _DURATIONS_READY
+    if not _DURATIONS_READY:
+        row = conn.execute(
+            "SELECT to_regclass('sortyard.check_run_duration') IS NOT NULL"
+        ).fetchone()
+        _DURATIONS_READY = bool(row and row[0])
+    return _DURATIONS_READY
+
+
+def record_durations(
+    conn: Conn, repository: str, base: str, head: str, runs: Sequence[tuple[int, str, float, str]]
+) -> None:
+    """Keep what completed check runs (id, name, seconds, when it finished) of `repository`'s
+    `head` on `base` took, each run once."""
+    if not durations_ready(conn):
+        return
+    for run_id, name, seconds, finished in runs:
+        if run_id <= 0 or not finished:  # a run not known by id and end cannot be kept once
+            continue
+        conn.execute(
+            "INSERT INTO sortyard.check_run_duration"
+            " (repository, run_id, base, head, name, seconds, finished_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (repository, run_id, base, head, name, seconds, finished),
+        )
+
+
+def longest_check(
+    conn: Conn, repository: str, base: str, names: Collection[str] | None = None
+) -> float | None:
+    """The longest any check of `repository`'s `base` took in its latest `RUNS_KEPT` runs (by
+    when they finished) of the last `RUNS_DAYS` days, in seconds. Only the checks the base's
+    latest `HEADS_KEPT` heads ran count (a check no longer wanted drops out), and of those only
+    `names` when given (the lane's configured checks). None when none is kept (or before 0024)."""
+    if not durations_ready(conn):
+        return None
+    row = conn.execute(
+        "WITH kept AS (SELECT * FROM sortyard.check_run_duration"
+        "   WHERE repository = %s AND base = %s"
+        "     AND finished_at > now() - make_interval(days => %s)),"
+        " heads AS (SELECT head FROM kept GROUP BY head ORDER BY max(finished_at) DESC LIMIT %s),"
+        " ranked AS (SELECT seconds, row_number() OVER"
+        "   (PARTITION BY name ORDER BY finished_at DESC, run_id DESC) AS n FROM kept"
+        "   WHERE name IN (SELECT name FROM kept WHERE head IN (SELECT head FROM heads))"
+        "     AND (%s::text[] IS NULL OR name = ANY(%s::text[])))"
+        " SELECT max(seconds) FROM ranked WHERE n <= %s",
+        (repository, base, RUNS_DAYS, HEADS_KEPT, wanted := _names(names), wanted, RUNS_KEPT),
+    ).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
+
+
+def _names(names: Collection[str] | None) -> list[str] | None:
+    return None if names is None else sorted(names)
 
 
 def inputs_ready(conn: Conn) -> bool:
@@ -125,6 +187,14 @@ class Items:
                 " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
                 (list(OPEN_KINDS),),
             ).fetchall()
+
+    def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
+        """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,
+        when it finished) of `repository`'s `head` on `base` took (migration 0024)."""
+        kept = [(r.id, r.name, r.seconds, r.at) for r in runs if r.seconds is not None]
+        if kept:
+            with self._connect() as conn:
+                record_durations(conn, repository, base, head, kept)
 
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None

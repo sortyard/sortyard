@@ -169,6 +169,16 @@
 # fix pushes a new commit. A status that cannot be read is no answer: the limit does what it
 # does without the read. No write to GitHub restarts CI. Version 5 and later.
 #
+# running (checking, checking-after-fix; sy-checking-limit-from-history, plan C2): CI not yet
+# started and CI still running are two waits. At the limit, a head whose wanted check has a run
+# the provider reports in progress is not late: the CI adapter answers running and the stay is
+# extended, a limit at a time, until it has lasted the ceiling (3h); then the limit does what it
+# does. A head with no run started by the limit is probed as above. The limit itself (10m here,
+# the floor) is worked out at admission from how long the repository's checks took in their
+# latest runs (kept by the CI adapter, migration 0024): the longest with half again as margin,
+# rounded up to a minute, between the floor and the ceiling. A lane's check-limit replaces it.
+# A table without the key keeps the final 10m limit, so an item on it replays unchanged.
+#
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -283,6 +293,7 @@ next = { built = "checking", unproven = "decision", no-change = "decision", capa
 owner = "ci-adapter"
 probe = true
 limit = "10m"
+running = "3h"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
 next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision", red-on-base = "waiting" }
@@ -291,6 +302,7 @@ next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "w
 owner = "ci-adapter"
 probe = true
 limit = "10m"
+running = "3h"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
 next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision", red-on-base = "waiting-after-fix" }

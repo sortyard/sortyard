@@ -35,8 +35,14 @@ from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import CapabilityError, Lane
 from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
-from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
-from sortyard.kernel.store import inputs_ready, latest_input, pins_ready
+from sortyard.kernel.states import (
+    StateTable,
+    merged_states,
+    shipped,
+    with_checking_limit,
+    with_history_limit,
+)
+from sortyard.kernel.store import inputs_ready, latest_input, longest_check, pins_ready
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -2601,10 +2607,7 @@ def pin_for(
             422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
         )
     lane = lane_for(req, asked, found[definitions.DEPENDENCY_SET])
-    table = with_checking_limit(
-        definitions.table_of(found[definitions.STATE_TABLE]),
-        lane.check_limit if lane is not None else None,
-    )
+    table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
     pinned = admission.Pinned(
         {kind: definition.ref() for kind, definition in found.items()},
         tuple(merged_states(table)),
@@ -2637,8 +2640,24 @@ def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
     """What an item starts on with nothing pinned, as before the registry: the image's table, a
     lane's check-limit applied (and the deployment's decision policy answers it)."""
     assert req.kernel is not None
-    lane = req.kernel.lanes.get(asked.lane)
-    return with_checking_limit(shipped(), lane.check_limit if lane is not None else None)
+    return checking_limit(req, asked, shipped(), req.kernel.lanes.get(asked.lane))
+
+
+def checking_limit(
+    req: Request, asked: admission.Admission, table: StateTable, lane: Lane | None
+) -> StateTable:
+    """`table` with the checks' limit an item is admitted with: the lane's check-limit when it
+    sets one; else, on the states with a `running` ceiling, one worked out from how long the
+    repository's checks took in their latest runs (sy-checking-limit-from-history, plan C2),
+    between the table's limit and the ceiling; else the table's own."""
+    if lane is not None and lane.check_limit is not None:
+        return with_checking_limit(table, lane.check_limit)
+    # Only the checks the base wants count: the lane's configured ones, else those the base
+    # branch's latest heads ran (what the CI adapter kept, by base and head).
+    repository = lane.repositories.get(asked.repository) if lane is not None else None
+    names = repository.checks if repository is not None else None
+    longest = longest_check(req.conn, asked.repository, asked.base, names)
+    return with_history_limit(table, longest)
 
 
 def keep_pin(
