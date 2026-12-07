@@ -449,9 +449,18 @@ def load(text: str) -> StateTable:
         if state.progress and not deciding:
             raise _fail(state.name, "progress sends a round to the decision; the table has none")
         # A stay that gave its slot back holds none: it may only lead to a decision, which
-        # sends work after it through the queue (the scheduler grants a slot again).
-        if state.release and not all(states[t].decision for t in _targets(state) if t in states):
-            raise _fail(state.name, 'a slot = "release" state leads only to a decision')
+        # sends work after it through the queue (the scheduler grants a slot again), to the
+        # queue itself, or to another stay that holds none (G3: planning and its wait come
+        # before the queue).
+        slotless = [t for t in _targets(state) if t in states]
+        if state.release and not all(
+            states[t].decision or states[t].queue or states[t].release for t in slotless
+        ):
+            raise _fail(
+                state.name,
+                'a slot = "release" state leads only to a decision, the queue or'
+                ' another slot = "release" state',
+            )
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:

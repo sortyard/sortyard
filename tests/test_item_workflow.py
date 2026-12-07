@@ -45,6 +45,7 @@ Reply = Mapping[str, Any] | None
 # What every owner answers when nothing goes wrong, by state.
 HAPPY: dict[str, Reply] = {
     "admitted": {"outcome": "dispatched"},
+    "planning": {"outcome": "ready"},  # the planning stage (G3), on the shipped table
     "preflight": {"outcome": "ready"},
     "building": {"outcome": "built"},
     "checking": {"outcome": "green"},
@@ -149,7 +150,13 @@ async def kernel(fakes: Fakes, table: StateTable | None = None) -> AsyncIterator
     states = (table or verify_table()).states.values()
     owners = {state.owner: fakes.owner for state in states if state.owner is not None}
     registry = Registry()
-    register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+    register(
+        registry,
+        owners=owners,
+        decide=fakes.decide,
+        record=fakes.record,
+        table=table or verify_table(),
+    )
     async with time_skipping_engine() as skipping:
         worker = asyncio.create_task(skipping.engine.run_worker(registry))
         try:
@@ -962,7 +969,13 @@ def test_a_worker_or_an_item_that_cannot_run_the_table_is_refused_at_the_start()
     owners = {state.owner: fakes.owner for state in verify_table().states.values() if state.owner}
     del owners["reviewer"]
     with pytest.raises(ValueError, match=r"no owner registered for \['reviewer'\]"):
-        register(Registry(), owners=owners, decide=fakes.decide, record=fakes.record)
+        register(
+            Registry(),
+            owners=owners,
+            decide=fakes.decide,
+            record=fakes.record,
+            table=verify_table(),
+        )
 
     async def scenario() -> None:
         async with kernel(fakes) as k:
@@ -1012,7 +1025,16 @@ _FOUND: Reply = {
 }
 _FIXED: Reply = {"outcome": "fixed", "detail": {"head": "b" * 40}}
 PARKED_ONE_PASS: dict[str, dict[str, list[Reply]]] = {
-    **PARKED,
+    **{k: v for k, v in PARKED.items() if k != "preflight"},
+    # The planning stage (G3) in place of preflight: its gap is the wait, which holds no slot;
+    # the CI provider's outage is a wait of its own.
+    "planning": {"planning": [SILENT]},
+    "waiting": {"planning": [{"outcome": "gap", "detail": {"need": "secret:X"}}]},
+    "waiting-on-ci": {
+        "checking": [
+            {"outcome": "dependency-unavailable", "detail": {"need": "dependency:github-actions"}}
+        ]
+    },
     "fixing": {"reviewing": [_FOUND], "fixing": [SILENT]},
     "fixing-checks": {
         "checking": [{"outcome": "red", "detail": {"finding": "lint"}}],
@@ -1478,7 +1500,8 @@ V1_TABLE = old_table(
 @asynccontextmanager
 async def serving(engine: Engine, fakes: Fakes, code: Any) -> AsyncIterator[None]:
     """A worker running the item workflow of `code` (a module with `register`)."""
-    owners = {s.owner: fakes.owner for s in verify_table().states.values() if s.owner is not None}
+    states = [*verify_table().states.values(), *shipped().states.values()]
+    owners = {s.owner: fakes.owner for s in states if s.owner is not None}
     registry = Registry()
     code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
     worker = asyncio.create_task(engine.run_worker(registry))

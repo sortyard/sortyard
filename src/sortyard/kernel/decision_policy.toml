@@ -128,6 +128,22 @@ reverse = "Send the item a decision request with a different answer."
 
 [[rules]]
 cause = "request"
+request = "add-to-set"
+role = "operator"
+via = "answers"
+answer = "add-to-set"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "proceed"
+role = "operator"
+via = "answers"
+answer = "proceed"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
 request = "relink"
 role = "operator"
 via = "answers"
@@ -229,6 +245,22 @@ request = "re-scope"
 role = "admin"
 via = "answers"
 answer = "re-scope"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "add-to-set"
+role = "admin"
+via = "answers"
+answer = "add-to-set"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "proceed"
+role = "admin"
+via = "answers"
+answer = "proceed"
 reverse = "Send the item a decision request with a different answer."
 
 [[rules]]

@@ -657,7 +657,13 @@ def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathl
         registry = Registry()
         async with local_engine() as local:
             owners = {s.owner: fakes.owner for s in verify_table().states.values() if s.owner}
-            register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+            register(
+                registry,
+                owners=owners,
+                decide=fakes.decide,
+                record=fakes.record,
+                table=verify_table(),
+            )
             worker = asyncio.create_task(local.engine.run_worker(registry))
             try:
                 for seeded in running_api(kernel=None):

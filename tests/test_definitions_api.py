@@ -23,7 +23,7 @@ from tests.pg import requires_postgres
 from tests.test_api_scope import project_binding
 
 TABLE = states.shipped_text()
-SLOW = TABLE.replace('limit = "10m"', 'limit = "30m"', 1)
+SLOW = TABLE.replace('probe = true\nlimit = "10m"', 'probe = true\nlimit = "30m"', 1)
 BASE = "/definitions/state-table"
 
 
@@ -136,7 +136,7 @@ def test_a_project_token_adopts_for_its_own_project_only(api: Api) -> None:
 
 @requires_postgres
 def test_a_check_reports_each_broken_state_and_rule_and_what_cannot_be_stored(api: Api) -> None:
-    both = TABLE.replace('limit = "10m"', 'limit = "10x"', 1).replace(
+    both = TABLE.replace('probe = true\nlimit = "10m"', 'probe = true\nlimit = "10x"', 1).replace(
         'limit = "30m"', 'limit = "30x"', 1
     )
     r = api.ws("POST", f"{BASE}/check", "operator", {"text": both})

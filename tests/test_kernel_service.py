@@ -30,6 +30,7 @@ from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
+from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items
 from sortyard.lane.github import RepositoryProbe
 from sortyard.lane.runtime import build as runtime_build
@@ -66,8 +67,14 @@ MODEL_API_KEY = { secret = "models", key = "api-key" }
 [services]
 cluster-api = "http://cluster-api.test/healthz"
 """
+# The shipped table's owners (the planning stage's `dependency-planner` among them, G3) and
+# the preflight's `capability-checker`, which the runtime keeps for items on a table with it.
+SHIPPED_OWNERS = sorted(
+    {state.owner for state in shipped().states.values() if state.owner and not state.decision}
+)
 TABLE_OWNERS = sorted(
     {state.owner for state in verify_table().states.values() if state.owner and not state.decision}
+    | set(SHIPPED_OWNERS)
 )
 
 
@@ -171,10 +178,15 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     runtime = kernel.assemble(settings)
     assert sorted(runtime.owners) == TABLE_OWNERS
     runtime.register(Registry())  # nothing missing
-    # Two owners have no look: the capability-checker answers in its own step, every time, and
-    # a person's answer comes as a decision request, which is not observed (SY-V3-CHURN-BOUNDED).
-    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == ["capability-checker", "person"]
-    for owner in TABLE_OWNERS:
+    # Three owners have no look: the capability-checker and the dependency-planner answer in
+    # their own step, every time, and a person's answer comes as a decision request, which is
+    # not observed (SY-V3-CHURN-BOUNDED).
+    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == [
+        "capability-checker",
+        "dependency-planner",
+        "person",
+    ]
+    for owner in SHIPPED_OWNERS:
         without = {name: fn for name, fn in runtime.owners.items() if name != owner}
         with pytest.raises(ValueError) as refused:
             replace(runtime, owners=without).register(Registry())
@@ -290,7 +302,7 @@ def test_the_decision_policy_answers_what_a_rule_covers_and_nothing_else() -> No
     answered by its limit (below), then a person's answers by role (D3), and answers nothing
     else.
     A file that cannot be read in full is refused."""
-    assert len(policy.shipped().rules) == 27  # 3, and D3's: 11 answers an operator, 13 an admin
+    assert len(policy.shipped().rules) == 31  # 3, and D3's: 13 answers an operator, 15 an admin
     assert policy.shipped().decide({"state": "building", "cause": "limit"}) is None
     loaded = policy.load(
         """
@@ -405,7 +417,9 @@ def test_an_item_takes_the_policys_answer_and_falls_to_the_tables_default_withou
         ):
             registry = Registry()
             by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
-            register(registry, owners=by_owner, decide=decide, record=events.append)
+            register(
+                registry, owners=by_owner, decide=decide, record=events.append, table=verify_table()
+            )
             async with time_skipping_engine() as skipping:
                 worker = asyncio.create_task(skipping.engine.run_worker(registry))
                 try:
@@ -461,7 +475,13 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
     async def scenario() -> None:
         registry = Registry()
         by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
-        register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
+        register(
+            registry,
+            owners=by_owner,
+            decide=owners.decide,
+            record=Ledger(connect).record,
+            table=verify_table(),
+        )
         items = Items(connect)
 
         async def states() -> dict[str, str]:

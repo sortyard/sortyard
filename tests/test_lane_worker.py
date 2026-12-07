@@ -790,7 +790,13 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         launcher = w.launcher()
         registry = Registry()
         owners = {**dict.fromkeys([*scripted, "need", "person"], other), **launcher.owners()}
-        register(registry, owners=owners, decide=lambda question: None, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=lambda question: None,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
@@ -930,7 +936,13 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
         registry = Registry()
         owners = {**dict.fromkeys([*scripted, "need", "merge-adapter", "person"], other)}
         owners |= {"executor": launch, "reviewer": launch}
-        register(registry, owners=owners, decide=questions.append, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=questions.append,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
@@ -1887,7 +1899,13 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
             [*scripted, "need", "ci-adapter", "merge-adapter", "person"], other
         )
         owners |= {"executor": w.launcher().launch, "reviewer": w.launcher().launch}
-        register(registry, owners=owners, decide=questions.append, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=questions.append,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))

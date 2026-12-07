@@ -1098,6 +1098,16 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     stopped = status == LIMIT_STATUS and mode in ("build", "fix")
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
+    if brief.get("missing") and mode in ("build", "fix") and status == "0":
+        found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
+        if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
+            output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
+            return {
+                "outcome": "missing-dependency",
+                "head": before,
+                "need": found["need"][:200],
+                "output": output,
+            }
     if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
         tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
         if tip != [before]:  # the verdict would be for a commit no longer the head: none

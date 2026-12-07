@@ -226,7 +226,9 @@ async def kernel(world: World, gaps: InMemoryGapRegistry | None = None) -> Async
     owners.update(real.owners())
     owners[CHECKER_OWNER] = checker
     registry = Registry()
-    register(registry, owners=owners, decide=world.decide, record=world.record)
+    register(
+        registry, owners=owners, decide=world.decide, record=world.record, table=verify_table()
+    )
     async with time_skipping_engine() as skipping:
         worker = asyncio.create_task(skipping.engine.run_worker(registry))
         try:

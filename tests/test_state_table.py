@@ -33,7 +33,9 @@ from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
 SECTION_3_1 = {
     "admitted": "scheduler",
-    "preflight": "capability-checker",
+    # The planning stage replaced preflight (G3, I116's stage, plan P9): the item's needs and
+    # prerequisites are resolved before it takes a slot.
+    "planning": "dependency-planner",
     "building": "executor",
     "checking": "ci-adapter",
     "reviewing": "reviewer",
@@ -55,6 +57,7 @@ ONE_PASS = {
     "fixing-checks": "executor",
     "checking-after-fix": "ci-adapter",
     "waiting-after-fix": "need",
+    "waiting-on-ci": "need",
     "waiting-on-base": "need",
     "waiting-on-base-after-fix": "need",
 }
@@ -166,7 +169,7 @@ next = { rebuild = "building", escalate = "decision" }
         load(shipped_text() + second)
 
     with pytest.raises(StateTableError, match="exactly one state must be initial"):
-        load(without(shipped_text(), "admitted", "initial"))
+        load(without(shipped_text(), "planning", "initial"))
     answer = '{ answer = "resume", reverse = "%s", on-repeat = "%s" }'
     with pytest.raises(StateTableError, match="a default answer needs"):
         load(replaced(shipped_text(), "decision", "default", answer % ("", "wait")))
@@ -196,7 +199,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     table = shipped()
     assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1 | ONE_PASS
     assert "blocked" not in {name.lower() for name in table.states}
-    assert table.initial == "admitted"
+    assert table.initial == "planning"
     terminal = {name: state.lifecycle for name, state in table.states.items() if state.terminal}
     # Two ways to end, and only one of them is a merged change.
     assert terminal == {"merged": "merged", "withdrawn": None}
@@ -228,7 +231,8 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert limit("checking") == timedelta(minutes=10)
     assert limit("reviewing") == timedelta(minutes=30)
     assert limit("merging") == timedelta(minutes=30)
-    assert default("preflight") == ("to", "waiting", 0)
+    assert default("planning") == ("to", "waiting", 0)
+    assert limit("planning") == timedelta(minutes=10)
     assert default("building") == ("retry", "decision", 1)
     assert default("checking") == ("retry", "decision", 1)
     # Dispatch the reviewer again, twice; then a decision, not a redispatch for ever.
@@ -276,11 +280,11 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert kinds == {
         **dict.fromkeys(["admitted"], "queue"),
         **dict.fromkeys(
-            ["preflight", "building", "checking", "checking-after-fix", "reviewing", "fixing"],
+            ["planning", "building", "checking", "checking-after-fix", "reviewing", "fixing"],
             "work",
         ),
         **dict.fromkeys(["fixing-checks", "merging"], "work"),
-        **dict.fromkeys(["waiting", "waiting-after-fix", "escalated"], "need"),
+        **dict.fromkeys(["waiting", "waiting-on-ci", "waiting-after-fix", "escalated"], "need"),
         **dict.fromkeys(["waiting-on-base", "waiting-on-base-after-fix"], "need"),
         "decision": "decision",
         **dict.fromkeys(["merged", "withdrawn"], "terminal"),

@@ -37,6 +37,8 @@ GRAVE, OTHER = ("security", "data-loss"), "other"
 #: The answers that close the findings of an unresolved question, and the ones that send the item
 #: to a fix with a person's words.
 CLOSING = ("waive", "defer", "accept-out-of-scope")
+#: A need the dependency set does not know, added to it (G3): the item waits on its gap item.
+ADD_TO_SET = "add-to-set"
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
 #: The answer that starts the item's branch again from its base.
 RESTART = "restart"
@@ -121,11 +123,22 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         return None
     if answer == RESTART:  # a build from the base: the branch's work is discarded
         return {"answered": {"answer": answer, "request": request.get("id")}, "restart": True}
-    if answer not in (*CLOSING, *DIRECTING):
-        return None
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
     was: Mapping[str, Any] = _mapping(asked.get("detail"))
+    if answer == ADD_TO_SET:  # the needs the set did not know: a gap item each, for its resolver
+        needs = [n for n in was.get("needs") or [was.get("need")] if isinstance(n, str)]
+        if not needs:
+            return None
+        why = f"a person answered add-to-set: add {', '.join(needs)} to the dependency set"
+        return {
+            "answered": {"answer": answer, "request": request.get("id")},
+            "need": needs[0],
+            "needs": needs,
+            "output": f"{why}. {request.get('reason') or ''}".strip()[:1000],
+        }
+    if answer not in (*CLOSING, *DIRECTING):
+        return None
     found: dict[str, Any] = {"answered": {"answer": answer, "request": request.get("id")}}
     if isinstance(was.get("head"), str):
         found["head"] = was["head"]

@@ -284,9 +284,12 @@ class Preflight:
         the item is linked to a gap item once, and when this run answers the item waits on
         exactly the gap items this run found.
         """
+        return self._check(call, self._task(str(call["tenant"]), str(call["item"])))
+
+    def _check(self, call: Payload, task: TaskNeeds | str) -> Payload:
+        """`check`, on the item's lane and needs as read (or why they could not be)."""
         tenant, item = str(call["tenant"]), str(call["item"])
         dispatch = int(call["dispatch"])
-        task = self._task(tenant, item)
         lane_name, resolver = self._where(task)
         limit: str | None = None
         if isinstance(task, str):
@@ -426,3 +429,134 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
     if failures:
         raise ItemsNotSignalled(gap, failures)
     return gap
+
+
+# --- the planning stage (plan item G3, I116's stage, P9) ------------------------------------
+
+PLANNER_OWNER = "dependency-planner"
+PLANNING_STATE = "planning"
+# What a person may answer a need the item's dependency set does not know (D3, P9): add it to
+# the set (the item waits on a gap item for the set's resolver), re-scope the item, or let it
+# proceed without the need. The shipped table lists them for the cause `unknown-need`.
+UNKNOWN_NEED = "unknown-need"
+UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed")
+
+# From (tenant, item) to the items it must follow that have not merged (its prerequisites).
+PrerequisitesLookup = Callable[[str, str], tuple[str, ...]]
+
+
+def found_needs(detail: Any) -> list[str]:
+    """The needs a wait is to open gap items for, when no planning stage opened them: a need
+    found during the work (`missing-dependency` from a build or a fix: `{"need", "output"}`) or
+    a need a person answered `add-to-set` for (`needs` as well). A wait the planner or the
+    preflight opened names its `gaps`; a wait on capacity, on a person's answer, on the CI
+    provider or on the base names no `output`; neither is one of these."""
+    if not isinstance(detail, Mapping) or "gaps" in detail:
+        return []
+    if not isinstance(detail.get("need"), str) or not isinstance(detail.get("output"), str):
+        return []
+    listed = detail.get("needs")
+    texts = [n for n in listed if isinstance(n, str)] if isinstance(listed, list) else []
+    return list(dict.fromkeys(texts or [detail["need"]]))
+
+
+class Planner(Preflight):
+    """The `dependency-planner` owner of the planning stage, and the `need` owner of its wait.
+
+    The planning stage comes before the queue: the item holds no lane slot while it is planned
+    or waits (the shipped table gives `planning` and `waiting` `slot = "release"`). It resolves
+    the item's needs (the dependency set's defaults, the needs the item declares, and the needs
+    it was found to lack in earlier work: the needs of the gap items it was linked to) and its
+    prerequisites (the items it is blocked by that have not merged), and answers:
+
+    - `unknown-need`, when the set does not know a need: one decision naming every such need,
+      with the options add-to-set, re-scope and proceed; nothing is probed;
+    - `gap`, when a probe failed: a gap item for the set's resolver, as the preflight opens one,
+      and the item waits on that named need;
+    - `prerequisite`, when every probe passed and some item it must follow has not merged: it
+      queues, and the scheduler releases it when they merge;
+    - `ready` otherwise: it queues for a slot.
+
+    Reading the spec for needs with an agent is off by default (SY-DEC-040 question 7) and not
+    built here: a project that wants it adds it as an owner of its own.
+    """
+
+    def __init__(
+        self, *, prerequisites: PrerequisitesLookup | None = None, **preflight: Any
+    ) -> None:
+        super().__init__(**preflight)
+        self._prerequisites = prerequisites
+
+    def owners(self) -> dict[str, Owner]:
+        return {PLANNER_OWNER: self.plan, NEED_OWNER: self.wait}
+
+    def _found(self, tenant: str, item: str) -> list[str]:
+        """The needs earlier work found the item lacks: those of the gap items it was linked to."""
+        return [
+            gap.need
+            for gap in self._gaps.for_item(tenant, item)
+            if gap.need not in (PREFLIGHT_NEED, CAPACITY_NEED)
+        ]
+
+    def plan(self, call: Payload) -> Payload:
+        """The planner: unknown-need, gap, prerequisite or ready (above). Safe to run again for
+        the same dispatch, as the preflight's check is."""
+        tenant, item = str(call["tenant"]), str(call["item"])
+        task = self._task(tenant, item)
+        if not isinstance(task, str):
+            texts = dict.fromkeys(
+                [*(need.text for need in task.lane.defaults), *map(str, task.needs)]
+            )
+            texts.update(dict.fromkeys(self._found(tenant, item)))
+            unknown = []
+            for text in texts:
+                try:
+                    task.lane.check(text)
+                except CapabilityError as error:
+                    if error.rule == "undeclared-need":
+                        unknown.append(text)
+            if unknown:
+                # Nothing to probe it against: a person says what the item does without it.
+                return {
+                    "outcome": UNKNOWN_NEED,
+                    "detail": {
+                        "lane": task.lane.name,
+                        "need": unknown[0],
+                        "needs": unknown,
+                        "options": list(UNKNOWN_OPTIONS),
+                        "resolver": task.lane.resolver,
+                        "finding": f"the dependency set does not know {', '.join(unknown)}",
+                    },
+                }
+            task = TaskNeeds(task.lane, tuple(texts))
+        checked = self._check(call, task)
+        if checked["outcome"] != "ready" or self._prerequisites is None:
+            return checked
+        waiting_on = self._prerequisites(tenant, item)
+        if not waiting_on:
+            return checked
+        detail = {**checked["detail"], "prerequisites": list(waiting_on)}
+        return {"outcome": "prerequisite", "detail": detail}
+
+    def wait(self, call: Payload) -> Payload | None:
+        """The need, as the preflight's; and a wait entered with a need no planning opened a gap
+        item for (`found_needs`: found during the work, or added to the set by a person's answer)
+        first opens or joins the gap item for each, for the set's resolver."""
+        detail = call.get("detail")
+        found = found_needs(detail)
+        if found and call.get("action") != OPEN_GAP_ACTION:
+            tenant, item = str(call["tenant"]), str(call["item"])
+            # A need it was linked for before, open or closed, is not opened again: a closed one
+            # sends it back to planning, which probes that need again.
+            linked = self._gaps.for_item(tenant, item)
+            missing = [need for need in found if need not in {gap.need for gap in linked}]
+            if missing:
+                task = self._task(tenant, item)
+                assert isinstance(detail, Mapping)
+                for need in missing:
+                    self._open(tenant, item, task, need, str(detail["output"]))
+                return None
+            if any(gap.open for gap in linked):
+                return None
+            return {"outcome": "closed", "detail": {"closed_gaps": [gap.id for gap in linked]}}
+        return super().wait(call)

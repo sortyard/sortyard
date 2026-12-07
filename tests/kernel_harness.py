@@ -15,6 +15,7 @@ Reply = Mapping[str, Any] | None
 # need's owner takes the wait and reports when the need closes.
 HAPPY: dict[str, Reply] = {
     "admitted": {"outcome": "dispatched"},
+    "planning": {"outcome": "ready"},  # the planning stage (G3), on the shipped table
     "preflight": {"outcome": "ready"},
     "building": {"outcome": "built"},
     "checking": {"outcome": "green"},

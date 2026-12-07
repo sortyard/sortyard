@@ -712,7 +712,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if rules.via_queue and slotless and work:
                 # It holds no slot (a person's stay gave it back, or none was granted yet): the
                 # work waits in the queue for the scheduler's grant.
-                then, state = (state.name, detail), table.state(table.initial)
+                # The queue is the initial state, or (G3) the state the planning stage leads to.
+                queue = next((s for s in table.states.values() if s.queue and s.initial), None)
+                queues = (s for s in table.states.values() if s.queue)
+                queue = queue or next(queues, table.state(table.initial))
+                then, state = (state.name, detail), queue
             continue
 
         if inputs.requests and deciders:

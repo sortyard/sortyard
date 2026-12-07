@@ -65,7 +65,9 @@ def merged_run(table: StateTable, script: dict[str, list[Any]]) -> dict[str, Any
                 registry = Registry()
                 by_owner = {s.owner: owners.owner for s in table.states.values() if s.owner}
                 record = Ledger(functools.partial(psycopg.connect, api.conninfo)).record
-                register(registry, owners=by_owner, decide=owners.decide, record=record)
+                register(
+                    registry, owners=by_owner, decide=owners.decide, record=record, table=table
+                )
                 worker = asyncio.create_task(skipping.engine.run_worker(registry))
                 try:
                     await start_item(skipping.engine, ITEM, tenant=WS, table=table)

@@ -63,10 +63,17 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
-from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
+from sortyard.kernel.preflight import (
+    CAPACITY_NEED,
+    CHECKER_OWNER,
+    NEED_OWNER,
+    Planner,
+    Probe,
+    TaskNeeds,
+)
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
-from sortyard.kernel.states import StateTable
-from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry, pins_ready
+from sortyard.kernel.states import StateTable, merged_states
+from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry, merged_of, pins_ready
 from sortyard.lane import worker
 from sortyard.lane.github import (
     BASE_GREEN,
@@ -157,6 +164,17 @@ _PINNED_SET = (
 )
 
 
+#: The items an item is blocked by that have not merged (the planner's prerequisites).
+_UNMERGED = (
+    "SELECT l.blocked_by FROM sortyard.item_link AS l"
+    " LEFT JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+    " LEFT JOIN sortyard.item_spec AS bs"
+    "   ON (bs.workspace_id, bs.item_id) = (l.workspace_id, l.blocked_by)"
+    " WHERE (l.workspace_id, l.item_id) = (%s, %s)"
+    "   AND NOT COALESCE(b.state = ANY({merged}), false) ORDER BY l.blocked_by"
+)
+
+
 def pinned_lane(connect: Connect, tenant: str, item: str, lane: Lane) -> Lane:
     """The lane an item runs on: its lane file, with the dependency set it pinned at admission in
     place of the file's dependencies. An item that pinned none (the default, or admitted before
@@ -223,7 +241,20 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
     )
-    preflight = Preflight(
+    merged = merged_states(table)
+
+    def prerequisites(tenant: str, item: str) -> tuple[str, ...]:
+        """The items this one is blocked by that have not merged, each in its own pinned
+        table's merged states (as the scheduler reads them)."""
+        with connect() as conn:
+            rows = conn.execute(
+                _UNMERGED.format(merged=merged_of("bs", pins_ready(conn))), (tenant, item, merged)
+            ).fetchall()
+        return tuple(row[0] for row in rows)
+
+    # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
+    preflight = Planner(
+        prerequisites=prerequisites,
         lookup=needs,
         probes={
             REPOSITORY: RepositoryProbe(github),
@@ -311,6 +342,7 @@ def build(
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
         **preflight.owners(),
+        CHECKER_OWNER: preflight.check,
         # The owner's dispatch too, so a linked gap does not end the CI wait; with its action.
         NEED_OWNER: lambda stay: waiting(stay, dispatched=True),
         **launcher.owners(),

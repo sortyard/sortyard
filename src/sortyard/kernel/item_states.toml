@@ -4,6 +4,22 @@
 # 2026-12-07; the shipped default since sy-change-one-pass-default): it works the way a lead
 # works, with the proof that the change works made locally in the worker.
 #
+#   planning            before the item takes a slot (G3, I116's stage, plan P9; it replaces
+#                       preflight): the dependency planner resolves its needs (the dependency
+#                       set's defaults, the needs it declares, and those earlier work found it
+#                       lacks) and its prerequisite items. Every probe passed: it queues
+#                       (admitted), behind any prerequisite that has not merged, which the
+#                       scheduler releases when it merges. A probe failed: it waits on that named
+#                       need, with a gap item for the set's resolver, holding no slot, and is
+#                       planned again when the gap item closes. A need the set does not know: one
+#                       decision, which the table never answers itself, with the answers
+#                       add-to-set (it waits on a gap item for the resolver), re-scope or
+#                       proceed (it queues without it). The agent read of the spec is off
+#                       (SY-DEC-040 question 7) and not built: a project adds it as an owner.
+#                       A build or a fix that finds a need missing answers missing-dependency
+#                       and goes to the same wait. The waits give the slot back (slot =
+#                       "release"); the CI provider's outage is its own wait (waiting-on-ci),
+#                       which keeps the slot and goes back to the checks.
 #   building            the executor ends with local proof made in the worker: the project's
 #                       tests, and the changed system started and exercised (Postgres 16 and
 #                       helm are there, docker is not), each as {what, command, output};
@@ -158,8 +174,8 @@
 # capacity (building, reviewing, fixing): the worker's model account is out of capacity
 # (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258). The item waits on the need model-capacity until
 # the account's reset and a margin (an hour when no reset was given, never more than 7 days);
-# that wait closes at its limit (`at_limit`), so the item goes back to preflight and is
-# dispatched again with no decision and no retry spent (sortyard.kernel.preflight
+# that wait closes at its limit (`at_limit`), so the item goes back to planning (preflight, on
+# a table before G3) and is dispatched again with no decision and no retry spent (sortyard.kernel.preflight
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
 # dependency:github-actions (checking): at each checking limit, the final one included, the
@@ -254,6 +270,7 @@ keep = 20
 said = 1000
 
 [reasons]
+planning-dependencies = "Its needs and prerequisite items are being resolved before it takes a lane slot."
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
 checking-capabilities = "The lane's declared needs are being exercised before any build is dispatched."
 build-in-progress = "An executor is building the change."
@@ -267,28 +284,30 @@ decision-required = "A limit passed or an owner could not proceed; the decision 
 done = "The change is merged. Terminal for the item; the release workflow owns what follows."
 withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is left open."
 
-[states.admitted]
+# The planning stage (G3, I116, plan P9): before the item takes a slot. It replaces preflight.
+[states.planning]
 initial = true
+owner = "dependency-planner"
+slot = "release"
+limit = "10m"
+default = { to = "waiting", action = "open-capability-gap" }
+reason = "planning-dependencies"
+next = { ready = "admitted", prerequisite = "admitted", gap = "waiting", unknown-need = "decision" }
+
+[states.admitted]
 queue = true
 owner = "scheduler"
 limit = "none"
 default = "none"
 reason = "queued"
-next = { dispatched = "preflight" }
-
-[states.preflight]
-owner = "capability-checker"
-limit = "5m"
-default = { to = "waiting", action = "open-capability-gap" }
-reason = "checking-capabilities"
-next = { ready = "building", gap = "waiting" }
+next = { dispatched = "building" }
 
 [states.building]
 owner = "executor"
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
-next = { built = "checking", unproven = "decision", no-change = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { built = "checking", unproven = "decision", no-change = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.checking]
 owner = "ci-adapter"
@@ -297,7 +316,7 @@ limit = "10m"
 running = "3h"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision", red-on-base = "waiting-on-base" }
+next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting-on-ci", output-unavailable = "decision", red-on-base = "waiting-on-base" }
 
 [states.checking-after-fix]
 owner = "ci-adapter"
@@ -322,7 +341,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -330,7 +349,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
@@ -339,12 +358,25 @@ default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
 next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix" }
 
+# A wait on a named need: a failed probe's (its gap item), one found during the work
+# (missing-dependency), one a person added to the set, or model capacity. It holds no slot; it
+# ends back in planning, which probes again and queues the item.
 [states.waiting]
+owner = "need"
+slot = "release"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision" }
+reason = "waiting-on-need"
+next = { closed = "planning" }
+
+# The CI provider is down (dependency:github-actions): the item keeps its slot and goes back to
+# its checks when the provider is operational.
+[states.waiting-on-ci]
 owner = "need"
 limit = { by = "need", otherwise = "24h" }
 default = { to = "decision" }
 reason = "waiting-on-need"
-next = { closed = "preflight", operational = "checking" }
+next = { operational = "checking" }
 
 [states.waiting-after-fix]
 owner = "need"
@@ -374,12 +406,12 @@ next = { operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
-next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "@fix", direct = "@fix", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "@fix", re-scope = "@fix", relink = "@asked", restart = "building" }
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "@fix", direct = "@fix", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "@fix", re-scope = "@fix", relink = "@asked", restart = "building", add-to-set = "waiting", proceed = "admitted" }
 
 # The answers a person may give a question, by its cause (D3; above the state table's own
 # answers). @fix: a person's words for the work go to the fix the review's findings go to once
@@ -396,6 +428,7 @@ unrelated-failure = ["recheck", "continue", "direct", "change-spec", "re-scope",
 no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unanswered = ["withdraw", "wait"]
+unknown-need = ["add-to-set", "re-scope", "proceed"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 
 [states.escalated]
