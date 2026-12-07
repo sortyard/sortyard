@@ -1164,41 +1164,61 @@ def test_a_stalled_job_delete_whose_secret_delete_failed_holds_no_ended_jobs_out
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
 
-def test_a_cleanup_whose_job_threads_cannot_start_cancels_running_jobs_before_the_ledger(
+def test_a_cleanup_with_no_delete_threads_revokes_every_secret_and_owes_before_a_stalled_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When no Job-delete thread can start, the calling thread deletes the running Jobs
-    before it writes the ended Jobs' outcomes owed: no ledger write holds a cancellation."""
-    from sortyard.services import kernel_telemetry
-
+    """When no delete thread can start, the calling thread runs every Secret's delete before
+    any Job's, and the ended Jobs' owed write is under way before either: a running Job's
+    delete that stalls there holds no Secret's revocation and no ended Job's outcome."""
     label = item_label("ws-a", "ITEM-9")
-    ended, running = (f"sy-{label}-{n}" for n in (1, 2))
-    telemetry, jobs = KernelTelemetry(), FakeJobs()
-    jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
+    running, ended, other = (f"sy-{label}-{n}" for n in (1, 2, 3))
+    release = threading.Event()
+    stalled = threading.Event()
+
+    class Stalling(FakeJobs):
+        def delete_job(self, name: str) -> None:
+            if name == running:
+                stalled.set()
+                assert release.wait(10)
+            super().delete_job(name)
+
+    telemetry, jobs = KernelTelemetry(), Stalling()
     jobs.jobs[running] = JobStatus(RUNNING)
-    jobs.secrets |= {ended, running}
+    jobs.jobs[other] = JobStatus(RUNNING)
+    jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.secrets |= {running, ended, other}
     real_start = threading.Thread.start
-    job_lane: list[threading.Thread] = []
+    refused: list[threading.Thread] = []
 
     def start(thread: threading.Thread) -> None:
-        args = getattr(thread, "_args", ())
-        if thread.name == "job-delete" and args[-1:] == (kernel_telemetry._Deletes.JOB,):
-            job_lane.append(thread)
+        if thread.name == "job-delete":
+            refused.append(thread)
             raise RuntimeError("can't start new thread")
         real_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", start)
-    seen: list[bool] = []
-    owe = telemetry.owe_ended
+    begun: list[set[str]] = []
+    begin = telemetry.owe_begin
 
-    def owe_checking(listed: Any) -> None:
-        seen.append(running in jobs.jobs)
-        owe(listed)
+    def begin_checking(listed: Any) -> Any:
+        begun.append(set(jobs.jobs))
+        return begin(listed)
 
-    telemetry.owe_ended = owe_checking  # type: ignore[method-assign, assignment]
-    telemetry.jobs(jobs).delete_earlier(label, 6)  # type: ignore[arg-type]
-    assert job_lane  # no Job thread started
-    assert seen == [False]  # the running Job was cancelled before the outcomes were written
+    telemetry.owe_begin = begin_checking  # type: ignore[method-assign, assignment]
+    thread = threading.Thread(
+        target=telemetry.jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 6),
+    )
+    real_start(thread)
+    try:
+        assert stalled.wait(5)
+        assert refused  # no delete thread started
+        assert not jobs.secrets  # every Secret revoked before the stalled Job delete
+        assert begun == [{running, ended, other}]  # the owed write began before any delete
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
     assert not jobs.jobs and not jobs.secrets
     assert telemetry.settled(5)
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
@@ -1214,13 +1234,18 @@ def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its
     jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
     jobs.jobs[running] = JobStatus(RUNNING)
     jobs.secrets |= {ended, running}
-    owe = telemetry.owe_ended
+    begin = telemetry.owe_begin
 
-    def owe_while_retried(listed: Any) -> None:
-        jobs.secrets |= {ended, running}  # a concurrent launch retry put them back
-        owe(listed)
+    def owe_while_retried(listed: Any) -> Any:
+        finish = begin(listed)
 
-    telemetry.owe_ended = owe_while_retried  # type: ignore[method-assign,assignment]
+        def retried() -> None:
+            jobs.secrets |= {ended, running}  # a concurrent launch retry put them back
+            finish()
+
+        return retried
+
+    telemetry.owe_begin = owe_while_retried  # type: ignore[method-assign,assignment]
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert not jobs.jobs
     assert ended not in jobs.secrets

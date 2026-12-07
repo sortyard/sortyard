@@ -787,7 +787,15 @@ class KernelTelemetry:
                 log.exception("telemetry of the Job %s", name)
 
     def owe_ended(self, ended: list[tuple[str, JobStatus]]) -> None:
-        """The Jobs `ended`, listed ended by a cleanup, are deleted next: their outcomes are
+        """`owe_begin`, then what it returns: the owed write, waited for, then the counts."""
+        self.owe_begin(ended)()
+
+    def owe_begin(self, ended: list[tuple[str, JobStatus]]) -> Callable[[], None]:
+        """Start the owed write of the Jobs `ended` on a thread of its own, and return what
+        waits for it (`OWE_SECONDS` at most) and then counts them. What the caller does between
+        the two holds no ledger write: the write runs meanwhile.
+
+        The Jobs `ended`, listed ended by a cleanup, are deleted next: their outcomes are
         written owed to the ledger first (one transaction, no label read), so a kernel that
         stops before counting them leaves them owed to the next sweep, never lost with the
         Jobs; then each is counted as every Job seen to end is (its claim takes the owed row).
@@ -848,19 +856,34 @@ class KernelTelemetry:
             except Exception:
                 self._writers.release()
                 raise
-            owed = stay.get("_owed")
-            if written.wait(OWE_SECONDS) and isinstance(owed, set):
-                owed.update(name for name, _ in ended if name not in counted)
-            else:
-                # Not written in time (or no set to hold it): it may still commit. Each count
-                # of these Jobs the ledger decides is settled once the write ends, owed or not.
-                pending = stay.get("_owing")
-                if not isinstance(pending, dict) and isinstance(stay, dict):
-                    pending = stay["_owing"] = {}
-                if isinstance(pending, dict):
-                    pending.update((name, owing) for name, _ in ended)
-        for name, status in ended:
-            self.seen_ended(name, status)
+            began = time.monotonic()
+
+            def finish() -> None:
+                owed = stay.get("_owed")
+                left = max(0.0, OWE_SECONDS - (time.monotonic() - began))
+                if written.wait(left) and isinstance(owed, set):
+                    owed.update(name for name, _ in ended if name not in counted)
+                else:
+                    # Not written in time (or no set to hold it): it may still commit. Each
+                    # count of these Jobs the ledger decides is settled once the write ends,
+                    # owed or not.
+                    pending = stay.get("_owing")
+                    if not isinstance(pending, dict) and isinstance(stay, dict):
+                        pending = stay["_owing"] = {}
+                    if isinstance(pending, dict):
+                        pending.update((name, owing) for name, _ in ended)
+                count()
+
+        else:
+
+            def finish() -> None:
+                count()
+
+        def count() -> None:
+            for name, status in ended:
+                self.seen_ended(name, status)
+
+        return finish
 
     def recount_jobs(self, connect: Callable[[], Conn]) -> None:
         """Count the Jobs the ledger holds owed (a cleanup listed them ended and deleted them,
@@ -1409,10 +1432,11 @@ class _Deletes:
         the calls submit included) has returned, running on this thread the calls of such a
         lane no thread of its own serves. A lane not named is not waited for: its calls, stalled
         or not, hold nothing that waits for the others. A lane in `serve` is not waited for
-        either, but its calls no thread of its own serves run here first, before this returns:
-        so they are never left queued behind what the caller does next."""
+        either, but its calls no thread of its own serves run here too, before this returns:
+        so they are never left queued behind what the caller does next. Those of a waited lane
+        run first: a Secret delete run here never waits behind a Job delete run here."""
         lanes = lanes or (self.SECRET, self.JOB)
-        served = tuple(serve) + tuple(lane for lane in lanes if lane not in serve)
+        served = tuple(lanes) + tuple(lane for lane in serve if lane not in lanes)
         while True:
             with self._cond:
                 while True:
@@ -1541,13 +1565,15 @@ class _CountedJobs:
         revocation. (A running Job deleted while its Secret's delete fails leaves no Secret for
         good: the Secret is deleted again after the Job, and it is owned by the Job, so the
         cluster's garbage collector removes it besides.) A cleanup never starts a thread per Job,
-        and one that cannot start a thread runs its deletes on those it has and on its own. Once
-        every Secret's delete has been tried (the running Jobs' deletes are not waited for: one
-        that stalls, its Secret's delete failed or not, holds no ended Job's outcome), the ended
-        Jobs' outcomes are written owed to the ledger (`owe_ended`,
-        waited for a bounded time), and only then are those Jobs, which run nothing, deleted (again
-        on those threads): a kernel that stops before counting them leaves them to the next sweep,
-        never lost with the deleted Jobs. No ledger write ever holds a running Job's delete. Their
+        and one that cannot start a thread runs its deletes on those it has and on its own (every
+        Secret delete it runs before any Job delete it runs, so no stalled Job delete there
+        holds a Secret's revocation). The ended Jobs' owed write to the ledger (`owe_begin`)
+        starts before any delete, on a thread of its own, so no delete, stalled or not, holds
+        it. Once every Secret's delete has been tried (the running Jobs' deletes are not waited
+        for), it is waited for a bounded time, and only then are those Jobs, which run
+        nothing, deleted (again on those threads): a kernel that stops before counting them
+        leaves them to the next sweep, never lost with the deleted Jobs. No ledger write ever
+        holds a running Job's delete. Their
         labels are read only after the calling step returns, as for every Job seen to end.
 
         A launch retry can put back a Job's Secret between that Secret's delete and the Job's
@@ -1590,21 +1616,30 @@ class _CountedJobs:
                 with lock:
                     revoked.add(name)
 
+        ended = [(name, status) for name, status in listed if status is not None]
+        # The ended Jobs' owed write starts first, on a thread of its own: no delete, stalled
+        # or not, run here or on a thread, ever holds it; nor does it hold any delete.
+        finish: Callable[[], None] | None = None
+        try:
+            finish = self._telemetry.owe_begin(ended)
+        except Exception:  # telemetry never fails the cleanup it watches
+            log.exception("telemetry of the Jobs of %s", item)
         try:
             for name, status in listed:
                 deletes.submit(_Deletes.SECRET, functools.partial(first, name))
                 if status is None:  # running: cancelled at once, never behind a Secret delete
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
-            # Only the Secret deletes are waited for before the outcomes are written: a running
-            # Job's delete (its ConfigMap's) that stalls on a Job thread holds no ended Job's owed
-            # row. Running Jobs' deletes no Job thread serves (none could start) run here first,
-            # so no ledger write ever holds a running Job's cancellation.
+            # Only the Secret deletes are waited for before the owed write is: a running Job's
+            # delete (its ConfigMap's) that stalls on a Job thread holds no ended Job's outcome.
+            # Running Jobs' deletes no Job thread serves (none could start) run here too, after
+            # the Secret deletes run here: no stalled Job delete holds a Secret's revocation,
+            # and the owed write, already under way, waits for none of them.
             deletes.wait(_Deletes.SECRET, serve=(_Deletes.JOB,))
-            ended = [(name, status) for name, status in listed if status is not None]
-            try:
-                self._telemetry.owe_ended(ended)
-            except Exception:  # telemetry never fails the cleanup it watches
-                log.exception("telemetry of the Jobs of %s", item)
+            if finish is not None:
+                try:
+                    finish()
+                except Exception:  # telemetry never fails the cleanup it watches
+                    log.exception("telemetry of the Jobs of %s", item)
             for name, _ in ended:
                 if name in revoked:
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
