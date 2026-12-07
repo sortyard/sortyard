@@ -31,7 +31,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, ledger, states
+from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
@@ -1203,6 +1203,14 @@ def get_project_queue(req: Request) -> Reply:
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
     return Reply(200, {"items": ledger.queue(req.conn, req.workspace_id, project_id)})
+
+
+@handles("listProjectAsks")
+def list_project_asks(req: Request) -> Reply:
+    """A project's open asks, ranked by how many items wait on each (SY-DEC-040, P4)."""
+    project_id = req.params["project_id"]
+    in_project_scope(req.principal, project_id)
+    return Reply(200, {"asks": asks.open_asks(req.conn, req.workspace_id, project_id)})
 
 
 #: The kinds of state an item can be in (sortyard.kernel.states.State.kind).

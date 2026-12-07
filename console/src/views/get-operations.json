@@ -33,6 +33,7 @@
  "listPolicyVersions": "/v1/workspaces/{workspace_id}/policies/{policy_id}/versions",
  "listPrioritizationPolicies": "/v1/workspaces/{workspace_id}/prioritization-policies",
  "listPrioritizationPolicyVersions": "/v1/workspaces/{workspace_id}/prioritization-policies/{prioritization_policy_id}/versions",
+ "listProjectAsks": "/v1/workspaces/{workspace_id}/projects/{project_id}/asks",
  "listSequencingPolicies": "/v1/workspaces/{workspace_id}/sequencing-policies",
  "listSequencingPolicyVersions": "/v1/workspaces/{workspace_id}/sequencing-policies/{sequencing_policy_id}/versions",
  "listSubscriptions": "/v1/workspaces/{workspace_id}/subscriptions",

@@ -60,15 +60,20 @@ def granted(connect: Connect) -> list[str]:
 
 @requires_postgres
 def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connect) -> None:
-    """Items dispatch in link order within the lane slot count."""
+    """Items dispatch in link order within the lane slot count (between items that hold back
+    as many others: which holds more goes first, tests/test_held_first.py)."""
     scheduler = Scheduler(connect, LANES)
     queued(connect, "A")
     queued(connect, "B", blocked_by=("A",))
     queued(connect, "C", "D")
-    queued(connect, "E", blocked_by=("B", "D"))
+    queued(connect, "E", blocked_by=("B",))
     # Asked last to first. Two slots: A, and C, the next one that nothing holds back. B
-    # waits on A although it was created before C; D and E wait for a slot.
-    assert [ask(scheduler, item) for item in "EDCBA"] == [False, False, True, False, True]
+    # waits on A although it was created before C; D and E wait for a slot. C asks before A,
+    # which holds B and E: C is not dispatched before it, though both fit, and nothing is
+    # granted ahead of an ask. A is dispatched when it asks; then C, asked again.
+    assert [ask(scheduler, item) for item in "EDC"] == [False, False, False]
+    assert granted(connect) == []
+    assert [ask(scheduler, item) for item in "BAC"] == [False, True, True]
     assert granted(connect) == ["A", "C"]
     # Asked again, the answer is the same and nothing more is granted.
     assert [ask(scheduler, item) for item in "ABCDE"] == [True, False, True, False, False]
@@ -82,13 +87,13 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
     enter(connect, "A", "merged")
     assert [ask(scheduler, item) for item in "EDB"] == [False, False, True]
     enter(connect, "B", "preflight")
-    # C merges: D. E is blocked by B and D until both are merged, whatever is free.
+    # C merges: D. E is blocked by B until it is merged, whatever is free.
     enter(connect, "C", "merged")
     assert [ask(scheduler, item) for item in "ED"] == [False, True]
     enter(connect, "D", "preflight")
-    enter(connect, "B", "merged")
-    assert not ask(scheduler, "E")
     enter(connect, "D", "merged")
+    assert not ask(scheduler, "E")
+    enter(connect, "B", "merged")
     assert ask(scheduler, "E")
     assert granted(connect) == list("ABCDE")
 
@@ -96,7 +101,7 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
 @requires_postgres
 def test_ten_items_asked_for_at_once_take_two_slots_and_no_more(connect: Connect) -> None:
     """Ten items admitted at once on a lane with two slots: however many workers ask at the
-    same moment, the two created first are dispatched and no third."""
+    same moment, the two created first are dispatched (one at a time) and no third."""
     items = [f"ITEM-{number:02d}" for number in range(1, 11)]
     queued(connect, *items)
 
@@ -105,8 +110,13 @@ def test_ten_items_asked_for_at_once_take_two_slots_and_no_more(connect: Connect
 
     with ThreadPoolExecutor(20) as pool:
         answers = list(pool.map(asked_by_a_worker, [*reversed(items), *items]))
+    # Only the first ready one is dispatched at a time: ITEM-02 is when it asks after ITEM-01
+    # was, which in one pass of concurrent asks it may not; the next pass settles it.
+    assert granted(connect) in (items[:1], items[:2])
+    assert sum(answers) >= 1
+    with ThreadPoolExecutor(20) as pool:
+        list(pool.map(asked_by_a_worker, [*reversed(items), *items]))
     assert granted(connect) == items[:2]
-    assert sum(answers) >= 2  # each of the two was told at least once
     # A freed slot goes to the next one created, and to no other, however many ask at once.
     # (Draining the rest one merge at a time is the link-order test's, and the bound's.)
     enter(connect, items[0], "preflight")
@@ -148,8 +158,10 @@ def test_more_waiters_than_slots_never_puts_more_than_the_slot_count_out_of_the_
 
     merged: list[str] = []
     # A need the whole lane fails: the first two wait on it, and however often the rest are
-    # offered, they stay in the queue. Five items do not drain into the gap.
-    assert sorted(offer_everyone()) == items[:2]
+    # offered, they stay in the queue. Five items do not drain into the gap. Offered last to
+    # first, ITEM-2 is not dispatched before ITEM-1 (held-first): it goes on the next pass.
+    assert offer_everyone() == items[:1]
+    assert offer_everyone() == items[1:2]
     for _ in range(3):
         assert offer_everyone() == []
     assert out_of_the_queue() == items[:2] and granted(connect) == items[:2]

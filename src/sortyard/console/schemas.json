@@ -231,6 +231,7 @@
    "cursor",
    "limit"
   ],
+  "listProjectAsks": [],
   "listProjects": [
    "cursor",
    "limit",
@@ -1495,7 +1496,7 @@
     },
     "Table": {
      "additionalProperties": false,
-     "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
+     "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, list: a list of text values shown joined by commas, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
      "properties": {
       "columns": {
        "items": {
@@ -1517,7 +1518,8 @@
            "age",
            "state",
            "count",
-           "link"
+           "link",
+           "list"
           ]
          }
         },
