@@ -55,6 +55,9 @@ _UNNAMED = frozenset({WORKER_IMAGE, RUNNER_POOL})
 _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
+# A branch name a lane's bases may list: no whitespace or character git refuses in a ref.
+_BRANCH = re.compile(r"(?!.*(\.\.|//|@\{|\.lock(/|$)|/\.|[/.]$))[A-Za-z0-9_][A-Za-z0-9._/-]{0,254}")
+_branch = _BRANCH.fullmatch
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 # A data need names an absolute path, no `..` part, no empty part: the probe has no clone, and
 # the agent runs in one, so a relative path would be read from two places.
@@ -64,7 +67,7 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}
+    | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
     "repositories": frozenset({"name", "workflow-files", "checks"}),
@@ -160,6 +163,8 @@ class Lane:
     version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
+    #: The only base branches its items may name (SY-LANE-BASE-ALLOWLIST); none named, any.
+    bases: tuple[str, ...] = ()
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -304,6 +309,10 @@ def load(text: str) -> Lane:
     ids = [p if isinstance(p, str) else "" for p in projects] if isinstance(projects, list) else []
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
+    bases = raw.get("bases", ())  # when given, distinct branch names, at least one
+    names = [b if isinstance(b, str) else "" for b in bases] if isinstance(bases, list) else []
+    if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
+        raise _fail("malformed-file", lane, f"bases must be distinct branch names: {bases!r}")
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -324,6 +333,7 @@ def load(text: str) -> Lane:
         version=1,
         slots=slots,
         projects=tuple(projects),
+        bases=tuple(bases),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
