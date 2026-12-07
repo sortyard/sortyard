@@ -1416,7 +1416,9 @@ def _masked(value: Any) -> Any:
 # withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
 # reviewer runs the branch's code, so what either writes can repeat any credential those
 # printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
-# required check or the branch's code put in it.
+# required check or the branch's code put in it. The raw logs a decision or a red-on-base wait
+# carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
+# withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
 PRINTED = frozenset(
     {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
 )
@@ -1972,7 +1974,11 @@ def get_item(req: Request) -> Reply:
             **found,
             "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
-            "detail": _evidence(found["detail"] or {}),
+            # Served as listItemRuns serves a stay's (sy-ci-logs-withheld): the current stay's
+            # detail can hold a red check's output, the base's (red-on-base) and an
+            # unrelated-failure decision's check and fixer logs, any of which may repeat a
+            # credential a check printed. `question` is read from the stored detail, whole.
+            "detail": _masked(_named(_shown(_evidence(found["detail"] or {})))),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

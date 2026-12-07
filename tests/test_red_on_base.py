@@ -194,7 +194,7 @@ def test_the_same_test_red_on_base_is_red_on_base_only_on_a_stay_that_takes_it()
         on_base = ci({**call, "cause": "outcome", "detail": stay})
         assert on_base is not None and on_base["outcome"] == RED_ON_BASE
         assert TABLE.states["checking-after-fix"].next[RED_ON_BASE] == WAIT + "-after-fix"
-        assert TEST in json.dumps(on_base["detail"]["base_output"])
+        assert TEST in json.dumps(on_base["detail"]["base_log"]["output"])
         older = ci({**call, "cause": "outcome", "detail": {"outcomes": ["green", "red"]}})
         assert older is not None and older["outcome"] == "red"
 
@@ -217,8 +217,8 @@ def test_an_unrelated_failure_answer_is_one_decision_carrying_both_outputs() -> 
     (question,) = fakes.questions
     assert question["state"] == "fixing-checks" and question["outcome"] == UNRELATED
     detail = question["detail"]
-    assert detail["check_output"] == output
-    assert detail["fixer_output"]["answers"]["reasons"] == {"0": why}
+    assert detail["check_log"] == {"output": output}
+    assert detail["fixer_log"]["output"]["answers"]["reasons"] == {"0": why}
     assert detail["failed"] == ["test"]
     assert fakes.states()[-2:] == ["decision", "escalated"]
     # The timeline serves the decision without either output (sy-red-on-base, security): what
