@@ -2169,6 +2169,55 @@ def test_a_job_a_cleanup_deletes_is_owed_so_a_kernel_stopped_first_loses_no_coun
     assert not ledger.jobs_owed
 
 
+def test_a_cleanup_whose_owed_writer_gets_no_thread_still_owes_before_deleting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The delete threads took the last thread slots: the owed writer's thread is refused, and
+    the owed rows are written on the cleanup's own thread, still before the ended Job is
+    deleted, so a kernel stopped before counting it loses no count."""
+    ledger = FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    stopped = KernelTelemetry()
+    stopped._later = lambda work: None  # type: ignore[method-assign]  # stops before labelling
+    owed_at_delete: list[bool] = []
+
+    class Watching(FakeJobs):
+        def delete_job(self, job: str) -> None:
+            owed_at_delete.append(any(key[1] == job for key in ledger.jobs_owed))
+            super().delete_job(job)
+
+    jobs = Watching()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    real_start = threading.Thread.start
+    refused: list[str] = []
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "job-owe":
+            refused.append(thread.name)
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    counted = stopped.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    stopped._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert refused
+    assert owed_at_delete == [True]
+    assert not jobs.jobs
+
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    assert (
+        restarted.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
+        )
+        == 1
+    )
+
+
 def test_a_job_a_cleanup_owes_and_counts_is_not_counted_again_by_the_sweep() -> None:
     ledger = FakeLedger()
     connect: Any = ledger

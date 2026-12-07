@@ -853,12 +853,20 @@ class KernelTelemetry:
 
             try:
                 threading.Thread(target=write, name="job-owe", daemon=True).start()
-            except Exception:
-                self._writers.release()
-                raise
+                inline = False
+            except RuntimeError:
+                # No thread to be had (the delete threads took the last slots): the write runs
+                # on the calling thread once `finish` is called, still before any of these
+                # Jobs is deleted, so no outcome is left unwritten for want of a thread.
+                log.warning("owed rows of %s written on the cleanup's thread", stay["item"])
+                inline = True
             began = time.monotonic()
 
             def finish() -> None:
+                nonlocal began
+                if inline:
+                    began = time.monotonic()
+                    write()
                 owed = stay.get("_owed")
                 left = max(0.0, OWE_SECONDS - (time.monotonic() - began))
                 if written.wait(left) and isinstance(owed, set):
@@ -1589,7 +1597,9 @@ class _CountedJobs:
         every Job delete it runs, so none stalled there holds a later Job's cancellation). The
         ended Jobs' owed write to the ledger (`owe_begin`) starts once the delete threads have
         (so it takes no thread slot a delete would have had) and before any delete runs on the
-        calling thread, on a thread of its own, so no delete, stalled or not, holds it. Once
+        calling thread, on a thread of its own, so no delete, stalled or not, holds it; when the
+        delete threads took the last slots, it runs on the calling thread once the Secret deletes
+        are tried, still before any ended Job is deleted, so no outcome goes unwritten. Once
         every Secret's delete has been tried (the running Jobs' deletes are not waited for), it
         is waited for a bounded time, and only then are those Jobs, which run nothing, deleted
         (again on those threads): a kernel that stops before counting them leaves them to the
