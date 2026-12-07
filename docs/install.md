@@ -298,5 +298,19 @@ preflight opens a capability-gap item naming it and the item waits.
 ## Upgrade and removal
 
 Upgrade: the same `helm upgrade --install` with the new digest; the migration and engine schema
-Jobs run again and are safe to rerun. Remove: `helm uninstall sortyard -n sortyard`; the
+Jobs run again and are safe to rerun.
+
+**Upgrading to the one-pass default (SY-DEC-043).** From the release that makes the one-pass
+workflow the shipped state table, an item admitted in a workspace or project that adopted no
+table of its own runs it: a build must end with local proof (tests run and the changed system
+started, recorded on the item) and a fix answers every finding. Before admitting new work on
+that release, either give every lane a worker image built on a release that carries the
+one-pass contract (its agent is asked for the proof and the answers, and a build without proof
+is `unproven`, a decision), or adopt the earlier table at the workspace through the definition
+registry (`POST .../definitions/state-table/versions`) to keep the verify-round flow.
+`definitions.adoptLevel` governs only which rules level an adoption may store; it does not pick
+the default. Items already admitted keep the table they were pinned to; after a rollback to a
+release before the one-pass contract (sortyard 00a0eb5 and earlier read it; 1a1ce46 and
+earlier do not), an item pinned to the one-pass table whose stay reports `unproven`,
+`replied` or `unresolved` waits out its limit and goes to a decision. Remove: `helm uninstall sortyard -n sortyard`; the
 Postgres PersistentVolumeClaim is kept until you delete it.

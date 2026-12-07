@@ -497,9 +497,11 @@ nothing and ends its answer with `{"outcome":"stuck","reason":"<why>"}` as the l
 process writes. The worker pushes nothing and reports `stuck`; the item goes to a decision with
 that reason in the question, which the table never answers itself, so a person is asked. A
 round that changes nothing (`no-change`) is not a stop on version 7: the next round sees it.
-From state table version 8 (SY-DEC-034, amended 2026-12-05), and in the shipped level 9 table as
-its `progress` key, which a project's own table may change (SY-DEC-040), a round that changed
-nothing stops the item: checking still runs after a `no-change` (so a head behind its base is brought up to
+From state table version 8 (SY-DEC-034, amended 2026-12-05), and in a level 9 table as its
+`progress` key, which a project's own table may set (SY-DEC-040; the shipped one-pass table of
+SY-DEC-043 has none: a fix answers every finding once, a `no-change` fix goes straight to a
+decision, and checks after the fix lead to the merge), a round that changed nothing stops the
+item: checking still runs after a `no-change` (so a head behind its base is brought up to
 date), but an outcome that would send the item to a fix on a head a fix left unchanged, or to
 fixing or reviewing on a head (and finding) it already went there with since its last decision,
 goes to a decision with the cause `no-progress` and the reason instead, and a person is asked

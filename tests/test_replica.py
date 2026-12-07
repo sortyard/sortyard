@@ -41,6 +41,7 @@ import pytest
 import yaml
 
 from sortyard.kernel import capabilities
+from sortyard.kernel.states import shipped
 from sortyard.lane.worker import Work, WorkerConfig, brief
 from sortyard.services import api as api_service
 from sortyard.services import kernel
@@ -617,7 +618,11 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     runs = iter(range(100))
 
     def worker(mode: str, item: str, token: str) -> tuple[int, dict[str, Any]]:
-        call = {"tenant": "ws", "item": item, "dispatch": 1, "detail": {}}
+        # The stay's outcomes as the shipped one-pass table gives them (SY-DEC-043): a build
+        # is asked for its local proof.
+        takes = sorted(shipped().state("building").next) if mode == "build" else None
+        detail = {"outcomes": takes} if takes else {}
+        call = {"tenant": "ws", "item": item, "dispatch": 1, "detail": detail}
         made = brief(mode, work, call, config)
         status, text = run_worker(tmp_path / f"job-{next(runs)}", made, token)
         return status, json.loads(text)
@@ -625,6 +630,7 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     write = client.token(REPOSITORY, {"contents": "write"})
     status, built = worker("build", "R-1", write.value)
     assert status == 0 and built["outcome"] == "built", built
+    assert [p["what"] for p in built["proof"]] == ["tests", "system"]  # the replica agent's
     # GitHub shows what was pushed: the pull request the client opens is of that commit.
     pulls = client.token(REPOSITORY, {"contents": "write", "pull_requests": "write"})
     client.open_pull(pulls, REPOSITORY, branch="sortyard/R-1", base="main", title="R-1", body="")

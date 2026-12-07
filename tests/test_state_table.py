@@ -22,12 +22,13 @@ from sortyard.kernel.states import (
     from_record,
     load,
     parse_duration,
+    shipped,
+    shipped_text,
     to_record,
     with_checking_limit,
 )
 from tests.old_tables import old_table
 from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, until
-from tests.verify_table import verify_table, verify_table_text
 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
 SECTION_3_1 = {
@@ -47,6 +48,13 @@ SECTION_3_1 = {
     # Not a section 3.1 state: the terminal state of an item the kernel stopped driving
     # (SY-V3-ITEM-WITHDRAW).
     "withdrawn": None,
+}
+# The one-pass workflow's own stays (SY-DEC-043): a fix of a red check before the review, the
+# checks after the fix, and the wait on a need after it. Not section 3.1 states.
+ONE_PASS = {
+    "fixing-checks": "executor",
+    "checking-after-fix": "ci-adapter",
+    "waiting-after-fix": "need",
 }
 
 
@@ -78,7 +86,7 @@ def test_loading_fails_for_a_state_without_owner_limit_default_or_reason(
 ) -> None:
     """Loading fails for a state without owner, limit, default or reason."""
     with pytest.raises(StateTableError, match=rf"state '{state}': has no {key}"):
-        load(without(verify_table_text(), state, key))
+        load(without(shipped_text(), state, key))
 
 
 @pytest.mark.parametrize(
@@ -110,7 +118,7 @@ def test_loading_fails_for_a_field_that_is_present_but_says_nothing(
     key: str, value: str, message: str
 ) -> None:
     with pytest.raises(StateTableError, match=f"state 'building': .*{message}"):
-        load(replaced(verify_table_text(), "building", key, value))
+        load(replaced(shipped_text(), "building", key, value))
 
 
 def test_loading_fails_for_a_blocked_state_and_for_a_state_with_no_way_out() -> None:
@@ -124,7 +132,7 @@ next = {{ unblocked = "building" }}
 """
     for name in ("blocked", "Blocked", "BLOCKED"):
         with pytest.raises(StateTableError, match="there is no blocked state"):
-            load(verify_table_text() + blocked.format(name=name))
+            load(shipped_text() + blocked.format(name=name))
 
     # Not called blocked, but it is: its only moves lead back to itself.
     parked = """
@@ -136,11 +144,11 @@ reason = "queued"
 next = { again = "parked" }
 """
     with pytest.raises(StateTableError, match="state 'parked': has no exit"):
-        load(verify_table_text() + parked)
+        load(shipped_text() + parked)
 
     # A terminal state ends the item; it cannot also be a place to wait.
     with pytest.raises(StateTableError, match="state 'merged': a terminal state"):
-        load(replaced(verify_table_text(), "merged", "reason", '"done"\nowner = "nobody"'))
+        load(replaced(shipped_text(), "merged", "reason", '"done"\nowner = "nobody"'))
 
     # A decision answers in its own pass: it cannot hand the item to another decision.
     second = """
@@ -153,20 +161,20 @@ reason = "decision-required"
 next = { rebuild = "building", escalate = "decision" }
 """
     with pytest.raises(StateTableError, match="cannot lead to a decision"):
-        load(verify_table_text() + second)
+        load(shipped_text() + second)
 
     with pytest.raises(StateTableError, match="exactly one state must be initial"):
-        load(without(verify_table_text(), "admitted", "initial"))
+        load(without(shipped_text(), "admitted", "initial"))
     answer = '{ answer = "resume", reverse = "%s", on-repeat = "%s" }'
     with pytest.raises(StateTableError, match="a default answer needs"):
-        load(replaced(verify_table_text(), "decision", "default", answer % ("", "wait")))
+        load(replaced(shipped_text(), "decision", "default", answer % ("", "wait")))
     # A decision that repeats must lead to a wait on a named need, which always has a limit.
     with pytest.raises(StateTableError, match="on-repeat must lead to a wait on a named need"):
-        load(replaced(verify_table_text(), "decision", "default", answer % ("Undo it.", "rebuild")))
+        load(replaced(shipped_text(), "decision", "default", answer % ("Undo it.", "rebuild")))
     with pytest.raises(StateTableError, match="on-repeat must lead to a wait on a named need"):
-        load(replaced(verify_table_text(), "decision", "default", answer % ("Undo it.", "resume")))
+        load(replaced(shipped_text(), "decision", "default", answer % ("Undo it.", "resume")))
     with pytest.raises(StateTableError, match="on-repeat answer 'ask' is not one of its answers"):
-        load(replaced(verify_table_text(), "decision", "default", answer % ("Undo it.", "ask")))
+        load(replaced(shipped_text(), "decision", "default", answer % ("Undo it.", "ask")))
 
     # A state nothing leads to is not part of the machine.
     island = """
@@ -178,13 +186,13 @@ reason = "queued"
 next = { rescued = "building" }
 """
     with pytest.raises(StateTableError, match="state 'island': cannot be reached"):
-        load(verify_table_text() + island)
+        load(shipped_text() + island)
 
 
 def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state() -> None:
     """The shipped table declares every section 3.1 state and no blocked state."""
-    table = verify_table()
-    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1
+    table = shipped()
+    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1 | ONE_PASS
     assert "blocked" not in {name.lower() for name in table.states}
     assert table.initial == "admitted"
     terminal = {name: state.lifecycle for name, state in table.states.items() if state.terminal}
@@ -262,10 +270,18 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "unanswered",
     )
     assert table.version == 9
-    assert [state.kind for state in table.states.values()] == [
-        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
-        *["terminal", "terminal"],
-    ]
+    kinds = {name: state.kind for name, state in table.states.items()}
+    assert kinds == {
+        **dict.fromkeys(["admitted"], "queue"),
+        **dict.fromkeys(
+            ["preflight", "building", "checking", "checking-after-fix", "reviewing", "fixing"],
+            "work",
+        ),
+        **dict.fromkeys(["fixing-checks", "merging"], "work"),
+        **dict.fromkeys(["waiting", "waiting-after-fix", "escalated"], "need"),
+        "decision": "decision",
+        **dict.fromkeys(["merged", "withdrawn"], "terminal"),
+    }
 
 
 def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_none() -> None:
@@ -292,7 +308,7 @@ def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_
 
 def test_a_table_survives_the_trip_into_a_workflow_and_back() -> None:
     """An item keeps the table it was checked with: the record rebuilds it without the loader."""
-    table = verify_table()
+    table = shipped()
     rebuilt = from_record(to_record(table))
     assert rebuilt.states == table.states
     assert (rebuilt.version, rebuilt.initial, rebuilt.reasons) == (
@@ -303,14 +319,14 @@ def test_a_table_survives_the_trip_into_a_workflow_and_back() -> None:
 
 
 def test_a_queue_state_has_no_limit_and_reports_its_age_instead() -> None:
-    admitted = verify_table().state("admitted")
+    admitted = shipped().state("admitted")
     assert admitted.queue and admitted.limit is not None and admitted.limit.kind == "none"
     assert admitted.default is not None and admitted.default.kind == "none"
     # A queue still has an owner, a reason and an exit.
     assert admitted.owner == "scheduler" and admitted.reason == "queued" and admitted.next
     # Declaring a queue with a limit, or a limit of none without a queue, is refused both ways.
     with pytest.raises(StateTableError, match="only a queue state"):
-        load(replaced(verify_table_text(), "admitted", "limit", '"1h"'))
+        load(replaced(shipped_text(), "admitted", "limit", '"1h"'))
 
 
 def test_durations() -> None:
@@ -346,23 +362,23 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
     so, since an outside event (the need closing, a person's request) ends it; the table's header
     says so as a rule, not an example. Every other state that dispatches its owner again does so
     a counted number of times and then moves on."""
-    table = verify_table()
+    table = shipped()
     assert dispatched_without_bound(table) == []
     waits = [n for n, s in table.states.items() if s.default and s.default.kind == "redispatch"]
     assert waits == []  # escalated, the last, ends at its limit since version 3
     for state in table.states.values():
         if state.default is not None and state.default.kind == "retry":
             assert state.default.retries >= 1 and state.default.to != state.name, state.name
-    assert header_rule(verify_table_text()) == (
+    assert header_rule(shipped_text()) == (
         "dispatch the owner again, with a fresh limit: only for a wait on a named need, which an "
         "outside event ends; a work state retries a fixed number of times"
     )
     # The check sees each way round it.
     for default in ("{ redispatch = true }", '{ to = "reviewing" }'):
-        looping = load(replaced(verify_table_text(), "reviewing", "default", default))
+        looping = load(replaced(shipped_text(), "reviewing", "default", default))
         assert dispatched_without_bound(looping) == ["reviewing"], default
-    loose = verify_table_text().replace("fresh limit: only", "fresh limit: e.g.")
-    assert header_rule(loose) != header_rule(verify_table_text())
+    loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
+    assert header_rule(loose) != header_rule(shipped_text())
 
 
 # A lane's checking limit (sy-lane-check-limit): `check-limit` in its capability file.
@@ -380,7 +396,7 @@ def test_a_lane_check_limit_keeps_its_items_in_checking_and_none_keeps_ten_minut
 
     async def scenario(limit: str | None, expected: timedelta) -> None:
         fakes = Fakes(script={"checking": [SILENT, SILENT]})
-        table = with_checking_limit(verify_table(), _lane(limit).check_limit)
+        table = with_checking_limit(shipped(), _lane(limit).check_limit)
         async with kernel(fakes, table) as k:
             identifier = await k.start(table=table)
             one_timer(await k.idle_in(identifier, "checking"), expected)
@@ -394,12 +410,12 @@ def test_a_lane_check_limit_keeps_its_items_in_checking_and_none_keeps_ten_minut
 def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refused() -> None:
     lane = _lane("150m")
     assert lane.check_limit == timedelta(minutes=150)
-    table = with_checking_limit(verify_table(), lane.check_limit)
+    table = with_checking_limit(shipped(), lane.check_limit)
     assert table.states["checking"].limit.duration == timedelta(minutes=150)  # type: ignore[union-attr]
     assert from_record(to_record(table)).states["checking"].limit == table.states["checking"].limit
-    assert verify_table().states["checking"].limit.duration == timedelta(minutes=10)  # type: ignore[union-attr]
+    assert shipped().states["checking"].limit.duration == timedelta(minutes=10)  # type: ignore[union-attr]
     assert _lane(None).check_limit is None
-    assert with_checking_limit(verify_table(), None).states["checking"].limit.duration == timedelta(  # type: ignore[union-attr]
+    assert with_checking_limit(shipped(), None).states["checking"].limit.duration == timedelta(  # type: ignore[union-attr]
         minutes=10
     )
     for bad in ("soon", "0m", "10", "-5m", 30, "30m\n"):

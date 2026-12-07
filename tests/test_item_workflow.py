@@ -33,7 +33,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
-from sortyard.kernel.states import StateTable, load
+from sortyard.kernel.states import StateTable, load, shipped
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
 from tests.old_tables import old_table
 from tests.verify_table import verify_table, verify_table_text
@@ -1004,6 +1004,33 @@ PARKED: dict[str, dict[str, list[Reply]]] = {
     "waiting": {"preflight": [{"outcome": "gap", "detail": {"need": "secret:X"}}]},
     "escalated": {"building": [{"outcome": "no-change"}] * 2},
 }
+# The shipped one-pass table's own stays (SY-DEC-043): findings go to fixing, a red check
+# before the review to fixing-checks, and the checks after a fix are their own state.
+_FOUND: Reply = {
+    "outcome": "findings",
+    "detail": {"head": "a" * 40, "finding": "k", "findings": [{"key": "k", "text": "t"}]},
+}
+_FIXED: Reply = {"outcome": "fixed", "detail": {"head": "b" * 40}}
+PARKED_ONE_PASS: dict[str, dict[str, list[Reply]]] = {
+    **PARKED,
+    "fixing": {"reviewing": [_FOUND], "fixing": [SILENT]},
+    "fixing-checks": {
+        "checking": [{"outcome": "red", "detail": {"finding": "lint"}}],
+        "fixing-checks": [SILENT],
+    },
+    "checking-after-fix": {
+        "reviewing": [_FOUND],
+        "fixing": [_FIXED],
+        "checking-after-fix": [SILENT],
+    },
+    "waiting-after-fix": {
+        "reviewing": [_FOUND],
+        "fixing": [_FIXED],
+        "checking-after-fix": [
+            {"outcome": "dependency-unavailable", "detail": {"need": "dependency:github-actions"}}
+        ],
+    },
+}
 OPERATOR = {"kind": "operator", "id": "op-1", "role": "operator"}
 
 
@@ -1013,11 +1040,16 @@ async def withdraw(k: Kernel, identifier: str, request_id: str, by: Mapping[str,
     )
 
 
-def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn() -> None:
+@pytest.mark.parametrize("shipped_table", [True, False], ids=["shipped", "verify"])
+def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
+    shipped_table: bool,
+) -> None:
     """An operator withdraw request takes an item from any state to withdrawn and nothing
-    drives it afterwards."""
-    stays = {s.name for s in verify_table().states.values() if not (s.terminal or s.decision)}
-    assert set(PARKED) == stays  # any state: a state added to the table must be added here
+    drives it afterwards: on the shipped one-pass table and on the verify-round fixture."""
+    table = shipped() if shipped_table else verify_table()
+    parked = PARKED_ONE_PASS if shipped_table else PARKED
+    stays = {s.name for s in table.states.values() if not (s.terminal or s.decision)}
+    assert set(parked) == stays  # any state: a state added to the table must be added here
     fakes = Ruled()
 
     def mine(item: str, entries: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -1026,10 +1058,10 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
     async def scenario() -> None:
         async with kernel(fakes) as k:
             ended = {}
-            for state, script in PARKED.items():
+            for state, script in parked.items():
                 item = f"FROM-{state}"
                 fakes.script.update({f"{item}/{at}": list(does) for at, does in script.items()})
-                identifier = await k.start(item)
+                identifier = await k.start(item, table=table)
                 await k.idle_in(identifier, state)
                 calls = len(mine(item, fakes.calls))
                 await withdraw(k, identifier, "req-1", OPERATOR)
@@ -1062,7 +1094,7 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
             # Afterwards: what the owners report late, a second withdrawal, another request
             # and every limit passing reach nothing. The workflows have ended.
             for identifier, (state, _, _) in ended.items():
-                late = next(iter(verify_table().state(state).next))
+                late = next(iter(table.state(state).next))
                 with pytest.raises(WorkflowNotFound):
                     await send_outcome(k.engine, identifier, state=state, outcome=late)
                 with pytest.raises(WorkflowNotFound):
