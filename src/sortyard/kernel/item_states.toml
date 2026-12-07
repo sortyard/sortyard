@@ -1,5 +1,38 @@
 # The work item state table (company/HARNESS-V3.md section 3.1, SY-V3-STATE-TABLE).
 #
+# The shipped workflow is the one-pass workflow (DECISIONS.md SY-DEC-043, owner intent I118,
+# 2026-12-07; the shipped default since sy-change-one-pass-default): it works the way a lead
+# works, with the proof that the change works made locally in the worker.
+#
+#   building            the executor ends with local proof made in the worker: the project's
+#                       tests, and the changed system started and exercised (Postgres 16 and
+#                       helm are there, docker is not), each as {what, command, output};
+#                       recorded on the item. No proof: unproven, a person decides.
+#   checking            CI. Green: the one full review. Red: fixing-checks, a fix that must
+#                       commit (no-change: a person decides), then checking again; the review
+#                       is never skipped.
+#   reviewing           one full review per item. Approved: merging. Findings: fixing.
+#   fixing              one fix round. The fixer answers every finding: fixed (committed this
+#                       round), already-fixed or stale (with the code that does it), disagree
+#                       (why), conflicts-with (the other finding). A commit is fixed, answers
+#                       alone are replied; both go to checking-after-fix. A finding without a
+#                       valid answer, or a security or data-loss finding not fixed, already fixed
+#                       or stale, is unresolved: a person decides. Every other answer is recorded
+#                       on the item and does not block.
+#   checking-after-fix  CI after the fix. Green: merging, no second review. Red: fixing.
+#   merging             conflict: fixing; moved (the branch was brought up to date): CI after the
+#                       fix again, then merging.
+#
+# Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
+# so an operator who asks for them after the review gets checks and a review again; the table's
+# own answer is resume, back to the stay that asked. A capacity wait in a fix goes back through
+# the build, whose next review is a verify round of the recorded findings.
+#
+# Before SY-DEC-043 the shipped table sent a fix back to checking and then to a verify round of
+# the recorded findings (fixing, the no-progress stop and verify rounds, described below). That
+# table is kept as a test fixture (tests/item_states_verify.toml); an item admitted
+# under it keeps it, and a workspace or project may still adopt a table that uses those rules.
+#
 # This file is the item state machine. One generic workflow (sortyard.kernel.item) interprets
 # it; adding or changing a state is a change here and nowhere else. The loader
 # (sortyard.kernel.states) refuses the file unless every state that an item can wait in names:
@@ -188,7 +221,7 @@
 version = 9
 
 [history]
-rounds = ["built", "fixed", "no-change", "stuck"]
+rounds = ["built", "fixed", "replied", "no-change", "stuck"]
 keep = 20
 said = 1000
 
@@ -227,7 +260,7 @@ owner = "executor"
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
-next = { built = "checking", no-change = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { built = "checking", unproven = "decision", no-change = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.checking]
 owner = "ci-adapter"
@@ -235,12 +268,19 @@ probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
+next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting" }
+
+[states.checking-after-fix]
+owner = "ci-adapter"
+probe = true
+limit = "10m"
+default = { retry = 1, then = "decision", action = "rerun-checks" }
+reason = "checks-running"
+next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix" }
 
 [states.reviewing]
 owner = "reviewer"
 review = { blocking = ["security", "data-loss"] }
-progress = {}
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
@@ -249,18 +289,25 @@ next = { approved = "merging", findings = "fixing", capacity = "waiting", moved 
 [states.fixing]
 owner = "executor"
 history = true
-progress = { unchanged-by = ["no-change"] }
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "checking", stuck = "decision", capacity = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", capacity = "waiting", unrunnable = "decision" }
+
+[states.fixing-checks]
+owner = "executor"
+history = true
+limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
+default = { to = "decision", action = "narrow-or-split" }
+reason = "fix-in-progress"
+next = { fixed = "checking", no-change = "decision", stuck = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking" }
+next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix" }
 
 [states.waiting]
 owner = "need"
@@ -269,10 +316,17 @@ default = { to = "decision" }
 reason = "waiting-on-need"
 next = { closed = "preflight", operational = "checking" }
 
+[states.waiting-after-fix]
+owner = "need"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision" }
+reason = "waiting-on-need"
+next = { closed = "checking-after-fix", operational = "checking-after-fix" }
+
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["stuck"], causes = ["no-progress"] }
+not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven"], causes = ["no-progress"] }
 always-person = { causes = ["no-progress"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }

@@ -48,6 +48,7 @@ from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.runtime_harness import OTHER_REPO, REPO, Service, World, drive, world
+from tests.verify_table import verify_table
 from tests.worker_harness import agent_command
 
 HAPPY = ["admitted", "preflight", "building", "checking", "reviewing", "merging", "merged"]
@@ -78,7 +79,7 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
     and jobs fakes with no hand action."""
 
     async def scenario() -> None:
-        async with world(tmp_path) as w:
+        async with world(tmp_path, adopted=None) as w:  # the shipped default (SY-DEC-043)
             needs = ["secret:MODEL_API_KEY", "service:cluster-api"]
             admitted = w.admit("ITEM-1", needs=needs, title="Count to ten")
             assert admitted.status == 201, admitted.body
@@ -100,6 +101,14 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
             assert all(probe.passed for probe in probes)
             # One Job per dispatch: the build, then the review. Nothing else was launched.
             assert [brief["mode"] for brief in w.ran] == ["build", "review"]
+            # The shipped workflow asks the build for its local proof, and records it.
+            assert w.ran[0].get("proof")
+            built = [
+                r
+                for r in w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+                if r["state"] == "checking"
+            ]
+            assert [p["what"] for p in built[0]["detail"]["proof"]] == ["tests", "system"]
             assert len(job_creates(w)) == 2
             # The runtime opened the pull request, once, with the item's title and a body
             # naming the item, and it was merged once at the commit the review read.
@@ -1331,7 +1340,6 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     from unittest.mock import MagicMock
 
     from sortyard.kernel.item import LIMIT_STATUS
-    from sortyard.kernel.states import shipped
     from sortyard.lane.github import DEPENDENCY, NO_RUN
     from sortyard.lane.runtime import build
     from sortyard.lane.worker import Work, WorkerConfig, brief
@@ -1339,7 +1347,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     from tests.test_lane_github import call
     from tests.test_lane_github import world as github_world
 
-    table = shipped()
+    table = verify_table()
     assert table.state("checking").next["dependency-unavailable"] == "waiting"
     assert table.state("waiting").next["operational"] == "checking"
     status: list[bool | None] = [None]

@@ -29,7 +29,6 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
-from sortyard.kernel.states import shipped
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -72,6 +71,7 @@ from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 from tests.worker_harness import (
     LANE,
     TOKEN,
@@ -795,7 +795,7 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 reported: list[Mapping[str, Any]] = []
                 for state in ("building", "reviewing", "fixing", "reviewing"):
                     await until(
@@ -962,7 +962,7 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
                 )
 
             try:
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 await idle_in("building")
                 await run_job()
                 waiting = await idle_in("waiting")
@@ -1257,7 +1257,7 @@ def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with
             for n, state in enumerate(("building", "fixing", "reviewing"))
         }
         assert answers["fixing"] is None
-        table = shipped()
+        table = verify_table()
         for state in ("building", "reviewing"):
             reply = answers[state]
             assert reply is not None
@@ -1911,7 +1911,7 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
 
             try:
                 w.now = (await skipping.clock.now()).timestamp()
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 await idle_in("building", 1)
                 stay = {k: events[-1][k] for k in ("tenant", "item", "state", "dispatch")}
                 stay |= {"detail": events[-1]["detail"], "deadline": events[-1]["deadline"]}

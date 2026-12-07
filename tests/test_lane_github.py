@@ -30,7 +30,6 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import Need, load
 from sortyard.kernel.item import Owner, register, send_outcome, start_item
 from sortyard.kernel.preflight import Probe
-from sortyard.kernel.states import shipped
 from sortyard.lane.github import (
     CI_OWNER,
     MERGE_OWNER,
@@ -61,6 +60,7 @@ from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, 
 from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 
 TENANT = "acme"
 REPO = "walwarden/app"
@@ -121,7 +121,7 @@ def world() -> Iterator[World]:
 def call(
     state: str, *, item: str = ITEM, action: str | None = None, **detail: Any
 ) -> dict[str, Any]:
-    owner = shipped().state(state).owner
+    owner = verify_table().state(state).owner
     return {
         "item": item,
         "tenant": TENANT,
@@ -1044,7 +1044,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
 
         scripted = Owners(decisions=[{"answer": "wait", "reverse": "send another answer"}])
         owners: dict[str, Owner] = {
-            state.owner: scripted.owner for state in shipped().states.values() if state.owner
+            state.owner: scripted.owner for state in verify_table().states.values() if state.owner
         }
         owners |= {
             "executor": executor,
@@ -1064,7 +1064,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                 worker = asyncio.create_task(engine.run_worker(registry))
                 try:
                     # ITEM-1: the check has not reported when the adapter is first asked.
-                    first = await start_item(engine, "ITEM-1", tenant=TENANT)
+                    first = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(first),
                         lambda r: r.idle and states("ITEM-1")[-1:] == ["checking"],
@@ -1089,7 +1089,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                     # The merging call delivered once more changes nothing.
                     again = merge(next(c for c in calls if c["state"] == "merging"))
                     # ITEM-2: its check fails, and fails the same way after the fix.
-                    second = await start_item(engine, "ITEM-2", tenant=TENANT)
+                    second = await start_item(engine, "ITEM-2", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(second),
                         lambda r: r.idle and states("ITEM-2")[-1:] == ["checking"],
@@ -1117,7 +1117,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                     # ITEM-3: its head moves after the review: back through checking and
                     # review, then merged at the head that was reviewed the second time.
                     w.checks = ("test",)
-                    third = await start_item(engine, "ITEM-3", tenant=TENANT)
+                    third = await start_item(engine, "ITEM-3", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(third),
                         lambda r: r.idle and states("ITEM-3")[-1:] == ["checking"],

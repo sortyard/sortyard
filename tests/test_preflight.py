@@ -38,8 +38,8 @@ from sortyard.kernel.preflight import (
     capacity_wait,
     close_gap,
 )
-from sortyard.kernel.states import shipped
 from tests.gap_registry import InMemoryGapRegistry
+from tests.verify_table import verify_table
 
 DEADLINE = 60.0
 TENANT = "acme"
@@ -176,7 +176,7 @@ class Kernel:
 
     async def start(self, item: str, *needs: str) -> str:
         self.world.tasks[item] = needs
-        return await start_item(self.engine, item, tenant=TENANT)
+        return await start_item(self.engine, item, tenant=TENANT, table=verify_table())
 
     async def result(self, item: str) -> Any:
         return await asyncio.wait_for(self.engine.result(workflow_id(TENANT, item)), DEADLINE)
@@ -211,7 +211,9 @@ async def kernel(world: World, gaps: InMemoryGapRegistry | None = None) -> Async
     """The real workflow on the shipped table: the two preflight owners real, the rest fake."""
     gaps = gaps or InMemoryGapRegistry()
     owners: dict[str, Owner] = {
-        state.owner: world.owner for state in shipped().states.values() if state.owner is not None
+        state.owner: world.owner
+        for state in verify_table().states.values()
+        if state.owner is not None
     }
     real = world.preflight(gaps)
 

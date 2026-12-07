@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from sortyard.kernel.item import NO_PROGRESS, rules_of
-from sortyard.kernel.states import StateTable, load, shipped_text
+from sortyard.kernel.states import StateTable, load
 from tests.test_item_workflow import (
     HAPPY,
     SILENT,
@@ -37,9 +37,10 @@ from tests.test_item_workflow import (
     until,
     verify,
 )
+from tests.verify_table import verify_table_text
 
 V8 = load((pathlib.Path(__file__).parent / "item_states_v8.toml").read_text())
-V9_TEXT = shipped_text()  # the shipped table is level 9
+V9_TEXT = verify_table_text()  # the shipped table is level 9
 V9 = load(V9_TEXT)
 D = "d" * 40
 

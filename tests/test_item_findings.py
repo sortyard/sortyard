@@ -22,10 +22,11 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import StateTable, load, one_pass_text, shipped
+from sortyard.kernel.states import StateTable, load, one_pass_text
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 SECRET = "ghp_" + "Z" * 36  # what a reviewer or fixer could repeat from a check's output
@@ -135,11 +136,11 @@ def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling
 
 
 @requires_postgres
-def test_verify_rounds_of_the_shipped_table_count_what_stays_open_until_none_does() -> None:
+def test_verify_rounds_of_the_table_before_one_pass_count_what_stays_open_until_none_does() -> None:
     """On a table before SY-DEC-043 a fix gives no answers: its open count is the next verify
     round's. Two findings, one fixed by the first fix, the other by the second: 2, 1, 0."""
     ran = merged_run(
-        shipped(),
+        verify_table(),
         {
             "checking": [green(A), green(B), green(C)],
             "reviewing": [

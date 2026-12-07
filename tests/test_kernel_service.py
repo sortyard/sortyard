@@ -30,7 +30,6 @@ from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
-from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items
 from sortyard.lane.github import RepositoryProbe
 from sortyard.lane.runtime import build as runtime_build
@@ -52,6 +51,7 @@ from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
+from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -67,7 +67,7 @@ MODEL_API_KEY = { secret = "models", key = "api-key" }
 cluster-api = "http://cluster-api.test/healthz"
 """
 TABLE_OWNERS = sorted(
-    {state.owner for state in shipped().states.values() if state.owner and not state.decision}
+    {state.owner for state in verify_table().states.values() if state.owner and not state.decision}
 )
 
 
@@ -332,7 +332,7 @@ reverse = "ask to resume"
 
     granted = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="operator"))
     assert granted is not None and granted["answer"] == "withdraw" and granted["reverse"]
-    assert shipped().state("decision").next["withdraw"] == "withdrawn"
+    assert verify_table().state("decision").next["withdraw"] == "withdrawn"
     for refused in (
         asked("withdraw", kind="operator", id="op-1", role="admin"),
         asked("withdraw", kind="agent", id="sa-1", role="conductor"),
@@ -346,7 +346,7 @@ reverse = "ask to resume"
     # The second shipped rule (SY-V3-RED-FIXED-ON-BASE): an operator's recheck request.
     recheck = shipped_rule(asked("recheck", kind="operator", id="op-1", role="operator"))
     assert recheck is not None and recheck["answer"] == "recheck" and recheck["reverse"]
-    assert shipped().state("decision").next["recheck"] == "checking"
+    assert verify_table().state("decision").next["recheck"] == "checking"
     assert shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is None
     # The third (SY-V3-ESCALATION-FREES-SLOT): escalated past its limit is withdrawn; an
     # escalated item's other questions, and that action from another state, are not covered.
@@ -394,12 +394,14 @@ def test_an_item_takes_the_policys_answer_and_falls_to_the_tables_default_withou
             ("UNRULED", policy.shipped().decide),
         ):
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
             register(registry, owners=by_owner, decide=decide, record=events.append)
             async with time_skipping_engine() as skipping:
                 worker = asyncio.create_task(skipping.engine.run_worker(registry))
                 try:
-                    identifier = await start_item(skipping.engine, name, tenant="acme")
+                    identifier = await start_item(
+                        skipping.engine, name, tenant="acme", table=verify_table()
+                    )
                     await until(
                         lambda: skipping.engine.recorded(identifier),  # noqa: B023
                         lambda recorded: recorded.idle,
@@ -448,7 +450,7 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
 
     async def scenario() -> None:
         registry = Registry()
-        by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+        by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
         register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
         items = Items(connect)
 
@@ -461,7 +463,7 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
             try:
                 for item in "XYZ":
                     admitted(connect, lanes, item, lane=LANE.name)
-                    await start_item(local.engine, item, tenant=WS)
+                    await start_item(local.engine, item, tenant=WS, table=verify_table())
                 await until(states, lambda s: set(s.values()) == {"building"}, "three builds")
                 observer = Observer(local.engine, items.open_stays, {"executor": look})
                 with caplog.at_level(logging.WARNING, logger="sortyard.kernel.observer"):

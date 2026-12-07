@@ -33,13 +33,14 @@ from sortyard.kernel.admission import ref_safe
 from sortyard.kernel.capabilities import Lane, load
 from sortyard.kernel.item import register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import StateTable, shipped
+from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Items
 from sortyard.services import api as api_service
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, project, running_api
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
+from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
 SPEC = {
@@ -271,7 +272,7 @@ def test_an_admitted_item_has_its_spec_lane_and_needs_stored_and_its_workflow_st
             # A worker that comes up finds it and records its first state: the queue.
             owners = Owners(script={"admitted": [SILENT]})
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
             register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
@@ -341,7 +342,7 @@ def test_get_item_returns_the_spec_lane_repository_links_and_state_of_an_item() 
             )
             owners = Owners(script={"admitted": [SILENT, SILENT]})
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
             register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
@@ -354,7 +355,7 @@ def test_get_item_returns_the_spec_lane_repository_links_and_state_of_an_item() 
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
             now = api.ws("GET", "/items/ITEM-1", "conductor").body
-            table = shipped().state("admitted")
+            table = verify_table().state("admitted")
             assert (now["state"], now["state_kind"], now["owner"], now["reason"]) == (
                 "admitted",
                 "queue",
@@ -380,7 +381,7 @@ def test_get_item_returns_the_spec_lane_repository_links_and_state_of_an_item() 
 
 def enter(ledger: Ledger, tenant: str, item: str, sequence: int, state: str) -> None:
     """Record that `item` entered `state`, as its workflow would."""
-    declared = shipped().state(state)
+    declared = verify_table().state(state)
     ledger.record(
         {
             "item": item,
@@ -466,7 +467,7 @@ def test_list_items_returns_every_item_of_the_project_with_its_state() -> None:
                 "BUILDING"
             ]
             # Every kind the state table has can be asked for; nothing else can.
-            kinds = {state.kind for state in shipped().states.values()}
+            kinds = {state.kind for state in verify_table().states.values()}
             assert kinds <= set(handlers.STATE_KINDS)
             bad = api.ws("GET", "/projects/proj-a/items?state_kind=ended", "viewer")
             assert bad.status == 400, bad.body
@@ -655,7 +656,7 @@ def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathl
         fakes = Fakes(script={"checking": [QUIET, QUIET]})
         registry = Registry()
         async with local_engine() as local:
-            owners = {s.owner: fakes.owner for s in shipped().states.values() if s.owner}
+            owners = {s.owner: fakes.owner for s in verify_table().states.values() if s.owner}
             register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
             worker = asyncio.create_task(local.engine.run_worker(registry))
             try:

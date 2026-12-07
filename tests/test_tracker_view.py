@@ -29,10 +29,10 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import shipped
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, running_api
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "sortyard"
 
@@ -48,7 +48,7 @@ def books(api: Api) -> Ledger:
 
 def enter(ledger: Ledger, item: str, sequence: int, state: str, entered: datetime) -> None:
     """Record that `item` entered `state` at `entered`, as its workflow would."""
-    declared = shipped().state(state)
+    declared = verify_table().state(state)
     ledger.record(
         {
             "item": item,
@@ -198,7 +198,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
         ("building", "reviewing", 2, 2, "fix", {"branch": "sortyard/r"}),
     ]
     for sequence, (state, came_from, dispatch, attempt, action, detail) in enumerate(stays, 1):
-        declared = shipped().state(state)
+        declared = verify_table().state(state)
         entered = start + timedelta(hours=sequence)
         transition: dict[str, Any] = {
             "item": "R",
@@ -212,7 +212,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
             "reason": declared.reason,
             "entered_at": entered.isoformat(),
             "from_state": came_from,
-            "from_kind": None if came_from is None else shipped().state(came_from).kind,
+            "from_kind": None if came_from is None else verify_table().state(came_from).kind,
             "cause": "start" if sequence == 1 else "outcome",
             "detail": detail,
         }
@@ -232,7 +232,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert [(run["state"], run["from_state"], run["owner"]) for run in runs] == [
         ("admitted", None, "scheduler"),
         ("building", "admitted", "executor"),
-        ("reviewing", "building", shipped().state("reviewing").owner),
+        ("reviewing", "building", verify_table().state("reviewing").owner),
         ("building", "reviewing", "executor"),
     ]
     assert runs[0]["limit"] == "none"
@@ -310,7 +310,7 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
         "output": {"ci": {"summary": f"token {token} rejected", "log": log}},
         "history": [{"state": "building", "finding": "checks failed: ci", "output": log}],
     }
-    declared = shipped().state("building")
+    declared = verify_table().state("building")
     ledger.record(
         {
             "item": "LOG",
@@ -392,7 +392,7 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
         ),
     ]
     for sequence, (state, detail) in enumerate(stays, 1):
-        declared = shipped().state(state)
+        declared = verify_table().state(state)
         came_from = None if sequence == 1 else stays[sequence - 2][0]
         ledger.record(
             {
@@ -407,7 +407,7 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
                 "reason": declared.reason,
                 "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
                 "from_state": came_from,
-                "from_kind": None if came_from is None else shipped().state(came_from).kind,
+                "from_kind": None if came_from is None else verify_table().state(came_from).kind,
                 "cause": "start" if sequence == 1 else "outcome",
                 "detail": detail,
             }
@@ -456,7 +456,7 @@ def test_an_items_runs_withhold_check_names_github_reported_and_none_configured(
         ("checking", {"finding": f"checks failed: {opaque}", "failed": [opaque]}),
     ]
     for sequence, (state, detail) in enumerate(stays, 1):
-        declared = shipped().state(state)
+        declared = verify_table().state(state)
         came_from = None if sequence == 1 else stays[sequence - 2][0]
         ledger.record(
             {
@@ -471,7 +471,7 @@ def test_an_items_runs_withhold_check_names_github_reported_and_none_configured(
                 "reason": declared.reason,
                 "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
                 "from_state": came_from,
-                "from_kind": None if came_from is None else shipped().state(came_from).kind,
+                "from_kind": None if came_from is None else verify_table().state(came_from).kind,
                 "cause": "start" if sequence == 1 else "outcome",
                 "detail": detail,
             }
@@ -550,7 +550,7 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
         early = await post_request(api, "operator", {"answer": "wait", "reason": "too early"})
         assert (early.status, early.body["reason_code"]) == (409, "no_workflow")
 
-        identifier = await start_item(engine, ITEM, tenant=WS)
+        identifier = await start_item(engine, ITEM, tenant=WS, table=verify_table())
         await until(
             lambda: engine.recorded(identifier),
             lambda r: r.idle and item_state(api) == ("building", 3),
@@ -593,7 +593,7 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
             serving = running_api(signal_item=blocking.signal)
             api = next(serving)
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
             register(registry, owners=by_owner, decide=grant, record=books(api).record)
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
             try:

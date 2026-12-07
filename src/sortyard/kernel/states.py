@@ -580,10 +580,9 @@ def shipped() -> StateTable:
 
 
 def one_pass_text() -> str:
-    """The one-pass workflow's table (SY-DEC-043, owner intent I118), shipped beside the default
-    for a workspace or project to adopt: build with local proof, one review, one fix round that
-    answers every finding, then checks and merge."""
-    return resources.files("sortyard.kernel").joinpath("item_states_one_pass.toml").read_text()
+    """The one-pass workflow's table (SY-DEC-043, owner intent I118): the shipped table since it
+    became the default (sy-change-one-pass-default). Kept as a name for what adopted it."""
+    return shipped_text()
 
 
 def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTable:

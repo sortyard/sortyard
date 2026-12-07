@@ -17,9 +17,9 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel.admission import Admission, admit
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import shipped
 from tests.api_harness import INSTALLATION, OTHER_WS, WS, project
 from tests.pg import migrated_database
+from tests.verify_table import verify_table
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
 PROJECTS = {WS: "proj-a", OTHER_WS: "proj-theirs"}  # each tenant's one project
@@ -93,7 +93,7 @@ def admitted(
 def enter(connect: Connect, item: str, state: str, *, tenant: str = WS, **fields: Any) -> int:
     """Record that the item entered `state`, as its workflow's record step would; the
     transition's sequence, which is the stay's dispatch number unless `fields` says otherwise."""
-    declared = shipped().state(state)
+    declared = verify_table().state(state)
     with connect() as conn:
         row = conn.execute(
             "SELECT sequence, state, state_kind FROM sortyard.item"

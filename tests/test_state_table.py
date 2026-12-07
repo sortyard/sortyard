@@ -49,6 +49,13 @@ SECTION_3_1 = {
     # (SY-V3-ITEM-WITHDRAW).
     "withdrawn": None,
 }
+# The one-pass workflow's own stays (SY-DEC-043): a fix of a red check before the review, the
+# checks after the fix, and the wait on a need after it. Not section 3.1 states.
+ONE_PASS = {
+    "fixing-checks": "executor",
+    "checking-after-fix": "ci-adapter",
+    "waiting-after-fix": "need",
+}
 
 
 def section(text: str, state: str) -> tuple[int, int]:
@@ -185,7 +192,7 @@ next = { rescued = "building" }
 def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state() -> None:
     """The shipped table declares every section 3.1 state and no blocked state."""
     table = shipped()
-    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1
+    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1 | ONE_PASS
     assert "blocked" not in {name.lower() for name in table.states}
     assert table.initial == "admitted"
     terminal = {name: state.lifecycle for name, state in table.states.items() if state.terminal}
@@ -263,10 +270,18 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "unanswered",
     )
     assert table.version == 9
-    assert [state.kind for state in table.states.values()] == [
-        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
-        *["terminal", "terminal"],
-    ]
+    kinds = {name: state.kind for name, state in table.states.items()}
+    assert kinds == {
+        **dict.fromkeys(["admitted"], "queue"),
+        **dict.fromkeys(
+            ["preflight", "building", "checking", "checking-after-fix", "reviewing", "fixing"],
+            "work",
+        ),
+        **dict.fromkeys(["fixing-checks", "merging"], "work"),
+        **dict.fromkeys(["waiting", "waiting-after-fix", "escalated"], "need"),
+        "decision": "decision",
+        **dict.fromkeys(["merged", "withdrawn"], "terminal"),
+    }
 
 
 def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_none() -> None:
