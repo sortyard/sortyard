@@ -63,8 +63,16 @@ _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's I
 _REF_REFUSED = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
 
 
-def branch_name(name: str) -> bool:
-    """Whether `name` is a branch name git takes (`git check-ref-format --branch`)."""
+def branch_name(name: object) -> bool:
+    """Whether `name` is a branch name git takes (`git check-ref-format --branch`): text that
+    is valid UTF-8 (no unpaired surrogate) and passes git's rules. Anything else (None, a
+    number) is not."""
+    if not isinstance(name, str):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
     return _branch(name)
 
 

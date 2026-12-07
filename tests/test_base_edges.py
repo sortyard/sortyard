@@ -3,8 +3,8 @@
 - An identical retry of an item on a base its lane no longer takes starts no workflow: the
   engine that lost the original does not get a replacement on the excluded base.
 - `@` is a branch name git takes (`git check-ref-format --branch @`): a lane may list it.
-- A base that is no branch name (a NUL in it) is refused 422 malformed-base before anything
-  reads with it, never a 500.
+- A base that is no branch name (a NUL in it, an unpaired surrogate, null, empty) is refused
+  422 malformed-base before anything reads with it, never a 500.
 """
 
 from __future__ import annotations
@@ -82,9 +82,15 @@ def test_a_base_with_a_nul_is_refused_422_never_500(
     for lane in (OPEN, FENCED):  # with no check-limit: the history lookup would read the base
         assert lane.check_limit is None
         lanes["walwarden"] = lane
-        reply = api.ws("POST", "/items", "operator", body("NUL-1", base="ma\x00in"))
-        assert reply.status == 422, reply.body
-        assert reply.body["reason_code"] == "admission"
-        assert any(r.startswith("malformed-base") for r in reply.body["reasons"])
-    assert starts.started == []
+        # A NUL, an unpaired surrogate (not UTF-8), null, empty: each the admission's 422.
+        for base in ("ma\x00in", "ma\ud800in", None, ""):
+            reply = api.ws("POST", "/items", "operator", body("NUL-1", base=base))
+            assert reply.status == 422, (base, reply.body)
+            assert reply.body["reason_code"] == "admission", (base, reply.body)
+            assert any(r.startswith("malformed-base") for r in reply.body["reasons"]), base
+    # Left out, the base is main, as before.
+    lanes["walwarden"] = OPEN
+    admitted = api.ws("POST", "/items", "operator", {**body("MAIN-1")})
+    assert admitted.status == 201 and admitted.body["base"] == "main"
+    assert [s[1] for s in starts.started] == ["MAIN-1"]
     assert WS

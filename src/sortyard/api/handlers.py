@@ -2703,6 +2703,8 @@ def admission_request(body: Doc) -> AdmissionRequest:
         raise unprocessable("scope must be an object or null")
     for key, default in _ADMIT_OPTIONAL.items():
         text[key] = body.get(key, default)
+        if key == "base":  # admission judges it: a malformed base is its 422 (malformed-base)
+            continue
         if text[key] is not None and not (isinstance(text[key], str) and text[key]):
             raise unprocessable(f"{key} must be a non-empty string")
     lists = {key: body.get(key, []) for key in _ADMIT_LISTS}
