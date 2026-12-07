@@ -48,12 +48,20 @@ from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
-#: repositories, secrets, services and check-limit, adopted per workspace or project. Its default
-#: is the item's lane file itself (an empty record): nothing changes until a set is adopted.
+#: repositories, secrets, services and check-limit. The lane's capability file is its only source
+#: (audit of 2026-12-07, S2): a set is never adopted, through the API or otherwise, and every
+#: item pins the default, the lane file itself (an empty record). A row a release before stored
+#: is never read.
 DEPENDENCY_SET = "dependency-set"
-#: Every kind the registry stores, the API serves and admission pins.
-KINDS = (STATE_TABLE, DECISION_POLICY, DEPENDENCY_SET)
-ALL_KINDS = KINDS
+#: The kinds the registry API serves and a scope adopts.
+KINDS = (STATE_TABLE, DECISION_POLICY)
+#: Every kind admission pins: a dependency set always as the default (the lane file).
+ALL_KINDS = (*KINDS, DEPENDENCY_SET)
+#: Why a dependency set is refused adoption.
+LANE_FILE_ONLY = (
+    "a dependency set is not adopted: the lane's capability file is its only source"
+    " (audit of 2026-12-07, S2)"
+)
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
 #: The rules levels a stored table is admitted from: every level the workflow reads.
@@ -387,6 +395,8 @@ def _definition(row: Mapping[str, Any]) -> Definition:
 
 
 def _rows(conn: Conn, workspace: str, kind: str, project: str | None, tail: str, *args: Any) -> Any:
+    if kind == DEPENDENCY_SET:  # never read: the lane file is the only source (audit S2)
+        return []
     with conn.cursor(row_factory=dict_row) as cursor:
         ident = definition_id(kind, workspace, project)
         return cursor.execute(_COLUMNS + tail, (workspace, ident, *args)).fetchall()
@@ -413,7 +423,10 @@ def latest(conn: Conn, workspace: str, kind: str, project: str | None = None) ->
 def resolve(conn: Conn, workspace: str, kind: str, project: str | None) -> Definition:
     """The definition of `kind` that applies to `project`: the project's latest version, else
     the workspace's, else the image's. A latest version that follows the default resolves to
-    the image's (as it is now), which names that version as `via`."""
+    the image's (as it is now), which names that version as `via`. A dependency set is always
+    the default: the lane file (S2)."""
+    if kind == DEPENDENCY_SET:
+        return default(kind)
     found = latest(conn, workspace, kind, project) if project is not None else None
     if found is None:
         found = latest(conn, workspace, kind)
@@ -443,6 +456,8 @@ def adopt(
 
     The row, the audit entry and the ledger Event are written together or not at all.
     The caller has checked that `project`, when given, is a project of `workspace`."""
+    if kind == DEPENDENCY_SET:
+        raise Refused([LANE_FILE_ONLY])
     if follow is not None:
         if kind not in ALL_KINDS:
             raise ValueError(f"kind is one of {list(ALL_KINDS)}")
@@ -537,10 +552,3 @@ def table_of(definition: Definition) -> states.StateTable:
 def policy_of(definition: Definition) -> policy.Policy:
     assert definition.kind == DECISION_POLICY
     return policy.from_record(definition.record)
-
-
-def lane_of(lane: capabilities.Lane, definition: Definition) -> capabilities.Lane:
-    """The lane an item runs on under a dependency-set definition: the lane file, its
-    dependencies replaced by an adopted set's (the default's empty record replaces nothing)."""
-    assert definition.kind == DEPENDENCY_SET
-    return capabilities.with_set(lane, definition.record)

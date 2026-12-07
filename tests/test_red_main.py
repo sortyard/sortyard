@@ -292,30 +292,6 @@ def test_a_red_run_of_a_repository_that_is_in_no_lane_files_nothing() -> None:
         red_main.load_watches(two, lanes)
 
 
-def test_the_watched_repositories_are_the_adopted_dependency_sets() -> None:
-    """A watched lane's repositories are its project's adopted dependency set's (plan item G1),
-    read each pass: one the set adds is watched and triaged, one it drops is no longer read."""
-    with world() as w:
-        assert w.observe() == []  # the lane file's repositories: the red OTHER is not read
-        assert all(OTHER not in seen.path for seen in w.github.requests)
-        w.api.sets[PROJECT] = f'version = 1\n[[repositories]]\nname = "{OTHER}"\n'
-        w.github.push(w.other, "main")
-        w.github.workflow_run(
-            w.other, w.github.workflow(w.other, ".github/workflows/b.yml", "b"), "failure"
-        )
-        before = len(w.github.requests)
-        acts = w.observe()
-        assert [(a.what, a.repository) for a in acts] == [("admitted", OTHER)]
-        (item,) = triage(w.api)
-        assert w.api.items[item].admitted["repository"] == OTHER
-        # The repository the set dropped is no longer read.
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        assert w.observe() == []
-        assert all(REPO not in seen.path for seen in w.github.requests[before:])
-        assert w.api.seen("getEffectiveDefinition")
-        w.verify()
-
-
 def test_an_unreadable_github_or_api_is_reported_and_files_nothing() -> None:
     """A repository GitHub will not read, or an API that refuses, ends the pass for that lane
     with an `unread` act: nothing is admitted on what was not read."""

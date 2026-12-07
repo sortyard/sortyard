@@ -4438,6 +4438,14 @@ per workspace or project, versioned and pinned at admission like the table. It r
 lane capability file's `defaults`, `repositories`, `secrets` and `services` (the
 `sortyard-lanes` ConfigMap).
 
+**Withdrawn for now (2026-12-07, independent audit of the day's merges, finding S2).** The
+adoption path that #216 and its unreviewed fix commit d5f3e845 shipped is removed: the registry
+API does not serve or adopt `dependency-set` (an adoption is refused 422 naming the lane file),
+the store refuses one, admission and the lane runtime use the lane capability file alone, and
+sortyard-red-main watches the lane file's repositories. Items still pin the default ref (scope
+default, the lane file). A row an earlier release stored is never read. The lane config is the
+only source until this section is taken up again through review.
+
 ```toml
 kind = "dependency-set"
 name = "default"

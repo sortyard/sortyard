@@ -51,7 +51,7 @@ import psycopg
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
-from sortyard.kernel.capabilities import REPOSITORY, Lane, with_set
+from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
     LIMIT_STATUS,
     PERSON_OWNER,
@@ -66,7 +66,7 @@ from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
 from sortyard.kernel.states import StateTable
-from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry, pins_ready
+from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
     BASE_GREEN,
@@ -146,29 +146,6 @@ class Runtime:
         return Observer(engine, self.items.open_stays, self.looks)
 
 
-#: The dependency set an item pinned at admission (plan item G1; `sortyard.definitions`,
-#: migrations 0021 and 0023): its adopted version's record, by the ref item_spec keeps.
-_PINNED_SET = (
-    "SELECT w.doc -> 'record' FROM sortyard.item_spec AS s JOIN sortyard.workflow AS w"
-    "  ON w.workspace_id = s.workspace_id AND w.kind = 'dependency-set'"
-    " AND w.number = (s.definitions -> 'dependency-set' ->> 'version')::integer"
-    " AND w.project_id IS NOT DISTINCT FROM s.definitions -> 'dependency-set' ->> 'project_id'"
-    " WHERE s.workspace_id = %s AND s.item_id = %s"
-)
-
-
-def pinned_lane(connect: Connect, tenant: str, item: str, lane: Lane) -> Lane:
-    """The lane an item runs on: its lane file, with the dependency set it pinned at admission in
-    place of the file's dependencies. An item that pinned none (the default, or admitted before
-    sets) runs on the lane file, as it always did."""
-    with connect() as conn:
-        if not pins_ready(conn):
-            return lane
-        row = conn.execute(_PINNED_SET, (tenant, item)).fetchone()
-    record = row[0] if row is not None else None
-    return with_set(lane, record if isinstance(record, Mapping) else None)
-
-
 def build(
     *,
     connect: Connect,
@@ -193,7 +170,7 @@ def build(
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
-        return pinned_lane(connect, tenant, item, lanes[spec.lane])
+        return lanes[spec.lane]  # the lane file: a dependency set's only source (audit S2)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
@@ -259,7 +236,15 @@ def build(
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
         if reply is not None and reply["outcome"] in PUSHED:
-            ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
+            spec = items.spec(str(stay["tenant"]), str(stay["item"]))
+            if spec.repository not in lanes[spec.lane].repositories:
+                # Admitted under an adopted dependency set (before audit S2): the lane file is
+                # the only source now, and it does not declare this repository. No token is
+                # asked for and no pull request opened.
+                raise ValueError(
+                    f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
+                )
+            ensure_pull(github, spec)
         return reply
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
