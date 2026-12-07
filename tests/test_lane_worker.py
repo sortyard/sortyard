@@ -46,7 +46,6 @@ from sortyard.lane.worker import (
     CHOSEN,
     LIMIT_ENV,
     MIN_RUN,
-    PROOF_RULE,
     PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
@@ -65,6 +64,7 @@ from sortyard.lane.worker import (
     manifest,
     outcome_of,
     probes,
+    proof_rule,
     stored_wait,
 )
 from tests.fake_jobs import FakeCluster
@@ -2035,10 +2035,10 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
 
 def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per_finding() -> None:
     """SY-DEC-043: the stay's detail names the outcomes its state takes. A build whose state
-    takes unproven is told to prove the change locally (never in a deployed environment); a fix
-    whose state takes replied is handed the findings' keys and kinds and told to answer each.
-    A stay that names no outcomes (an older table) is briefed as before; the names are not
-    shown to the agent."""
+    takes unproven gets its repository's declared proof commands to be run by the worker (T1),
+    and is told so (never a deployed environment); a fix whose state takes replied is handed
+    the findings' keys and kinds and told to answer each. A stay that names no outcomes (an
+    older table) is briefed as before; the names are not shown to the agent."""
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
     fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
@@ -2057,20 +2057,107 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
             json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
             for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
         )
-    assert proven["proof"] is True and PROOF_RULE in proven["text"]
-    assert "Never use a deployed environment" in proven["text"]
-    assert "proof" not in plain and PROOF_RULE not in plain["text"]
+    # walwarden/app declares no proof commands: asked for proof, it cannot be proven.
+    assert proven["proof"] is True and "proof_run" not in proven
+    assert proof_rule(None, "walwarden/app") in proven["text"]
+    assert "never a deployed environment" in proven["text"]
+    assert "proof" not in plain and "proof" not in plain["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
     assert "answers" not in old and ANSWER_RULE not in old["text"]
 
 
+def test_a_build_or_fix_asked_for_proof_carries_the_repositorys_declared_commands() -> None:
+    """T1: the worker, not the model, runs the proof. A build or a fix whose state takes
+    unproven, on a repository whose lane file declares proof commands, carries them in the brief
+    (`proof_run`) for the entry point, and the agent is given the proof's seconds less; a state
+    that does not take unproven gets neither."""
+    takes = ["built", "fixed", "no-change", "replied", "unproven"]
+    with world() as w:
+        launcher = w.launcher()
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 1, {"outcomes": takes}),
+            ("ITEM-2", "fixing-checks", 2, {"head": HEAD, "finding": "x", "outcomes": takes}),
+            ("ITEM-3", "building", 3, {"outcomes": ["built", "no-change"]}),
+            ("ITEM-4", "reviewing", 4, {"head": HEAD, "outcomes": takes}),
+        ):
+            w.repositories[item] = "walwarden/infra"
+            launcher.launch(call(item, state, dispatch, detail=detail, limit_seconds=3600))
+        build, fix, plain, review = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
+        )
+    declared = {"tests": "./test.sh", "system": "./smoke.sh", "seconds": 600}
+    for made in (build, fix):
+        assert made["proof"] is True and made["proof_run"] == declared
+        assert made["agent_seconds"] == agent_seconds(3600) - 600
+        assert "`./test.sh`" in made["text"] and "`./smoke.sh`" in made["text"]
+        assert "the worker itself proves the change" in made["text"]
+    for made in (plain, review):
+        assert "proof_run" not in made and "proof" not in made
+        assert made["agent_seconds"] == agent_seconds(3600)
+    # A stay too short for the declared proof: it gets half the agent's seconds at most.
+    with world() as w:
+        w.repositories["ITEM-5"] = "walwarden/infra"
+        short = call("ITEM-5", "building", 5, detail={"outcomes": takes}, limit_seconds=900)
+        w.launcher().launch(short)
+        made = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-5", 5))["data"][BRIEF_KEY]
+        )
+    half = agent_seconds(900) // 2
+    assert (
+        made["proof_run"]["seconds"] == half and made["agent_seconds"] == agent_seconds(900) - half
+    )
+    assert f"within {half} seconds" in made["text"]
+
+
+def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -> None:
+    """T1, the kernel's side, whatever worker image reports: on a stay that takes unproven, a
+    built, fixed or replied moves on only with a proof of both kinds, each with exit 0 on the
+    result's head. A model-printed proof (no exit status), a red exit, a proof of another head
+    or of one kind alone is unproven; a fix's answers are kept with it."""
+
+    def run(exit_tests: Any = 0, exit_system: Any = 0, head: str = HEAD) -> list[dict[str, Any]]:
+        return [
+            {"what": "tests", "command": "t", "exit": exit_tests, "head": head, "output": "o"},
+            {"what": "system", "command": "s", "exit": exit_system, "head": head, "output": "o"},
+        ]
+
+    printed = [
+        {"what": "tests", "command": "pytest -q", "output": "12 passed"},
+        {"what": "system", "command": "curl", "output": "200 ok"},
+    ]
+    building = {"outcomes": ["built", "no-change", "unproven"]}
+    for proof in (printed, run(1), run(0, 2), run(head="1" * 40), run()[:1], run("0"), run(True)):
+        got = outcome_of("building", result("built", proof=proof), 0.0, building)
+        assert got is not None and got["outcome"] == "unproven", proof
+    got = outcome_of("building", result("built", proof=run()), 0.0, building)
+    assert got is not None and got["outcome"] == "built"
+    fixing = {"outcomes": ["fixed", "replied", "unproven", "unresolved"], "head": "0" * 40}
+    fixing["findings"] = [{"key": "naming", "text": "t"}]
+    said = {"codes": "f"}
+    red = outcome_of("fixing", result("fixed", answers=said, proof=run(1)), 0.0, fixing)
+    assert red is not None and red["outcome"] == "unproven"
+    assert red["detail"]["answers"] == {"codes": "f"}
+    green = outcome_of("fixing", result("fixed", answers=said, proof=run()), 0.0, fixing)
+    assert green is not None and green["outcome"] == "fixed"
+    checks = {"outcomes": ["fixed", "no-change", "unproven"]}
+    got = outcome_of("fixing-checks", result("fixed", proof=printed), 0.0, checks)
+    assert got is not None and got["outcome"] == "unproven"
+    # A state that does not take unproven (an older table) is judged as before.
+    got = outcome_of("fixing-checks", result("fixed"), 0.0, {"outcomes": ["fixed"]})
+    assert got is not None and got["outcome"] == "fixed"
+
+
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
     that takes unproven a bare built is unproven, and on one that takes replied a fix without
     answers leaves every finding to a person."""
-    proof = [{"what": "tests", "command": "pytest -q", "output": "3 passed"}]
+    proof = [
+        {"what": kind, "command": "x", "exit": 0, "head": HEAD, "output": "ok"}
+        for kind in ("tests", "system")
+    ]
     building = {"outcomes": ["built", "unproven"]}
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}

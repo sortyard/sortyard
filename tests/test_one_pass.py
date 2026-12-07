@@ -152,7 +152,8 @@ def test_a_red_check_before_the_review_is_fixed_then_checked_and_still_reviewed(
     states = walk(fakes)
     assert states[3:] == ["checking", "fixing-checks", "checking", "reviewing", "merging",
                           "merged"]  # fmt: skip
-    assert "unproven" not in fakes.calls_for("fixing-checks")[0]["detail"]["outcomes"]
+    # A fix before the review is proven by the worker too (T1): unproven goes to a person.
+    assert "unproven" in fakes.calls_for("fixing-checks")[0]["detail"]["outcomes"]
 
 
 def test_proof_output_and_answer_reasons_are_not_served() -> None:

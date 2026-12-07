@@ -37,6 +37,7 @@ name = "walwarden/app"
 [[repositories]]
 name = "walwarden/infra"
 workflow-files = true
+proof = {{ tests = "./test.sh", system = "./smoke.sh", seconds = 600 }}
 
 [[secrets]]
 name = "DEPLOY_TOKEN"
@@ -115,6 +116,11 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
     print(said)
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+    answer_the_brief()
+elif action.startswith("commit-dirty:"):  # commit one file, leave another uncommitted
+    _, name, left = action.split(":", 2)
+    commit(name)
+    pathlib.Path(left).write_text("left uncommitted by the agent\n")
     answer_the_brief()
 elif action.startswith("fix-or-stuck:"):
     # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by

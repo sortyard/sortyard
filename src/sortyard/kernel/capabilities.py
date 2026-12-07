@@ -83,7 +83,7 @@ _TOP_KEYS = frozenset(
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
-    "repositories": frozenset({"name", "workflow-files", "checks"}),
+    "repositories": frozenset({"name", "workflow-files", "checks", "proof"}),
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
@@ -155,6 +155,72 @@ class Repository:
     name: str
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
+    #: The commands that prove a change works (T1), which the worker, not the model, runs in the
+    #: sandbox on the commit it pushes; None when the repository declares none.
+    proof: Proof | None = None
+
+
+@dataclass(frozen=True)
+class Proof:
+    """A repository's proof commands (T1): `tests` runs its tests, `system` starts the changed
+    system and exercises it (a smoke). Each is one shell command (`sh -c`), run by the worker in
+    a fresh checkout of the head it pushes, inside the lane's worker; `seconds` bounds the two
+    together. Never a deployed environment: the proof is local (owner intent I118)."""
+
+    tests: str
+    system: str
+    seconds: int = 900
+
+
+#: The proof's limit in seconds when the file gives none, and the most it may give.
+PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
+PROOF_KINDS = ("tests", "system")
+
+
+def proven(proof: Any, head: str) -> bool:
+    """Whether `proof` (a worker result's `proof`, as the worker records it) shows that the
+    worker ran each proof command on `head` and that each exited 0 (T1). A proof a model printed
+    carries no exit status and no head of the worker's: it is never proof."""
+    if not isinstance(proof, list) or not proof:
+        return False
+    kinds = set()
+    for entry in proof:
+        if not isinstance(entry, Mapping):
+            return False
+        code = entry.get("exit")
+        if type(code) is not int or code != 0 or entry.get("head") != head:
+            return False
+        kinds.add(entry.get("what"))
+    return kinds >= set(PROOF_KINDS)
+
+
+def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
+    """One `[[repositories]]` entry of a lane file (or a dependency set) as a `Repository`."""
+    workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
+    if not isinstance(workflow_files, bool):
+        raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
+    checks = entry.get("checks")
+    if checks is not None and not (
+        isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
+    ):
+        raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
+    proof, raw = None, entry.get("proof")
+    if raw is not None:
+        if not isinstance(raw, Mapping) or set(raw) - {*PROOF_KINDS, "seconds"}:
+            why = "proof is a table of tests, system (commands) and seconds"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        commands = [raw.get(kind) for kind in PROOF_KINDS]
+        if not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in commands):
+            why = "proof gives both tests and system, each a command"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        seconds = raw.get("seconds", PROOF_SECONDS)
+        if type(seconds) is not int or not 0 < seconds <= PROOF_MAX_SECONDS:
+            why = f"proof seconds is a whole number from 1 to {PROOF_MAX_SECONDS}"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
+    return Repository(
+        entry["name"], workflow_files, None if checks is None else tuple(checks), proof
+    )
 
 
 @dataclass(frozen=True)
@@ -303,17 +369,7 @@ def load(text: str) -> Lane:
             raise _fail("no-optional-credentials", lane, f"secret {secret['name']!r} {why}")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", lane):
-        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
-        if not isinstance(workflow_files, bool):
-            raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
-        checks = entry.get("checks")
-        if checks is not None and not (
-            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
-        ):
-            raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
-        repositories[entry["name"]] = Repository(
-            entry["name"], workflow_files, None if checks is None else tuple(checks)
-        )
+        repositories[entry["name"]] = _repository(entry, lane)
     slots = raw.get("slots", 1)
     if type(slots) is not int or slots < 1:
         raise _fail("malformed-file", lane, f"slots must be a whole number above 0, not {slots!r}")
@@ -415,17 +471,7 @@ def load_set(raw: Mapping[str, Any]) -> DependencySet:
             raise _fail("no-optional-credentials", _SET, f"secret {secret['name']!r} {why}")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", _SET):
-        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
-        if not isinstance(workflow_files, bool):
-            raise _fail("malformed-file", _SET, f"{where}: workflow-files is a boolean")
-        checks = entry.get("checks")
-        if checks is not None and not (
-            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
-        ):
-            raise _fail("malformed-file", _SET, f"{where}: checks is a list of names")
-        repositories[entry["name"]] = Repository(
-            entry["name"], workflow_files, None if checks is None else tuple(checks)
-        )
+        repositories[entry["name"]] = _repository(entry, _SET)
     services = tuple(entry["name"] for entry in _entries(raw, "services", _SET))
     named = {REPOSITORY: repositories, SECRET: [s["name"] for s in secrets], SERVICE: services}
     defaults = raw.get("defaults", [])

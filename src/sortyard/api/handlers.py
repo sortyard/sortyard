@@ -25,7 +25,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import definitions, models
+from sortyard import definitions, models, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
@@ -1372,44 +1372,8 @@ _ITEM_RUNS = (
 )
 
 
-MASK = "***"
-# Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
-# `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
-# A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
-# run of name or token characters starts only where the run starts (the lookbehinds) and does not
-# give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
-_CREDENTIAL_TEXT = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
-    r"|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
-)
-_CREDENTIAL_PAIR = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
-    r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+)"
-    r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|[^\s\"',;&]++)"
-)
-# A key naming a credential: its value is masked whatever it is.
-_CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
-
-
-def _masked(value: Any) -> Any:
-    """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
-    if isinstance(value, str):
-        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
-    if isinstance(value, dict):
-        return {
-            _masked(key): MASK
-            if _CREDENTIAL_KEY.search(str(key)) and value[key]
-            else _masked(value[key])
-            for key in value
-        }
-    if isinstance(value, list):
-        return [_masked(inner) for inner in value]
-    return value
+MASK = redaction.MASK
+_masked = redaction.masked
 
 
 # Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
@@ -1544,11 +1508,30 @@ def _named(value: Any) -> Any:
 NOTICED = frozenset({"noticed", "outside"})
 
 
+_HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _proof_entry(entry: Any) -> dict[str, Any] | None:
+    """One proof entry as served: its kind and command (masked), and, as the worker ran it
+    (T1), its exit status and the head it ran on. What the command printed stays on the record."""
+    if not isinstance(entry, dict):
+        return None
+    shown: dict[str, Any] = {
+        k: _masked(entry[k]) for k in ("what", "command") if isinstance(entry.get(k), str)
+    }
+    if type(entry.get("exit")) is int:
+        shown["exit"] = entry["exit"]
+    if isinstance(entry.get("head"), str) and _HEAD.fullmatch(entry["head"]):
+        shown["head"] = entry["head"]
+    return shown
+
+
 def _evidence(value: Any) -> Any:
     """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
     (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
-    `what` and `command` (masked), a fix's `answers` as their `codes`, the findings noticed
-    outside the scope as their blocking kinds; anything else under those keys is withheld.
+    `what` and `command` (masked) and the worker's `exit` and `head` (T1), a fix's `answers` as
+    their `codes`, the findings noticed outside the scope as their blocking kinds; anything
+    else under those keys is withheld.
     What a command printed and what a fixer wrote can repeat a credential, and are kept on the
     item's record, not served. An amendment's inputs are not evidence: the
     timeline serves amendment events as recorded (`_served`)."""
@@ -1559,11 +1542,8 @@ def _evidence(value: Any) -> Any:
     shown: dict[str, Any] = {}
     for key, inner in value.items():
         if key == "proof":
-            shown[key] = [
-                {k: _masked(p[k]) for k in ("what", "command") if isinstance(p.get(k), str)}
-                for p in (inner if isinstance(inner, list) else [])
-                if isinstance(p, dict)
-            ]
+            shown[key] = [_proof_entry(p) for p in (inner if isinstance(inner, list) else [])]
+            shown[key] = [p for p in shown[key] if p is not None]
         elif key in NOTICED:  # findings outside the scope (X1): by blocking kind, as `FOUND`
             shown[key] = _found(inner)
         elif key == "answers":

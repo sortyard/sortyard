@@ -68,6 +68,8 @@ from sortyard.kernel.capabilities import (
     WORKER_IMAGE,
     Lane,
     Need,
+    Proof,
+    proven,
 )
 from sortyard.kernel.item import (
     BLOCKING,
@@ -107,9 +109,9 @@ MODES: Mapping[str, str] = {
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
     "fixing": frozenset(
-        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY}
+        {"fixed", "replied", "unresolved", "no-change", "stuck", "unproven", UNRELATED, CAPACITY}
     ),
-    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY}),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", "unproven", UNRELATED, CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -130,20 +132,33 @@ PUSH_MARGIN = 300
 MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
+
+
 # The one-pass workflow (SY-DEC-043, owner intent I118): a build proves its change locally, and a
 # fix answers every finding. Each ends the agent's answer with one JSON line the entry point
 # reads (`sortyard.services.worker`).
-PROOF_RULE = (
-    "Before you end, prove the change works here, in this sandbox: run the project's tests (its "
-    "CI workflow's test steps; for Postgres 16 and helm run `estate-ci-services start` in the "
-    "same command as the tests; docker is not available), and start the changed system (the "
-    "service, command or page the change touches) and exercise the changed behaviour. Never "
-    "use a deployed environment for this. Then end your answer with one line holding a single "
-    'JSON object: {"proof":[{"what":"tests","command":"<what you ran>","output":"<the lines of '
-    'its output that show the result>"},{"what":"system","command":"<how you started and '
-    'exercised it>","output":"<what it showed>"}]}. Both kinds are required, each with its '
-    "output; a build without that proof is not taken as built."
-)
+def proof_rule(proof: Proof | None, repository: str) -> str:
+    """What a build or a fix whose state asks for proof is told (T1): the worker runs the
+    repository's declared proof commands itself, after the agent ends, on the commit it pushes;
+    nothing the agent writes about a proof is read."""
+    if proof is None:
+        return (
+            f"The repository {repository} declares no proof commands in its lane file, so the "
+            "worker cannot prove this change: it will be unproven and a person decides. Still "
+            "run the project's tests here before you end (never a deployed environment)."
+        )
+    return (
+        "When you end, the worker itself proves the change: in a fresh checkout of the commit "
+        "it pushes (your last commit; anything uncommitted is not in it), it runs the "
+        f"project's tests, `{proof.tests}`, and starts the changed system, `{proof.system}`, "
+        f"within {proof.seconds} seconds together, and records their exit status and output. "
+        "Unless both exit 0 the change is not taken as done, whatever your answer says. Run "
+        "them yourself before you end and fix what fails (for Postgres 16 and helm run "
+        "`estate-ci-services start` first; docker is not available). Never use a deployed "
+        "environment."
+    )
+
+
 ANSWER_RULE = (
     "Answer every finding below by its key, and change code only for those you fix. End your "
     "answer with one line holding a single JSON object: "
@@ -360,6 +375,13 @@ def brief(
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
+    given = detail.pop("outcomes", None)  # the outcomes the stay takes (SY-DEC-043)
+    takes = set(map(str, given)) if isinstance(given, list) else set()
+    # A build or a fix its state asks for proof (T1): the worker runs the repository's proof
+    # commands after the agent, within their own seconds, which the agent is not given.
+    proving = mode in (BUILD, FIX) and "unproven" in takes
+    declared = work.lane.repositories.get(work.repository) if proving else None
+    proof = declared.proof if declared is not None else None
     made: dict[str, Any] = {
         "version": 1,
         "mode": mode,
@@ -375,6 +397,13 @@ def brief(
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
         "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
     }
+    if proof is not None:
+        # The proof's seconds come out of the agent's, never more than half of them: a stay too
+        # short for the declared proof still leaves the agent time to work.
+        proving_seconds = min(proof.seconds, made["agent_seconds"] // 2)
+        made["agent_seconds"] -= proving_seconds
+        proof = Proof(proof.tests, proof.system, proving_seconds)
+        made["proof_run"] = {"tests": proof.tests, "system": proof.system, "seconds": proof.seconds}
     lines = [
         f"Item {item} in repository {work.repository}.",
         f"Base branch: {work.base}. Work branch: {made['branch']} (checked out here).",
@@ -389,11 +418,9 @@ def brief(
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
-    given = detail.pop("outcomes", None)  # the outcomes the stay takes (SY-DEC-043)
-    takes = set(map(str, given)) if isinstance(given, list) else set()
-    if mode == BUILD and "unproven" in takes:  # the one-pass workflow (SY-DEC-043)
+    if proving:  # the one-pass workflow (SY-DEC-043): proof the worker runs (T1)
         made["proof"] = True
-        lines.append(PROOF_RULE)
+        lines.append(proof_rule(proof, work.repository))
     if mode == BUILD and detail.get("restart") is True:  # a person answered restart (D3)
         made["restart"] = True  # the worker starts the branch again from the base
         lines.append(
@@ -726,8 +753,6 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     # answer per finding, or a person sees what is left.
     takes = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
     takes = set(map(str, takes)) if isinstance(takes, list) else set()
-    if state == "building" and "unproven" in takes and outcome == "built" and "proof" not in detail:
-        outcome = "unproven"
     handed = (stay or {}).get("findings") if isinstance(stay, Mapping) else None
     if (
         state == "fixing"
@@ -737,7 +762,16 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         and outcome in ("fixed", "replied", "unresolved", "no-change")
     ):
         outcome = _answered(outcome, detail, handed, (stay or {}).get("head"))
+    # Proof the worker ran (T1), whatever worker image ran it: a build or a fix its state asks
+    # for proof moves the work on only when both proof commands exited 0 on this very head.
+    if "unproven" in takes and outcome in PROVEN and not proven(detail.get("proof"), head):
+        outcome = "unproven"
     return {"outcome": outcome, "detail": detail}
+
+
+# The outcomes that move a build or a fix on, which a state that asks for proof gives only on
+# proof the worker ran (T1).
+PROVEN = frozenset({"built", "fixed", "replied"})
 
 
 # A fix's answers as the worker writes them (SY-DEC-043): one code per finding handed in.
