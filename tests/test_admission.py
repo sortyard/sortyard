@@ -30,7 +30,7 @@ from sortyard.engine import Engine, Registry, WorkflowNotFound
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.admission import ref_safe
-from sortyard.kernel.capabilities import Lane, load
+from sortyard.kernel.capabilities import CapabilityError, Lane, load
 from sortyard.kernel.item import register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable
@@ -222,6 +222,71 @@ def test_an_item_of_a_project_the_lane_does_not_name_is_refused() -> None:
             assert rows(api)["item"] == before["item"] + 2
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_item_on_a_base_the_lane_does_not_list_is_refused() -> None:
+    """an item on a lane with bases = ["main"] naming base wardlight/staging is refused 422
+    undeclared-base and nothing is created
+
+    A lane that lists its bases takes an item only on one of them: merging into another branch
+    could start that branch's own workflows on runners the lane's runner-pool does not choose
+    (SY-LANE-BASE-ALLOWLIST). An item with the default base, main, is admitted on it."""
+    fenced = load(LANE_TEXT.replace("slots = 2", 'slots = 2\nbases = ["main"]'))
+    assert fenced.bases == ("main",)
+
+    async def scenario() -> None:
+        async with admitting([fenced]) as (api, engine):
+            before = rows(api)
+            staging = body("STAGING-1", base="wardlight/staging")
+            refused = api.ws("POST", "/items", "operator", staging)
+            assert rules(refused) == ["undeclared-base"]
+            assert "'wardlight/staging'" in refused.body["reasons"][0]
+            assert rows(api) == before and await unknown(engine, "STAGING-1")
+            # Given with other failures, it is one reason among all of them.
+            also = api.ws("POST", "/items", "operator", {**staging, "needs": ["secret:NOPE"]})
+            assert rules(also) == ["undeclared-base", "undeclared-need"]
+            assert rows(api) == before
+            # The default base, and main named, are admitted on it.
+            default = api.ws("POST", "/items", "operator", body("MAIN-1"))
+            assert default.status == 201, default.body
+            named = api.ws("POST", "/items", "operator", body("MAIN-2", base="main"))
+            assert named.status == 201, named.body
+            assert rows(api)["item"] == before["item"] + 2
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_lane_without_bases_admits_any_base() -> None:
+    """a lane without bases admits any base as before"""
+    assert LANE.bases == ()
+
+    async def scenario() -> None:
+        async with admitting() as (api, engine):
+            for item, base in (("ANY-1", "wardlight/staging"), ("ANY-2", "main")):
+                reply = api.ws("POST", "/items", "operator", body(item, base=base))
+                assert reply.status == 201, reply.body
+                assert not await unknown(engine, item)
+
+    asyncio.run(scenario())
+
+
+def test_a_lanes_bases_are_distinct_branch_names() -> None:
+    """A lane file's bases, when given, list at least one branch name, each once: any name
+    `git check-ref-format --branch` takes, and none it refuses."""
+    listed = '["main", "release/1.2", "release/v1+hotfix", "équipe/main"]'
+    with_bases = load(LANE_TEXT.replace("slots = 2", f"slots = 2\nbases = {listed}"))
+    assert with_bases.bases == ("main", "release/1.2", "release/v1+hotfix", "équipe/main")
+    refused = ['["a..b"]', '["x/"]', '["-x"]', '["a b"]', '["a:b"]', '["a@{b"]', '["HEAD"]']
+    refused += ['["x.lock"]', '["a/.b"]', '["a//b"]', '["x."]', '["a~b"]', '["a\\\\b"]']
+    for bad in ("[]", '["main", "main"]', '"main"', "[1]", *refused):
+        try:
+            load(LANE_TEXT.replace("slots = 2", f"slots = 2\nbases = {bad}"))
+        except CapabilityError as error:
+            assert error.rule == "malformed-file", bad
+        else:
+            raise AssertionError(f"bases = {bad} was loaded")
 
 
 @requires_postgres
