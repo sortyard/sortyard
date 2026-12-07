@@ -900,7 +900,7 @@ def test_a_job_its_cleanup_lists_as_failed_is_counted_with_its_reason_though_no_
 
 def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> None:
     """Telemetry adds no read to a cleanup's deletes (a stalled one would hold the revocation)
-    and leaves no thread behind; each Job's Secret goes first and a running Job right after it;
+    and leaves no thread behind; a running Job is deleted beside its Secret, never after it;
     the ended Job goes last, once its outcome is owed; each Secret is deleted again after its
     Job, and the failed one is counted all the same."""
     telemetry = KernelTelemetry()
@@ -934,12 +934,10 @@ def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> 
     before = threading.active_count()
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     one, two, three = names
-    for running in (two, three):  # each running Job's own deletes in order
-        assert [c for c in calls if c[1] == running] == [
-            ("secret", running),
-            ("job", running),
-            ("secret", running),
-        ]
+    for running in (two, three):  # a running Job deleted beside its Secret, which goes again
+        own = [c for c in calls if c[1] == running]
+        assert sorted(own) == [("job", running), ("secret", running), ("secret", running)]
+        assert own[-1] == ("secret", running)  # deleted again once the Job's delete is tried
     assert [c for c in calls if c[1] == one] == [("secret", one), ("job", one), ("secret", one)]
     # The ended Job (which runs nothing) goes last, once every running Job's delete is tried.
     assert calls.index(("job", one)) > max(i for i, c in enumerate(calls) if c[1] != one)
@@ -1073,6 +1071,44 @@ def test_job_deletes_stalled_on_every_thread_hold_no_secret_revocation(stalled_c
             time.sleep(0.01)
         assert not jobs.secrets  # every Secret revoked while the Job deletes stall
         assert stalled  # and they do stall
+    finally:
+        release.set()
+        cleanup.join(10)
+    assert not cleanup.is_alive()
+    assert not jobs.jobs and not jobs.secrets
+
+
+def test_secret_deletes_stalled_on_every_thread_hold_no_running_jobs_cancellation() -> None:
+    """Secret deletes that stall on more Jobs than a cleanup has Secret threads hold no running
+    Job's delete: each running Job is cancelled beside its Secret's delete, never after it."""
+    from sortyard.services import kernel_telemetry
+
+    label = item_label("ws-a", "ITEM-9")
+    names = [f"sy-{label}-{n}" for n in range(1, kernel_telemetry._DELETERS * 2 + 1)]
+    release = threading.Event()
+    stalled: list[str] = []
+
+    class Stalling(FakeJobs):
+        def delete_secret(self, name: str) -> None:
+            stalled.append(name)
+            assert release.wait(10)
+            super().delete_secret(name)
+
+    jobs = Stalling()
+    for name in names:
+        jobs.jobs[name] = JobStatus(RUNNING)
+        jobs.secrets.add(name)
+    cleanup = threading.Thread(
+        target=KernelTelemetry().jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 40),
+    )
+    cleanup.start()
+    try:
+        deadline = time.monotonic() + 5
+        while jobs.jobs and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not jobs.jobs  # every running Job cancelled while the Secret deletes stall
+        assert stalled and len(jobs.secrets) == len(names)  # and they do stall
     finally:
         release.set()
         cleanup.join(10)

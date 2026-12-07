@@ -30,9 +30,10 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       cleanup counts each Job its listing shows ended from that listing's own conditions
       (no further read), so one that ended unobserved (its stay timed out first) is counted
       too; telemetry never reads or deletes anything of a cleanup's own: its deletes (each
-      per-job Secret first, then its Job, each Job's on a thread of its own so none waits on
-      another's) are the jobs port's, and once every Secret and every running Job's delete
-      is tried, the ended Jobs' outcomes are written owed
+      per-job Secret, and a running Job's delete beside it, on bounded threads of their own,
+      Secret deletes apart from Job deletes so none waits on the other's) are the jobs
+      port's, and once every Secret and every running Job's delete is tried, the ended Jobs'
+      outcomes are written owed
       (`sortyard.job_counted`, waited for `OWE_SECONDS` at most) before those Jobs' deletes,
       so a kernel that stops before counting one leaves it to the next kernel's sweep;
       and every Job launched, or read running by a look, and not yet seen to end is read again
@@ -1531,18 +1532,19 @@ class _CountedJobs:
         shows ended (its stay timed out before any look saw it) is counted from the listing's
         own conditions, outcome and reason.
 
-        The deletes run on two lanes of bounded threads (`_Deletes`): Secret deletes on one,
-        Job deletes (each with its ConfigMap's) on the other. A running Job is deleted as soon
-        as its Secret's delete returns. So Secret deletes that stall hold no other Job's
-        cancellation, and Job or ConfigMap deletes that stall, however many, hold no Secret's
-        revocation; a cleanup never starts a thread per Job, and one that cannot start a thread
-        runs its deletes on those it has and on its own. Once all have been
-        tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited
-        for a bounded time), and only then are those Jobs, which run nothing, deleted (again
-        on those threads): a kernel that stops before counting them leaves them to the
-        next sweep, never lost with the deleted Jobs. No ledger write ever holds a running
-        Job's delete. Their labels are read only after the calling step returns, as for every
-        Job seen to end.
+        The deletes run on two lanes of bounded threads (`_Deletes`): Secret deletes on one, Job
+        deletes (each with its ConfigMap's) on the other. A running Job's delete is submitted with
+        its Secret's, never waiting for it: so Secret deletes that stall, however many, hold no
+        Job's cancellation, and Job or ConfigMap deletes that stall, however many, hold no Secret's
+        revocation. (A running Job deleted while its Secret's delete fails leaves no Secret for
+        good: the Secret is deleted again after the Job, and it is owned by the Job, so the
+        cluster's garbage collector removes it besides.) A cleanup never starts a thread per Job,
+        and one that cannot start a thread runs its deletes on those it has and on its own. Once all
+        have been tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`,
+        waited for a bounded time), and only then are those Jobs, which run nothing, deleted (again
+        on those threads): a kernel that stops before counting them leaves them to the next sweep,
+        never lost with the deleted Jobs. No ledger write ever holds a running Job's delete. Their
+        labels are read only after the calling step returns, as for every Job seen to end.
 
         A launch retry can put back a Job's Secret between that Secret's delete and the Job's
         (while the outcomes are written, say): so once each Job's delete has been tried, its
@@ -1550,10 +1552,10 @@ class _CountedJobs:
         failed. A Secret that is gone already is no error, and nothing is read for it.
 
         Each delete is tried whatever the one before it did; the first error is raised once
-        all are tried, so the cleanup still fails (and is retried). A Job its first Secret
-        delete failed for is not deleted: it is retried whole. Its outcome, when the listing
-        shows it ended, is still written owed and counted now: the cluster may expire the Job
-        before the retry lists it again."""
+        all are tried, so the cleanup still fails (and is retried). An ended Job its first
+        Secret delete failed for is not deleted: it is retried whole. Its outcome, when the
+        listing shows it ended, is still written owed and counted now: the cluster may expire
+        the Job before the retry lists it again."""
         listed = self._inner.earlier_listed(item, dispatch)
         failed: list[Exception] = []
         lock = threading.Lock()
@@ -1579,16 +1581,16 @@ class _CountedJobs:
 
         revoked: set[str] = set()
 
-        def first(name: str, status: JobStatus | None) -> None:
+        def first(name: str) -> None:
             if attempt(self._inner.delete_secret, name):
                 with lock:
                     revoked.add(name)
-                if status is None:
-                    deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
 
         try:
             for name, status in listed:
-                deletes.submit(_Deletes.SECRET, functools.partial(first, name, status))
+                deletes.submit(_Deletes.SECRET, functools.partial(first, name))
+                if status is None:  # running: cancelled at once, never behind a Secret delete
+                    deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
             deletes.wait()
             ended = [(name, status) for name, status in listed if status is not None]
             try:
