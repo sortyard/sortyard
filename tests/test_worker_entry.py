@@ -555,13 +555,15 @@ def test_a_head_with_no_commit_beyond_where_the_agent_started_is_no_change(
 
 
 def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> None:
-    """The leading finding is cut by its encoded size, so 600 characters that each take
-    several bytes still give a result under the cap."""
+    """A text is cut by its encoded size, so 600 characters that each take several bytes still
+    give a result under the cap."""
     findings = [{"key": "k", "text": "漢" * 600}, {"key": "second", "text": "x"}]
     result = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
-    assert result["finding"] == "k" and result["dropped"] == 1
-    assert 100 < len(result["findings"][0]["text"]) < 600
+    # Both findings are kept: the long text is cut, the short one is not dropped (sortyard#267).
+    assert result["finding"] == "k" and [f["key"] for f in result["findings"]] == ["k", "second"]
+    assert "dropped" not in result
+    assert entry.TEXT_FLOOR <= len(result["findings"][0]["text"]) < 600
     assert set(result["findings"][0]["text"]) == {"漢"}
 
 
@@ -1834,3 +1836,33 @@ def test_every_written_result_parses_within_the_budget() -> None:
     assert said["outcome"] == "failed" and "does not fit" in said["reason"]
     for text in (entry._fit(over), entry._fit(failed)):
         assert len(text.encode()) <= entry.RESULT_BUDGET
+
+
+def test_every_finding_of_a_full_review_reaches_the_fix_when_their_texts_can_be_cut() -> None:
+    """sortyard#267's first review gave eight findings, four of kind security and four other,
+    each a few hundred characters: the result kept the four security ones and dropped the rest,
+    so the one fix round never saw them (the lead, 12-08 10:40 AM ET: every first-review finding
+    reaches the fix). Now the texts are cut, longest first, before any finding is dropped."""
+    found = [
+        {
+            "key": f"finding-{n}",
+            "text": f"At src/sortyard/module_{n}.py:{100 + n}, " + "why it matters. " * 40,
+            "kind": "security" if n < 4 else "other",
+            "file": f"src/sortyard/module_{n}.py",
+            "repository": "sortyard/sortyard",
+        }
+        for n in range(8)
+    ]
+    answer = json.dumps({"verdict": "findings", "findings": found})
+    result = entry._verdict(answer, "a" * 40)
+    assert result["outcome"] == "findings"
+    assert sorted(f["key"] for f in result["findings"]) == [f"finding-{n}" for n in range(8)]
+    assert "dropped" not in result or result["dropped"] == 0
+    assert all(len(f["text"]) >= entry.TEXT_FLOOR for f in result["findings"])
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    # Past what even the shortest texts hold, findings are dropped, the blocking ones kept first.
+    many = [{**found[n % 8], "key": f"many-{n}", "kind": found[n % 8]["kind"]} for n in range(60)]
+    packed = entry._verdict(json.dumps({"verdict": "findings", "findings": many}), "a" * 40)
+    assert packed["dropped"] > 0
+    assert len(json.dumps(packed).encode()) <= entry.RESULT_BUDGET
+    assert packed["findings"][0].get("kind") == "security"
