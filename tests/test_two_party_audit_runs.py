@@ -371,3 +371,128 @@ def test_case_1_a_build_stopped_at_its_limit_that_pushed_records_its_push_and_re
             both = (WORKER, _principal(alice_id), None, run_id)
             for entry in did:
                 assert _parties(entry) == both and _parties(entry["event"]) == both
+
+
+@requires_postgres
+def test_case_1_a_timed_out_build_that_pushed_is_audited_before_a_later_dispatch() -> None:
+    """CASE 1: a build Job whose agent was stopped at its limit pushed its work after its stay
+    had ended (its result was never observed); the item's later dispatch deletes that Job, and
+    before it does it reads the Job's result: the push and report are recorded on the earlier
+    run, as the worker's service account on behalf of the run's principal (the lane's launcher
+    on the strict Kubernetes fake, with the kernel's recorders on the database)."""
+    from datetime import UTC, datetime
+
+    from psycopg.types.json import Jsonb
+
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.api_harness import INSTALLATION
+    from tests.test_lane_worker import HEAD, TENANT, call, result, stored_world
+
+    for connect in kernel_db.database():
+        with stored_world(connect) as (w, _store):
+            run_id = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            with connect() as conn:
+                ws = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+                conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
+                alice_id = p.ensure_principal(conn, "https://idp.example", "alice")
+                p._make_owner(conn, TENANT, alice_id)
+                cp.bind_run(
+                    conn,
+                    workspace_id=TENANT,
+                    item_id="ITEM-1",
+                    stage="build",
+                    principal_id=alice_id,
+                    acting_identity_id=None,
+                    action="start",
+                    run_id=run_id,
+                )
+            launcher = w.launcher()
+            launcher._acted = cp.worker_acts(connect)  # as the kernel's runtime builds it
+            deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+            first = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+            assert launcher.launch(first) is None
+            stopped = "the agent command was stopped at its limit; its work was pushed"
+            message = result("failed", reason=stopped, timeout=True, pushed=HEAD)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, message, exit_code=1)
+            # The stay ended at its limit, unobserved: the item's next dispatch is launched.
+            later = call("ITEM-1", "building", 2) | {"limit_seconds": 3600.0, "deadline": deadline}
+            assert launcher.launch(later) is None
+            assert launcher._jobs.get(name) is None  # the earlier Job is gone
+            did = sorted(
+                _audited(connect, TENANT, run_id, ("push", "report")), key=lambda d: d["action"]
+            )
+            job = {"stage": "build", "attempt": 0, "job": name}
+            assert [(d["action"], d["after"]) for d in did] == [
+                ("push", {"head": HEAD, **job}),
+                ("report", {"outcome": "failed", **job}),
+            ]
+            both = (WORKER, _principal(alice_id), None, run_id)
+            for entry in did:
+                assert _parties(entry) == both and _parties(entry["event"]) == both
+
+
+@requires_postgres
+def test_case_4_a_command_that_could_not_be_launched_records_no_credential_use(
+    tmp_path: Any,
+) -> None:
+    """CASE 4: Alice's build Job is made with the workspace's Claude subscription, but its agent
+    command cannot be launched (its executable is missing): the agent never ran, so no use of
+    the credential is recorded on her run, though the worker's failed report is (through the
+    API and the kernel service on the strict fakes)."""
+    import asyncio
+    import re
+
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _providers
+
+    folk: People = {}
+
+    async def run() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions, stored=True) as w:
+            w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+            _providers(w, actions)
+            config = w.root / "worker.toml"
+            text = config.read_text()
+            # The claude provider's command names an executable that is not there.
+            text, count = re.subn(
+                r'(\[providers\.claude\]\nargv = \[)"[^"]*"',
+                r'\1"/nonexistent/sortyard-agent"',
+                text,
+            )
+            assert count == 1
+            config.write_text(text)
+            service = Service(w)
+            try:
+                folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+                _shared(w, folk["olivia"][1], "claude", "subscription", "team")
+                _shared(w, folk["olivia"][1], "codex", "subscription", "team")
+                _admit(w, folk["alice"][1], "TPR4-UNRUN")
+
+                await drive(
+                    w, service, lambda: _reports_of(w, "TPR4-UNRUN") > 0, "the build's report"
+                )
+            finally:
+                await service.kill()
+            alice, token = folk["alice"]
+            build = _first(w, token, "TPR4-UNRUN")
+            assert build["principal_id"] == alice
+            (report,) = _worker_did(w, "TPR4-UNRUN", alice, None, build, pushed=False)
+            assert report["after"]["outcome"] == "failed"
+            assert _uses(w, build["id"]) == []  # the agent never ran: no credential use
+
+    asyncio.run(run())
+
+
+def _reports_of(w: Any, item: str) -> int:
+    """How many worker reports are recorded on the item's runs so far."""
+    with w.connect() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE workspace_id = %s"
+            " AND action = 'report' AND doc -> 'object' ->> 'id' = %s",
+            [WS, item],
+        ).fetchone()
+    return int(row[0]) if row else 0

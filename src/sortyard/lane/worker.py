@@ -1185,6 +1185,9 @@ CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
 #: dispatch, attempt, Job name, {"report": the outcome it reported, "pushed": the head it
 #: pushed or None, "ran": whether its agent ran}).
 WorkerActs = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+#: The label of a worker Job naming the stage (build, fix, review) it runs: what an earlier
+#: Job's result is audited under when a later dispatch collects it before deleting it.
+STAGE_LABEL = "sortyard.dev/stage"
 
 
 def worker_acts(message: str) -> dict[str, Any] | None:
@@ -1385,7 +1388,12 @@ class Launcher:
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
         # locks held: no token of an earlier Job is live once the later Job is made.
-        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        for job in earlier:
+            # What an earlier Job that ended did (a build stopped at its limit that pushed
+            # after its stay ended, say) is audited before the Job and its result are deleted.
+            self._collect(tenant, item, job)
+        for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
@@ -1440,7 +1448,11 @@ class Launcher:
             "trace_id": trace_ids.trace_id(tenant, item),
             "span_id": trace_ids.span_id(tenant, item, "job", dispatch, attempt),
         }
-        labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
+        labels = {
+            ITEM_LABEL: item_label(tenant, item),
+            DISPATCH_LABEL: str(call["dispatch"]),
+            STAGE_LABEL: MODES[state],
+        }
         job = manifest(
             name,
             work.lane,
@@ -1505,20 +1517,7 @@ class Launcher:
             dispatch = int(stay["dispatch"])
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
-        if (acts := worker_acts(status.message)) is not None:
-            attempt = attempt_of(name, job_name(tenant, item, dispatch))
-            if self._acted is not None:
-                # The worker's report, and its push when its result names one: a failed Job's
-                # too (a build stopped at its limit pushes, then fails), whatever follows.
-                self._acted(tenant, item, MODES[state], dispatch, attempt, name, acts)
-            used = self._used if acts["ran"] else None
-            held = self._jobs.get(name) if used is not None else None
-            if used is not None and held and (credential := _kept(held).get("credential")):
-                # The worker's evidence that its agent ran on the credential the Job holds
-                # (seal checked, command started): a Job whose pod never started, or whose
-                # credential was refused, says no such thing and records no use.
-                given = {**credential, "provider": _kept(held).get("provider")}
-                used(tenant, item, MODES[state], dispatch, attempt, name, given)
+        self._audit(tenant, item, MODES[state], dispatch, name, status)
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
@@ -1551,6 +1550,46 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _audit(
+        self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus
+    ) -> None:
+        """Record what the ended Job `name` of `dispatch` shows its worker did: its report,
+        its push, and its use of the stored credential it holds when its agent ran on it. Each
+        is recorded once per Job attempt, however often it is seen."""
+        if (acts := worker_acts(status.message)) is None:
+            return
+        attempt = attempt_of(name, job_name(tenant, item, dispatch))
+        if self._acted is not None:
+            # The worker's report, and its push when its result names one: a failed Job's
+            # too (a build stopped at its limit pushes, then fails), whatever follows.
+            self._acted(tenant, item, stage, dispatch, attempt, name, acts)
+        used = self._used if acts["ran"] else None
+        held = self._jobs.get(name) if used is not None else None
+        if used is not None and held and (credential := _kept(held).get("credential")):
+            # The worker's evidence that its agent ran on the credential the Job holds
+            # (seal checked, command started): a Job whose pod never started, whose command
+            # could not be launched, or whose credential was refused, says no such thing and
+            # records no use.
+            given = {**credential, "provider": _kept(held).get("provider")}
+            used(tenant, item, stage, dispatch, attempt, name, given)
+
+    def _collect(self, tenant: str, item: str, name: str) -> None:
+        """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:
+        its stay may have ended before its result was read (it ran past the stay's limit), and
+        once it is deleted its result is gone. A Job still running has no result to read; a
+        Job made before Jobs were labelled with their stage is not audited."""
+        if self._acted is None and self._used is None:
+            return
+        held = self._jobs.get(name)
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        if stage not in set(MODES.values()) or not number.isdigit():
+            return
+        status = self._jobs.status(name)
+        if status is None or status.phase == RUNNING:
+            return
+        self._audit(tenant, item, str(stage), int(number), name, status)
 
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str

@@ -152,7 +152,7 @@ import tempfile
 import termios
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -933,6 +933,7 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    started: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -943,6 +944,8 @@ def _run(
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
+        if started is not None:
+            started()  # its program was executed: a command that could not be is OSError
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
@@ -1014,25 +1017,39 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     status, answer = "127", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
+    # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
+    # sentinel is the lane's evidence that the agent ran on the Job's credential (`push` reads
+    # it as `ran`), so a command that could not be launched leaves an unsealed one, and `push`
+    # reports a failed result that does not say the agent ran (SY-DEC-028 (4).1).
+    ran: list[bool] = []
+    unrun: OSError | None = None
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
         env = _agent_env(brief, work)
-        status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
+        status, answer = _run(
+            argv, text, work / CLONE_DIR, env, limit, grace, lambda: ran.append(True)
+        )
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
+        unrun = error
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        # Read once the command and all it left are gone; with what the worker knows itself.
-        stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
-        sealed = {
-            "status": status,
-            "answer": answer,
-            **({"stats": stats} if stats else {}),
-            "digest": _digest(key, status, answer, stats),
-        }
-        _put(work / SENTINEL, json.dumps(sealed))
+        if ran:
+            # Read once the command and all it left are gone; with what the worker knows.
+            stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
+            sealed = {
+                "status": status,
+                "answer": answer,
+                **({"stats": stats} if stats else {}),
+                "digest": _digest(key, status, answer, stats),
+            }
+            _put(work / SENTINEL, json.dumps(sealed))
+        else:
+            _put(work / SENTINEL, "no agent")
+    if not ran:
+        raise WorkerError(f"the agent command could not be run: {unrun}")
     return {"outcome": "agent-ended", "status": status}
 
 
