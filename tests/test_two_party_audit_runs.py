@@ -1357,7 +1357,16 @@ def test_case_7_a_later_pods_report_and_start_are_collected_though_the_first_wro
             done = {"terminated": {"exitCode": 0, "message": result("built", pushed=HEAD)}}
             seen = {"terminated": {"exitCode": 0, "message": pushed}}
             _second_pod(
-                w, name, "b", {"phase": "Succeeded", **_statuses(first, push=done, witness=seen)}
+                w,
+                name,
+                "b",
+                # Failed too (its agent exited 1): no phase puts it before the first.
+                {
+                    "phase": "Failed",
+                    **_statuses(
+                        first, push=done, witness=seen, agent={"terminated": {"exitCode": 1}}
+                    ),
+                },
             )
             assert launcher.launch(stay(2)) is None
             assert launcher._jobs.get(name) is None
