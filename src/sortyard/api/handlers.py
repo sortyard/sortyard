@@ -66,6 +66,7 @@ from sortyard.kernel.store import (
 )
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
+from sortyard.telemetry import item_trace_id
 
 SignalItem = Callable[[str, str, Any], None]
 
@@ -1417,6 +1418,10 @@ def get_item_log(req: Request) -> Reply:
             "next": lines[-1]["seq"] if lines else after,
             "complete": bool(read and read.complete),
             "incomplete": bool(read and read.incomplete),
+            # The item's trace (I123, traces): kept on the dispatch's log row, so a log whose
+            # pod was gone before its first line still names it; else derived as getItem's.
+            "trace_id": (read.trace_id if read and read.trace_id else None)
+            or item_trace_id(req.workspace_id, item_id),
         },
     )
 
@@ -2073,6 +2078,7 @@ def get_item(req: Request) -> Reply:
             "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
             "stop": stop,
+            "trace_id": item_trace_id(req.workspace_id, item_id),  # its spans' (I123, traces)
         },
     )
 

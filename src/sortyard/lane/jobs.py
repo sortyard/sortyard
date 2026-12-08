@@ -77,12 +77,14 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, and
-    the exit status of each of its pod's containers that has ended (`exits`, by name)."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, the
+    exit status of each of its pod's containers that has ended (`exits`, by name), and why it
+    failed, as its Failed condition says (`DeadlineExceeded`, say; shown on its trace only)."""
 
     phase: str
     message: str = ""
     exits: dict[str, int] = field(default_factory=dict)
+    reason: str = ""
 
 
 class Jobs(Protocol):
@@ -313,7 +315,12 @@ class KubeJobs:
                     exits[str(container.get("name"))] = code
                 if container.get("name") == RESULT_CONTAINER:
                     message = str(terminated.get("message") or "")
-        return JobStatus(phase, message, exits)
+        failed = [
+            str(c.get("reason") or "")
+            for c in (job.get("status") or {}).get("conditions") or ()
+            if c.get("type") == "Failed" and c.get("status") == "True"
+        ]
+        return JobStatus(phase, message, exits, (failed or [""])[0])
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

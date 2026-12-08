@@ -1822,3 +1822,21 @@ def test_amending_in_place_can_be_turned_off_on_the_api() -> None:
     env = env_of(container_of(off[("Deployment", "sy-sortyard-api")], "api"))
     assert "SORTYARD_AMEND_IN_PLACE" not in env
     keyed(render("--set", "items=null"))
+
+
+def test_the_otlp_endpoint_is_a_value_set_on_the_kernel(tmp_path: pathlib.Path) -> None:
+    """Owner intent I123, the traces addendum: each item's trace goes to the OTLP/HTTP collector
+    `observability.otlpEndpoint` names, from the kernel; empty (the default), tracing is off and
+    the kernel is given no endpoint. The API sends no span."""
+    docs = render(*kernel_values(tmp_path))
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(kernel)
+    url = "https://signoz.ts.noncelogic.com"
+    docs = render(*kernel_values(tmp_path), "--set", f"observability.otlpEndpoint={url}")
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    api = containers(component(docs, "Deployment", "api"))["api"]
+    assert env_of(kernel)["OTEL_EXPORTER_OTLP_ENDPOINT"] == {
+        "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "value": url,
+    }
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(api)

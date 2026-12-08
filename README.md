@@ -553,6 +553,23 @@ What an agent command may rely on, and what it must not:
 - When the command exits, the work is over: what it queued on its output by then is read,
   and every process it started is killed, including ones that left its session or process
   group. Do not leave background work behind.
+- Its run's stats, when it reports them (owner intent I123, the traces addendum): one JSON
+  object written to the file `SORTYARD_STATS_FILE` names (in the directory above the clone,
+  never committed), of whole numbers from 0 to 10^12 by these names, each optional: `turns`,
+  `tool_calls`, `compactions`, `peak_context_tokens`, `input_tokens`, `output_tokens`,
+  `cache_read_tokens`, `cache_write_tokens`, `duration_ms`, and the limits it ran with,
+  `max_turns` and `max_tool_calls` (`sortyard.telemetry.STATS`). The worker reads it (4 KiB at
+  most, a regular file) once the command has ended, keeps those numbers alone and puts them on
+  the result as `stats`; the kernel puts them on the Job's span. Anything else in it is dropped.
+  The stats are the command's own account, shown and never relied on. Whatever the command
+  writes, the worker records what it knows itself: the measured `duration_ms`, the
+  `agent_seconds` it gave the command, and `max_turns` and `max_tool_calls` when the brief sets
+  them (these win over the file's). Turns, tool calls, compactions, context and token counts come
+  only from the command: the estate image's provider adapter (`sortyard-worker/agent.py` in
+  estate-gitops) is to write them. The direct `codex exec` template below writes none: its
+  standard output is the answer, and `--json` would make it the event stream, so a Job run on it
+  shows the worker's numbers alone. `TRACEPARENT` names the item's trace and the Job attempt's
+  span, for a command that sends spans of its own.
 - `agent-done` in the directory above the clone is the worker's. It is written when the
   command has ended, with a digest keyed by a secret the command cannot read. Anything else
   put there is a failed result (no push, no approval), never a result of its own.
