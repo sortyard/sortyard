@@ -1065,6 +1065,13 @@ def _use_record(brief: Mapping[str, Any]) -> dict[str, Any] | None:
     return {key: named.get(key) for key in keys}
 
 
+def use_line(record: Mapping[str, Any]) -> dict[str, Any]:
+    """What the log line of a credential-use record says (USE_MARKER): the Job attempt and
+    the SHA-256 of the record (its keys sorted, compact): no credential's name."""
+    whole = json.dumps(dict(record), sort_keys=True, separators=(",", ":"))
+    return {"job": record.get("job"), "sha256": hashlib.sha256(whole.encode()).hexdigest()}
+
+
 def _started(brief: Mapping[str, Any]) -> None:
     """The agent process has started with the Job's credential (seal checked, program
     executed): the single point a credential use is recorded (SY-DEC-028 (4).1). The record is
@@ -1076,7 +1083,9 @@ def _started(brief: Mapping[str, Any]) -> None:
     _USED.update(record)
     # First to the log, which code the agent runs cannot rewrite: the evidence that stands
     # whatever happens to the termination log afterwards (overwritten, or never written).
-    print(USE_MARKER + json.dumps(record, separators=(",", ":")), flush=True)
+    # The kept log masks credential names, so the line names the Job attempt and the digest
+    # of its record, which the launcher holds to the record it rebuilds from the Job.
+    print(USE_MARKER + json.dumps(use_line(record), separators=(",", ":")), flush=True)
     with contextlib.suppress(OSError):  # then the step's own last message carries it
         _termination().write_text(_fit({"outcome": "agent-started", "used": record}))
 

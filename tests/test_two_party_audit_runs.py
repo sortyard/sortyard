@@ -199,6 +199,20 @@ def test_case_1_a_worker_action_on_a_direct_run_records_service_account_principa
         # The review's Job ran on the workspace's Codex subscription: its own use, on its run.
         review = _first(w, token, "TPR1", "reviewing")
         _used(w, "TPR1", alice, None, review, "byos/codex/team")
+        # The worker's push and report are the workflow's service account's, not a person's:
+        # the item merged with no hand, as the exit report reads it.
+        from datetime import UTC, datetime, timedelta
+
+        from sortyard.report import exit_report
+
+        with w.connect() as conn:
+            now = datetime.now(UTC)
+            said = exit_report.report(
+                conn, WS, "proj-a", now - timedelta(days=1), now + timedelta(days=1)
+            )
+        (ended,) = [entry for entry in said["items"] if entry["item"] == "TPR1"]
+        assert ended["merged"] and ended["operator_acts"] == [], ended["operator_acts"]
+        assert not ended["operator_action"] and ended["hands_off"]
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing", "merged"), stored=True)
 
@@ -260,6 +274,17 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
         assert review["bound_by"] == "inherit" and review["principal_id"] == alice
         (entered,) = _moves(w, "TPR3", entered="reviewing")
         assert _parties(entered) == (WORKFLOW, _principal(alice), None, review["id"])
+        # The automatic transition has its AuditLog entry, with the same inherited binding.
+        moved = [
+            entry
+            for entry in _uses(w, review["id"], ("update",))
+            if entry["after"]["state"] == "reviewing"
+        ]
+        (audit,) = moved
+        assert _parties(audit) == (WORKFLOW, _principal(alice), None, review["id"])
+        assert audit["object"] == {"kind": "item", "id": "TPR3"}
+        assert audit["before"] == {"state": entered["transition"]["from"]}
+        assert audit["event"]["id"] == entered["id"]
         (report,) = _worker_did(w, "TPR3", alice, None, review, pushed=False)
         assert report["after"]["outcome"] == "findings"
         assert review["id"] != build["id"]
@@ -307,6 +332,35 @@ def test_case_4_a_credential_use_records_the_credential_the_job_ran_on_with_both
         use = _used(w, "TPR4", alice, ids["one"], build, "byos/claude/team")
         assert use["after"]["provider"] == "claude"
         assert folk["mine"][0] not in json.dumps(_uses(w, build["id"]))
+
+    _flow(tmp_path, [flow], check, until=("building", "reviewing"), stored=True)
+
+
+@requires_postgres
+def test_case_4_a_use_stands_though_the_agent_rewrote_its_termination_log(tmp_path: Any) -> None:
+    """CASE 4 (one evidence rule): Alice admits an item through the API; code her build's agent
+    ran rewrote the agent container's termination log (it runs as the entry point's user, so
+    it can), leaving no credential-use record there. The use is recorded all the same, once,
+    from the line the worker printed to the Job's kept log when the agent process started:
+    the credential id and the scope captured at selection, both parties and the run."""
+    folk: People = {}
+
+    def rewritten(brief: Any, text: str, status: int, agent: Any) -> Any:
+        if brief["mode"] == "build":
+            agent = {"agent": json.dumps({"outcome": "agent-ended", "status": "0"})}
+        return text, status, agent
+
+    def flow(w: Any) -> list[str]:
+        folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+        _shared(w, folk["olivia"][1], "claude", "subscription", "team")
+        _shared(w, folk["olivia"][1], "codex", "subscription", "team")
+        w.ends = rewritten
+        return [_admit(w, folk["alice"][1], "TPR4W")]
+
+    def check(w: Any) -> None:
+        alice, token = folk["alice"]
+        build = _first(w, token, "TPR4W")
+        _used(w, "TPR4W", alice, None, build, "byos/claude/team")
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"), stored=True)
 

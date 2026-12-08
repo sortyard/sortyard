@@ -118,6 +118,10 @@ class World:
     # which reads a stored credential to tell a retired format and drops the value at once
     # (sortyard.services.credential_pool, SY-DEC-031; tests/test_lane_worker.py).
     stored: bool = False
+    # What a Job's pod leaves of its run, as the test has it (the agent's code rewrote its
+    # termination log, push was killed before it wrote, say): given the brief, push's message,
+    # its exit status and the other containers' messages, the ones the pod ends with.
+    ends: Any = None
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -193,6 +197,8 @@ class World:
             with contextlib.suppress(KeyError):  # deleted while its pod ran
                 said = self.root / "jobs" / name / "agent-result.json"
                 agent = {"agent": said.read_text()} if said.exists() else {}
+                if self.ends is not None:
+                    text, status, agent = self.ends(brief, text, status, agent)
                 self.cluster.finish(name, text, status, messages=agent)
         if self.ci_held:
             return

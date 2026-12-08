@@ -183,7 +183,8 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # Read lines are (container, text); the push container prints it.
 FULL_MARKER = "sortyard-worker: full result "
 # The line the agent container prints to the Job's log when its agent process started on the
-# Job's stored credential, with its credential-use record (sortyard.services.worker.USE_MARKER):
+# Job's stored credential, naming the Job attempt and its credential-use record's digest
+# (sortyard.services.worker.USE_MARKER, `use_line`):
 # the evidence the agent cannot take back, read when its termination message has no record.
 USE_MARKER = "sortyard-worker: credential used "
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
@@ -1771,18 +1772,32 @@ class Launcher:
         """The credential-use record the agent container of `name` printed to the Job's log
         (USE_MARKER) when its agent process started, held to the Job's own choice as
         `use_record` holds the termination message's; None when there is none or no log."""
-        if self._full_log is None or not (_kept(held).get("credential") or {}).get("slot"):
+        credential = _kept(held).get("credential") or {}
+        if self._full_log is None or not credential.get("slot"):
             return None  # a Job on no stored credential uses none: its log is not read
+        stage = str(((held.get("metadata") or {}).get("labels") or {}).get(STAGE_LABEL, ""))
+        # The record the Job's brief gave its agent container (`Launcher.launch`), rebuilt.
+        record = {
+            "credential_id": credential["slot"],
+            "credential_scope": credential.get("scope"),
+            "run_id": run_id(tenant, item, stage, dispatch),
+            "stage": stage,
+            "dispatch": dispatch,
+            "attempt": attempt_of(name, job_name(tenant, item, dispatch)),
+            "job": name,
+        }
+        whole = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        expected = {"job": name, "sha256": hashlib.sha256(whole.encode()).hexdigest()}
         try:
             lines = self._full_log(tenant, item, dispatch, name) or []
         except Exception:  # the database or the pod could not be read: tried at the next look
             return None
-        for container, text in lines:
-            if container == AGENT and text.startswith(USE_MARKER):
-                said = json.dumps({"used": _loaded(text[len(USE_MARKER) :])})
-                if (record := use_record(said, held, name)) is not None:
-                    return record
-        return None
+        said = [
+            _loaded(text[len(USE_MARKER) :])
+            for container, text in lines
+            if container == AGENT and text.startswith(USE_MARKER)
+        ]
+        return record if expected in said else None
 
     def _collect(self, tenant: str, item: str, name: str) -> bool:
         """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:

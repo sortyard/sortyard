@@ -132,6 +132,8 @@ def report(
     items = conn.execute(_ITEMS, (workspace, project)).fetchall()
     events: dict[str, list[tuple[int, dict[str, Any]]]] = {row[0]: [] for row in items}
     for item, seq, doc in conn.execute(_EVENTS, (workspace, project)).fetchall():
+        if (doc.get("actor") or {}).get("kind") == "agent":
+            continue  # a service account's act on a run (the worker's push, report): no move
         events[item].append((seq, doc))
     ids = list(events)
     hands: dict[str, list[dict[str, Any]]] = {item: [] for item in ids}
