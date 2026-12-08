@@ -12,17 +12,23 @@ revocation: a revoked token is refused on every call, a push included (`push_wit
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+import psycopg
 import pytest
 
+from sortyard.kernel.store import Items
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
 from sortyard.lane.jobs import TOKEN_KEY, KubeJobs
 from sortyard.lane.worker import Launcher, job_name
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, Refused, serving
+from tests.pg import requires_postgres
 from tests.test_lane_worker import TENANT, World, call, result, world
+
+MINT = "apps/create-installation-access-token"
 
 REPO = "walwarden/app"
 BRANCH = "sortyard/ITEM-1"
@@ -187,3 +193,87 @@ def test_refreshing_the_token_of_a_job_of_a_closed_stay_mints_nothing() -> None:
         y.stays.open["ITEM-1"] = 3
         assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
         assert len(y.fake.minted()) == minted + 1 and y.token_of(3) != held
+
+
+def test_a_late_owner_call_of_a_closed_stay_makes_no_job_and_mints_no_token() -> None:
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched: an owner call of the earlier dispatch that outlived
+    its step, launching after the later one, makes no Job and mints no token"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        minted = len(y.fake.minted())
+        assert launcher.launch(call("ITEM-1", "fixing", 3)) is None  # the stale call
+        assert y.w.cluster.names("job") == [job_name(TENANT, "ITEM-1", 4)]
+        assert len(y.fake.minted()) == minted
+
+
+def test_a_refresh_in_flight_finishes_before_a_later_launch_sweeps_and_its_token_is_refused() -> (
+    None
+):
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched: a refresh that read the stay open while the later
+    launch begins is written before that launch reads the Job's tokens, so it is revoked too"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        y.w.now += y.w.config.token_age
+        later: list[threading.Thread] = []
+
+        def at_mint(seen: object) -> None:
+            # The kernel moves the item on and launches the review while the refresh mints.
+            if getattr(seen, "operation", "") == MINT and not later:
+                y.stays.open["ITEM-1"] = 4
+                review = call("ITEM-1", "reviewing", 4, limit_seconds=1800.0)
+                later.append(threading.Thread(target=launcher.launch, args=(review,)))
+                later[0].start()
+
+        y.fake.arriving = at_mint
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        y.fake.arriving = None
+        later[0].join(timeout=30)
+        assert not later[0].is_alive()
+        assert y.w.cluster.names("job") == [job_name(TENANT, "ITEM-1", 4)]
+        review = y.token_of(4)
+        assert all(refused(token, y) == 401 for token in y.fake.minted() if token != review)
+        assert y.port.find_pull(Token(review, "", {}), REPO, BRANCH) is None  # live
+
+
+def test_every_token_a_long_job_was_given_is_revoked_however_many_refreshes() -> None:
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched, every token of the Job included"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        for _ in range(12):
+            y.w.now += y.w.config.token_age
+            assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        given = y.fake.minted()
+        assert len(given) == 13
+        y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        assert all(refused(token, y) == 401 for token in given)
+
+
+@requires_postgres
+def test_the_kernels_item_lock_holds_a_second_launcher_of_the_item_until_the_first_is_done() -> (
+    None
+):
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched: the lane's launchers, in any process, hold the
+    item's lock (`Items.serial`) one at a time, so no refresh lands inside a later sweep"""
+    first, second = (Items(lambda: psycopg.connect("", autocommit=True)) for _ in range(2))
+    entered = threading.Event()
+
+    def other() -> None:
+        with second.serial(TENANT, "ITEM-1"):
+            entered.set()
+
+    with first.serial(TENANT, "ITEM-1"):
+        waiting = threading.Thread(target=other)
+        waiting.start()
+        assert not entered.wait(0.5)  # held off while the first holds the item's lock
+        with second.serial(TENANT, "ITEM-2"):
+            pass  # another item's lock is not held
+    waiting.join(timeout=10)
+    assert entered.is_set()

@@ -87,6 +87,7 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
         reviewed_head=None,
         reviewed_commit=None,
         stay_open=None,
+        serial=None,
         open_stays=open_stays,
     )
     monkeypatch.setattr(runtime, "Items", lambda connect: items)

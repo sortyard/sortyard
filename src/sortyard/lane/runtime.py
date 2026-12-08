@@ -216,6 +216,7 @@ def build(
         reviewed_commit=items.reviewed_commit,
         revoke=github.revoke,
         current=items.stay_open,
+        serial=items.serial,
     )
     preflight = Preflight(
         lookup=needs,

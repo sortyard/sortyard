@@ -33,7 +33,9 @@ Job, whatever its mounted secret still says, is refused by GitHub when it pushes
 stay: SY-DEC-040 P11, plan item X2). A revocation that fails fails the launch before anything is
 deleted or made, and the engine retries it, so no later Job runs while an earlier token is live.
 A Job that has ended has its tokens revoked as its secret is deleted, and a token is never
-minted again for a Job whose stay is closed (`current`).
+minted again for a Job whose stay is closed (`current`). Launches and observations of one item
+hold the item's lock (`serial`, the kernel's advisory lock), and a dispatch whose stay has closed
+makes no Job: no token is minted or written between a later stay's sweep and its Job.
 
 The Job's deadline is the stay's limit (`limit_seconds` of the call, in the brief too). The agent is
 given less (`agent_seconds`: the brief's `agent_seconds` and the agent's `SORTYARD_LIMIT_SECONDS`),
@@ -59,10 +61,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -942,6 +946,7 @@ class Launcher:
         reviewed_commit: Callable[[str, str], str | None] | None = None,
         revoke: Callable[[str], None] | None = None,
         current: Callable[[str, str, int], bool] | None = None,
+        serial: Callable[[str, str], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
@@ -950,6 +955,11 @@ class Launcher:
         # Whether the stay of (tenant, item, dispatch) is still the item's open one. None: every
         # stay observed is taken as open.
         self._current = current
+        # Holds the item's lock for one launch or observation, across processes (the kernel's
+        # advisory lock): a token is minted for a Job, a Job made, and an item's earlier Jobs
+        # swept one at a time, so none lands between a later stay's sweep and its Job. None: a
+        # lock of this process only.
+        self._serial = serial or _local_serial()
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
@@ -1050,10 +1060,23 @@ class Launcher:
         same dispatch: a Job already made keeps its own argv and secrets, whichever call made it."""
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
+        with self._serial(tenant, item):
+            return self._launch(call, tenant, item, state, dispatch, name)
+
+    def _launch(
+        self, call: Payload, tenant: str, item: str, state: str, dispatch: int, name: str
+    ) -> Payload | None:
+        # A dispatch whose stay closed already (an owner call that outlived its step, say) makes
+        # nothing: the later stay's launch has swept the item's Jobs, so a Job made now would
+        # hold a live token outside that sweep. The workflow has moved on: no outcome is read.
+        if self._closed(tenant, item, dispatch):
+            return None
         work, mint = self._mint(tenant, item, state)
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:  # every one first: nothing is deleted after a failed revocation
             self._revoke_tokens(job)
+        for job in earlier:  # the secrets now, not when the Job's deletion gets to them
+            self._jobs.delete_secret(job)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
             chosen = self.chosen(tenant, state, name)
@@ -1133,6 +1156,10 @@ class Launcher:
         the kubelet cut, say), gives `ENDED` with the reason: nothing more will come from it,
         so the stay ends now and the table's default applies at once, not at the limit.
         """
+        with self._serial(str(stay["tenant"]), str(stay["item"])):
+            return self._observe(stay)
+
+    def _observe(self, stay: Payload) -> Payload | None:
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
         # Not running: it may have handed the dispatch on to another credential's Job.
@@ -1146,12 +1173,9 @@ class Launcher:
                 and not (minted.isdigit() and now - int(minted) < self._config.token_age)
                 and not self._closed(tenant, item, dispatch)  # a closed stay's Job: none
             ):
-                token = self._mint(tenant, item, state)[1]()
-                self._jobs.refresh_secret(name, token, str(now))
-                if self._closed(tenant, item, dispatch) and self._revoke is not None:
-                    # Closed meanwhile: the later stay's launch may have revoked this Job's
-                    # tokens before this one was written; it is revoked here instead.
-                    self._revoke(token)
+                # Under the item's lock: a later stay's launch sweeps the Job's tokens either
+                # after this one is written, or before this check, which then finds it closed.
+                self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
         # pushes with none), then the secret is deleted.
@@ -1219,12 +1243,29 @@ class Launcher:
             nxt = None
         if nxt is None or handed >= FAILOVERS or (left is not None and left < MIN_RUN):
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
+        if self._closed(tenant, item, int(stay["dispatch"])):
+            return None  # a closed stay's dispatch makes no Job (and mints no token)
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}
         if "history" in kept:
             call["history"] = kept["history"]  # the rounds the first Job's brief carried
         self._start(call, f"{first}-f{handed + 1}", {**kept, "credential": nxt}, work, mint)
         return None
+
+
+def _local_serial() -> Callable[[str, str], AbstractContextManager[None]]:
+    """A lock per item held by this process alone (a launcher with no kernel store)."""
+    locks: dict[tuple[str, str], threading.Lock] = {}
+    guard = threading.Lock()
+
+    @contextmanager
+    def held(tenant: str, item: str) -> Iterator[None]:
+        with guard:
+            lock = locks.setdefault((tenant, item), threading.Lock())
+        with lock:
+            yield
+
+    return held
 
 
 class Exhausted(LookupError):

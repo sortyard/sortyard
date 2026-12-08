@@ -14,7 +14,8 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
 from typing import Any
 
@@ -227,6 +228,19 @@ class Items:
                 (tenant, item, list(OPEN_KINDS), dispatch),
             ).fetchone()
         return row is not None
+
+    @contextmanager
+    def serial(self, tenant: str, item: str) -> Iterator[None]:
+        """Hold the item's lock (a session advisory lock) while the block runs: the lane's
+        launches and observations of one item's worker Jobs run one at a time, in every process
+        (SY-DEC-040 P11, plan item X2). Released when the block ends, or with its connection."""
+        key = f"sortyard.worker:{tenant}/{item}"
+        with self._connect() as conn:
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
+            try:
+                yield
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
 
     def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
         """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,

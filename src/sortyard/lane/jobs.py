@@ -57,10 +57,10 @@ MINTED = "sortyard.dev/token-minted-at"
 RESULT_CONTAINER = "push"
 # The keys of the brief ConfigMap and the per-job Secret.
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
-# The per-job Secret's key holding the tokens a refresh replaced, one per line, newest last, and
-# how many are kept: a token lives an hour and is replaced at the earliest after
-# `WorkerConfig.token_age`, so only the last few can still be live at GitHub.
-REPLACED_KEY, REPLACED_KEPT = "replaced", 8
+# The per-job Secret's key holding every token a refresh replaced, one per line, newest last: each
+# may still be live at GitHub (a token lives an hour, and `WorkerConfig.token_age` can be far
+# less), so none is dropped. A Job's deadline bounds how many there are.
+REPLACED_KEY = "replaced"
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
@@ -385,7 +385,7 @@ class KubeJobs:
             return
         data = found.get("data") or {}
         replaced = [*_decoded(data.get(REPLACED_KEY)).splitlines(), _decoded(data.get(TOKEN_KEY))]
-        kept = "\n".join([each for each in replaced if each][-REPLACED_KEPT:])
+        kept = "\n".join(each for each in replaced if each)
         metadata: dict[str, Any] = {"annotations": {MINTED: stamp}}
         if version := found["metadata"].get("resourceVersion"):
             metadata["resourceVersion"] = version
