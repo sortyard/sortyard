@@ -20,7 +20,6 @@ Codex fakes.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import sys
 import threading
@@ -467,16 +466,28 @@ PLANTED = {
     "model-api-key": {"MODEL_API_KEY": "the-default-model-api-key-value"},
     # An OpenAI key a deployment keeps under a Secret and key of its own naming.
     "openai": {"api-key": "the-openai-alias-value"},
+    # ... and one under names that say nothing of a model or a provider.
+    "deployment-shared": {"api-key": "the-deployment-shared-value"},
 }
 #: Secrets that hold no model credential: what a Job's agent keeps whatever it runs on.
 UNPLANTED = {
     "deploy-token": {"token": "not-a-model-credential"},
-    "trace-settings": {"level": "debug"},
+    # A Secret whose name has the word "model", holding none.
+    "model-trace-settings": {"level": "debug"},
+    # A Secret a template imports whole (envFrom), holding none.
+    "trace-bundle": {"TRACE_SAMPLE": "0.25"},
 }
+#: (lane variables, worker secret mapping, Claude template variables, Claude template envFrom).
+Alias = tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...], tuple[str, ...]]
+#: What the deployment declares holds no model credential (`no-model-credential`).
+DECLARED_PLAIN = ["deploy-token", "model-trace-settings/level", "trace-bundle"]
 
 DISPATCH = r"""
-import os, sys
+import json, os, sys
 python, agent, seen, stage = sys.argv[1:5]
+# What the agent process holds, recorded as it starts.
+with open(os.environ["SORTYARD_WORKDIR"] + "/../agent-env.json", "w") as out:
+    json.dump(dict(os.environ), out)
 actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
 os.execv(python, [python, agent, seen + "-" + stage, actions[stage]])
 """
@@ -487,6 +498,7 @@ def _worker_config(
     cluster_url: str,
     secrets: dict[str, tuple[str, str] | None] | None = None,
     claude_secrets: tuple[str, ...] = (),
+    claude_env_from: tuple[str, ...] = (),
 ) -> None:
     """Each stage's provider runs the scripted agent through a template that runs on stored
     API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031). The lane's
@@ -499,9 +511,11 @@ def _worker_config(
     (root / "dispatch.py").write_text(DISPATCH)
     argv = [sys.executable, str(root / "dispatch.py"), sys.executable, agent[1], agent[2]]
     declared = {"claude": list(claude_secrets), "codex": []}
+    imports = {"claude": list(claude_env_from), "codex": []}
     templates = "".join(
         f"[providers.{provider}]\nargv = {json.dumps([*argv, '{stage}'])}\n"
         f'credentials = ["{kind}"]\nsecrets = {json.dumps(declared[provider])}\n'
+        f"env-from = {json.dumps(imports[provider])}\n"
         for provider, kind in (("claude", "byok/anthropic"), ("codex", "byok/openai"))
     )
     given = {"MODEL_API_KEY": ("openai-api-key", "OPENAI_API_KEY"), **(secrets or {})}
@@ -509,6 +523,7 @@ def _worker_config(
     mapped = {name: ref for name, ref in given.items() if ref is not None}
     (root / "worker.toml").write_text(
         f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
+        f"no-model-credential = {json.dumps(DECLARED_PLAIN)}\n"
         f'[services]\ncluster-api = "{cluster_url}/healthz"\n'
         + "".join(
             f'[secrets.{name}]\nsecret = "{secret}"\nkey = "{key}"\n'
@@ -525,33 +540,66 @@ def _strict_pods(
     received: dict[Any, Any],
     stored: dict[str, str] | None = None,
 ) -> None:
-    """The fake cluster's pod: its agent container's environment as its manifest says (each
-    Secret reference read from the cluster), then the real worker. The agent's model
-    credentials are asserted here, as the agent would find them, before any collapse by name:
-    every env and envFrom entry that reads a model credential (by what it reads: a value the
-    world planted in `PLANTED`, a stored credential's value of `stored`, or a variable named as
-    a model credential) is counted, and there is exactly one, read from the credential store's
-    Secrets (never a lane's, a template's or a deployment's)."""
+    """The fake cluster's pod: its agent container's environment is what its manifest says and
+    nothing else (each `envFrom` Secret's keys, then each `env` entry, a Secret reference read
+    from the cluster; the harness's own MODEL_API_KEY and any model variable of the test's
+    process are not given), then the real worker. Before any collapse by name, every `env` and
+    `envFrom` entry that reads a model credential (by its value: one the world planted in
+    `PLANTED`, or a stored credential's of `stored`) is counted: there is exactly one, read
+    from the credential store's Secrets. What the agent process held as it started (the
+    dispatch script records it) is checked too: exactly one model credential value."""
     from sortyard.lane import worker as lane_worker
     from tests import runtime_harness, worker_harness
 
     every = lane_worker.model_variables(["byok/anthropic", "byok/openai", "byos/claude"])
     every |= lane_worker.model_variables(["byos/codex"]) | {"MODEL_API_KEY"}
-    real_run_worker = worker_harness.run_worker
+    real_run_worker, real_worker_env = worker_harness.run_worker, worker_harness.worker_env
+
+    def model_values() -> set[str]:  # read when a pod runs: the world adds stored values late
+        return {v for data in PLANTED.values() for v in data.values()} | set(
+            (stored or {}).values()
+        )
+
+    def read(secret: str) -> dict[str, str]:
+        cluster = cluster_box[0]
+        if ("secret", secret) not in cluster.objects:
+            return {}
+        data = cluster.get("secret", secret).get("data") or {}
+        return {k: cluster.secret_value(secret, k) for k in data}
+
+    def agent_of(job: str) -> dict[str, Any]:
+        pod = cluster_box[0].get("job", job)["spec"]["template"]["spec"]
+        (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+        return dict(agent)
+
+    def manifest_env(agent: dict[str, Any]) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for source in agent.get("envFrom", []):
+            env.update(read(str((source.get("secretRef") or {}).get("name", ""))))
+        for entry in agent.get("env", []):
+            ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+            if ref is None:
+                env[entry["name"]] = entry["value"]
+            elif (value := read(str(ref["name"])).get(str(ref["key"]))) is not None:
+                env[entry["name"]] = value
+        return env
+
+    def strict_env(root: pathlib.Path, brief: dict[str, Any], *a: Any, **kw: Any) -> Any:
+        trusted, untrusted = real_worker_env(root, brief, *a, **kw)
+        models = model_values()
+        kept = {k: v for k, v in untrusted.items() if k not in every and v not in models}
+        given = manifest_env(agent_of(root.name))
+        # The harness's places stay the harness's (this process's directories).
+        given = {
+            k: v
+            for k, v in given.items()
+            if not k.startswith("SORTYARD_") or k in (lane_worker.LIMIT_ENV,)
+        }
+        return trusted, {**kept, **given}
 
     def strict_worker(root: pathlib.Path, brief: dict[str, Any], *a: Any, **kw: Any) -> Any:
-        cluster = cluster_box[0]
-        models = {v for data in PLANTED.values() for v in data.values()}
-        models |= set((stored or {}).values())
-
-        def read(secret: str) -> dict[str, str]:
-            if ("secret", secret) not in cluster.objects:
-                return {}
-            data = cluster.get("secret", secret).get("data") or {}
-            return {k: cluster.secret_value(secret, k) for k in data}
-
-        pod = cluster.get("job", root.name)["spec"]["template"]["spec"]
-        (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+        agent = agent_of(root.name)
+        models = model_values()
         model_refs: list[tuple[str, dict[str, Any]]] = []
         for env in agent.get("env", []):
             ref = (env.get("valueFrom") or {}).get("secretKeyRef")
@@ -571,23 +619,36 @@ def _strict_pods(
             str(r.get("name", "")).startswith("sortyard-credential-") for _, r in model_refs
         ), model_refs
         assert len(model_refs) == 1, (brief["item"], brief["mode"], model_refs)
-        got = {n: cluster.secret_value(r["name"], r["key"]) for n, r in model_refs}
+        got = {n: cluster_box[0].secret_value(r["name"], r["key"]) for n, r in model_refs}
         received[(brief["item"], brief["mode"])] = got
         received[("env", brief["item"], brief["mode"])] = {
             e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") or e.get("value")
             for e in agent["env"]
         }
-        saved = {k: os.environ.get(k) for k in got}
-        os.environ.update(got)
-        try:
-            return real_run_worker(root, brief, *a, **kw)
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        received[("envFrom", brief["item"], brief["mode"])] = [
+            (e.get("secretRef") or {}).get("name") for e in agent.get("envFrom", [])
+        ]
+        done = real_run_worker(root, brief, *a, **kw)
+        held = json.loads((root / "agent-env.json").read_text())
+        received[("process", brief["item"], brief["mode"])] = {
+            k: v for k, v in held.items() if v in models
+        }
+        received[("held", brief["item"], brief["mode"])] = held
+        return done
 
+    # Every Job the cluster is asked to make, by name, whether it is kept or not.
+    from tests.fake_jobs import FakeCluster
+
+    real_create = FakeCluster._create
+    created: list[str] = received.setdefault("created", [])
+
+    def recording_create(self: Any, resource: str, body: dict[str, Any]) -> Any:
+        if resource == "job":
+            created.append(str((body.get("metadata") or {}).get("name", "")))
+        return real_create(self, resource, body)
+
+    monkeypatch.setattr(FakeCluster, "_create", recording_create)
+    monkeypatch.setattr(worker_harness, "worker_env", strict_env)
     monkeypatch.setattr(runtime_harness, "run_worker", strict_worker)
 
 
@@ -596,7 +657,8 @@ def _c4_world(
     tmp_path: pathlib.Path,
     folk: dict[str, Any],
     values: dict[str, str],
-    alias: tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...]] = ("", {}, ()),
+    alias: Alias = ("", {}, (), ()),
+    claude: bool = True,
 ) -> None:
     """Olivia (owner) and Alice (role=member); review runs on Codex; the workspace's shared
     Claude and OpenAI keys and Alice's personal Claude key, through the API, and the store the
@@ -617,18 +679,19 @@ def _c4_world(
     )
     for secret, data in {**PLANTED, **UNPLANTED}.items():
         w.cluster.add_secret(secret, data)
-    _worker_config(tmp_path, w.cluster.url, {**KEPT, **alias[1]}, alias[2])
+    _worker_config(tmp_path, w.cluster.url, {**KEPT, **alias[1]}, alias[2], alias[3])
     w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
     folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
     owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
     config = {"provider": "codex", "model": "gpt-5", "effort": None}
     got = _as_world(w, owner, "PUT", "/provider-config/review", config)
     assert got.status == 200, got.body
-    _shared(w, owner, "claude", "key", "team")
     _shared(w, owner, "codex", "key", "team")
-    mine = _personal(w, alice, alice_t, "claude", "key")
-    values[mine] = "sk-alice-personal-anthropic"
-    folk["mine"] = mine
+    if claude:  # without: no Claude credential at all, shared or personal
+        _shared(w, owner, "claude", "key", "team")
+        mine = _personal(w, alice, alice_t, "claude", "key")
+        values[mine] = "sk-alice-personal-anthropic"
+        folk["mine"] = mine
     jobs_store = KubernetesCredentialStore(client(w.cluster))
     for slot, value in values.items():
         (key,) = keys_of(slot.rpartition("/")[0])
@@ -677,7 +740,7 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
     from tests.runtime_harness import Service, drive, world
     from tests.test_credential_precedence import _admit, _first, _resolved, _setting
 
-    received: dict[tuple[str, str], dict[str, str]] = {}
+    received: dict[Any, Any] = {}
     cluster_box: list[Any] = []
     values = {
         "byok/anthropic/team": "sk-shared-anthropic",
@@ -702,12 +765,13 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
                 return (
                     all("reviewing" in w.path(i) for i in items[:2])
                     and all((i, "review") in received for i in items[:2])
+                    and ("C4-PERSONAL", "fix") in received
                     and _left_building(w, "C4-PINNED")
                 )
 
             service = Service(w)
             try:
-                await drive(w, service, done, "two items reviewed, the pinned one stopped")
+                await drive(w, service, done, "two items reviewed and fixed, the pinned stopped")
             finally:
                 await service.kill()
             folk["runs"] = {
@@ -715,6 +779,8 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
                 for i in items[:2]
                 for s in ("building", "reviewing")
             }
+            folk["fix"] = _first(w, alice_t, "C4-PERSONAL", "fixing")
+            folk["jobs"] = _jobs_of(received, "C4-PINNED")
             _stopped_by_pin(w, alice_t, "C4-PINNED")
 
     asyncio.run(run())
@@ -729,40 +795,120 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
         "byok/anthropic/team",
         "workspace",
     )
-    assert not [k for k in received if k[0] == "C4-PINNED"]
+    # The fix Job runs on what the fix stage's run resolved to (Alice's personal key), and the
+    # agent process held that one model credential alone.
+    fix = _resolved(folk["fix"])
+    assert fix[:2] == (mine, "personal")
+    assert received[("C4-PERSONAL", "fix")] == {"ANTHROPIC_API_KEY": values[mine]}
+    for item, stage in [("C4-PERSONAL", s) for s in ("build", "fix", "review")] + [
+        ("C4-SHARED", "build")
+    ]:
+        assert received[("process", item, stage)] == received[(item, stage)], (
+            item,
+            stage,
+            sorted(received[("held", item, stage)]),
+        )
+    # The pinned item's stage launched no Job: the cluster was never asked for one.
+    assert folk["jobs"] == []
+    assert not [k for k in received if "C4-PINNED" in k]
+
+
+def _jobs_of(received: dict[Any, Any], item: str) -> list[str]:
+    """Every Job the fake cluster was asked to make for `item` (its label), kept or not."""
+    from sortyard.lane.worker import item_label
+
+    label = item_label(WS, item)
+    return [name for name in received.get("created", []) if label in name]
+
+
+@requires_postgres
+def test_case_4_a_stage_resolved_to_none_launches_no_job_and_says_why(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The workspace holds no Claude credential (only its shared OpenAI key), and nobody has a
+    personal one: Olivia's item's build resolves to none. No Job is made for it, and the item
+    reports the reason its run recorded; the lane's model secrets are never fallen back on."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _admit, _first
+
+    received: dict[Any, Any] = {}
+    cluster_box: list[Any] = []
+    values = {"byok/openai/team": "sk-shared-openai"}
+    _strict_pods(monkeypatch, cluster_box, received, values)
+    folk: dict[str, Any] = {}
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            _c4_world(w, tmp_path, folk, values, claude=False)
+            owner = folk["olivia"][1]
+            item = _admit(w, owner, "C4-NONE")
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _left_building(w, item), "the build stopped")
+            finally:
+                await service.kill()
+            run = _first(w, owner, item)
+            assert (run["credential_id"], run["credential_reason"]) == (None, "no_credential")
+            got = _as_world(w, owner, "GET", f"/items/{item}/runs")
+            assert got.status == 200, got.body
+            stops = [r for r in got.body["items"] if r["from_state"] == "building"]
+            assert stops, got.body["items"]
+            for stopped in stops:
+                assert stopped["detail"]["unresolved"]["stage"] == "build", stopped
+                assert stopped["detail"]["unresolved"]["why"] == "no_credential", stopped
+            folk["jobs"] = _jobs_of(received, item)
+
+    asyncio.run(run())
+    assert folk["jobs"] == []
+    assert not [k for k in received if "C4-NONE" in k]
 
 
 #: (lane variables, worker secret mapping, Claude template variables): each gives the agent a
 #: model credential under a name no model variable has, or by the chart's default reference
 #: (None: unmapped). Every case also declares two lane variables that read no model credential
 #: (CASE 4d): they reach the Job unchanged.
-KEPT = {"DEPLOY_TOKEN": ("deploy-token", "token"), "TRACE_LEVEL": ("trace-settings", "level")}
-Alias = tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...]]
+KEPT = {
+    "DEPLOY_TOKEN": ("deploy-token", "token"),
+    "TRACE_LEVEL": ("model-trace-settings", "level"),
+}
 ALIASES: dict[str, Alias] = {
     # CASE 4a: the chart's default, MODEL_API_KEY unmapped: model-api-key/MODEL_API_KEY.
-    "default-model-api-key": ("", {"MODEL_API_KEY": None}, ()),
+    "default-model-api-key": ("", {"MODEL_API_KEY": None}, (), ()),
     # The documented mapping (charts/sortyard/values.yaml): MODEL_API_KEY -> models/api-key.
-    "documented-model-api-key": ("", {"MODEL_API_KEY": ("models", "api-key")}, ()),
-    # CASE 4b: a lane variable of another name reading an OpenAI key under a Secret and key of
-    # the deployment's naming.
-    "lane-alias-openai-key": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, ()),
+    "documented-model-api-key": ("", {"MODEL_API_KEY": ("models", "api-key")}, (), ()),
+    # CASE 4b: a lane variable of another name reading an OpenAI key under a Secret and key
+    # whose names say nothing of a model or a provider.
+    "lane-alias-deployment-shared": (
+        "LLM_KEY",
+        {"LLM_KEY": ("deployment-shared", "api-key")},
+        (),
+        (),
+    ),
+    # CASE 4b: ... and under a Secret named for its provider.
+    "lane-alias-openai-key": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, (), ()),
     # CASE 4b: a lane variable that reads the workspace's named OpenAI credential from its
     # kind's Secret in the credential store.
     "lane-alias-named-openai": (
         "TEAM_OPENAI",
         {"TEAM_OPENAI": ("sortyard-credential-byok-openai", "team.OPENAI_API_KEY")},
         (),
+        (),
     ),
-    # CASE 4c: variables the Claude template itself declares: one read from the models Secret,
-    # one the OpenAI alias, and MODEL_API_KEY by the default reference.
+    # CASE 4c: variables the Claude template itself declares (one read from the models Secret,
+    # one the deployment-shared key, and MODEL_API_KEY by the default reference), and Secrets
+    # it imports whole: two holding model credentials, and one declared to hold none.
     "template-alias": (
         "",
         {
             "MODEL_API_KEY": None,
             "CLAUDE_FALLBACK": ("models", "claude"),
-            "LLM_KEY": ("openai", "api-key"),
+            "LLM_KEY": ("deployment-shared", "api-key"),
         },
         ("CLAUDE_FALLBACK", "LLM_KEY", "MODEL_API_KEY"),
+        ("deployment-shared", "models", "trace-bundle"),
     ),
 }
 
@@ -819,6 +965,16 @@ def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
     for name, (secret, key) in KEPT.items():
         assert env[name] == {"name": secret, "key": key}, env
     assert int(env["SORTYARD_LIMIT_SECONDS"]) > 0, env
+    # What the agent process held: the resolved credential, its one model credential, and the
+    # declared non-credentials (CASE 4d), imports included (CASE 4c).
+    assert received[("process", "C4-ALIAS", "build")] == {
+        "ANTHROPIC_API_KEY": values["byok/anthropic/team"]
+    }
+    held = received[("held", "C4-ALIAS", "build")]
+    assert (held["DEPLOY_TOKEN"], held["TRACE_LEVEL"]) == ("not-a-model-credential", "debug")
+    if ALIASES[alias][3]:
+        assert received[("envFrom", "C4-ALIAS", "build")] == ["trace-bundle"]
+        assert held["TRACE_SAMPLE"] == "0.25"
 
 
 @requires_postgres
@@ -836,7 +992,7 @@ def test_case_4_an_exhausted_shared_credential_neither_holds_a_resolved_run_nor_
     from tests.runtime_harness import Service, drive, world
     from tests.test_credential_precedence import _admit, _first, _resolved, _setting
 
-    received: dict[tuple[str, str], dict[str, str]] = {}
+    received: dict[Any, Any] = {}
     cluster_box: list[Any] = []
     values = {
         "byok/anthropic/team": "sk-shared-anthropic",
@@ -940,7 +1096,7 @@ def test_case_4_where_jobs_cannot_read_the_store_a_resolved_run_launches_nothing
     from tests.runtime_harness import Service, drive, world
     from tests.test_credential_precedence import _admit, _first, _people, _resolved, _shared
 
-    received: dict[tuple[str, str], dict[str, str]] = {}
+    received: dict[Any, Any] = {}
     cluster_box: list[Any] = []
     _strict_pods(monkeypatch, cluster_box, received)
 
@@ -972,4 +1128,4 @@ def test_case_4_where_jobs_cannot_read_the_store_a_resolved_run_launches_nothing
             assert not [j for j in w.cluster.objects if j[0] == "job"], "a Job was made"
 
     asyncio.run(run())
-    assert received == {}
+    assert received == {"created": []}
