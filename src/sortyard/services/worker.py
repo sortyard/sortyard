@@ -101,8 +101,10 @@ without the host's or the user's configuration.
 
 The termination message is capped by Kubernetes at 4096 bytes, and at 12 KiB across the pod's
 containers shared equally, so the result is kept compact: each finding's text is cut to 600
-characters, trailing findings are dropped (and counted in `dropped`), and the leading
-finding's text is cut further until the result is under `RESULT_BUDGET` (2900) bytes. A
+characters, then the longest texts are cut in turn down to `TEXT_FLOOR` (80) characters so
+every finding of a full review reaches the fix; only if they still do not fit are trailing
+findings dropped (and counted in `dropped`), and the leading finding's text is cut further
+until the result is under `RESULT_BUDGET` (2900) bytes. A
 verify result is under it by construction (`_verified`).
 
 The agent command may report its own run in the file `SORTYARD_STATS_FILE` names (in the
@@ -175,6 +177,9 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
+# The shortest a finding's text is cut to before any finding is dropped from a full review's
+# result (its key, kind and anchor say the rest).
+TEXT_FLOOR = 80
 # The most bytes (as JSON) of a finding's repository or file anchor kept on the result: a
 # longer one is left out, never cut (a cut path could leave an allowed path), and the finding
 # is then judged inside the scope.
@@ -389,6 +394,17 @@ def _verdict(
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
+    # Every finding is to reach the one fix round (the lead, 12-08 10:40 AM ET: sortyard#267's
+    # first review gave eight findings and the four not of a blocking kind were dropped here,
+    # so the fix never saw them). So the texts are cut first, the longest first, down to
+    # TEXT_FLOOR characters each; a finding is dropped only when the findings at that length
+    # still do not fit.
+    while not fits():
+        longest = max(kept, key=lambda f: len(f["text"]))
+        size = len(longest["text"])
+        if size <= TEXT_FLOOR:
+            break
+        longest["text"] = longest["text"][: max(TEXT_FLOOR, size * 4 // 5)]
     while not fits() and len(kept) > 1:
         kept.pop()
         result["dropped"] = len(findings) - len(kept)

@@ -292,3 +292,21 @@ def test_the_report_lists_each_item_with_its_transitions_by_owner_and_cause(
         with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
             conn.execute("INSERT INTO sortyard.item_link VALUES ('ws-a', 'x', 'y')")
     assert printed.getvalue().split("\n", 1)[1] == text.split("\n", 1)[1]
+
+
+@requires_postgres
+def test_reading_an_item_is_not_a_hand_on_it(connect: Connect, write: Connect) -> None:
+    """A protected read of an item (getItem writes a `read` audit entry since sortyard#268)
+    changes nothing on it: the item stays hands-off and in the run. Seen in the follower's
+    review of estate-gitops#253: viewing a hands-off merge took it out of the streak."""
+    clock = Clock()
+    names = ["r-00", "r-01", "r-02"]
+    for name in names:
+        through(write, clock, name, STRAIGHT)
+    with connect() as conn:
+        store.audit_read(conn, WS, OPERATOR, "item", "r-01")
+        store.audit_read(conn, WS, OPERATOR, "item_log", "r-01")
+    found = exit_report(connect)
+    read = next(entry for entry in found["items"] if entry["item"] == "r-01")
+    assert read["hands_off"] and not read["operator_acts"]
+    assert found["longest_hands_off_run"] == {"length": 3, "items": names}

@@ -57,13 +57,14 @@ _EVENTS = (
     " WHERE e.workspace_id = %s AND e.object_kind = 'item' AND i.project_id = %s ORDER BY e.seq"
 )
 # A person's acts on an item after admitting it: a request, or any act on the item but its
-# creation. Admission audits ("create", "item"); a request audits ("create", "item_request")
-# with the item in `after`.
+# creation or a read. Admission audits ("create", "item"); a request audits ("create",
+# "item_request") with the item in `after`; a protected read (two-party audit, sortyard#268)
+# audits ("read", "item"), which changes nothing on the item and is no hand.
 _HANDS = (
     "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND ("
     "  (doc->'object'->>'kind' = 'item_request' AND doc->'after'->>'item_id' = ANY(%s))"
     "  OR (doc->'object'->>'kind' = 'item' AND doc->'object'->>'id' = ANY(%s)"
-    "      AND doc->>'action' <> 'create'))"
+    "      AND doc->>'action' NOT IN ('create', 'read')))"
     " ORDER BY recorded_at, id"
 )
 
