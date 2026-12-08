@@ -1652,3 +1652,25 @@ def test_a_withdrawn_items_jobs_not_listed_past_the_limit_are_collected_before_t
             assert "job_cleanup_refused" not in escalated["facts"]
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_merged_items_end_collects_and_deletes_every_job_before_the_merge_is_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R4 (collect before delete) after the last worker observation: an item that merges is
+    at its end, so its Jobs are collected from their containers' own results and deleted once
+    final before the merge is recorded; none is left for a push nobody audits."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            assert w.admit("M").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("M") == "merged", "M merged")
+            finally:
+                await service.kill()
+            assert w.path("M") == HAPPY
+            assert left_in_cluster(w, "M")["job"] == []
+
+    asyncio.run(scenario())
