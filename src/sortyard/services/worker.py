@@ -158,6 +158,7 @@ from typing import Any
 
 from sortyard import telemetry
 from sortyard.kernel import scope as scopes
+from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -177,6 +178,8 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
+# A finding's text in a review's whole result (printed to the Job's log, not the message).
+WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
@@ -408,15 +411,16 @@ def _verdict(
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
     found = _ordered(found, scope, repository, blocking)
     kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
+    # The whole result's findings: the same, in the same order, with texts up to WHOLE_TEXT_LIMIT
+    # (the review's own words, not cut to fit a message), credential-shaped text masked.
+    every = [_finding(f, WHOLE_TEXT_LIMIT, blocking) for f in findings]
+    every = _unique(_ordered(every, scope, repository, blocking), ())
     # The whole result, every finding with its text up to TEXT_LIMIT, before any packing (the
     # lead, 12-08 10:52 AM ET: no finding is dropped silently, at any count). It is printed to
     # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
     # packed result and the whole one's digest, and the kernel reads the whole one back.
-    whole = json.loads(
-        json.dumps(
-            {"outcome": "findings", "head": head, "finding": kept[0]["key"], "findings": kept}
-        )
-    )
+    whole = {"outcome": "findings", "head": head, "finding": every[0]["key"], "findings": every}
+    whole = masked(whole)
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -454,7 +458,7 @@ def _verdict(
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
-    if result["findings"] == whole["findings"] and result["finding"] == whole["finding"]:
+    if masked(result["findings"]) == whole["findings"] and result["finding"] == whole["finding"]:
         return result  # nothing was cut: the termination message is the whole result
     return Whole({**result, "full": digest}, whole)
 

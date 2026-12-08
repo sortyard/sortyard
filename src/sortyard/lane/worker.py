@@ -96,6 +96,7 @@ from sortyard.kernel.item import (
     CHECK_LOG,
     ENDED,
     FLAT_LOGS,
+    RESULT_UNREADABLE,
     UNANSWERED_AFTER_FIX,
     UNRELATED,
     VERDICTS,
@@ -192,11 +193,6 @@ def _unpacked(line: str) -> str | None:
         ).decode()
     except (ValueError, UnicodeDecodeError):
         return None
-
-
-# The outcome of a review whose whole result could not be read back: a person decides, it never
-# merges on a partial list (a table that does not name it takes UNRUNNABLE).
-RESULT_UNREADABLE = "result-unreadable"
 
 
 # The one-pass workflow (SY-DEC-043, owner intent I118): a fix answers every finding, ending the
@@ -1458,11 +1454,13 @@ class Launcher:
         or does not match its digest or count, gives RESULT_UNREADABLE (UNRUNNABLE on a table
         that does not name it), with the cause: a person decides, never a merge on part."""
         try:
-            full = json.loads(message).get("full")
-        except (ValueError, AttributeError):
-            full = None
-        if not isinstance(full, Mapping):
-            return reply
+            said_full = json.loads(message)
+        except ValueError:
+            said_full = {}
+        if not isinstance(said_full, Mapping) or "full" not in said_full:
+            return reply  # a result that was not cut, or a worker before the whole result
+        full = said_full["full"]  # named: anything but a well-formed digest is unreadable
+        full = full if isinstance(full, Mapping) else {}
         digest, count = full.get("sha256"), full.get("findings")
         tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
         detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
@@ -1471,14 +1469,23 @@ class Launcher:
             lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
         except Exception as error:  # the database or the pod could not be read
             lines, why = None, f"reading the log failed ({type(error).__name__})"
-        if lines is None:
+        if not isinstance(digest, str) or not isinstance(count, int):
+            why = "the result names a whole one without a well-formed digest"
+        elif lines is None:
             why = why or "the Job's log could not be read"
         else:
-            said = [t[len(FULL_MARKER) :] for c, t in lines if t.startswith(FULL_MARKER)]
-            text = _unpacked(said[-1]) if said else None
+            # The push container prints it; the line whose digest matches is the whole result.
+            said = [
+                text
+                for c, t in lines
+                if c == RESULT_CONTAINER
+                and t.startswith(FULL_MARKER)
+                and (text := _unpacked(t[len(FULL_MARKER) :])) is not None
+            ]
+            text = next((t for t in said if hashlib.sha256(t.encode()).hexdigest() == digest), None)
             if not said:
                 why = "the Job's log has no full-result line (cut at its cap, or not kept)"
-            elif text is None or hashlib.sha256(text.encode()).hexdigest() != digest:
+            elif text is None:
                 why = "the full-result line does not match its digest (altered or cut in the log)"
             else:
                 got = outcome_of(str(stay["state"]), text, self._clock(), detail)
@@ -1490,7 +1497,13 @@ class Launcher:
                 else:
                     return got
         takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-        outcome = RESULT_UNREADABLE if RESULT_UNREADABLE in (takes or ()) else UNRUNNABLE
+        # A person decides: a table that takes result-unreadable never answers it itself; one
+        # before it (table 9) takes unanswered-after-fix, which it never answers either; only a
+        # table with neither gets unrunnable.
+        outcome = next(
+            (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
+            UNRUNNABLE,
+        )
         reason = (
             f"the review's whole result ({count} findings) could not be read from the kept "
             f"log of {name}: {why}. A person decides; the item never merges on part of it"
