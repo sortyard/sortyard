@@ -275,17 +275,19 @@ class Items:
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
         recorded that transition: what a review of the fix's diff checks the fix answers (rule
-        fix-diff-review). Empty when no review sent findings to a fix."""
+        fix-diff-review). Empty when no review sent findings to a fix, or when the last verdict
+        was an approval (commits after it are no fix: their review is an ordinary one)."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT r.detail->'findings' FROM sortyard.item_run AS r"
                 " JOIN sortyard.event AS e ON e.id = r.event_id"
                 " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
-                "   AND r.cause = 'outcome' AND e.doc->'facts'->>'outcome' = 'findings'"
+                "   AND r.cause = 'outcome'"
+                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
                 " ORDER BY r.sequence DESC LIMIT 1",
                 (tenant, item),
             ).fetchone()
-        found = row[0] if row else None
+        found = row[0] if row else None  # an approval's stay lists none: no fix round since
         return [
             {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
             for f in (found if isinstance(found, list) else [])

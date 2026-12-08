@@ -201,6 +201,7 @@ USER_FLOW_SINCE = (
 # blocking-kind (security, data-loss) problem the fix introduced, goes to a person
 # (UNANSWERED_AFTER_FIX); anything else is approved, and the item merges.
 FIX_DIFF_RULE = "fix-diff-review"
+FIX_DIFF_REVERSE = "A person decides: answer direct (words for one more fix), waive, or withdraw."
 FIX_DIFF_REVIEW = (
     " This is the review of a fix's diff, after the item's one fix round (rule fix-diff-review): "
     "check only whether the fix answers each finding the last review sent to it (below). Give "
@@ -807,7 +808,9 @@ def fix_diff_bounded(
     keys = {str(f.get("key")) for f in earlier}
     held = [f for f in findings if str(f.get("key")) in keys or f.get("kind") in BLOCKING]
     noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
-    if not held:
+    # Findings the worker left out to fit its report may be earlier ones: unknown, so held.
+    cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
+    if not held and not cut:
         approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
         return {"outcome": "approved", "detail": {**approved, "noticed": noticed}}
     outcome = (
@@ -817,19 +820,18 @@ def fix_diff_bounded(
     )
     why = (
         f"rule {FIX_DIFF_RULE}: after the item's one fix round, the review of the fix's diff "
-        "found "
-        + ", ".join(str(f.get("key")) for f in held)
-        + " still open (an earlier finding the fix leaves unanswered, or a security or "
-        "data-loss problem it introduced): a person decides; no further fix round"
+        f"holds {len(held)} finding(s) (an earlier finding the fix leaves unanswered, or a "
+        "security or data-loss problem it introduced)"
+        + (", and its report was cut, so an earlier finding's answer is unknown" if cut else "")
+        + ": a person decides; no further fix round"
     )
-    said = {k: detail[k] for k in ("head",) if k in detail}
+    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
     return {
         "outcome": outcome,
         "detail": {
             **said,
             "rule": FIX_DIFF_RULE,
             "cause": UNANSWERED_AFTER_FIX,
-            "unanswered": [str(f.get("key")) for f in held],
             "findings": held,
             "noticed": noticed,
             "reason": why,
@@ -1266,7 +1268,8 @@ class Launcher:
             if not verify and earlier is not None:  # a later review: of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-                reply = fix_diff_bounded(reply, found, takes)
+                if found:  # only after a fix round: commits after an approval get a full verdict
+                    reply = fix_diff_bounded(reply, found, takes)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply

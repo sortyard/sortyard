@@ -384,7 +384,7 @@ next = { operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
