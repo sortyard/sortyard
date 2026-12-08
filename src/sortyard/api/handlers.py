@@ -43,6 +43,7 @@ from sortyard.kernel.item import (
     PERSON_OWNER,
     workflow_id,
 )
+from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import (
     StateTable,
     merged_states,
@@ -2001,9 +2002,7 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
-    stop = stop_of(found, pinned)
-    for helper in ("run_from", "run_cause"):
-        found.pop(helper, None)
+    stop = stop_of(req.conn, req.workspace_id, found, pinned)
     # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
     # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
     # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
@@ -2022,31 +2021,91 @@ def get_item(req: Request) -> Reply:
     )
 
 
-def stop_of(found: Mapping[str, Any], pinned: Any) -> Doc | None:
+#: What a stop's fields may hold: a name (a state, a cause, an outcome, an answer, a need), never
+#: free text, so nothing a person or a worker wrote reaches them.
+STOP_WORD = re.compile(r"[a-z0-9][a-z0-9@_.:-]{0,63}")
+#: The item's latest Events read to find what entered its current stay.
+STOP_EVENTS = 50
+
+
+def _doc(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _word(value: Any) -> str | None:
+    """`value` when it is a name, and one the one redaction (S1) leaves as it is; else None."""
+    if isinstance(value, str) and STOP_WORD.fullmatch(value) and _masked(value) == value:
+        return value
+    return None
+
+
+def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -> Doc | None:
     """Why the item stopped, in plain fields (owner, I112 addendum), or None while it is not
-    stopped. A stop is a stay a decision or a person owns (a decision, an escalation): the
-    phase it stopped from, the workflow and the table version it runs on, and what fired (the
-    cause, and the outcome, limit action or request), read from the stay's own record."""
-    run_from, run_cause = found.get("run_from"), found.get("run_cause")
-    if found.get("state_kind") != "decision" and found.get("owner") != PERSON_OWNER:
+    stopped. A stop is what the project's open asks list (`kernel.asks`): a stay a decision or
+    a person owns (a decision, an escalation), a wait on model capacity the lane escalated, and
+    an ended item whose Job cleanup was refused. Each serves the phase it stopped from, the
+    workflow (the item workflow, the pinned state-table ref and its version) and what fired,
+    read from the Events that entered the stay (its question, for an escalation): names only."""
+    state, kind = found.get("state"), found.get("state_kind")
+    rows = conn.execute(
+        "SELECT doc FROM sortyard.event WHERE workspace_id = %s AND object_kind = 'item'"
+        " AND object_id = %s ORDER BY seq DESC LIMIT %s",
+        (workspace, found["id"], STOP_EVENTS),
+    ).fetchall()
+    events = [row[0] for row in rows if isinstance(row[0], dict)]
+    entered = next(
+        (
+            e
+            for e in events
+            if (e.get("transition") or {}).get("to") == state
+            and (e.get("transition") or {}).get("name") != "escalation"
+        ),
+        None,
+    )
+    escalations = [
+        e.get("facts") or {}
+        for e in events
+        if (e.get("transition") or {}).get("name") == "escalation"
+    ]
+    detail = _doc(found.get("detail"))
+    came = _doc(_doc(entered).get("transition")).get("from")
+    fired: dict[str, Any] = {}
+    phase = None
+    if kind == "decision" or found.get("owner") == PERSON_OWNER:
+        facts = _doc(_doc(entered).get("facts"))
+        decision, request = _doc(facts.get("decision")), _doc(facts.get("request"))
+        asked = _doc(detail.get("question")) or _doc(decision.get("question"))
+        phase = _word(asked.get("state")) or _word(came)
+        fired = {
+            "cause": _word(asked.get("cause")) or _word(facts.get("cause")),
+            "outcome": _word(asked.get("outcome")) or _word(facts.get("outcome")),
+            "action": _word(asked.get("action")) or _word(facts.get("action")),
+            "request": _word(request.get("answer")),
+            "decision": _word(decision.get("answer")),
+            "decided_by": _word(decision.get("source")),
+            "need": _word(detail.get("need")),
+        }
+    elif (
+        kind == "need"
+        and detail.get("need") == CAPACITY_NEED
+        and any(f.get("need") == CAPACITY_NEED for f in escalations)
+    ):
+        phase = _word(came)
+        fired = {"cause": "model-capacity", "need": CAPACITY_NEED}
+    elif kind == "terminal" and any("job_cleanup_refused" in f for f in escalations):
+        phase = _word(state)
+        fired = {"cause": "job-cleanup-refused"}
+    else:
         return None
-    raw = found.get("detail")
-    detail: dict[str, Any] = raw if isinstance(raw, dict) else {}
-    question = detail.get("question")
-    asked: dict[str, Any] = question if isinstance(question, dict) else {}
-    request = asked.get("request")
     ref = (found.get("definitions") or {}).get("state-table")
     version = pinned.get("version") if isinstance(pinned, dict) else None
-    fired = {
-        "cause": asked.get("cause") or run_cause,
-        "outcome": asked.get("outcome"),
-        "action": asked.get("action"),
-        "request": request.get("answer") if isinstance(request, dict) else None,
-        "need": detail.get("need"),
-    }
     return {
-        "phase": asked.get("state") or run_from,
-        "workflow": {"name": ITEM_WORKFLOW, "table": ref, "table_version": version},
+        "phase": phase,
+        "workflow": {
+            "name": ITEM_WORKFLOW,
+            "table": ref if isinstance(ref, dict) else None,
+            "table_version": version if type(version) is int else None,
+        },
         "fired": {key: value for key, value in fired.items() if value is not None},
     }
 

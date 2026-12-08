@@ -654,7 +654,7 @@ def test_an_item_whose_table_lists_no_answers_still_keeps_closing_a_grave_findin
 def test_every_stop_reads_its_phase_workflow_and_what_fired_off_the_item(api: Api) -> None:
     """Owner, I112 addendum: a stop (an escalation, a decision) records the phase, the workflow
     name and table version, and the rule or outcome that fired, in plain fields on the item; an
-    item in work has none."""
+    item in work has none. Names only: free text a request carried never reaches them."""
     held(api, "s-unproven", "escalated", escalated_with("outcome", "unproven"))
     held(api, "s-limit", "escalated", escalated_with("limit", action="unanswered"))
     held(api, "s-work", "building", {})
@@ -665,3 +665,16 @@ def test_every_stop_reads_its_phase_workflow_and_what_fired_off_the_item(api: Ap
     limit = api.ws("GET", "/items/s-limit", "viewer").body["stop"]
     assert limit["fired"]["cause"] == "limit" and limit["fired"]["action"] == "unanswered"
     assert api.ws("GET", "/items/s-work", "viewer").body["stop"] is None
+    # A decision entered from fixing on unresolved: read from the Event that entered it.
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    held(api, "s-decision", "fixing", {})
+    enter(connect, "s-decision", "decision", outcome="unresolved")
+    got = api.ws("GET", "/items/s-decision", "viewer").body["stop"]
+    assert got["phase"] == "fixing", got
+    assert got["fired"]["cause"] == "outcome" and got["fired"]["outcome"] == "unresolved", got
+    # Free text where a name belongs (a request answer shaped like a credential) is left out.
+    secret = "ghp_" + "a" * 36
+    held(api, "s-leak", "fixing", {})
+    enter(connect, "s-leak", "decision", cause="request", request={"answer": secret})
+    stop = api.ws("GET", "/items/s-leak", "viewer").body["stop"]
+    assert stop["fired"]["cause"] == "request" and "request" not in stop["fired"], stop

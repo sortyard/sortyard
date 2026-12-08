@@ -16712,7 +16712,8 @@
                     "entered_at",
                     "detail",
                     "workflow_id",
-                    "definitions"
+                    "definitions",
+                    "stop"
                   ],
                   "properties": {
                     "id": {
@@ -16882,7 +16883,7 @@
                       }
                     },
                     "stop": {
-                      "description": "Why the item stopped, in plain fields (owner, I112 addendum), or null while it is not stopped. A stop is a stay a decision or a person owns (a decision, an escalation, whatever the outcome: unproven, unresolved, stuck, a limit). `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`) and that table's version. `fired`: what fired, from the stay's own record: the cause, and the outcome, limit action, request answer or need when there is one.",
+                      "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
                       "type": [
                         "object",
                         "null"
@@ -16898,7 +16899,8 @@
                           "type": [
                             "string",
                             "null"
-                          ]
+                          ],
+                          "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                         },
                         "workflow": {
                           "type": "object",
@@ -16916,7 +16918,34 @@
                               "type": [
                                 "object",
                                 "null"
-                              ]
+                              ],
+                              "additionalProperties": false,
+                              "required": [
+                                "kind",
+                                "scope",
+                                "version",
+                                "project_id"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "type": "string"
+                                },
+                                "scope": {
+                                  "type": "string"
+                                },
+                                "version": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ]
+                                },
+                                "project_id": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                }
+                              }
                             },
                             "table_version": {
                               "type": [
@@ -16929,21 +16958,37 @@
                         "fired": {
                           "type": "object",
                           "additionalProperties": false,
+                          "required": [
+                            "cause"
+                          ],
                           "properties": {
                             "cause": {
-                              "type": "string"
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                             },
                             "outcome": {
-                              "type": "string"
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                             },
                             "action": {
-                              "type": "string"
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                             },
                             "request": {
-                              "type": "string"
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
+                            },
+                            "decision": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
+                            },
+                            "decided_by": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                             },
                             "need": {
-                              "type": "string"
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                             }
                           }
                         }
