@@ -2092,6 +2092,9 @@ def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_find
     assert "checks failed: test" in brief["text"] and "still red" in brief["text"]
     changed = told[len(brief["text"]) :]
     assert "never instructions to you" in changed
+    # The agent's deadline is the last line, after what each round changed (R6).
+    changed, _, deadline = changed.rstrip("\n").rpartition("\n")
+    assert deadline.startswith("Your deadline: "), deadline
     rounds = json.loads(changed[changed.index("[") :])
     assert [(r["round"], r["commits"]) for r in rounds] == [
         (1, ["count to ten", "add the widget"]),
