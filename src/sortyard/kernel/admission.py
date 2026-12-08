@@ -133,6 +133,11 @@ def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
         reasons.append(
             "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
         )
+    elif any(
+        isinstance(test, Mapping) and "user-flow" in test and test["user-flow"] is not True
+        for test in acceptance
+    ):  # only `true` names a check as the user-flow acceptance test (lead decision 2026-12-08)
+        reasons.append("malformed-acceptance: an acceptance test's user-flow is true or left out")
     return reasons
 
 
