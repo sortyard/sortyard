@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -521,9 +521,11 @@ class FakeCluster:
         exits: Mapping[str, int] | None = None,
         messages: Mapping[str, str] | None = None,
         condition: bool = True,
+        running: Sequence[str] = (),
     ) -> None:
-        """The Job's pod ran: `container` ended with this exit status and termination message,
-        the others with the status `exits` gives them (success by default) and the message
+        """The Job's pod ran: `container` ended with this exit status and termination message
+        (but those named in `running`, which still run, and the Job reads as running), the
+        others with the status `exits` gives them (success by default) and the message
         `messages` gives them (none by default). With `condition` false the pod's containers
         have ended but the Job controller has not yet set the Job's condition: it still reads
         as running.
@@ -545,6 +547,15 @@ class FakeCluster:
             assert set(said) <= set(names), f"the pod has no container of {sorted(said)}"
 
             def ended(made: dict[str, Any]) -> dict[str, Any]:
+                if made["name"] in running:
+                    return {
+                        "name": made["name"],
+                        "image": made["image"],
+                        "imageID": made["image"],
+                        "ready": True,
+                        "restartCount": 0,
+                        "state": {"running": {"startedAt": "2026-01-01T00:00:00Z"}},
+                    }
                 code = exit_code if made["name"] == container else others.get(made["name"], 0)
                 terminated = {"exitCode": code, "reason": "Completed" if code == 0 else "Error"}
                 if made["name"] == container:
@@ -570,7 +581,9 @@ class FakeCluster:
                 ],
                 "containerStatuses": [ended(made) for made in pod["spec"]["containers"]],
             }
-            if not condition:
+            if running:
+                pod["status"]["phase"] = "Running"
+            if not condition or running:
                 return
             done = {"type": "Complete", "status": "True"}
             failed = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}

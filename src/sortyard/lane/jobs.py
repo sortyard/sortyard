@@ -91,6 +91,9 @@ class JobStatus:
     #: The termination message of each of its pod's containers that has ended, by name: the
     #: agent container's carries the worker's credential-use record (SY-DEC-028 (4).1).
     messages: dict[str, str] = field(default_factory=dict)
+    #: The containers of its pod that started and have not ended yet (read by `results` only):
+    #: what they will write is not there yet, so a later dispatch keeps the Job until it is.
+    live: tuple[str, ...] = ()
 
 
 class Jobs(Protocol):
@@ -328,9 +331,11 @@ class KubeJobs:
             )
         ]
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
-        message, exits, messages = "", {}, {}
+        message, exits, messages, live = "", {}, {}, []
         for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
+                if (container.get("state") or {}).get("running") is not None:
+                    live.append(str(container.get("name")))
                 terminated = (container.get("state") or {}).get("terminated")
                 if not isinstance(terminated, Mapping):
                     continue
@@ -344,7 +349,7 @@ class KubeJobs:
             for c in (job.get("status") or {}).get("conditions") or ()
             if c.get("type") == "Failed" and c.get("status") == "True"
         ]
-        return JobStatus(phase, message, exits, (failed or [""])[0], messages)
+        return JobStatus(phase, message, exits, (failed or [""])[0], messages, tuple(live))
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

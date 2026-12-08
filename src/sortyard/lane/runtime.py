@@ -536,7 +536,11 @@ def build(
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         try:
-            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
+            # What each Job's worker did (a running build that pushed, say) is audited from its
+            # containers' own results before the Jobs, and those results, are deleted.
+            label = worker.item_label(tenant, item)
+            launcher.collect_all(tenant, item)
+            jobs.delete_earlier(label, 2**31)
         except JobsError as error:  # past the limit: escalated once, then no longer retried
             if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
                 raise

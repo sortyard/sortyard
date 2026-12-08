@@ -12,7 +12,8 @@ What counts as a hand (the build team's reading of "no hand action"; no owner wo
 - **A request.** A transition whose cause is `request` or that carries one, and the decision
   that answers it (its question's cause is `request`). A request is the one way a person moves
   an item: after admission, `requestItemChange` is the only operation that writes to one.
-- **An operator action.** An Event whose actor is not the system, or an entry of the audit log
+- **An operator action.** An Event whose actor is neither the system nor a service account
+  (the worker's push and report on a run are the workflow's), or an entry of the audit log
   by which a person acted on the item after admitting it (a request the workflow never put to
   a decision included). Admitting the item is how it starts, not a hand.
 
@@ -65,6 +66,9 @@ _HANDS = (
     "  (doc->'object'->>'kind' = 'item_request' AND doc->'after'->>'item_id' = ANY(%s))"
     "  OR (doc->'object'->>'kind' = 'item' AND doc->'object'->>'id' = ANY(%s)"
     "      AND doc->>'action' NOT IN ('create', 'read')))"
+    # A service account's act on the item's run (the worker's push and report, SY-DEC-028
+    # (4).1) is the workflow's, not a person's: no hand.
+    "  AND coalesce(doc->'actor'->>'kind', '') NOT IN ('agent', 'system')"
     " ORDER BY recorded_at, id"
 )
 
@@ -94,7 +98,8 @@ def _transition(event: Mapping[str, Any]) -> dict[str, Any]:
         "decided_by": decision.get("source") if isinstance(decision, Mapping) else None,
         "lifecycle": (facts.get("lifecycle") or {}).get("kind"),
         "requested": _requested(facts),
-        "operator": actor.get("kind") != "system",
+        # A service account (the worker's push and report on the item's run) is no person.
+        "operator": actor.get("kind") not in ("system", "agent"),
         # A review of a fix's diff: the places of the findings sent to the fix it found
         # answered and unanswered (rule fix-diff-review; recorded, neither holds the merge).
         "fix_diff": facts.get("fix_diff") if isinstance(facts.get("fix_diff"), Mapping) else None,

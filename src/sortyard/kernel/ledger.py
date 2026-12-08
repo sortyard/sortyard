@@ -153,7 +153,37 @@ def event_for(
             "to": transition["state"],
         },
         "facts": facts,
-        "refs": [],
+        "refs": [f"audit-log:{audit_id(tenant, item, sequence)}"] if run else [],
+    }
+
+
+def audit_id(tenant: str, item: str, sequence: Any) -> str:
+    """The id of the AuditLog entry of a transition taken on a stage run: fixed by the
+    transition, as its Event's is, so recording it twice writes one."""
+    return f"audit-item-{_digest(tenant, item)}-{sequence}"
+
+
+def audit_for(transition: Mapping[str, Any], run: Mapping[str, Any]) -> dict[str, Any]:
+    """The AuditLog entry (spec/audit-log.schema.json) of a transition the item workflow takes
+    on a stage run on its own (an automatic one: review after build, say): an update of the
+    item by its actor on behalf of the principal the run is bound to, with the run's acting
+    identity and id, from the run's own stored binding (SY-DEC-028 (4).1)."""
+    tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
+    return {
+        "id": audit_id(tenant, item, sequence),
+        "workspace_id": tenant,
+        "ts": _timestamp(transition["entered_at"]),
+        "actor": dict(run["actor"]),
+        **{key: run[key] for key in RUN_PARTIES},
+        "channel": "system",
+        "action": "update",
+        "object": {"kind": "item", "id": item},
+        "before": {"state": transition.get("from_state")},
+        "after": {
+            "state": transition["state"],
+            "cause": transition["cause"],
+            "sequence": sequence,
+        },
     }
 
 
@@ -216,6 +246,11 @@ class Ledger:
                 "SELECT sortyard.record_item_transition(%s, %s)",
                 (Jsonb(dict(transition)), Jsonb(event_for(transition, run))),
             )
+            if run:  # its AuditLog entry, in the same transaction, once
+                conn.execute(
+                    "INSERT INTO sortyard.audit_log (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING",
+                    [Jsonb(audit_for(transition, run))],
+                )
 
     def escalate(self, transition: Payload, facts: Payload, episode: str | None = None) -> None:
         """An escalation Event after a recorded transition's, dated as it: appended once, or

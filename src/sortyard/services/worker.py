@@ -183,6 +183,11 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
+# The line the agent step prints to its log at the single point its agent process started on the
+# Job's stored credential, with the credential-use record (sortyard.lane.worker.USE_MARKER; a
+# test holds them equal). The log is kept by the kernel and nothing the agent runs can take a
+# line back out of it, as it can rewrite the termination log: the evidence that stands.
+USE_MARKER = "sortyard-worker: credential used "
 
 
 def canonical(result: Any) -> str:
@@ -1069,6 +1074,9 @@ def _started(brief: Mapping[str, Any]) -> None:
     if record is None:
         return
     _USED.update(record)
+    # First to the log, which code the agent runs cannot rewrite: the evidence that stands
+    # whatever happens to the termination log afterwards (overwritten, or never written).
+    print(USE_MARKER + json.dumps(record, separators=(",", ":")), flush=True)
     with contextlib.suppress(OSError):  # then the step's own last message carries it
         _termination().write_text(_fit({"outcome": "agent-started", "used": record}))
 

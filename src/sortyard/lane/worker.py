@@ -182,6 +182,10 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # worker entry point prints it (sortyard.services.worker.FULL_MARKER; a test holds them equal).
 # Read lines are (container, text); the push container prints it.
 FULL_MARKER = "sortyard-worker: full result "
+# The line the agent container prints to the Job's log when its agent process started on the
+# Job's stored credential, with its credential-use record (sortyard.services.worker.USE_MARKER):
+# the evidence the agent cannot take back, read when its termination message has no record.
+USE_MARKER = "sortyard-worker: credential used "
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
 
 
@@ -1270,6 +1274,13 @@ def worker_acts(message: str) -> dict[str, Any] | None:
     }
 
 
+def _loaded(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def use_record(message: str, job: Mapping[str, Any] | None, name: str) -> dict[str, Any] | None:
     """The credential-use record an agent container's termination message carries (`used`,
     written by the worker at the single point its agent process started on the Job's stored
@@ -1479,12 +1490,15 @@ class Launcher:
         # locks held: no token of an earlier Job is live once the later Job is made.
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:
-            # What an earlier Job that ended did (a build stopped at its limit that pushed
-            # after its stay ended, say) is audited before the Job and its result are deleted.
-            self._collect(tenant, item, job)
-        for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
-        self._jobs.delete_earlier(item_label(tenant, item), dispatch)
+        for job in earlier:
+            # What an earlier Job did (a build stopped at its limit that pushed after its stay
+            # ended, say) is audited from its containers' own results before it is deleted,
+            # read once its token is revoked. A Job with a container still running is kept
+            # (its token is revoked, so it holds no live one): what that container writes is
+            # read, and the Job deleted, by the next dispatch or the item's end.
+            if not self._collect(tenant, item, job):
+                self._jobs.delete(job)
         try:
             chosen = self.chosen(tenant, state, name)
         except Exhausted as every:
@@ -1736,35 +1750,69 @@ class Launcher:
             # The worker's report, and its push when its result names one: a failed Job's
             # too (a build stopped at its limit pushes, then fails), whatever follows.
             self._acted(tenant, item, stage, dispatch, attempt, name, acts)
-        said = status.messages.get(AGENT, "")
-        if self._used is None or not said:
+        if self._used is None:
             return
         held = self._jobs.get(name)
-        if (record := use_record(said, held, name)) is not None:
+        record = use_record(status.messages.get(AGENT, ""), held, name)
+        if record is None and held is not None:
+            # Code the agent ran can rewrite the termination log, or the container is stopped
+            # before its last write: the line printed to the kept log when the agent process
+            # started stands all the same.
+            record = self._logged_use(tenant, item, dispatch, name, held)
+        if record is not None:
             # A Job whose pod never started, whose credential was refused, or whose command
             # could not be launched wrote no record: no use.
             given = {**record, "provider": _kept(held or {}).get("provider")}
             self._used(tenant, item, stage, dispatch, attempt, name, given)
 
-    def _collect(self, tenant: str, item: str, name: str) -> None:
+    def _logged_use(
+        self, tenant: str, item: str, dispatch: int, name: str, held: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """The credential-use record the agent container of `name` printed to the Job's log
+        (USE_MARKER) when its agent process started, held to the Job's own choice as
+        `use_record` holds the termination message's; None when there is none or no log."""
+        if self._full_log is None or not (_kept(held).get("credential") or {}).get("slot"):
+            return None  # a Job on no stored credential uses none: its log is not read
+        try:
+            lines = self._full_log(tenant, item, dispatch, name) or []
+        except Exception:  # the database or the pod could not be read: tried at the next look
+            return None
+        for container, text in lines:
+            if container == AGENT and text.startswith(USE_MARKER):
+                said = json.dumps({"used": _loaded(text[len(USE_MARKER) :])})
+                if (record := use_record(said, held, name)) is not None:
+                    return record
+        return None
+
+    def _collect(self, tenant: str, item: str, name: str) -> bool:
         """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:
         its stay may have ended before its result was read (it ran past the stay's limit), and
         once it is deleted its result is gone. Each container's own result is read, whatever the
         Job-level condition says: an agent that started has its use recorded though push never
-        wrote. A Job made before Jobs were labelled with their stage is not audited."""
-        if self._acted is None and self._used is None:
-            return
-        held = self._jobs.get(name)
-        labels = (held or {}).get("metadata", {}).get("labels") or {}
-        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
-        if stage not in set(MODES.values()) or not number.isdigit():
-            return
+        wrote. A Job made before Jobs were labelled with their stage is not audited. Answers
+        whether a container of it is still running (its result is not all there yet)."""
         # What each of its containers wrote, whatever its Job-level condition says.
         results = getattr(self._jobs, "results", None)
         status = results(name) if results is not None else self._jobs.status(name)
         if status is None:
-            return
+            return False
+        live = bool(status.live)
+        if self._acted is None and self._used is None:
+            return live
+        held = self._jobs.get(name)
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        if stage not in set(MODES.values()) or not number.isdigit():
+            return live
         self._audit(tenant, item, str(stage), int(number), name, status)
+        return live
+
+    def collect_all(self, tenant: str, item: str) -> None:
+        """Audit every Job of the item from its containers' own results, whatever its
+        Job-level condition says: what the item's end does before it deletes them (a
+        withdrawn item's running build that pushed, say)."""
+        for name in self._jobs.earlier(item_label(tenant, item), 2**31):
+            self._collect(tenant, item, name)
 
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str
