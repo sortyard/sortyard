@@ -109,6 +109,7 @@ from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
+from sortyard.services.findings_filed import FindingFiler, web_of
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -360,6 +361,13 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     )
 
 
+def finding_filer(settings: Settings) -> FindingFiler:
+    """Files the review findings an item merged with open in its project's backlog
+    (sy-review-findings-filed), their text through the one redaction."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    return FindingFiler(connect, redaction.masked, web_of(settings.github_api_url))
+
+
 def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
     cluster, each item's trace sent through `tracer` when given. Nothing is contacted here."""
@@ -422,6 +430,8 @@ async def serve(
         tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
     if runtime.closer is not None:  # a withdrawn item's open pull request, closed with why
         tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
+    filer = finding_filer(settings)  # the findings a merged item left open, in its backlog
+    tasks.append(asyncio.create_task(filer.run(settings.interval), name="findings-filed"))
     if runtime.collector is not None:
         tasks.append(
             asyncio.create_task(
