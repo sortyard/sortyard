@@ -46,6 +46,14 @@ REVISION = "revision.sortyard.io/"
 # A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
 # within the second of the write before it is a new write all the same.
 GENERATION = "generation.sortyard.io/"
+# The seal of a write: its generation, also written in the Secret's data, under the key
+# `<name>.sortyard-seal` (`SEAL_FILE`), by the same patch, with this label saying the data holds
+# it. A worker Job refers to its credential by Secret name and key, which its pod resolves only
+# when it starts; it reads the seal from the same Secret after the credential and runs only when
+# it is the write the launcher chose (sortyard.services.worker), so a pod never runs on a value
+# written at that name since (rotated, or removed and written again by another credential).
+SEALED = "sealed.sortyard.io/"
+SEAL_FILE = "sortyard-seal"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
@@ -92,12 +100,15 @@ class KubernetesCredentialStore:
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
         data: dict[str, str | None] = {data_key(name, key): None for key in RETIRED.get(kind, ())}
         data |= {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
+        generation = secrets.token_hex(8)
+        data[data_key(name, SEAL_FILE)] = base64.b64encode(generation.encode()).decode()
         # A new value has no status yet: what a keeper said of the old one is cleared.
         labels = {
             STAMP + name: str(int(self._clock())),
             STATUS + name: None,
             REVISION + name: revision,
-            GENERATION + name: secrets.token_hex(8),
+            GENERATION + name: generation,
+            SEALED + name: generation,
         }
         answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
         if answer is None:
@@ -111,9 +122,44 @@ class KubernetesCredentialStore:
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
+        data[data_key(name, SEAL_FILE)] = None
         labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
-        labels[GENERATION + name] = None
+        labels[GENERATION + name] = labels[SEALED + name] = None
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
+
+    def seal(self, slot: str, generation: str | None) -> str | None:
+        """Seal the write of a credential whose generation is ``generation`` (None: a write
+        from before SY-DEC-031, which has none) when it was made before writes were sealed
+        (`SEALED`): its generation (a new one if it has none) in its data and its label, by one
+        patch conditional on the Secret not having changed since it was read (metadata only).
+        Kernel-side: the worker pool calls it before it offers the credential to a Job. The
+        write's seal; None when that write is not there (removed, or written again since) or
+        another write came first (the next look tries again)."""
+        kind, name = split(slot)
+        found = self._call(
+            "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
+        )
+        meta = (found or {}).get("metadata") or {}
+        labels = meta.get("labels") or {}
+        if not _described(kind, name, labels)["set"]:
+            return None
+        if (labels.get(GENERATION + name) or None) != generation:
+            return None  # another write than the one listed
+        if seal := _seal_of(name, labels):
+            return seal
+        made = generation or secrets.token_hex(8)
+        patch = {
+            "metadata": {
+                "resourceVersion": meta.get("resourceVersion"),
+                "labels": {GENERATION + name: made, SEALED + name: made},
+            },
+            "data": {data_key(name, SEAL_FILE): base64.b64encode(made.encode()).decode()},
+        }
+        try:
+            self._patch(kind, patch)
+        except CredentialStoreError:  # written in between (a conflict): not sealed this time
+            return None
+        return made
 
     def list(self, kind: str) -> list[dict[str, Any]]:
         found = self._call(
@@ -162,8 +208,8 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
 
 def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
     """One credential as its Secret's labels tell it: set, keys, updated_at and status,
-    `revision` when its last write gave one, and the write's `generation` (none before
-    SY-DEC-031)."""
+    `revision` when its last write gave one, the write's `generation` (none before
+    SY-DEC-031) and its `seal` (none before writes were sealed)."""
     updated = _iso(labels.get(STAMP + name))
     if updated is None:
         return {"set": False, "keys": [], "updated_at": None, "status": None}
@@ -173,7 +219,16 @@ def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any
         found["revision"] = labels[REVISION + name]
     if labels.get(GENERATION + name):
         found["generation"] = labels[GENERATION + name]
+    if seal := _seal_of(name, labels):
+        found["seal"] = seal
     return found
+
+
+def _seal_of(name: str, labels: Mapping[str, str]) -> str | None:
+    """The seal of a credential's last write (`SEALED`): its generation, when the write put it
+    in the data too; None for a write made before writes were sealed."""
+    generation = labels.get(GENERATION + name)
+    return generation if generation and labels.get(SEALED + name) == generation else None
 
 
 def _kinds() -> tuple[str, ...]:

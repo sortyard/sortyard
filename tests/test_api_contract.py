@@ -179,7 +179,22 @@ def test_seed_documents_are_schema_valid() -> None:
 
 @pytest.fixture(scope="module")
 def api() -> Iterator[Api]:
-    yield from running_api()
+    for running in running_api():
+        # The admin's and the operator's tokens name workspace members (SY-DEC-028 (2)): a
+        # personal credential's operations are a member's own.
+        with running.db() as conn:
+            for role, member_role in (("admin", "admin"), ("operator", "member")):
+                principal = f"op-{role}"
+                conn.execute(
+                    "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+                    [principal, "https://idp.test/", principal],
+                )
+                conn.execute(
+                    "INSERT INTO sortyard.workspace_member (workspace_id, principal_id, role)"
+                    " VALUES (%s, %s, %s)",
+                    [WS, principal, member_role],
+                )
+        yield running
 
 
 def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
@@ -213,6 +228,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         ids = {**ids, "version": "1"}
     if op_id == "amendItem":  # a queued item admitted with a spec
         ids = {**ids, "item_id": "item-admitted"}
+    if "{principal_id}" in path:
+        # A member's own personal credential: a Claude API key.
+        ids = {**ids, "principal_id": f"op-{role}", "provider": "claude", "kind": "key"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
@@ -263,6 +281,9 @@ BODIES: dict[str, Any] = {
     "checkDefinition": {"text": states.shipped_text()},
     "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
+    "setPersonalCredential": {"files": {"ANTHROPIC_API_KEY": "contract-personal-key"}},
+    "updateStageCredentialSetting": {"credential_pin": None, "credential_kind": "key"},
+    "updateItemCredentialSetting": {"credential_pin": "byos/claude/team", "credential_kind": None},
     "startClaudeSignIn": {"name": "contract"},
     "submitClaudeSignIn": {"code": "good-code"},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
@@ -390,6 +411,11 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getDefinitionVersion", "viewer", 200),
     ("getEffectiveDefinition", "viewer", 200),
     ("removeCredential", "admin", 204),
+    ("setPersonalCredential", "operator", 201),
+    ("listPersonalCredentials", "operator", 200),
+    ("removePersonalCredential", "operator", 204),
+    ("updateStageCredentialSetting", "admin", 200),
+    ("updateItemCredentialSetting", "operator", 200),
     ("startClaudeSignIn", "admin", 201),
     ("pollClaudeSignIn", "admin", 200),  # run after the loop, on the flow started in it
     ("submitClaudeSignIn", "admin", 200),  # likewise, once the Job waits for the code

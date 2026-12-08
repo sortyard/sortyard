@@ -22,6 +22,7 @@ import psycopg
 
 from sortyard.api import auth, credentials, handlers, permissions, signin, store
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
+from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
@@ -139,6 +140,7 @@ def dispatch(
                 kernel,
                 credential_store,
                 console,
+                connect,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -158,6 +160,7 @@ def _authorized(
     kernel: handlers.Kernel | None,
     credential_store: credentials.Credentials | None = None,
     console: str | None = None,
+    connect: Callable[[], Conn] | None = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
@@ -211,6 +214,7 @@ def _authorized(
             signal_item=signal_item,
             kernel=kernel,
             credentials=credential_store,
+            connect=connect,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
@@ -263,5 +267,6 @@ _BODY_REQUIRED = {
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "requestItemChange", "amendItem", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
-    "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition",
+    "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
+    "updateStageCredentialSetting", "updateItemCredentialSetting",
 }  # fmt: skip

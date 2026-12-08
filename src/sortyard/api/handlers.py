@@ -66,7 +66,7 @@ from sortyard.kernel.store import (
     stay_log,
 )
 from sortyard.models import schema
-from sortyard.secrets import CredentialStore
+from sortyard.secrets import CredentialStore, slots
 from sortyard.telemetry import item_trace_id
 
 SignalItem = Callable[[str, str, Any], None]
@@ -105,6 +105,9 @@ class Request:
     #: Run in order once the handler's transaction has committed (the router does): what must
     #: not be seen before what the handler wrote is (a workflow signal after an input version).
     after_commit: list[Callable[[], None]] = field(default_factory=list)
+    #: Opens another connection to the database, for what must commit before the request's
+    #: own transaction does (a shared credential's ownership, before its value is written).
+    connect: Callable[[], Conn] | None = None
 
     @property
     def actor(self) -> Doc:
@@ -1655,8 +1658,20 @@ def redacted(detail: Any) -> Any:
     text than another). Worker evidence is cut to what may be served (`_evidence`); what a
     check printed or a worker wrote is withheld at any depth (`_shown`: PRINTED, findings by
     blocking kind, a `finding` not in the CI adapter's form); check names not configured are
-    withheld (`_named`); and every credential-shaped string left is masked (`_masked`)."""
-    return _masked(_named(_shown(_evidence(detail))))
+    withheld (`_named`); and every credential-shaped string left is masked (`_masked`). A
+    stage run's record (`stage_run`, SY-DEC-028 (3)) names the credential it resolved by id and
+    scope, never a value: its fields are served by name (each value still masked), not withheld
+    as their names (`credential_id`, ...) would have them."""
+    shown = _masked(_named(_shown(_evidence(detail))))
+    run = detail.get("stage_run") if isinstance(detail, dict) else None
+    if isinstance(shown, dict) and isinstance(run, dict):
+        shown["stage_run"] = {key: _masked(value) for key, value in run.items()}
+        # Why a run stopped is the item's readers' to see; a personal credential's id in it
+        # (a personal pin that stopped the stage) is not, whoever's run it is.
+        reason = shown["stage_run"].get("credential_detail")
+        if isinstance(reason, str):
+            shown["stage_run"]["credential_detail"] = slots.withhold_personal(reason)
+    return shown
 
 
 # The Events whose facts are a person's inputs (an amendment, and an answer's new input version:
@@ -1699,6 +1714,27 @@ def _served(entry: Any) -> Any:
     return _masked(entry)
 
 
+def _own_runs(value: Any, caller: Doc) -> Any:
+    """`value` (a stored detail) with the id of each stage run's personal credential
+    (`stage_run`, SY-DEC-028 (3)) withheld, at any depth, unless the caller is the principal
+    the run is bound to: a personal credential is its owner's alone, and an item's reader may
+    be anyone of the workspace."""
+    if isinstance(value, list):
+        return [_own_runs(inner, caller) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    own = caller.get("kind") == "operator" and caller.get("id")
+    shown = {key: _own_runs(inner, caller) for key, inner in value.items()}
+    run = shown.get("stage_run")
+    if (
+        isinstance(run, dict)
+        and run.get("credential_scope") == "personal"
+        and (not own or run.get("principal_id") != own)
+    ):
+        shown["stage_run"] = {**run, "credential_id": None}
+    return shown
+
+
 def _when(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -1715,7 +1751,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": redacted(row["detail"] or {}),
+            "detail": redacted(_own_runs(row["detail"] or {}, req.actor)),
         }
         for row in rows
     ]
@@ -2116,7 +2152,7 @@ def get_item(req: Request) -> Reply:
             **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
             "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
-            "detail": redacted(found["detail"] or {}),
+            "detail": redacted(_own_runs(found["detail"] or {}, req.actor)),
             "workflow_id": workflow_id(req.workspace_id, item_id),
             "stop": stop,
             "trace_id": item_trace_id(req.workspace_id, item_id),  # its spans' (I123, traces)

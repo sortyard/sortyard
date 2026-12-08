@@ -237,6 +237,11 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
 | `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `listPersonalCredentials` | GET | `/v1/workspaces/{workspace_id}/principals/{principal_id}/credentials` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `setPersonalCredential` | PUT | `/v1/workspaces/{workspace_id}/principals/{principal_id}/credentials/{provider}/{kind}/{name}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `removePersonalCredential` | DELETE | `/v1/workspaces/{workspace_id}/principals/{principal_id}/credentials/{provider}/{kind}/{name}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `updateStageCredentialSetting` | PUT | `/v1/workspaces/{workspace_id}/credential-settings/{stage}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
+| `updateItemCredentialSetting` | PUT | `/v1/workspaces/{workspace_id}/items/{item_id}/credential-settings` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listSubscriptions` | GET | `/v1/workspaces/{workspace_id}/subscriptions` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |

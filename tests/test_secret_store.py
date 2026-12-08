@@ -56,6 +56,9 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     assert stored == CLAUDE["CLAUDE_CODE_OAUTH_TOKEN"]
     described = store.describe("byos/claude/default")
     generation = described.pop("generation")  # new with every write (SY-DEC-031)
+    # The write is sealed with it: in its label and its data (what a worker Job checks).
+    assert described.pop("seal") == generation
+    assert cluster.secret_value(CLAUDE_SECRET, "default.sortyard-seal") == generation
     assert described == {
         "set": True,
         "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],
@@ -63,7 +66,7 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
         "status": None,
     }
     # The write answers what describe answers after it, from the write's own answer.
-    assert written == {**described, "generation": generation}
+    assert written == {**described, "generation": generation, "seal": generation}
     assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
     # A rotate replaces the value: same Secret, still no annotation.
     store.put("byos/claude/default", {"CLAUDE_CODE_OAUTH_TOKEN": b"second"})
@@ -264,7 +267,10 @@ def test_a_claude_credential_of_the_earlier_format_is_cleared_and_read_as_such(
     with pytest.raises(CredentialStoreError, match="earlier format"):
         store.read("byos/claude/old")
     store.put("byos/claude/old", CLAUDE)
-    assert set(cluster.get("secret", CLAUDE_SECRET)["data"]) == {"old.CLAUDE_CODE_OAUTH_TOKEN"}
+    assert set(cluster.get("secret", CLAUDE_SECRET)["data"]) == {
+        "old.CLAUDE_CODE_OAUTH_TOKEN",
+        "old.sortyard-seal",
+    }
     assert store.read("byos/claude/old") == CLAUDE
     made = cluster.objects[("secret", CLAUDE_SECRET)]
     made["data"]["old..credentials.json"] = base64.b64encode(b"legacy-login").decode()

@@ -92,7 +92,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import redaction, telemetry
+from sortyard import credential_precedence, redaction, telemetry
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -208,6 +208,9 @@ class Settings:
     otlp_endpoint: str | None = None
     otlp_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     otlp_proxy: str | None = None
+    # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
+    # never run on a credential the registry holds as personal or as another workspace's.
+    credential_workspace: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -275,6 +278,7 @@ class Settings:
             otlp_endpoint=telemetry.endpoint_of(env),
             otlp_headers=telemetry.headers_of(env),
             otlp_proxy=proxy,
+            credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:
@@ -351,7 +355,9 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     if not isinstance(jobs, KubeJobs):
         return None
     connect = functools.partial(psycopg.connect, settings.conninfo)
-    return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
+    return StoreCredentialPool(
+        KubernetesCredentialStore(jobs), connect, workspace=settings.credential_workspace
+    )
 
 
 def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
@@ -359,13 +365,17 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
     cluster, each item's trace sent through `tracer` when given. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
+    pool = credential_pool(settings, jobs)
+    connect = functools.partial(psycopg.connect, settings.conninfo)
     return build(
-        credentials=credential_pool(settings, jobs),
+        credentials=pool,
         # Each Job's log is kept masked with the one redaction (I123), its pods read with a
         # request timeout of their own so a slow log never holds the collector's pass long.
         mask=redaction.masked,
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
-        connect=functools.partial(psycopg.connect, settings.conninfo),
+        # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
+        stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        connect=connect,
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
