@@ -452,12 +452,16 @@ UNRESOLVED_ANSWERS = next(line for line in TABLE.splitlines() if line.startswith
 LIMIT_ANSWERS = next(line for line in TABLE.splitlines() if line.startswith("limit = ["))
 #: The shipped table in which no limit, owner failure or unread output comes to the decision:
 #: every cause a question there can have is listed, and the limit's fallback is not.
+assert 'unanswered-after-fix = "decision"' in TABLE
 NO_LIMIT = (
     TABLE.replace('then = "decision"', 'then = "withdrawn"')
     .replace('{ to = "decision", action = "narrow-or-split" }', '{ to = "withdrawn" }')
     .replace('default = { to = "decision" }', 'default = { to = "withdrawn" }')
     .replace('output-unavailable = "decision"', 'output-unavailable = "waiting"')
     .replace('unrunnable = "decision"', 'unrunnable = "withdrawn"')
+    # A review's unanswered-after-fix (rule fix-diff-review) is a cause the table lists no
+    # answers for: it takes the limit's, so it leaves the decision with the limit.
+    .replace('unanswered-after-fix = "decision"', 'unanswered-after-fix = "withdrawn"')
     .replace(LIMIT_ANSWERS, 'answered = ["withdraw", "wait"]', 1)
 )
 
