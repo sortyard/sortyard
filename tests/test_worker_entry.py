@@ -98,7 +98,7 @@ def test_the_entry_point_runs_the_agent_command_without_the_github_token_and_pus
     # The branch is on the remote, at the commit the agent made on top of the base.
     head = remote_head(bare, BRANCH)
     assert head is not None and head != base
-    assert result == {"outcome": "built", "head": head}
+    assert result == {"outcome": "built", "head": head, "pushed": head}
     assert git("rev-parse", f"{head}^", cwd=bare) == base
     assert git("show", f"{head}:new.txt", cwd=bare) == f"made by the agent on {BRANCH}"
     assert remote_head(bare, "main") == base
@@ -135,7 +135,7 @@ def test_the_agent_is_told_the_seconds_the_job_has_and_its_work_is_pushed_when_i
     timed = brief(bare, "build", agent_command(tmp_path, "commit:partial.txt"), limit_seconds=3600)
     status, text = run_worker(tmp_path / "job", timed)
     head = remote_head(bare, BRANCH)
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head, "pushed": head})
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3600"
 
     # A brief that gives the agent fewer seconds than the Job (SY-DEC-037) tells it those.
@@ -207,7 +207,7 @@ def test_a_rebuild_continues_from_the_branch_an_earlier_dispatch_pushed(
     )
     head = remote_head(bare, BRANCH)
     assert head is not None
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head, "pushed": head})
     assert git("rev-parse", f"{head}^", cwd=bare) == earlier
     agent = seen(tmp_path)
     assert (agent["head"], agent["files"]) == (earlier, ["README.md", "earlier.txt"])
@@ -234,7 +234,7 @@ def test_a_restart_build_starts_from_the_base_and_replaces_the_branch(
     status, text = run_worker(tmp_path / "job", restart)
     head = remote_head(bare, BRANCH)
     assert head is not None
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head, "pushed": head})
     assert git("rev-parse", f"{head}^", cwd=bare) == base  # the earlier work is not under it
     agent = seen(tmp_path)
     assert (agent["head"], agent["files"]) == (base, ["README.md"])
@@ -301,7 +301,7 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
         tmp_path / "job4", brief(bare, "build", agent_command(tmp_path, "commit:done.txt"))
     )
     head = remote_head(bare, BRANCH)
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head, "pushed": head})
     assert git("rev-parse", f"{head}^", cwd=bare) == second
     assert seen(tmp_path)["files"] == ["README.md", "more.txt", "partial.txt"]
 
@@ -334,7 +334,7 @@ def test_a_fix_starts_from_the_branch_head_and_reports_fixed_or_no_change(
     status, text = run_worker(tmp_path / "job2", fix)
     head = remote_head(bare, BRANCH)
     assert head is not None
-    assert (status, json.loads(text)) == (0, {"outcome": "fixed", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "fixed", "head": head, "pushed": head})
     assert git("rev-parse", f"{head}^", cwd=bare) == before
     assert seen(tmp_path)["files"] == ["README.md", "feature.txt"]
     # A fix of a branch that is not on the remote is a failed result, not a build.
@@ -517,7 +517,8 @@ def test_git_configuration_the_agent_left_cannot_redirect_the_push_or_reach_the_
         status, text = run_worker(root / "job", brief(bare, "build", shell))
         head = remote_head(bare, BRANCH)
         assert head is not None, case
-        assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head}), case
+        built = {"outcome": "built", "head": head, "pushed": head}
+        assert (status, json.loads(text)) == (0, built), case
         assert remote_head(other, BRANCH) is None and not leak.exists(), case
 
 
@@ -960,7 +961,7 @@ def test_push_does_not_act_before_the_entry_point_says_the_agent_command_ended(
         agent.kill()
     head = remote_head(bare, BRANCH)
     assert head is not None
-    assert (status, result) == (0, {"outcome": "built", "head": head})
+    assert (status, result) == (0, {"outcome": "built", "head": head, "pushed": head})
 
 
 @pytest.mark.parametrize("mode", ["build", "review"])
@@ -992,7 +993,7 @@ def test_a_sentinel_written_early_by_code_the_agent_ran_is_a_failed_result_and_n
     if mode == "review":
         assert (status, result) == (0, real_findings(head))
     else:
-        assert (status, result) == (0, {"outcome": "built", "head": head})
+        assert (status, result) == (0, {"outcome": "built", "head": head, "pushed": head})
 
 
 def plant(sentinel: pathlib.Path, forgery: str) -> None:
@@ -1674,7 +1675,7 @@ def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_ru
         tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:more.txt"))
     )
     head = remote_head(bare, BRANCH)
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head, "pushed": head})
     assert git("rev-parse", f"{head}^", cwd=bare) == earlier
     told = seen(tmp_path)["stdin"]
     assert "git diff main HEAD" in told and "unrelated work" in told
