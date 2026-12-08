@@ -43,6 +43,9 @@ CONTRACT = pathlib.Path(__file__).parent / "contracts" / "kubernetes" / "openapi
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 STATUS = "io.k8s.apimachinery.pkg.apis.meta.v1.Status"
 PARTIAL = "PartialObjectMetadata"
+# What the API server answers a pod's log to (observed; the README says why it is not
+# the operation's `produces`).
+LOG_ACCEPTED = frozenset({"*/*", "application/json"})
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _PREFIX = "#/definitions/"
 
@@ -261,7 +264,9 @@ class FakeCluster:
             return self._status(self.refuse[(method, resource)], "Forbidden", "refused by script")
         name = where.get("name", "")
         if resource == "podlog":
-            if headers.get("Accept") not in operation["produces"]:
+            # The API server answers the log to `*/*` (or a JSON type) and refuses
+            # `text/plain` with 406, though the document says it produces it (README).
+            if headers.get("Accept") not in LOG_ACCEPTED:
                 self.violations.append(f"{what}: Accept {headers.get('Accept')!r}")
                 return self._status(406, "NotAcceptable", "not a media type the log is in")
             return self._log(name, query)

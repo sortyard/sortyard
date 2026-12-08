@@ -32,6 +32,11 @@ Three things the port relies on are not in that document, so the fake states the
   `PartialObjectMetadata` in
   <https://github.com/kubernetes/apimachinery/blob/v0.31.4/pkg/apis/meta/v1/types.go>; its
   schema here is composed from the fragment's `ObjectMeta`.
+- A log read must ask for `Accept: */*` (or a JSON type): the API server refuses
+  `Accept: text/plain` with 406 Not Acceptable, though the operation lists `text/plain` first
+  among what it produces, and answers `*/*` with the plain text. Observed on pegasus-k3s-01
+  (Kubernetes v1.31, k3s) on 2026-12-08 against a running pod: `text/plain` 406, `*/*` 200,
+  `application/json` 200; the job-log collector's every read had failed with 406.
 - A log read with `timestamps=true` leads each line with the RFC 3339 time (to the nanosecond)
   it was printed and a space; `limitBytes` answers the first that many bytes; a container that
   has not started yet answers 400 (a `Status`). Reference:

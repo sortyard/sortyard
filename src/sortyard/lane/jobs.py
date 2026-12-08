@@ -64,8 +64,10 @@ REPLACED_KEY, REPLACED_KEPT = "replaced", 8
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
-# A pod's log is plain text.
-LOG = "text/plain"
+# A pod's log is plain text, but the API server negotiates the log subresource as an object:
+# `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
+# every log read failed), while `*/*` is answered with the text.
+LOG = "*/*"
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
