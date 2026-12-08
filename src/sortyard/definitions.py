@@ -567,8 +567,9 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     lists that a question at the state can have (`_occurring`) must have one the policy grants,
     and a request carries what the API puts on it: the check mark (`via`), and for an answer
     that closes findings their gravest kind, a security or data-loss one only from an admin
-    (the API's floor). A table that lists none has its
-    decision states' answers sent as they are, unchecked and with no kind."""
+    (the API's floor), and other alone with no question open. A table that lists none has a
+    request sent under any name, unchecked and with no kind, and its first decision state
+    applies what the policy answers it with (`_decided`)."""
     offered = next((dict(s.answers) for s in table.states.values() if s.decision), {})
     if offered:
         # Every cause a question can have (`_causes`) reads its answers as the API does: one the
@@ -576,8 +577,9 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         causes = [*sorted(_causes(table, rules)), "request"]
         by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in causes}
     else:
-        decided = sorted({a for s in table.states.values() if s.decision for a in s.next})
-        by_cause = {"": tuple(decided)}
+        # The workflow puts a request to the table's first decision state (`item.run`).
+        first = next((s for s in table.states.values() if s.decision), None)
+        by_cause = {"": tuple(sorted(first.next)) if first is not None else ()}
     found: list[str] = []
     for name, state in table.states.items():
         if state.owner != item.PERSON_OWNER:
@@ -587,7 +589,9 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         for cause, answers in by_cause.items():
             if occurs is not None and not occurs(cause):
                 continue
-            if any(_granted(rules, asked, a, bool(offered)) for a in answers):
+            if offered and any(_granted(rules, asked, a, cause) for a in answers):
+                continue
+            if not offered and _decided(rules, asked, answers):
                 continue
             of = f" to a question of cause {cause}" if cause else ""
             found.append(
@@ -668,9 +672,11 @@ def _occurring(
     table, whose policy answers record none); a decision's other answers record none or keep
     the question the item held when it was asked (an answer that brings no detail of its own
     keeps the item's), so any cause; a back answer (@asked, @fix) that can resolve to `name`
-    likewise (`@origin` returns a stay as it was and adds none); any other way in (the initial
-    state, a work state's move or default) records none, so request alone. None: the table
-    has no way in, and every cause is checked."""
+    likewise (`@origin` returns a stay as it was and adds none, unless the answer brings its
+    own detail, which leaves request); a stay's limit whose default leads there carries the
+    detail the item held, a question or none, so any cause; any other way in (the initial
+    state, a work state's move) records none, so request alone. None: the table has no way in,
+    and every cause is checked."""
     asked, plain = False, name == table.initial
     # A back answer can return the item to `name`: @asked to the state of the question an
     # escalation recorded, which the item then holds open (any work state can be one); @fix to
@@ -694,28 +700,49 @@ def _occurring(
                     plain = True
                 elif work and (target == states.ASKED or (target == states.FIX and fix_asks)):
                     asked = asked or _keeps(table, rules, state, answer)
-        elif name in state.next.values() or (default is not None and default.to == name):
+                elif target == states.ORIGIN and not _keeps(table, rules, state, answer):
+                    # A request at `name` returned to it by an answer that brings detail of its
+                    # own (a checked restart) leaves it holding no question.
+                    plain = True
+        elif default is not None and default.to == name:
+            # A limit's default moves the item on with the detail it held: an open question
+            # (a wait carries one on) goes with it, or none.
+            asked = plain = True
+        elif name in state.next.values():
             plain = True
     if not (asked or plain):
         return None
     return lambda cause: plain if cause == "request" else asked
 
 
-def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, checked: bool) -> bool:
-    """Whether a role of the route can send `answer` at `asked` and have the policy apply it."""
+def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, cause: str) -> bool:
+    """Whether a role of the route can send `answer` to a question of `cause` at `asked`, as
+    requestItemChange checks and marks it, and have the policy apply it. An answer that closes
+    findings carries their gravest kind: other with no open question (cause request), which
+    closes none, and a security or data-loss one only from an admin (the API's floor)."""
     for role in ROUTE:
-        if not checked:  # no answers listed: the request goes as sent, and the workflow decides
-            request = {"answer": answer, "by": {"role": role}}
-            decided = rules.decide({**asked, "request": request})
-            if decided is not None and decided["answer"] == answer:
-                return True
-            continue
         kinds: tuple[str | None, ...] = (None,)
         if answer in policy.CLOSING:
-            kinds = (policy.OTHER, *(policy.GRAVE if role == "admin" else ()))
+            grave = policy.GRAVE if role == "admin" and cause != "request" else ()
+            kinds = (policy.OTHER, *grave)
         for kind in kinds:
             request = {"answer": answer, **({"kind": kind} if kind else {})}
             if policy.grants(rules, {**asked, "request": request}, answer, role):
+                return True
+    return False
+
+
+def _decided(rules: policy.Policy, asked: Mapping[str, Any], answers: tuple[str, ...]) -> bool:
+    """Whether, on a table that lists no answers, a role of the route can send a request the
+    policy answers with one of `answers` (the first decision state's): the API sends the
+    request's name as given, any name, and the workflow applies the policy's answer to it when
+    the decision state has it."""
+    names = {r["request"] for r in rules.rules if "request" in r} | set(answers)
+    names.add("\x00")  # a name no rule names: what a rule that matches no request name answers
+    for role in ROUTE:
+        for name in names:
+            decided = rules.decide({**asked, "request": {"answer": name, "by": {"role": role}}})
+            if decided is not None and decided["answer"] in answers:
                 return True
     return False
 

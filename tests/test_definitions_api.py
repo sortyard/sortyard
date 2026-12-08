@@ -12,6 +12,7 @@ permission matrix.
 
 from __future__ import annotations
 
+import pathlib
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -518,4 +519,107 @@ def test_a_decision_its_fix_answer_decides_again_is_asked_as_a_limit(api: Api) -
     r = api.ws("POST", f"{BASE}/versions", "admin", {"text": refound, "project_id": proj})
     refused_naming(r, "escalated")
     assert "cause limit" in str(r.body)
+    assert rows(api) == held
+
+
+#: A level-8 table: its decision lists no answers, and a request goes as sent, under any name.
+V8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
+#: The same with a second decision state, which the waiting state's limit leads to: only the
+#: second implements withdraw, and the workflow puts a request to the first.
+V8_TWO = (
+    V8.replace('escalate = "escalated", withdraw = "withdrawn" }', 'escalate = "escalated" }', 1)
+    .replace(
+        'default = { to = "decision" }\nreason = "waiting-on-need"',
+        'default = { to = "decision-b" }\nreason = "waiting-on-need"',
+        1,
+    )
+    .replace(
+        "[states.escalated]",
+        '[states.decision-b]\ndecision = true\nowner = "decision-service"\nlimit = "same-pass"\n'
+        'default = { answer = "resume", reverse = "Resume.", on-repeat = "escalate" }\n'
+        'reason = "decision-required"\n'
+        'next = { resume = "@origin", escalate = "escalated", withdraw = "withdrawn" }\n\n'
+        "[states.escalated]",
+        1,
+    )
+)
+
+
+@requires_postgres
+def test_a_request_on_a_table_without_answers_is_read_as_the_workflow_reads_it(
+    api: Api,
+) -> None:
+    """On a table that lists no answers a request goes under any name, and its first decision
+    state applies the policy's answer: an admin's cancel mapped to withdraw answers escalated,
+    and a withdraw only a second decision state implements answers nobody."""
+    proj = with_project(api, "proj-ask-10")
+    assert 'withdraw = "withdrawn" }' in V8 and "decision-b" in V8_TWO
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": V8, "project_id": proj})
+    assert r.status == 201, r.body
+    cancel = granting('request = "cancel"\nrole = "admin"\nanswer = "withdraw"\n')
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": cancel, "project_id": proj})
+    assert r.status == 201, r.body
+    withdraw = granting('request = "withdraw"\nanswer = "withdraw"\n')
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": withdraw, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": V8_TWO, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert rows(api) == held
+
+
+#: The shipped table whose escalated state a plain answer (rebuild) leads to, and whose request
+#: (no question open) takes waive alone.
+WAIVE_ONLY = TABLE.replace(
+    'request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]',
+    'request = ["waive"]',
+).replace('rebuild = "building"', 'rebuild = "escalated"', 1)
+#: The shipped table whose request takes recheck alone and whose restart returns to @origin.
+RESTART_ORIGIN = RECHECK_ONLY.replace('restart = "building"', 'restart = "@origin"', 1)
+#: The shipped table with no @asked, whose waiting state's limit moves the item on to a
+#: person-owned held: a wait carries the question it was asked with into waiting, then held.
+WAITING_HELD = (
+    TABLE.replace('"@asked"', '"@origin"')
+    .replace(
+        'default = { to = "decision" }\nreason = "waiting-on-need"',
+        'default = { to = "held" }\nreason = "waiting-on-need"',
+        1,
+    )
+    .replace(
+        "[states.escalated]",
+        '[states.held]\nowner = "person"\nslot = "release"\n'
+        'limit = { by = "need", otherwise = "24h" }\n'
+        'default = { to = "decision", action = "unanswered" }\nreason = "person-must-answer"\n'
+        'next = { answered = "decision" }\n\n[states.escalated]',
+        1,
+    )
+)
+
+
+@requires_postgres
+def test_a_question_an_item_holds_at_a_person_state_is_the_one_asked_there(api: Api) -> None:
+    """A waive with no question open closes no finding, so a grant of waive only of a security
+    finding answers no request; a checked restart back to @origin leaves escalated with no
+    question; a wait's question goes on through waiting's limit into held: each table is
+    refused, naming its state, and nothing is stored."""
+    proj = with_project(api, "proj-ask-11")
+    assert {WAIVE_ONLY, RESTART_ORIGIN, WAITING_HELD}.isdisjoint({TABLE, RECHECK_ONLY})
+    admin = asked_by("admin", state="escalated")
+    rules = admin + (
+        '\n[[rules]]\nstate = "escalated"\ncause = "request"\nrequest = "waive"\n'
+        'kind = "security"\nanswer = "waive"\nreverse = "Reopen the finding."\n'
+        '\n[[rules]]\nstate = "held"\ncause = "request"\nrequest = "recheck"\n'
+        'answer = "recheck"\nreverse = "Wait again."\n'
+    )
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": rules, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    for text, state, cause in (
+        (WAIVE_ONLY, "escalated", "request"),
+        (RESTART_ORIGIN, "escalated", "request"),
+        (WAITING_HELD, "held", "no-change"),
+    ):
+        r = api.ws("POST", f"{BASE}/versions", "admin", {"text": text, "project_id": proj})
+        refused_naming(r, state)
+        assert f"cause {cause}" in str(r.body)
     assert rows(api) == held
