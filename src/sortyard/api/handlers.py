@@ -2776,16 +2776,18 @@ def amend_item(req: Request) -> Reply:
         "       EXISTS (SELECT 1 FROM sortyard.item_slot AS t"
         "               WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
         # A stay in work before (an escalation frees the slot and a recheck queues it again):
-        # it has started work, so it is not amended here either.
+        # it has started work, so it is not amended here either. The planning stage (G3) is
+        # not work started: it comes before the queue and holds no slot.
         "       OR EXISTS (SELECT 1 FROM sortyard.item_run AS r"
         "               WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
-        "                 AND r.state_kind = 'work'),"
+        "                 AND r.state_kind = 'work'"
+        "                 AND r.owner IS DISTINCT FROM %s),"
         "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE i.workspace_id = %s AND i.id = %s FOR UPDATE OF i",
-        (tenant, item_id),
+        (states.PLANNER_OWNER, tenant, item_id),
     ).fetchone()
     assert item is not None
     state, kind, admitted_spec, has_spec, worked, links = item
