@@ -379,13 +379,13 @@ def test_change_spec_before_the_review_goes_to_a_build_and_the_review_not_to_a_f
     and the review: never to a fix, whose checks would lead straight to the merge."""
     script = {
         "building": [
-            {"outcome": "unproven", "detail": {"head": A, "reason": "no proof"}},
+            {"outcome": "no-change", "detail": {"head": A}},
             {"outcome": "built", "detail": {"head": B}},
         ],
     }
     ran = answered("early-a", script, send("early-a", "change-spec", spec=NEW_SPEC), "merged")
     assert ran["reply"].status == 202, ran["reply"].body
-    assert ran["question"]["cause"] == "unproven"
+    assert ran["question"]["cause"] == "no-change"
     path = ran["path"]
     after = path[path.index("escalated") + 1 :]
     assert "fixing" not in after and "checking-after-fix" not in after

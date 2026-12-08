@@ -505,12 +505,13 @@ merged_via_api() {
     item=$(api_read "/v1/workspaces/$LANE_WORKSPACE/items/$1")
     [[ $item == *'"state": "merged"'* ]] || die "the API does not report $1 merged: $item"
     echo "    $1 merged through the API"
-    # The shipped workflow (SY-DEC-043) records the build's local proof on the item.
+    # I123: the evidence is the pull request's CI, not a proof of the worker's: the item went
+    # through checking on its way to the merge.
     local runs
     runs=$(api_read "/v1/workspaces/$LANE_WORKSPACE/items/$1/runs")
-    [[ $runs == *'"what": "tests"'* && $runs == *'"what": "system"'* ]] ||
-        die "the build's local proof is not recorded on $1: $runs"
-    echo "    $1 build proof recorded"
+    [[ $runs == *'"state": "checking"'* ]] ||
+        die "$1 merged without passing through checking (CI): $runs"
+    echo "    $1 went through CI (checking)"
 }
 
 # github_get PATH: a GET of the fake GitHub's own report (no credential), through its Service.

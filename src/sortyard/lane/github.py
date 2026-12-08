@@ -92,6 +92,9 @@ MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
+# A head GitHub runs no check for because its pull request conflicts with the base branch
+# (GitHub starts no pull_request workflow then): red at once, for a fix that merges the base.
+CONFLICTED = "the pull request conflicts with its base branch at head "
 # A red head whose failed checks' output could not be read (sy-red-carries-failure, plan C1): the
 # outcome (`OUTPUT_UNAVAILABLE`) is offered only to a stay whose table takes it (its `outcomes`).
 # The key of the stay's detail counting the looks that found it unread, per head, and how many
@@ -724,6 +727,20 @@ class CiAdapter(_Adapter):
         offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
         takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
         red: dict[str, Any] | None = None
+        if (
+            state != "red"
+            and pull.mergeable is False
+            and not self._port.checks(token, target.repository, pull.head)
+        ):
+            # GitHub runs no check for a pull request in conflict with its base: no run will
+            # come (and a lane that names no check would read green), so it is red now, not
+            # output-unavailable at the limit, and the fix merges the base (seen on the
+            # sortyard lane 12-08: main moved under a fix).
+            why = (
+                f"the pull request conflicts with its base {target.base}: GitHub starts no "
+                "check for it until the base is merged into the branch"
+            )
+            return Observation("red", {**seen, "finding": CONFLICTED + pull.head, "reason": why})
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;

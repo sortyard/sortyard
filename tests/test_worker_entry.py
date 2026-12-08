@@ -1674,199 +1674,7 @@ def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_ru
     assert "git diff main HEAD" in told and "unrelated work" in told
 
 
-# --- The one-pass workflow (SY-DEC-043): a build's local proof, a fix's answer per finding ---
-
-# What a model would print as its proof (the one-pass workflow before T1): never read now.
-PROOF = {
-    "proof": [
-        {"what": "tests", "command": "pytest -q", "output": "12 passed"},
-        {"what": "system", "command": "app --serve & curl :8080/x", "output": "200 ok"},
-    ]
-}
-GREEN = {
-    "tests": 'test -f a.txt && echo "tests ran on $(git rev-parse HEAD)"',
-    "system": "echo system up",
-    "seconds": 60,
-}
-
-
-def proved(
-    tmp_path: pathlib.Path, name: str, action: str, run: dict[str, Any] | None, **over: Any
-) -> dict[str, Any]:
-    """Run a build (or `over`'s mode) asked for proof, with `run` as its declared commands."""
-    bare = make_remote(tmp_path / name)
-    made = brief(bare, over.pop("mode", "build"), agent_command(tmp_path, action, name), **over)
-    made["proof"] = True
-    if run is not None:
-        made["proof_run"] = run
-    status, text = run_worker(tmp_path / f"job-{name}", made)
-    assert status == 0, text
-    assert len(text.encode()) <= entry.RESULT_BUDGET
-    result = dict(json.loads(text))
-    result["remote"] = remote_head(bare, BRANCH)
-    return result
-
-
-def test_the_worker_runs_the_declared_proof_and_never_reads_a_proof_the_model_printed(
-    tmp_path: pathlib.Path,
-) -> None:
-    """T1: the entry point, not the model, runs the repository's proof commands, in a fresh
-    checkout of the head it pushes, and records each one's exit status, that head and the end
-    of its output. The model's printed proof line counts for nothing either way."""
-    said = "commit-say:a.txt:" + json.dumps(PROOF)
-    result = proved(tmp_path, "green", said, GREEN)
-    assert result["outcome"] == "built" and result["head"] == result["remote"]
-    tests, system = result["proof"]
-    assert (tests["what"], tests["exit"], tests["head"]) == ("tests", 0, result["head"])
-    assert tests["output"].strip() == f"tests ran on {result['head']}"
-    assert (system["what"], system["exit"], system["output"]) == ("system", 0, "system up\n")
-    assert tests["command"] == GREEN["tests"]
-    # The same perfect-looking printed proof, with a test command that fails: unproven, its
-    # work pushed all the same (a person decides on it).
-    red = proved(tmp_path, "red", said, {**GREEN, "tests": "echo 2 failed; exit 3"})
-    assert red["outcome"] == "unproven" and red["head"] == red["remote"]
-    assert [p["exit"] for p in red["proof"]] == [3, 0] and red["proof"][0]["output"] == "2 failed\n"
-    # A build that commits nothing is no-change, and the proof that ran is kept on it.
-    nothing = proved(tmp_path, "nothing", "say:" + json.dumps(PROOF), GREEN)
-    assert nothing["outcome"] == "no-change" and [p["exit"] for p in nothing["proof"]] == [1, 0]
-    # Asked for proof with no commands declared: nothing the model says makes it proven.
-    none = proved(tmp_path, "none", said, None)
-    assert none["outcome"] == "unproven" and none["proof"] == []
-    # A brief that asks for no proof (an older table) is built as before, with no proof run.
-    bare = make_remote(tmp_path / "old")
-    made = brief(bare, "build", agent_command(tmp_path, said, "old"), proof_run=GREEN)
-    _, text = run_worker(tmp_path / "job-old", made)
-    assert json.loads(text) == {"outcome": "built", "head": remote_head(bare, BRANCH)}
-
-
-def test_the_proof_is_of_the_pushed_commit_alone(tmp_path: pathlib.Path) -> None:
-    """What the agent left uncommitted is not in the proof's checkout; each command runs in a
-    checkout of its own (one cannot change what the next proves); and before any command runs
-    the handoff (the bundle, anything the agent put there) and the keys are gone, and no
-    variable of the worker's is in its environment."""
-    dirty = proved(
-        tmp_path, "dirty", "commit-dirty:a.txt:b.txt", {**GREEN, "tests": "test -f b.txt"}
-    )
-    assert dirty["outcome"] == "unproven" and dirty["proof"][0]["exit"] == 1
-    commit = "git -c user.name=x -c user.email=x@x"
-    meddle = (
-        f"echo x > injected.txt && {commit} add . && {commit} commit -qm x"
-        " && echo x > ../../leak.txt && echo meddled"
-    )
-    apart_run = {
-        **GREEN,
-        "tests": meddle,
-        "system": "test ! -e injected.txt && test ! -e ../../leak.txt",
-    }
-    apart = proved(tmp_path, "apart", "commit:a.txt", apart_run)
-    assert [p["exit"] for p in apart["proof"]] == [0, 0] and apart["outcome"] == "built"
-    job = tmp_path / "job-bare"
-    bare = (
-        f'test -z "$(ls -A {job}/handoff)" && test -z "$(ls -A {job}/proofkeys)"'
-        ' && test -z "$(env | grep SORTYARD_)" && echo bare'
-    )
-    seen_bare = proved(tmp_path, "bare", "plant:a.txt", {**GREEN, "tests": bare})
-    assert seen_bare["proof"][0]["exit"] == 0, seen_bare["proof"][0]["output"]
-    assert seen_bare["outcome"] == "built"  # the agent's planted, unreadable files were cleared
-
-
-def test_push_does_not_wait_past_its_time_for_a_proof_that_never_comes(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A proof container that dies before it seals a result does not hold the work back: `push`
-    stops waiting `PROOF_PUSH_SECONDS` before the Job's deadline, pushes the committed work,
-    and reports it unproven, for a person."""
-    bare = make_remote(tmp_path)
-    job = tmp_path / "job"
-    made = brief(bare, "build", agent_command(tmp_path, "commit:a.txt"))
-    made.update(proof=True, proof_run=GREEN, limit_seconds=entry.PROOF_PUSH_SECONDS + 3)
-    trusted, untrusted = worker_env(job, made)
-    for named in ("handoff", "proofkeys"):
-        (job / named).mkdir()
-    trusted["SORTYARD_PROOF_KEYS"] = str(job / "proofkeys")
-    trusted["SORTYARD_HANDOFF"] = untrusted["SORTYARD_HANDOFF"] = str(job / "handoff")
-    for step, env in (("clone", trusted), ("agent", untrusted)):
-        done = subprocess.run(
-            [sys.executable, "-m", "sortyard.services.worker", step],
-            env=env, capture_output=True, text=True, timeout=60, check=False,
-        )  # fmt: skip
-        assert done.returncode == 0, done.stderr
-    started = time.monotonic()
-    status, reported = finish(start_step("push", trusted, job / "p.json"), job / "p.json")
-    assert time.monotonic() - started < 30
-    assert (status, reported["outcome"]) == (0, "unproven")
-    assert reported["head"] == remote_head(bare, BRANCH)
-    assert all(p["exit"] == entry.PROOF_UNRUN for p in reported["proof"])
-
-
-def test_a_proof_is_bounded_in_time_and_left_processes_and_gets_no_credential(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A proof command still running when the proof's seconds end is stopped (exit 124); one
-    that leaves a process behind (a server the smoke started) does not hold the proof open; a
-    lane credential in the agent's environment does not reach the proof, and credential-shaped
-    text it prints is masked (the S1 redaction)."""
-    started = time.monotonic()
-    slow = proved(
-        tmp_path,
-        "slow",
-        "commit:a.txt",
-        {"tests": "(sleep 600 &) ; echo started", "system": "sleep 600", "seconds": 3},
-    )
-    assert time.monotonic() - started < 60
-    assert [p["exit"] for p in slow["proof"]] == [0, 124] and slow["outcome"] == "unproven"
-    leaked = "ghp_" + "a1" * 18
-    env = {
-        **GREEN,
-        "tests": f'echo "key=${{MODEL_API_KEY:-none}}"; echo "{leaked}"',
-    }
-    masked = proved(tmp_path, "env", "commit:a.txt", env)
-    assert masked["outcome"] == "built"
-    assert masked["proof"][0]["output"] == "key=none\n***\n"
-
-
-def test_a_fix_asked_for_proof_is_fixed_only_with_it_green(tmp_path: pathlib.Path) -> None:
-    """A fix's commit with red proof is unproven, its answers kept; with green proof, fixed."""
-    handed = [{"key": "naming"}]
-    ok = "commit-say:a.txt:" + json.dumps({"answers": {"naming": {"answer": "fixed"}}})
-    for name, run, outcome in (
-        ("fix-red", {**GREEN, "system": "exit 1"}, "unproven"),
-        ("fix-green", GREEN, "fixed"),
-    ):
-        bare = make_remote(tmp_path / name)
-        push_branch(tmp_path / name, bare, "feature.txt")
-        made = brief(bare, "fix", agent_command(tmp_path, ok, name), answers=handed)
-        made.update(proof=True, proof_run=run, finding={"finding": "naming", "findings": handed})
-        status, text = run_worker(tmp_path / f"job-{name}", made)
-        result = json.loads(text)
-        assert (status, result["outcome"]) == (0, outcome), text
-        assert result["answers"]["codes"] == "f" and result["head"] == remote_head(bare, BRANCH)
-
-
-def test_a_proof_push_did_not_see_sealed_is_never_read(tmp_path: pathlib.Path) -> None:
-    """The proof is sealed with a key the proof container and `push` alone hold: a result turned
-    green after it was sealed (or written by anyone else) is not read; `push` waits for the
-    sealed one, and reads it once it is there."""
-    bare = make_remote(tmp_path)
-    job = tmp_path / "job"
-    made = brief(bare, "build", agent_command(tmp_path, "commit:a.txt"))
-    made.update(proof=True, proof_run={**GREEN, "tests": "exit 1"})
-    assert json.loads(run_worker(job, made)[1])["outcome"] == "unproven"
-    trusted, _ = worker_env(job, made)
-    trusted["SORTYARD_HANDOFF"] = str(job / "handoff")
-    proved_file = job / "handoff" / "proof.json"
-    sealed = json.loads(proved_file.read_text())
-    green = {**sealed, "proof": [{**p, "exit": 0} for p in sealed["proof"]]}
-    proved_file.write_text(json.dumps(green))
-    waiting = start_step("push", trusted, job / "p0.json")
-    try:
-        with pytest.raises(subprocess.TimeoutExpired):
-            waiting.wait(timeout=3)  # the forged one is passed over: still waiting
-        proved_file.write_text(json.dumps(sealed))  # the sealed one appears
-        status, reported = finish(waiting, job / "p0.json")
-    finally:
-        waiting.kill()
-    assert (status, reported["outcome"]) == (0, "unproven")
+# --- The one-pass workflow (SY-DEC-043): a fix's answer per finding ---
 
 
 HANDED = [{"key": "naming"}, {"key": "leak", "kind": "security"}, {"key": "order"}]
@@ -1945,22 +1753,9 @@ def test_a_review_of_the_diff_since_a_commit_it_cannot_read_is_no_review(
     assert status == 0 and json.loads(text)["outcome"] == "findings"
 
 
-def test_long_proof_and_many_answers_still_fit_the_termination_message(
+def test_many_answers_still_fit_the_termination_message(
     tmp_path: pathlib.Path,
 ) -> None:
-    long = {
-        "tests": "c" * 900 + '; python3 -c \'print("漢" * 3000 + "END")\'',
-        "system": 'python3 -c \'print("x" * 5000 + "TAIL")\'',
-        "seconds": 60,
-    }
-    built = proved(tmp_path, "long", "commit:a.txt", long)
-    assert built["outcome"] == "built"
-    # Whole, as push writes it, within the share the kubelet keeps in a four-container Job.
-    assert len(json.dumps(built, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 3072
-    # The end of each output is what is kept: where a failure says what failed.
-    assert built["proof"][0]["output"].endswith("END\n")
-    assert built["proof"][1]["output"].endswith("TAIL\n")
-    assert len(built["proof"][0]["command"]) == entry.PROOF_COMMAND
     handed = [{"key": f"{'k' * 75}{n:02}"} for n in range(25)]
     said = {
         f["key"]: {
@@ -1987,17 +1782,6 @@ def test_a_full_review_whose_blocking_findings_do_not_fit_carries_one_that_block
     assert result["dropped"] > 0
     assert result["findings"][-1]["key"] == "more-blocking-findings"
     assert result["findings"][-1]["kind"] == "security"
-
-
-def test_a_long_command_still_leaves_a_proven_build_that_parses(tmp_path: pathlib.Path) -> None:
-    """#237 review 1: commands whose preview is long once escaped (emoji) are cut on the written
-    result too; the exit statuses, heads and digests are kept, so the build stays proven."""
-    emoji = "\U0001f600" * 196
-    run: dict[str, Any] = {"tests": f"echo '{emoji}'", "system": f"echo '{emoji}'", "seconds": 60}
-    built = proved(tmp_path, "emoji", "commit:a.txt", run)
-    assert built["outcome"] == "built"
-    assert [(p["what"], p["exit"]) for p in built["proof"]] == [("tests", 0), ("system", 0)]
-    assert all(p["digest"] == sha256(str(run[p["what"]])) for p in built["proof"])
 
 
 def sha256(text: str) -> str:

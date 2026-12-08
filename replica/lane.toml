@@ -16,7 +16,3 @@ ci = "__WORKER_IMAGE__"
 [[repositories]]
 name = "replica/app"
 checks = []
-# The proof the worker runs on each build and fix (T1), in its proof container: the head holds a
-# commit beyond the seed (git's own tree is the "system" here) that changes a file, and that
-# commit is the scripted agent's build or fix.
-proof = { tests = "test \"$(git rev-list --count HEAD)\" -gt 1 && git diff --name-only HEAD~1 HEAD | grep -q .", system = "git show --stat --format=%s HEAD | grep -E 'build|fix'", seconds = 120 }

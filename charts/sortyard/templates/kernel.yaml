@@ -72,8 +72,9 @@ automountServiceAccountToken: false
 ---
 # What the jobs port calls in the worker namespace, and nothing else (tests/test_chart.py holds
 # this list to the requests the port really makes): a Job per dispatch with its brief
-# (ConfigMap) and its per-job token (Secret), the result read from the Job's pod, and the
-# metadata of the Secrets a lane declares. No access outside the namespace, no pod logs, no exec.
+# (ConfigMap) and its per-job token (Secret), the result read from the Job's pod, the logs of
+# that pod's containers (kept, masked, as the dispatch's log: owner intent I123), and the
+# metadata of the Secrets a lane declares. No access outside the namespace, no exec.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -89,6 +90,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete"]
