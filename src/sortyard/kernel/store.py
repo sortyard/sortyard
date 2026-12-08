@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
+from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]
@@ -326,16 +327,32 @@ class Items:
     def reviewed_commit(self, tenant: str, item: str) -> str | None:
         """The commit the item's last review gave its verdict on (trust T2): the head of the
         stay a reviewing stay left for with the outcome approved or findings, as the ledger
-        recorded that transition. None when no review gave a verdict."""
+        recorded that transition. A review of a fix's diff the rule fix-diff-review held for a
+        person counts once a person's closing answer (waive, defer, accept-out-of-scope) ended
+        that hold with no review since: the person accepted that head, so the merge does not
+        send it back to a review that would hold it again. None when no review gave a verdict."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT r.detail->>'head' FROM sortyard.item_run AS r"
-                " JOIN sortyard.event AS e ON e.id = r.event_id"
-                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
-                "   AND r.cause = 'outcome'"
-                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
-                " ORDER BY r.sequence DESC LIMIT 1",
-                (tenant, item),
+                "SELECT head FROM ("
+                "  SELECT r.sequence, r.detail->>'head' AS head FROM sortyard.item_run AS r"
+                "  JOIN sortyard.event AS e ON e.id = r.event_id"
+                "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
+                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
+                "  UNION ALL"
+                "  SELECT a.sequence, h.detail->>'head' FROM sortyard.item_run AS h"
+                "  JOIN sortyard.item_run AS a"
+                "    ON a.workspace_id = h.workspace_id AND a.item_id = h.item_id"
+                "   AND a.sequence > h.sequence"
+                "  WHERE h.workspace_id = %(w)s AND h.item_id = %(i)s"
+                "    AND h.from_state = 'reviewing' AND h.detail->>'rule' = %(rule)s"
+                "    AND a.detail->'closed'->>'answer' = ANY(%(closing)s)"
+                "    AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS x"
+                "      WHERE x.workspace_id = h.workspace_id AND x.item_id = h.item_id"
+                "        AND x.sequence > h.sequence AND x.sequence < a.sequence"
+                "        AND x.state = 'reviewing')"
+                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                {"w": tenant, "i": item, "rule": FIX_DIFF_RULE, "closing": list(CLOSING)},
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
