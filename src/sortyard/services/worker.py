@@ -483,6 +483,10 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
             raise WorkerError(f"the review approves with an empty {part}: not an approval")
 
 
+# The name of a runner doctrine rule a review finding says it breaks (R1, R2, ...).
+RULE = re.compile(r"R[0-9]{1,2}")
+
+
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
@@ -496,6 +500,9 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
+    rule = finding.get("rule") if isinstance(finding, Mapping) else None
+    if isinstance(rule, str) and RULE.fullmatch(rule.strip()):  # the doctrine rule it breaks
+        kept["rule"] = rule.strip()
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
