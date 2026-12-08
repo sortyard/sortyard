@@ -106,6 +106,8 @@ from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
 
+# Seconds one request of the log collector to the cluster may take (I123).
+LOG_TIMEOUT = 5.0
 REQUIRED = (
     "SORTYARD_ENGINE_TARGET",
     "SORTYARD_DATABASE_HOST",
@@ -254,9 +256,9 @@ class Settings:
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
         )
 
-    def jobs(self) -> Jobs:
+    def jobs(self, timeout: float = 15.0) -> Jobs:
         if self.kube_url is None:
-            return KubeJobs.in_cluster(self.jobs_namespace)
+            return KubeJobs.in_cluster(self.jobs_namespace, timeout=timeout)
         token_file = pathlib.Path(str(self.kube_token_file))
         context = (
             ssl.create_default_context(cafile=self.kube_ca_file) if self.kube_ca_file else None
@@ -266,6 +268,7 @@ class Settings:
             self.jobs_namespace,
             token=lambda: token_file.read_text().strip(),
             context=context,
+            timeout=timeout,
         )
 
 
@@ -337,7 +340,10 @@ def assemble(settings: Settings) -> Runtime:
     jobs = settings.jobs()
     return build(
         credentials=credential_pool(settings, jobs),
-        mask=redaction.masked,  # each Job's log is kept masked with the one redaction (I123)
+        # Each Job's log is kept masked with the one redaction (I123), its pods read with a
+        # request timeout of their own so a slow log never holds the collector's pass long.
+        mask=redaction.masked,
+        log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
         github=github,
@@ -355,8 +361,10 @@ async def serve(
     *,
     stop: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    collect_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> int:
-    """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1)."""
+    """Run the worker, the observer loop and the log collector's loop (paced by
+    `collect_sleep`) until `stop` is set (0) or one of them ends (1)."""
     runtime = assemble(settings)
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
@@ -368,6 +376,12 @@ async def serve(
             runtime.observer(engine).run(settings.interval, sleep), name="observer"
         ),
     ]
+    if runtime.collector is not None:
+        tasks.append(
+            asyncio.create_task(
+                runtime.collector.run(settings.interval, collect_sleep), name="job-logs"
+            )
+        )
     jobs = settings.jobs()
     launcher = sign_in_launcher.from_env(jobs) if isinstance(jobs, KubeJobs) else None
     if launcher is not None:

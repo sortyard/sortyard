@@ -3,16 +3,19 @@
     sortyard logs ITEM [--dispatch N] [--follow] [--every SECONDS]
 
 `logs` prints the log of one dispatch of the item's worker Job (a build, a fix or a review), as
-the kernel kept it, masked: by default the item's latest dispatch that has a log. With `--follow`
-it keeps reading while the Job runs and prints each line as it is kept, and exits once the Job has
-ended and its last line is printed. Without it, it prints what is kept now and exits. Each line is
-printed as `<time> <container>: <text>`.
+the kernel kept it, masked: by default the dispatch the API names (the item's open build, fix or
+review, before its first line too; else its latest dispatch with a log). Without `--follow` it
+prints all that is kept now and exits. With it, it keeps reading while the Job runs and prints
+each line as it is kept, and exits once the Job has ended and its last line is printed; or, when
+the Job or its pod was gone before its last lines could be read, says so and exits 3. Each line
+is printed as `<time> <container>: <text>`.
 
 It is a client of the public API (`getItemLog`) and of nothing else, configured as
 `sortyard-backlog` is: `SORTYARD_URL` is the API base, `SORTYARD_WORKSPACE` the workspace and
 `SORTYARD_TOKEN` the bearer token, which is sent only to that base and never printed.
 
-Exit codes: 0 ok, 1 when the API refused (or could not be reached), 2 for usage.
+Exit codes: 0 ok, 1 when the API refused (or could not be reached), 2 for usage, 3 when a
+followed log ended incomplete.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from sortyard.services.backlog import OK, REFUSED, USAGE, Client, Refused, quote
 
 #: Seconds between two reads of a followed log.
 EVERY = 2.0
+#: A followed log ended with its source gone before its last lines were read.
+INCOMPLETE = 3
 
 
 def follow_log(
@@ -39,9 +44,11 @@ def follow_log(
     follow: bool,
     every: float,
     emit: Callable[[str], None],
+    emit_error: Callable[[str], None] = print,
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
-    """Print the dispatch's log from its first line; following, until it is complete."""
+    """Print the dispatch's log from its first line: all of it kept now, or, following, until
+    it has ended (`INCOMPLETE` when it ended without its last lines)."""
     after = 0
     while True:
         query = {"after": str(after)} | ({"dispatch": str(dispatch)} if dispatch else {})
@@ -52,9 +59,17 @@ def follow_log(
         for line in answer["lines"]:
             emit(f"{line['at']} {line['container']}: {line['text']}")
         after = int(answer["next"])
-        if answer["complete"] or not follow:
+        if answer.get("incomplete"):
+            if follow:
+                emit_error(
+                    f"sortyard: the log of dispatch {dispatch} of {item} ended incomplete: its Job"
+                    " or pod was gone before its last lines could be read"
+                )
+                return INCOMPLETE
             return OK
-        if not answer["lines"]:
+        if answer["complete"] or (not follow and not answer["lines"]):
+            return OK  # the end, or (not following) all that is kept now
+        if follow and not answer["lines"]:
             sleep(every)
 
 
@@ -100,7 +115,13 @@ def main(
     client = Client(env["URL"], env["WORKSPACE"], token)
     try:
         return follow_log(
-            client, args.item, args.dispatch, follow=args.follow, every=args.every, emit=emit
+            client,
+            args.item,
+            args.dispatch,
+            follow=args.follow,
+            every=args.every,
+            emit=emit,
+            emit_error=lambda line: emit(line, err_stream),
         )
     except Refused as refused:
         emit("\n".join(refused.lines()), err_stream)

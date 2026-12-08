@@ -50,8 +50,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import math
 import re
 import time
 import urllib.error
@@ -83,7 +81,6 @@ from sortyard.kernel.item import (
     log_of,
 )
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
-from sortyard.kernel.store import LogMark
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -96,7 +93,6 @@ from sortyard.lane.jobs import (
     TOKEN_KEY,
     Jobs,
     JobsError,
-    JobStatus,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -237,25 +233,6 @@ _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
-log = logging.getLogger("sortyard.lane.worker")
-
-# A Job's log (owner intent I123, the job-log addendum): read in pieces of at most LOG_READ bytes
-# per container, at most LOG_READS of them per container in one look; a read from where the
-# last kept line was overlaps it by LOG_OVERLAP seconds (the node's clock and ours may differ;
-# what is read twice is kept once).
-LOG_READ, LOG_READS, LOG_OVERLAP = 256 * 1024, 8, 2
-# A line of a log read with timestamps: the RFC 3339 time it was printed, a space, the text.
-_STAMPED = re.compile(
-    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d) ?(.*)", re.DOTALL
-)
-_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
-# What a line inside a private key is kept as: the one redaction's mask (sortyard.redaction.MASK,
-# which the kernel does not import: the redaction is handed to it, `Launcher`'s `mask`).
-KEY_MASK = "***"
-# Masks credential-shaped text in a line (sortyard.redaction.masked).
-Mask = Callable[[str], str]
-
 # Mints a token for one repository ("owner/name") with the named permissions.
 TokenSource = Callable[[str, Mapping[str, str]], str]
 
@@ -339,49 +316,6 @@ class CredentialPool(Protocol):
     def exhaust(self, slot: str, marker: str, until: str) -> None:
         """Mark the credential out of capacity until `until` (ISO 8601), for this write of it
         (`marker`): a rotation or a removal ends the mark."""
-
-
-class LogSink(Protocol):
-    """Where a dispatch's Job log is kept (`sortyard.kernel.store.JobLogs`)."""
-
-    def mark(self, tenant: str, item: str, dispatch: int) -> LogMark:
-        """Where the dispatch's log stands."""
-
-    def append(
-        self, tenant: str, item: str, dispatch: int, lines: Sequence[tuple[str, Any, str]]
-    ) -> int:
-        """Keep the lines (container, time, masked text) not kept already."""
-
-    def complete(self, tenant: str, item: str, dispatch: int) -> None:
-        """Mark the dispatch's log complete."""
-
-
-def stamped(line: str) -> tuple[datetime | None, str]:
-    """A log line read with timestamps: the time it was printed (to the microsecond) and its
-    text; no time when the line carries none."""
-    found = _STAMPED.fullmatch(line)
-    if found is None:
-        return None, line
-    whole, fraction, zone, text = found.groups()
-    micro = (fraction or "0")[:6].ljust(6, "0")
-    at = datetime.fromisoformat(f"{whole}.{micro}{'+00:00' if zone == 'Z' else zone}")
-    return at, text
-
-
-def masked_lines(texts: Sequence[str], in_key: bool, mask: Mask) -> tuple[list[str], bool]:
-    """`texts` (lines of one container, in order) masked one at a time with the one redaction
-    (S1); a private key printed over several lines is masked whole, its BEGIN line on (`in_key`:
-    the lines before ended inside one). The masked lines and whether they end inside a key."""
-    out = []
-    for text in texts:
-        if in_key:
-            out.append(KEY_MASK)
-            in_key = not _KEY_END.search(text)
-            continue
-        begins = [m.end() for m in _KEY_BEGIN.finditer(text)]
-        in_key = bool(begins) and not _KEY_END.search(text, begins[-1])
-        out.append(mask(text))
-    return out, in_key
 
 
 @dataclass(frozen=True)
@@ -991,15 +925,8 @@ class Launcher:
         credentials: CredentialPool | None = None,
         reviewed: Callable[[str, str, str], str | None] | None = None,
         reviewed_commit: Callable[[str, str], str | None] | None = None,
-        logs: LogSink | None = None,
-        mask: Mask | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        # Where each dispatch's Job log is kept (I123), and the one redaction every line of it is
-        # masked with before it is kept; without either no log is collected.
-        self._logs, self._mask = logs, mask
-        # The containers whose log, as last read, ended inside a private key (by dispatch).
-        self._in_key: set[tuple[str, str, int, str]] = set()
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
@@ -1175,7 +1102,6 @@ class Launcher:
         if (status is None or status.phase != RUNNING) and (on := self._current(name)) != name:
             status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
-            self._collect(stay, name, final=False)
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if minted is not None and not (
                 minted.isdigit() and now - int(minted) < self._config.token_age
@@ -1183,29 +1109,6 @@ class Launcher:
                 self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         self._jobs.delete_secret(name)
-        # Its last lines are kept before any outcome is given, and the log is then complete
-        # unless the dispatch goes on in another Job (a capacity failover). A Job that is not
-        # there completes a log only once one was kept: the stay is open before its owner has
-        # launched the Job, and a look can come in between.
-        self._collect(stay, name, final=True)
-        reply = self._ended_reply(stay, name, status)
-        if reply is not None or (status is None and self._logged(stay)):
-            self._complete(stay)
-        return reply
-
-    def _logged(self, stay: Payload) -> bool:
-        """Whether any line of the stay's dispatch log is kept."""
-        if self._logs is None:
-            return False
-        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
-        try:
-            return bool(self._logs.mark(tenant, item, dispatch).last)
-        except Exception:
-            return False
-
-    def _ended_reply(self, stay: Payload, name: str, status: JobStatus | None) -> Payload | None:
-        """What `observe` gives for a dispatch whose Job `name` is not running."""
-        tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         if status is None:
             return None
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
@@ -1232,69 +1135,6 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
-
-    def _collect(self, stay: Payload, name: str, *, final: bool) -> None:
-        """Keep the new lines the Job `name` of the stay's dispatch printed, masked (I123). A
-        line not ended yet is left for the next look, unless the Job has ended (`final`). Never
-        raises: a log that cannot be read or kept is logged, and observing goes on."""
-        if self._logs is None or self._mask is None:
-            return
-        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
-        try:
-            for _ in range(LOG_READS):
-                mark = self._logs.mark(tenant, item, dispatch)
-                if mark.done:
-                    return
-                now = time.time()  # the node's clock, not the kernel's: the real one
-                since = {
-                    step: math.ceil(now - at.timestamp()) + LOG_OVERLAP
-                    for step, (at, _) in mark.last.items()
-                }
-                read = self._jobs.logs(name, since, LOG_READ)
-                lines: list[tuple[str, Any, str]] = []
-                for step, text in read.items():
-                    whole = text.split("\n")
-                    tail = whole.pop()  # "" after a last newline; else a line not ended yet
-                    if tail and (final or (not whole and len(text.encode()) >= LOG_READ)):
-                        whole.append(tail)  # the Job ended, or one line fills a whole read
-                    pairs = [stamped(line) for line in whole if line]
-                    at_last = mark.last.get(step, (None, 0))[0]
-                    stamps = [at or at_last or datetime.now(UTC) for at, _ in pairs]
-                    held = (tenant, item, dispatch, step)
-                    texts, in_key = masked_lines(
-                        [text for _, text in pairs], held in self._in_key, self._mask
-                    )
-                    (self._in_key.add if in_key else self._in_key.discard)(held)
-                    lines += [(step, at, text) for at, text in zip(stamps, texts, strict=True)]
-                kept = self._logs.append(tenant, item, dispatch, lines) if lines else 0
-                if not kept or all(len(text.encode()) < LOG_READ for text in read.values()):
-                    return  # nothing new, or all of it read
-        except Exception as error:
-            log.warning(
-                "keeping the log of %s (%s, dispatch %s) failed: %s: %s",
-                name,
-                item,
-                dispatch,
-                type(error).__name__,
-                error,
-            )
-
-    def _complete(self, stay: Payload) -> None:
-        """Mark the stay's dispatch log complete; a failure is logged, never raised."""
-        if self._logs is None:
-            return
-        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
-        try:
-            self._logs.complete(tenant, item, dispatch)
-            self._in_key = {held for held in self._in_key if held[:3] != (tenant, item, dispatch)}
-        except Exception as error:
-            log.warning(
-                "completing the log of %s (dispatch %s) failed: %s: %s",
-                item,
-                dispatch,
-                type(error).__name__,
-                error,
-            )
 
     def _current(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""

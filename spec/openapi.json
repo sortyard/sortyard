@@ -16903,7 +16903,7 @@
                           "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
                         },
                         "log": {
-                          "description": "Where getItemLog serves the log of the dispatch the stop came from (the item's latest dispatch whose worker Job left one): `/v1/workspaces/{workspace_id}/items/{item_id}/log?dispatch=N`; null when no Job of the item left a log.",
+                          "description": "Where getItemLog serves the log of the dispatch the stop came from (the item's latest stay in `phase`): `/v1/workspaces/{workspace_id}/items/{item_id}/log?dispatch=N`, each segment percent-encoded; null when that dispatch has no log.",
                           "type": [
                             "string",
                             "null"
@@ -17746,7 +17746,7 @@
         "tags": [
           "Work"
         ],
-        "description": "What the containers of one dispatch's worker Job (clone, agent, push; a build, a fix or a review, its capacity failovers included) printed, kept by the kernel while the Job runs and once more when it ends, so it is read the same once the pod is gone (owner intent I123, the job-log addendum). Each line is masked once, as it is written, with the one redaction every item read uses (credential-shaped text replaced by `***`); nothing unmasked is stored. A dispatch keeps at most 2 MiB of text: past that one `[log truncated ...]` line from the container `sortyard` ends it. `dispatch` names the dispatch (getItem's `stop.log` links to the one a stop came from; listItemRuns gives each stay's); absent, the item's latest dispatch that has a log, and `dispatch` is null in the answer when none has. Lines come in the order kept, `after` the last `seq` read and at most 1000 at a time: `next` is the `after` of the next read. `complete` is true once the Job has ended, its last lines are kept and this answer reaches the last of them: a reader that follows a running Job reads again with `after` until then (`sortyard logs ITEM --follow`). A caller confined to a project reads only that project's items.",
+        "description": "What the containers of one dispatch's worker Jobs (clone, agent, push; a build, a fix or a review, its capacity failovers included) printed, kept by the kernel's log collector while the Jobs run and once more after they end, so it is read the same once the pods are gone (owner intent I123, the job-log addendum). The text is masked once, as it is written, with the one redaction every item read uses (credential-shaped text replaced by `***`), and served as stored; nothing unmasked is stored. Text a credential spanned over several printed lines is one line here, newlines inside. A dispatch keeps at most 2 MiB of text: past that one `[log truncated ...]` line from the container `sortyard` ends it. `dispatch` names the dispatch (getItem's `stop.log` links to the one a stop came from; listItemRuns gives each stay's); absent, the item's open build, fix or review stay's (before its first line too), else its latest dispatch that has a log, and `dispatch` is null in the answer when there is neither. Lines come in the order kept, after the line `after` and at most 1000 at a time: `next` is the `after` of the next read. `complete` is true once the Jobs have ended, their last lines are kept and this answer reaches the last of them; `incomplete` is true instead when a Job or its pod was gone before its last lines were read: the log will not grow, and is not whole. A reader that follows a running Job reads again with `after` until one of them is true (`sortyard logs ITEM --follow`). A caller confined to a project reads only that project's items.",
         "parameters": [
           {
             "name": "dispatch",
@@ -17756,7 +17756,8 @@
               "type": "integer",
               "minimum": 1,
               "description": "The dispatch whose log is read; absent: the item's latest that has one.",
-              "x-sortyard-api-defined": true
+              "x-sortyard-api-defined": true,
+              "maximum": 999999999
             },
             "description": "The dispatch whose log is read; absent: the item's latest that has one."
           },
@@ -17768,7 +17769,8 @@
               "type": "integer",
               "minimum": 0,
               "description": "Only lines after this one (its `seq`).",
-              "x-sortyard-api-defined": true
+              "x-sortyard-api-defined": true,
+              "maximum": 999999999
             },
             "description": "Only lines after this one (its `seq`)."
           }
@@ -17786,14 +17788,15 @@
                     "dispatch",
                     "lines",
                     "next",
-                    "complete"
+                    "complete",
+                    "incomplete"
                   ],
                   "properties": {
                     "item_id": {
                       "type": "string"
                     },
                     "dispatch": {
-                      "description": "The dispatch read; null when the item has no log yet.",
+                      "description": "The dispatch read; null when the item has no open build, fix or review stay and no log.",
                       "type": [
                         "integer",
                         "null"
@@ -17827,7 +17830,7 @@
                             "format": "date-time"
                           },
                           "text": {
-                            "description": "The line, masked.",
+                            "description": "The line as kept: masked once, when it was written.",
                             "type": "string"
                           }
                         }
@@ -17840,6 +17843,10 @@
                     },
                     "complete": {
                       "description": "The Job has ended, its log is kept whole, and this answer reaches its last line.",
+                      "type": "boolean"
+                    },
+                    "incomplete": {
+                      "description": "The log ended with a Job or its pod gone before its last lines were read, and this answer reaches its last kept line.",
                       "type": "boolean"
                     }
                   }

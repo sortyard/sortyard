@@ -72,6 +72,7 @@ INFRASTRUCTURE = {
     "owner_claim",
     "job_log",
     "job_log_line",
+    "job_log_cursor",
 }
 
 

@@ -85,6 +85,7 @@ from sortyard.lane.github import (
     base_green,
     branch_of,
 )
+from sortyard.lane.joblog import LogCollector, Mask
 from sortyard.lane.jobs import Jobs, JobsError
 from sortyard.lane.worker import (
     BUILD,
@@ -142,6 +143,8 @@ class Runtime:
     items: Items
     gaps: PgGapRegistry
     table: StateTable | None = None
+    #: Keeps each dispatch's Job log (I123), a loop beside the observer; None: none is kept.
+    collector: LogCollector | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -166,15 +169,18 @@ def build(
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
     credentials: worker.CredentialPool | None = None,
-    mask: worker.Mask | None = None,
+    mask: Mask | None = None,
+    log_jobs: Jobs | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
     provider's status read: true when down, false when operational, none when not read.
     `credentials` is the pool of stored credentials Jobs run on (SY-DEC-031); none: lane
-    secrets alone. `mask` is the one redaction (sortyard.redaction.masked): with it each
-    dispatch's Job log is kept, masked, in the same database (I123); without it none is."""
+    secrets alone. `mask` is the one redaction (sortyard.redaction.masked): with it the runtime
+    has a log collector that keeps each dispatch's Job log masked in the same database (I123),
+    reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
+    `jobs`); without it none is kept."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -208,8 +214,6 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
-        logs=JobLogs(connect) if mask is not None else None,
-        mask=mask,
     )
     preflight = Preflight(
         lookup=needs,
@@ -431,4 +435,11 @@ def build(
         return reply if extra is None else {**reply, "detail": extra}
 
     looks = {owner: current(look) for owner, look in looks.items()}
-    return Runtime(owners, looks, decide, record, items, gaps, table)
+    collector = (
+        None
+        if mask is None
+        else LogCollector(
+            jobs=log_jobs or jobs, logs=JobLogs(connect), stays=items.open_stays, mask=mask
+        )
+    )
+    return Runtime(owners, looks, decide, record, items, gaps, table, collector)

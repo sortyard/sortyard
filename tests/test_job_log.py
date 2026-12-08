@@ -2,17 +2,20 @@
 read live and after the pod is gone.
 
 All of ours is real and in-process (tests/runtime_harness.py): the API service, the kernel
-service with its observer loop, the engine, a fresh Postgres, and the real `sortyard-worker`
-entry point running the Job's three containers. The outside is the strict Kubernetes fake
-(tests/fake_jobs.py), which keeps what each container prints as a kubelet would and serves it as
-the API server's documented pod log read. The operator's side is the real `sortyard logs`
-command line against the real API.
+service with its observer and its log collector, the engine, a fresh Postgres, and the real
+`sortyard-worker` entry point running the Job's three containers, whose output reaches the
+strict Kubernetes fake (tests/fake_jobs.py) line by line as they print it, as a kubelet keeps a
+container's log. The operator's side is the real `sortyard logs` command line against the API.
 
-The flow: an item's build Job runs; while it runs its agent prints lines (one of them holding a
-credential), and `sortyard logs ITEM --follow`, started before, prints them as the observer keeps
-them; the Job ends, the follow prints its last lines and exits 0; the log is complete, masked at
-rest and in every read; it is still read whole after the Job and its pod are deleted; and the
+The flow: an item's build Job runs; its agent prints a line holding a credential and runs on;
+`sortyard logs ITEM --follow`, started before, prints that line masked while the agent still
+runs; the agent ends, the follow prints the last lines and exits 0; the log is complete, masked
+at rest and in every read; it is read the same after the Job and its pod are deleted; and the
 item's stop (its build changed nothing: a person decides) links to that dispatch's log.
+
+The other tests hold the collector to the rest of the review of #248: masking across lines and
+restarts, a burst larger than any one read, a log whose pod is gone (incomplete, and a follower
+that says so), and the command line and API reads.
 """
 
 from __future__ import annotations
@@ -21,17 +24,27 @@ import asyncio
 import io
 import pathlib
 import threading
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import psycopg
 import pytest
 
-from sortyard.lane.jobs import ITEM_LABEL, KubeJobs
-from sortyard.lane.worker import item_label
+from sortyard.api.handlers import log_path
+from sortyard.kernel.store import LOG_SELF, LOG_TRUNCATED, JobLogs, read_log
+from sortyard.lane.joblog import LogCollector, take
+from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
+from sortyard.lane.worker import WorkerConfig, item_label, job_name, manifest
+from sortyard.redaction import masked
 from sortyard.services import cli
-from tests.api_harness import WS
+from tests.api_harness import ITEM as SEEDED
+from tests.api_harness import WS, Api, running_api
+from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 from tests.test_api_contract import check_response
+from tests.worker_harness import LANE
 
 ITEM = "LOG-1"
 SECRET = "ghp_" + "A1b2C3d4E5" * 4  # credential-shaped: a GitHub token by its prefix
@@ -50,10 +63,10 @@ def job_of(w: World) -> str | None:
 class Follow:
     """`sortyard logs ITEM --follow` running beside the test, as an operator's terminal."""
 
-    def __init__(self) -> None:
+    def __init__(self, item: str = ITEM) -> None:
         self.out, self.err = io.StringIO(), io.StringIO()
         self.code: int | None = None
-        argv = ["logs", ITEM, "--follow", "--every", "0.05"]
+        argv = ["logs", item, "--follow", "--every", "0.05"]
         self.thread = threading.Thread(target=self._run, args=(argv,), daemon=True)
         self.thread.start()
 
@@ -72,20 +85,26 @@ async def until(what: str, check: Any, seconds: float = 30.0) -> None:
         await asyncio.sleep(0.05)
 
 
+def use_api(monkeypatch: pytest.MonkeyPatch, base: str, token: str) -> None:
+    monkeypatch.setenv("SORTYARD_URL", base)
+    monkeypatch.setenv("SORTYARD_WORKSPACE", WS)
+    monkeypatch.setenv("SORTYARD_TOKEN", token)
+
+
 @requires_postgres
 def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_the_stop(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Job's containers print (a credential among it); `sortyard logs ITEM --follow` prints
-    the lines live and exits once the Job has ended; the log is complete, masked, survives the
-    Job and its pod, and the item's stop links to it."""
+    """A Job's agent prints a credential and runs on; `sortyard logs ITEM --follow` prints the
+    line masked while it runs and exits once the Job has ended; the log is complete, masked,
+    survives the Job and its pod, and the item's stop links to it."""
+    gate = tmp_path / "let-the-agent-end"
 
     async def scenario() -> None:
-        # The build agent says something and commits nothing: no-change, a person decides.
-        async with world(tmp_path, adopted=None, actions={"build": f"say:{SAID}"}) as w:
-            monkeypatch.setenv("SORTYARD_URL", w.api.base)
-            monkeypatch.setenv("SORTYARD_WORKSPACE", WS)
-            monkeypatch.setenv("SORTYARD_TOKEN", w.api.tokens["viewer"])
+        # The agent prints, waits for the gate, and commits nothing: no-change, a person decides.
+        actions = {"build": f"say-wait:{SAID}:{gate}"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            use_api(monkeypatch, w.api.base, w.api.tokens["viewer"])
             w.held.add(ITEM)  # the pod does not run its worker yet
             assert w.admit(ITEM).status == 201
             service = Service(w)
@@ -93,27 +112,35 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
                 await drive(w, service, lambda: job_of(w) is not None, "the build Job")
                 job = job_of(w)
                 assert job is not None
-                follow = Follow()  # before anything is printed: it waits for the log
-                # The agent container prints while the Job runs: a line, and one not ended.
-                w.cluster.write(job, "agent", f"live: {SAID}\nhalf a li")
-                await service.run_pass()
-                await until("the live line", lambda: "live: pushing with" in follow.printed())
-                live = follow.printed()
-                assert not w.cluster.get("job", job)["status"].get("conditions")  # still running
-                assert follow.code is None and follow.thread.is_alive()
-                assert SECRET not in live and "live: pushing with *** now" in live
-                assert "half a li" not in live  # a line is kept once it has ended
-                # The pod runs its worker to the end; the build changed nothing.
+                await service.collect_pass()  # the dispatch has a log before its first line
+                follow = Follow()
                 w.held.discard(ITEM)
+                running = asyncio.create_task(w.turn())  # the pod runs its worker
+                for _ in range(600):  # the collector passes while the agent runs
+                    if "pushing with" in follow.printed():
+                        break
+                    await service.collect_pass()
+                    await asyncio.sleep(0.05)
+                live = follow.printed()
+                assert "agent: pushing with *** now" in live and SECRET not in live
+                assert not running.done() and not gate.exists()  # the agent is still running
+                assert not w.cluster.get("job", job)["status"].get("conditions")
+                assert follow.code is None and follow.thread.is_alive()
+                gate.touch()  # the agent ends
+                await running
                 await drive(w, service, lambda: w.states().get(ITEM) == "decision", "the decision")
+                for _ in range(100):  # the stay has closed: the log ends
+                    if follow.code is not None:
+                        break
+                    await service.collect_pass()
+                    await asyncio.sleep(0.05)
             finally:
                 await service.kill()
             await asyncio.to_thread(follow.thread.join, 30)
             assert follow.code == 0, follow.err.getvalue()
             printed = follow.printed()
             assert SECRET not in printed and printed.startswith(live)
-            # The line not ended goes on with what the worker's agent printed next.
-            assert "agent: half a lipushing with *** now" in printed
+            assert "push: " in printed and "clone: " in printed
             assert w.api.tokens["viewer"] not in printed
 
             # Read back: complete, every container's lines, masked; nothing unmasked at rest.
@@ -121,7 +148,7 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
             assert read.status == 200, read.body
             check_response("getItemLog", read)
             body = read.body
-            assert body["complete"] is True and body["item_id"] == ITEM
+            assert body["complete"] is True and body["incomplete"] is False
             dispatch = body["dispatch"]
             assert {line["container"] for line in body["lines"]} >= {"clone", "agent", "push"}
             assert [line["seq"] for line in body["lines"]] == list(range(1, body["next"] + 1))
@@ -137,7 +164,7 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
             KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token).delete(job)
             assert w.cluster.names("job") == [] and w.cluster.names("pod") == []
             assert w.api.ws("GET", f"/items/{ITEM}/log", "viewer").body == body
-            code, again = await asyncio.to_thread(run_logs)
+            code, again = await asyncio.to_thread(run_logs, ITEM)
             assert code == 0 and again == printed
 
             # The item stopped (a decision), and its stop links to the dispatch's log.
@@ -150,9 +177,177 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
     asyncio.run(scenario())
 
 
-def run_logs() -> tuple[int, str]:
+def run_logs(item: str, *more: str) -> tuple[int, str]:
     out = io.StringIO()
-    return cli.main(["logs", ITEM], stdout=out), out.getvalue()
+    return cli.main(["logs", item, *more], stdout=out, stderr=io.StringIO()), out.getvalue()
+
+
+# -- the collector against the Kubernetes fake and a migrated database -------------------------
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def connect(api: Api) -> Any:
+    return lambda: psycopg.connect(api.conninfo)
+
+
+def launched(cluster: FakeCluster, dispatch: int = 1) -> str:
+    """The seeded item's Job of `dispatch`, as the launcher makes it."""
+    name = job_name(WS, SEEDED, dispatch)
+    config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+    labels = {ITEM_LABEL: item_label(WS, SEEDED), DISPATCH_LABEL: str(dispatch)}
+    for secret in ("deploy-token", "model-api-key"):
+        if ("secret", secret) not in cluster.objects:
+            cluster.add_secret(secret, {"DEPLOY_TOKEN": "v", "MODEL_API_KEY": "v"})
+    jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    jobs.launch(manifest(name, LANE, config, 1800, labels), brief="{}", token=str, stamp="1")
+    return name
+
+
+def collector(api: Api, cluster: FakeCluster, stays: list[dict[str, Any]]) -> LogCollector:
+    jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    return LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: stays, mask=masked)
+
+
+def lines(api: Api, dispatch: int = 1) -> list[str]:
+    with api.db() as conn:
+        return [line["text"] for line in read_log(conn, WS, SEEDED, dispatch, 0, 10_000).lines]
+
+
+STAY = {"tenant": WS, "item": SEEDED, "dispatch": 1, "owner": "executor"}
+
+
+@requires_postgres
+def test_a_burst_larger_than_any_read_once_was_is_kept_whole(api: Api) -> None:
+    """600 lines of 600 bytes (more than the 256 KiB a read once asked for) printed at once are
+    kept whole and in order, each once, over passes that overlap."""
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        burst = [f"{n:05d} " + "x" * 594 for n in range(600)]
+        cluster.write(job, "agent", "".join(f"{line}\n" for line in burst))
+        keeper = collector(api, cluster, [STAY])
+        assert keeper.run_pass() == 600
+        cluster.write(job, "agent", "after\n")
+        assert keeper.run_pass() == 1 and keeper.run_pass() == 0
+        assert lines(api) == [*burst, "after"]
+        assert cluster.violations == []
+
+
+@requires_postgres
+def test_a_credential_over_two_lines_is_masked_whole_and_a_restart_reads_held_lines_again(
+    api: Api,
+) -> None:
+    """A value on the line after its name, and a private key printed over reads, are held until
+    their rest is printed, then masked as one; a collector that restarts in between (a new one)
+    keeps no state and reads the held lines again from the pod."""
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        cluster.write(job, "agent", "ready\nAPI_KEY=\n-----BEGIN RSA PRIVATE KEY-----\n")
+        assert collector(api, cluster, [STAY]).run_pass() == 1  # "ready"; the rest held
+        cluster.write(job, "agent", "MIIEowIBAAKCAQEA\n")
+        assert collector(api, cluster, [STAY]).run_pass() == 0  # restarted: still held
+        cluster.write(job, "agent", "-----END RSA PRIVATE KEY-----\nplainly done\n")
+        assert collector(api, cluster, [STAY]).run_pass() > 0
+        kept = "\n".join(lines(api))
+        assert "MIIEow" not in kept and "BEGIN RSA" not in kept and "plainly done" in kept
+        # The run (the name, its value: the key whole) masked as one record; others alone.
+        assert lines(api) == ["ready", "API_KEY=\n***", "plainly done"]
+        # A value on the next line: masked with its name, never kept bare.
+        cluster.write(job, "agent", "password:\n")
+        collector(api, cluster, [STAY]).run_pass()
+        cluster.write(job, "agent", "hunter2hunter2\n")
+        collector(api, cluster, [STAY]).run_pass()
+        assert "hunter2" not in "\n".join(lines(api))
+
+
+@requires_postgres
+def test_a_log_whose_pod_is_gone_ends_incomplete_and_a_follower_says_so(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stay closes and the pod is gone before the Job's last lines were read: the log
+    ends incomplete, the API says so, and `--follow` exits 3 with why."""
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        cluster.write(job, "agent", "one\n")
+        keeper = collector(api, cluster, [STAY])
+        keeper.run_pass()
+        cluster.write(job, "agent", "two, never read\n")
+        cluster.fail(job)  # the Job failed, and its pod is gone
+        keeper = collector(api, cluster, [])  # the stay has closed
+        keeper.run_pass()
+        read = api.ws("GET", f"/items/{SEEDED}/log?dispatch=1", "viewer")
+        assert read.status == 200 and read.body["incomplete"] is True
+        assert read.body["complete"] is False and [x["text"] for x in read.body["lines"]] == ["one"]
+        use_api(monkeypatch, api.base, api.tokens["viewer"])
+        follow = Follow(SEEDED)
+        follow.thread.join(30)
+        assert follow.code == cli.INCOMPLETE and "ended incomplete" in follow.err.getvalue()
+        assert "one" in follow.printed()
+
+
+@requires_postgres
+def test_a_failed_read_does_not_end_a_log_and_a_later_pass_ends_it_whole(api: Api) -> None:
+    """A read the cluster refuses ends nothing; the next pass reads the last lines and ends it."""
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        cluster.write(job, "agent", "last words\n")
+        cluster.finish(job, '{"outcome":"built"}')
+        cluster.refuse[("GET", "podlog")] = 500
+        collector(api, cluster, [STAY]).run_pass()  # open while its stay was
+        collector(api, cluster, []).run_pass()
+        assert JobLogs(connect(api)).unfinished() == [(WS, SEEDED, 1)]
+        del cluster.refuse[("GET", "podlog")]
+        collector(api, cluster, []).run_pass()
+        with api.db() as conn:
+            assert read_log(conn, WS, SEEDED, 1).complete
+        assert lines(api) == ["last words"]
+
+
+@requires_postgres
+def test_reads_keep_each_line_once_end_at_the_cap_and_page(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reads that overlap keep each line once (lines of one time counted); past the cap one
+    marker line ends the log; a plain `sortyard logs` reads every page; a query parameter that
+    is not a decimal whole number is refused."""
+    t0 = datetime(2026, 12, 8, tzinfo=UTC)
+    stamp = t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+    first, cursor = take(f"{stamp} one\n{stamp} two\n", None, final=False, mask=masked)
+    assert [text for _, text in first] == ["one", "two"] and cursor == (t0, 2)
+    again, after = take(
+        f"{stamp} one\n{stamp} two\n{stamp} three\n", cursor, final=False, mask=masked
+    )
+    assert [text for _, text in again] == ["three"] and after == (t0, 3)
+    assert take(f"{stamp} half", None, final=False, mask=masked) == ([], None)
+    assert take(f"{stamp} half", None, final=True, mask=masked)[0] == [(t0, "half")]
+
+    logs = JobLogs(connect(api), cap=40)
+    keep = [(t0 + timedelta(seconds=n), f"line {n}") for n in range(8)]
+    assert logs.keep(WS, SEEDED, 2, "j", "agent", None, keep, (t0, 1)) == 7  # 6 and the marker
+    assert lines(api, 2)[-1] == LOG_TRUNCATED and logs.state(WS, SEEDED, 2).done
+    with api.db() as conn:
+        assert read_log(conn, WS, SEEDED, 2).lines[-1]["container"] == LOG_SELF
+    # Kept only from the cursor it was read after: a second collector's copy keeps nothing.
+    assert logs.keep(WS, SEEDED, 3, "j", "agent", None, keep[:1], (t0, 1)) == 1
+    assert logs.keep(WS, SEEDED, 3, "j", "agent", None, keep[:1], (t0, 1)) == 0
+
+    many = [(t0, f"n{n}") for n in range(1001)]
+    JobLogs(connect(api)).keep(WS, SEEDED, 4, "j", "agent", None, many, (t0, 1001))
+    use_api(monkeypatch, api.base, api.tokens["viewer"])
+    code, printed = run_logs(SEEDED, "--dispatch", "4")
+    assert code == 0 and printed.count("\n") == 1001
+
+    for bad in ("%C2%B2", "-1", "1e3", "0x10", "9999999999", "+1"):
+        reply = api.ws("GET", f"/items/{SEEDED}/log?after={bad}", "viewer")
+        assert reply.status == 400, (bad, reply.status)
+    assert api.ws("GET", f"/items/{SEEDED}/log?dispatch=0", "viewer").status == 400
+
+
+def test_a_stop_link_encodes_its_segments() -> None:
+    assert log_path("ws a", "A/1", 3) == "/v1/workspaces/ws%20a/items/A%2F1/log?dispatch=3"
 
 
 def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,61 +357,7 @@ def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.Monkey
     err = io.StringIO()
     assert cli.main(["logs", ITEM], stderr=err) == 2
     assert "SORTYARD_URL" in err.getvalue()
-    monkeypatch.setenv("SORTYARD_URL", "http://127.0.0.1:9")  # nothing listens
-    monkeypatch.setenv("SORTYARD_WORKSPACE", WS)
-    monkeypatch.setenv("SORTYARD_TOKEN", "t0ken-value")
+    use_api(monkeypatch, "http://127.0.0.1:9", "t0ken-value")  # nothing listens
     err = io.StringIO()
     assert cli.main(["logs", ITEM], stderr=err) == 1
     assert "t0ken-value" not in err.getvalue()
-
-
-@requires_postgres
-def test_a_log_is_kept_once_whatever_overlaps_and_ends_at_its_cap_with_one_marker() -> None:
-    """Reads that overlap keep each line once (lines of one time counted); a private key
-    printed over lines is masked whole; past the cap one marker line ends the log."""
-    from datetime import UTC, datetime, timedelta
-
-    import psycopg
-
-    from sortyard.kernel.store import LOG_SELF, LOG_TRUNCATED, JobLogs, read_log
-    from sortyard.lane.worker import masked_lines
-    from sortyard.redaction import masked
-    from tests.api_harness import ITEM as SEEDED
-    from tests.api_harness import running_api
-
-    apis = running_api()
-    api = next(apis)
-    try:
-        logs = JobLogs(lambda: psycopg.connect(api.conninfo), cap=40)
-        t0 = datetime(2026, 12, 8, tzinfo=UTC)
-        t1 = t0 + timedelta(seconds=1)
-        first = [("agent", t0, "one"), ("agent", t0, "two")]
-        assert logs.append(WS, SEEDED, 1, first) == 2
-        # The next read overlaps: both lines of t0 again, then a third of t0 and one later.
-        again = [*first, ("agent", t0, "three"), ("agent", t1, "four"), ("push", t0, "p")]
-        assert logs.append(WS, SEEDED, 1, again) == 3
-        assert logs.append(WS, SEEDED, 1, again) == 0
-        texts, in_key = masked_lines(
-            ["key: -----BEGIN RSA PRIVATE KEY-----", "MIIEow", "-----END RSA PRIVATE KEY-----"],
-            False,
-            masked,
-        )
-        assert texts == ["key: ***", "***", "***"] and in_key is False
-        assert masked_lines(["-----BEGIN PRIVATE KEY-----"], False, masked)[1] is True
-        # Past 40 bytes: the marker, and nothing after it.
-        t2 = t1 + timedelta(seconds=1)
-        long = [("agent", t2, "x" * 30), ("agent", t2, "y")]
-        assert logs.append(WS, SEEDED, 1, long) == 1
-        assert logs.append(WS, SEEDED, 1, [("agent", t2 + timedelta(seconds=1), "z")]) == 0
-        assert logs.mark(WS, SEEDED, 1).done
-        with api.db() as conn:
-            lines, complete = read_log(conn, WS, SEEDED, 1)
-        assert [x["text"] for x in lines] == ["one", "two", "three", "four", "p", LOG_TRUNCATED]
-        assert lines[-1]["container"] == LOG_SELF and complete is False
-        logs.complete(WS, SEEDED, 1)
-        with api.db() as conn:
-            assert read_log(conn, WS, SEEDED, 1, after=5)[1] is True
-            assert read_log(conn, WS, SEEDED, 1, after=4)[1] is True
-            assert read_log(conn, WS, SEEDED, 1, after=4, limit=1)[1] is False
-    finally:
-        next(apis, None)

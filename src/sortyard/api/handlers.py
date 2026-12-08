@@ -16,6 +16,7 @@ import copy
 import json
 import os
 import re
+import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -61,6 +62,7 @@ from sortyard.kernel.store import (
     read_log,
     scope_of,
     scope_ready,
+    stay_log,
 )
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
@@ -1368,48 +1370,53 @@ def get_item_timeline(req: Request) -> Reply:
     )
 
 
+#: A whole-number query parameter: ASCII decimal digits, at most nine.
+WHOLE = re.compile(r"[0-9]{1,9}")
+
+
 def _whole(req: Request, name: str, low: int) -> int | None:
     """The query parameter `name` as a whole number of at least `low`; None when absent."""
     raw = req.query.get(name)
     if raw is None:
         return None
-    if not raw.isdigit() or int(raw) < low:
-        raise store.bad_request(f"{name} is a whole number from {low}")
+    if not WHOLE.fullmatch(raw) or int(raw) < low:
+        raise store.bad_request(f"{name} is a whole number from {low}, in decimal digits")
     return int(raw)
 
 
 def log_path(workspace: str, item: str, dispatch: int) -> str:
     """Where getItemLog serves the log of one dispatch of an item."""
-    return f"/v1/workspaces/{workspace}/items/{item}/log?dispatch={dispatch}"
+    ws, it = urllib.parse.quote(workspace, safe=""), urllib.parse.quote(item, safe="")
+    return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
 @handles("getItemLog")
 def get_item_log(req: Request) -> Reply:
-    """The log of one dispatch's worker Job (owner intent I123, the job-log addendum): what its
-    containers printed, as the kernel kept it, masked once when it was written. `dispatch`
-    defaults to the item's latest dispatch that has a log; `after` is the last line read."""
+    """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
+    their containers printed, as the kernel kept it. `dispatch` defaults to the item's open
+    worker stay's, else its latest that has a log; `after` is the last line read. The text is
+    served as it is stored: masked once, as it was written, with the one redaction (S1) every
+    item read uses."""
     item_id = load_item(req)
     after = _whole(req, "after", 0) or 0
     dispatch = _whole(req, "dispatch", 1)
     if dispatch is None:
         dispatch = log_dispatch(req.conn, req.workspace_id, item_id)
-    lines, complete = (
+    read = (
         read_log(req.conn, req.workspace_id, item_id, dispatch, after, LOG_PAGE)
         if dispatch is not None
-        else ([], False)
+        else None
     )
-    # Stored masked (S1); served through the same masking as every item read.
-    served = [
-        {**line, "at": line["at"].isoformat(), "text": _masked(line["text"])} for line in lines
-    ]
+    lines = [{**line, "at": line["at"].isoformat()} for line in (read.lines if read else [])]
     return Reply(
         200,
         {
             "item_id": item_id,
             "dispatch": dispatch,
-            "lines": served,
-            "next": served[-1]["seq"] if served else after,
-            "complete": complete,
+            "lines": lines,
+            "next": lines[-1]["seq"] if lines else after,
+            "complete": bool(read and read.complete),
+            "incomplete": bool(read and read.incomplete),
         },
     )
 
@@ -2148,8 +2155,8 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
         return None
     ref = (found.get("definitions") or {}).get("state-table")
     version = pinned.get("version") if isinstance(pinned, dict) else None
-    # The log of the dispatch the stop came from: the item's latest whose Job left one (I123).
-    logged = log_dispatch(conn, workspace, str(found["id"]))
+    # The log of the dispatch the stop came from: its latest stay in the phase (I123).
+    logged = None if phase is None else stay_log(conn, workspace, str(found["id"]), phase)
     return {
         "phase": phase,
         "log": None if logged is None else log_path(workspace, str(found["id"]), logged),

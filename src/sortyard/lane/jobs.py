@@ -109,11 +109,11 @@ class Jobs(Protocol):
     def refresh_secret(self, name: str, token: str, stamp: str) -> None:
         """Replace the token of the per-job secret, if the secret exists."""
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str]:
+    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
         """The log of each container of the Job's pod that has started, by container name:
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
-        (the first ones). Nothing when the Job has no pod."""
+        (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
 
 
 def _phase(job: Mapping[str, Any]) -> str:
@@ -151,6 +151,7 @@ class KubeJobs:
         *,
         root: pathlib.Path = IN_CLUSTER,
         environ: Mapping[str, str] = os.environ,
+        timeout: float = 15.0,
     ) -> KubeJobs:
         """The client a pod gets from its service account (the files under `root`)."""
         host, port = environ["KUBERNETES_SERVICE_HOST"], environ["KUBERNETES_SERVICE_PORT"]
@@ -160,6 +161,7 @@ class KubeJobs:
             namespace or (root / "namespace").read_text().strip(),
             token=lambda: (root / "token").read_text().strip(),
             context=ssl.create_default_context(cafile=str(root / "ca.crt")),
+            timeout=timeout,
         )
 
     def _call(
@@ -325,13 +327,13 @@ class KubeJobs:
         patch = {"metadata": {"annotations": {MINTED: stamp}}, "stringData": {TOKEN_KEY: token}}
         self._call("PATCH", f"{self._core}/secrets/{name}", patch, absent=404, content=MERGE_PATCH)
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str]:
+    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
         pods = sorted(
             self._labelled(f"{self._core}/pods", JOB_LABEL, name),
             key=lambda pod: str((pod.get("metadata") or {}).get("creationTimestamp") or ""),
         )
         if not pods:
-            return {}
+            return None
         pod = pods[-1]  # a Job runs one pod (backoffLimit 0): the latest, should there be more
         spec = pod.get("spec") or {}
         found: dict[str, str] = {}
@@ -341,9 +343,10 @@ class KubeJobs:
             if step in since:
                 query["sinceSeconds"] = str(max(1, int(since[step])))
             path = f"{self._core}/pods/{pod['metadata']['name']}/log"
-            # 400: the container has not started yet; 404: the pod is gone.
+            # 400: the container has not started yet. A pod gone meanwhile (404) is an error:
+            # its log was not read whole, and the next read finds it gone.
             raw = self._raw(
-                "GET", f"{path}?{urllib.parse.urlencode(query)}", absent=(400, 404), accept=LOG
+                "GET", f"{path}?{urllib.parse.urlencode(query)}", absent=400, accept=LOG
             )
             if raw is not None:
                 found[step] = raw.decode(errors="replace")

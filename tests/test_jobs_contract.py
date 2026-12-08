@@ -84,11 +84,12 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         cluster.write("sy-one-2", "clone", "cloned\n")
         cluster.write("sy-one-2", "agent", "first\nsecond, not ended")
         read = jobs.logs("sy-one-2", {"agent": 60}, 4096)
+        assert read is not None
         assert set(read) == {"clone", "agent"}
         stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z "
         assert re.fullmatch(f"{stamp}first\n{stamp}second, not ended", read["agent"])
-        assert jobs.logs("sy-one-2", {}, 10)["clone"] == read["clone"][:10]
-        assert jobs.logs("sy-none", {}, 4096) == {}
+        assert (jobs.logs("sy-one-2", {}, 10) or {})["clone"] == read["clone"][:10]
+        assert jobs.logs("sy-none", {}, 4096) is None
         cluster.finish("sy-one-2", '{"outcome":"built"}', exits={"agent": 3})
         # Each container's exit status is read with the result's message (fail-fast).
         exits = {"agent": 3, "push": 0}

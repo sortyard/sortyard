@@ -8,12 +8,14 @@ first argument says, so a test can assert on what the real entry point handed it
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pathlib
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from typing import Any
 
 from sortyard.kernel.capabilities import Lane, load
@@ -161,6 +163,16 @@ elif action == "review":
             {"key": "style", "text": "Second finding."}]}))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
+elif action.startswith("say-wait:"):
+    # say-wait:<line>:<gate>: prints the line at once, then runs on until the gate file is there.
+    import time
+
+    _, said, gate = action.split(":", 2)
+    print(said, flush=True)
+    for _ in range(2400):
+        if pathlib.Path(gate).exists():
+            break
+        time.sleep(0.05)
 elif action == "fail":
     sys.exit(3)
 elif action.startswith("hang:"):
@@ -250,7 +262,7 @@ def run_worker(
     *,
     token_in: str = "file",
     block_sigterm: bool = False,
-    printed: dict[str, str] | None = None,
+    forward: Callable[[str, str], None] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -261,30 +273,56 @@ def run_worker(
     With `token_in="env"` the token is instead put in the environment of all three, the agent
     step included: the worst a deployment could do. With `block_sigterm` the agent step starts
     with SIGTERM blocked, as the agent command it runs does, until that unblocks it. Given
-    `printed`, what each step printed (standard output, then standard error) is put in it by
-    step: its container's log.
+    `forward`, each line a step prints (standard output and standard error, as they come) is
+    handed to it with the step's name while the step runs: its container's log.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
     for step in ("clone", "agent", "push"):
-        done = subprocess.run(
-            [sys.executable, "-m", "sortyard.services.worker", step],
-            env=untrusted if step == "agent" else trusted,
-            preexec_fn=_block_sigterm if block_sigterm and step == "agent" else None,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        argv = [sys.executable, "-m", "sortyard.services.worker", step]
+        env = untrusted if step == "agent" else trusted
+        sigterm = _block_sigterm if block_sigterm and step == "agent" else None
+        if forward is None:
+            done = subprocess.run(
+                argv,
+                env=env,
+                preexec_fn=sigterm,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        else:
+            done = _streamed(argv, env, sigterm, functools.partial(forward, step))
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
-        if printed is not None:
-            printed[step] = done.stdout + done.stderr
         status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
             assert status == 0, "the agent container always exits 0"
         elif status != 0:
             break
     return status, text
+
+
+def _streamed(
+    argv: list[str], env: dict[str, str], preexec: Any, each: Callable[[str], None]
+) -> subprocess.CompletedProcess[str]:
+    """Run `argv`, handing each line it prints to `each` as it comes (both streams as one)."""
+    with subprocess.Popen(
+        argv,
+        env=env,
+        preexec_fn=preexec,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    ) as child:
+        assert child.stdout is not None
+        printed = []
+        for line in child.stdout:
+            printed.append(line)
+            each(line)
+        code = child.wait(timeout=120)
+    return subprocess.CompletedProcess(argv, code, "".join(printed), "")
 
 
 def _block_sigterm() -> None:

@@ -250,9 +250,10 @@ kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap 
 
 ### A worker Job's log
 
-While a build, fix or review Job runs, the kernel reads what its containers print every pass of
-its observer (15 s) and keeps it in Postgres, masked (`***` in place of credential-shaped text),
-up to 2 MiB per dispatch; it is read the same after the pod is gone. Read it with the API
+While a build, fix or review Job runs, the kernel's log collector reads what its containers print
+every 15 s and keeps it in Postgres, masked (`***` in place of credential-shaped text), up to
+2 MiB per dispatch; it is read the same after the pod is gone. A log whose Job or pod was gone
+before its last lines were read is marked incomplete, and `--follow` then exits 3. Read it with the API
 (`getItemLog`) or the `sortyard` command line, which ships in the image and installs with the
 package (`pip install` of this repository):
 
