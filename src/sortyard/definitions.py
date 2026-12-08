@@ -497,56 +497,47 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     table that lists none (one before D3) the request is unchecked, carrying neither: it names
     any answer, and the policy's answer counts when the decision state can apply it. Either way an
     answer counts only when it moves the item: not one to @origin, which returns a request to the
-    stay it interrupted, nor one to the state itself. The decision state is the one the stored
-    table puts first (JSONB key order), as the API and the workflow read it."""
-    # The decision state the API and the workflow use is the first of the stored table, whose
-    # record is JSONB: its keys in JSONB order (the shorter first, then by bytes), not the text's.
-    deciding = sorted((n for n, s in table.states.items() if s.decision), key=_jsonb_key)
+    stay it interrupted, nor one to the state itself.
+
+    Which decision state the API reads (the first of the stored JSONB record) and which the
+    workflow applies a request at (the first of the table as its payload hands it over, whose
+    keys are sorted) can differ when the table has more than one, so each pair of them is
+    checked: an answer the one offers must move the item at the other."""
+    deciding = [s for s in table.states.values() if s.decision]
     if not deciding:
         return [n for n, s in table.states.items() if s.owner == item.PERSON_OWNER]
-    decision = table.states[deciding[0]]
 
-    def moves(answer: str | None, at: str) -> bool:
-        # @origin sends a request back to the stay it interrupted: the item stays where it was.
-        target = decision.next.get(answer) if answer is not None else None
-        return target is not None and target not in (states.ORIGIN, at)
+    def answered(offering: states.State, applying: states.State, at: str, role: str) -> bool:
+        def moves(answer: str | None) -> bool:
+            # @origin sends a request back to the stay it interrupted: the item stays there.
+            target = applying.next.get(answer) if answer is not None else None
+            return target is not None and target not in (states.ORIGIN, at)
 
-    if decision.answers:
-        offered = sorted(
-            {a for words in decision.answers.values() for a in words} & set(decision.next)
-        )
-
-        def answered(at: str, role: str) -> bool:
+        if offering.answers:
+            offered = sorted({a for words in offering.answers.values() for a in words})
             for answer in offered:
                 grave = policy.GRAVE if role == "admin" else ()
                 kinds = (policy.OTHER, *grave) if answer in policy.CLOSING else (None,)
                 for kind in kinds:
                     given = policy.decide_request(rules, at, answer, role, policy.CHECKED, kind)
-                    if given == answer and moves(answer, at):
+                    if given == answer and moves(answer):
                         return True
             return False
-
-    else:
         # Unchecked: any word may be sent as the answer, so try each a rule names and one none
         # does (which only a rule without `request` matches).
         sent = [*sorted({r["request"] for r in rules.rules if "request" in r}), ""]
-
-        def answered(at: str, role: str) -> bool:
-            return any(
-                moves(policy.decide_request(rules, at, word, role, None, None), at) for word in sent
-            )
+        return any(moves(policy.decide_request(rules, at, word, role, None, None)) for word in sent)
 
     return [
         name
         for name, state in table.states.items()
-        if state.owner == item.PERSON_OWNER and not any(answered(name, role) for role in asks.ROUTE)
+        if state.owner == item.PERSON_OWNER
+        and not all(
+            any(answered(offering, applying, name, role) for role in asks.ROUTE)
+            for offering in deciding
+            for applying in deciding
+        )
     ]
-
-
-def _jsonb_key(name: str) -> tuple[int, bytes]:
-    """The order JSONB keeps an object's keys in: by length in bytes, then bytewise."""
-    raw = name.encode()
-    return len(raw), raw
 
 
 def _nobody(names: list[str], where: str) -> list[str]:

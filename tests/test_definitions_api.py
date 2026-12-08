@@ -310,17 +310,24 @@ def test_an_unchecked_table_counts_the_answer_the_policy_gives(api: Api) -> None
     assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
 
 
-def test_the_decision_state_checked_is_the_one_the_stored_table_puts_first() -> None:
-    # The API and the workflow read the first decision state of the stored (JSONB) record,
-    # where the shorter key comes first, whatever order the text gave.
+def test_an_answer_counts_only_when_every_decision_state_offers_and_applies_it() -> None:
+    # The API reads the first decision state of the stored (JSONB) record and the workflow the
+    # first of its payload (sorted keys): with two they may differ, so each pair is checked.
     table = states.shipped()
     decision = table.states["decision"]
-    d = dataclasses.replace(decision, name="d", answers={"request": ("rebuild",)})
+    d = dataclasses.replace(decision, name="d", answers={"request": ("restart",)})
     two = dataclasses.replace(table, states={**table.states, "d": d})
     withdraw = policy.load(_rule("admin", "withdraw", "withdraw", via="answers"))
-    rebuild = policy.load(_rule("admin", "rebuild", "rebuild", via="answers"))
+    restart = policy.load(_rule("admin", "restart", "restart", via="answers"))
     assert definitions.answerable(two, withdraw) == ["escalated"]
-    assert definitions.answerable(two, rebuild) == []
+    assert definitions.answerable(two, restart) == []
+    # `z` offers withdraw and the API may read it, but the workflow may apply the request at
+    # `decision`, which here has no withdraw transition: the item would stay escalated.
+    z = dataclasses.replace(decision, name="z", answers={"request": ("withdraw",)})
+    lacking = {k: v for k, v in decision.next.items() if k != "withdraw"}
+    bare = dataclasses.replace(decision, next=lacking)
+    pair = dataclasses.replace(table, states={**table.states, "decision": bare, "z": z})
+    assert definitions.answerable(pair, withdraw) == ["escalated"]
 
 
 @requires_postgres
