@@ -331,7 +331,7 @@ def test_each_event_maps_to_a_harness_lifecycle_v1_kind_with_owner_limit_and_rea
     async def scenario() -> Any:
         registry = StepRegistry()
         handlers = {s.owner: owners.owner for s in table.states.values() if s.owner}
-        register(registry, owners=handlers, decide=owners.decide, record=books.record)
+        register(registry, owners=handlers, decide=owners.decide, record=books.record, table=table)
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))

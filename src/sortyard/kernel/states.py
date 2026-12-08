@@ -417,6 +417,48 @@ def _targets(state: State) -> set[str]:
     return targets
 
 
+#: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
+#: prerequisite items before the item takes a lane slot.
+PLANNER_OWNER = "dependency-planner"
+#: The planner's outcome for a need the lane file does not declare: a table whose planning stage
+#: takes it leads it to a decision, which asks a person (G3).
+UNKNOWN_NEED = "unknown-need"
+#: How a gap item's output begins a person's add-to-set request (the lane-file change asked
+#: for, sortyard.kernel.policy), so the planner tells it from a probe's or a build's gap item.
+ADD_TO_SET_REQUEST = "a person answered add-to-set"
+
+
+def _asks_unknown(state: State, states: Mapping[str, State]) -> bool:
+    """Whether a planner's state leads `unknown-need` to a decision, which asks a person."""
+    target = state.next.get(UNKNOWN_NEED)
+    return target is not None and target in states and states[target].decision
+
+
+def planned_queue(table: StateTable) -> State | None:
+    """The queue a planning stage leads to, or None when the table has no planning stage: its
+    initial state gives the slot back (`slot = "release"`) and leads to a queue (G3). No table
+    before G3 has one (a release state could then lead only to a decision), so work that goes
+    through the queue on a table without one goes, as it did, to the initial state."""
+    first = table.state(table.initial)
+    if not first.release:
+        return None
+    queues = [table.states[t] for t in sorted(_targets(first)) if t in table.states]
+    return next((s for s in queues if s.queue), None)
+
+
+def plans(table: StateTable) -> bool:
+    """Whether the table plans an item before it queues: a planning stage the planner owns,
+    which asks a person about a need the lane file does not declare (so admission need not
+    refuse one). One that does not lead `unknown-need` to a decision does not ask, so an
+    undeclared need is refused at admission, as on a table without a planning stage."""
+    first = table.state(table.initial)
+    return (
+        planned_queue(table) is not None
+        and first.owner == PLANNER_OWNER
+        and _asks_unknown(first, table.states)
+    )
+
+
 def load(text: str) -> StateTable:
     """Parse and check a state table; raise `StateTableError` naming the first broken rule."""
     try:
@@ -449,9 +491,18 @@ def load(text: str) -> StateTable:
         if state.progress and not deciding:
             raise _fail(state.name, "progress sends a round to the decision; the table has none")
         # A stay that gave its slot back holds none: it may only lead to a decision, which
-        # sends work after it through the queue (the scheduler grants a slot again).
-        if state.release and not all(states[t].decision for t in _targets(state) if t in states):
-            raise _fail(state.name, 'a slot = "release" state leads only to a decision')
+        # sends work after it through the queue (the scheduler grants a slot again), to the
+        # queue itself, or to another stay that holds none (G3: planning and its wait come
+        # before the queue).
+        slotless = [t for t in _targets(state) if t in states]
+        if state.release and not all(
+            states[t].decision or states[t].queue or states[t].release for t in slotless
+        ):
+            raise _fail(
+                state.name,
+                'a slot = "release" state leads only to a decision, the queue or'
+                ' another slot = "release" state',
+            )
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:
@@ -468,6 +519,10 @@ def load(text: str) -> StateTable:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
                 )
+        if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
+            # The planner answers unknown-need for a need the lane file does not declare (one
+            # a build found, too): only a person can say what the item does without it.
+            raise _fail(state.name, f"the planner's {UNKNOWN_NEED} must lead to a decision")
         if state.decision:
             # A repeated decision must put a timer between its rounds: its on-repeat answer
             # leads to a wait on a named need, which always has a limit.

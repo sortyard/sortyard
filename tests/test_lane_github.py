@@ -1107,7 +1107,13 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             MERGE_OWNER: merging,
         }
         registry = Registry()
-        register(registry, owners=owners, decide=scripted.decide, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=scripted.decide,
+            record=events.append,
+            table=verify_table(),
+        )
 
         def states(item: str) -> list[str]:
             return [event["state"] for event in events if event["item"] == item]

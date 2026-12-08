@@ -115,6 +115,24 @@ class CapabilityError(ValueError):
         self.rule = rule
 
 
+# A need as a name (G3): what a worker reports missing, and what an item read serves under
+# `need`. A worker writes it, and may copy it from what a check printed, so it is taken only in
+# the shape of a name: no spaces or quotes, at most 200 characters, no run of 20 or more letters
+# and digits, at most 8 digits in all (a token, a key or a hash has them; a program, a variable,
+# a service or a path does not).
+_NEED_TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@_.:/+-]{0,199}")
+_LONG_RUN = re.compile(r"[A-Za-z0-9]{20}")
+
+
+def plain_need(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and _NEED_TEXT.fullmatch(value) is not None
+        and _LONG_RUN.search(value) is None
+        and sum(c.isdigit() for c in value) <= 8
+    )
+
+
 @dataclass(frozen=True, order=True)
 class Need:
     """One thing a task needs, as a reference into the lane's capability file."""

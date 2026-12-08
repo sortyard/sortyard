@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from sortyard.kernel.capabilities import plain_need
+
 MASK = "***"
 # Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
 # `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
@@ -48,3 +50,10 @@ def masked(value: Any) -> Any:
     if isinstance(value, list):
         return [masked(inner) for inner in value]
     return value
+
+
+def need_name(value: Any) -> bool:
+    """Whether `value` is a need in the shape of a name (`capabilities.plain_need`) whose name
+    no pattern above masks, which may be stored and served as it is (anything else is withheld).
+    The kind `credential:` itself reads as a pair, so the name alone is matched."""
+    return plain_need(value) and masked(name := value.partition(":")[2] or value) == name

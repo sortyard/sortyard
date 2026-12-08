@@ -85,6 +85,7 @@ from sortyard.kernel.capabilities import (
     SECRET,
     SERVICE,
     WORKER_IMAGE,
+    CapabilityError,
     Lane,
     Need,
 )
@@ -118,6 +119,17 @@ from sortyard.lane.jobs import (
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
+# A need found only during the work (G3, plan P1/P9): `{"need": "tool:ssh", "output": ".."}`.
+# The item goes back to the wait a failed probe puts it in, on a gap item for that need. Only a
+# stay whose table takes it (its `outcomes`) is answered it; any other stay never sees it.
+MISSING = "missing-dependency"
+MISSING_RULE = (
+    "If the work cannot be done because something it needs is missing from this sandbox (a "
+    "program, a credential, a service, data), do not work around it: stop, and end your answer "
+    'with one line holding a single JSON object: {"missing-dependency":{"need":"<tool:PROGRAM, '
+    'credential:VARIABLE, service:NAME, secret:NAME or data:/PATH>","output":"<what you ran and '
+    'what it showed>"}}. Nothing is pushed; the item waits until the need is provided.'
+)
 # What the worker does in each state, and the outcomes it may report there.
 # `fixing-checks`: the one-pass workflow's fix of a red check before the review (SY-DEC-043).
 MODES: Mapping[str, str] = {
@@ -127,11 +139,11 @@ MODES: Mapping[str, str] = {
     "reviewing": REVIEW,
 }
 OUTCOMES: Mapping[str, frozenset[str]] = {
-    "building": frozenset({"built", "no-change", CAPACITY}),
+    "building": frozenset({"built", "no-change", CAPACITY, MISSING}),
     "fixing": frozenset(
-        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY}
+        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}
     ),
-    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY}),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -271,6 +283,8 @@ FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+# The most characters of a need a worker reports missing (the name of a gap item).
+NEED_LIMIT = 200
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
 # Mints a token for one repository ("owner/name") with the named permissions.
@@ -514,6 +528,9 @@ def brief(
     ]
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
         lines.append(BUILD_STEPS if mode == BUILD else FIX_STEPS)
+    if mode in (BUILD, FIX) and MISSING in takes:  # G3: a need found only during the work
+        made["missing"] = True
+        lines.append(MISSING_RULE)
     if mode == BUILD and detail.get("restart") is True:  # a person answered restart (D3)
         made["restart"] = True  # the worker starts the branch again from the base
         lines.append(
@@ -934,6 +951,22 @@ def outcome_of(
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
+    if result["outcome"] == MISSING:  # names the need, or is no outcome; a table must take it
+        taken = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
+        need = result.get("need")
+        need = need.strip() if isinstance(need, str) else None
+        # A need of the lane file's kinds (what `Need.parse` takes), never free text: the worker
+        # may copy it from what a check printed. Any such need sends the item to its wait (a long
+        # program name or a dated path is a need too); an item read serves it only in the shape
+        # of a name and withholds any other (sortyard.redaction.need_name).
+        try:
+            need = Need.parse(need).text if need and len(need) <= NEED_LIMIT else None
+        except CapabilityError:
+            need = None
+        if need is None or MISSING not in (taken or ()):
+            return None
+        output = str(result.get("output") or f"the work found {need} missing")
+        detail.update(need=need, output=output[:1000])
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
     elif result["outcome"] == "findings":

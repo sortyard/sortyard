@@ -51,7 +51,7 @@ def test_the_table_passes_the_registrys_checks_at_level_9() -> None:
 
 def test_a_clean_change_is_built_checked_reviewed_once_and_merged() -> None:
     states = walk(Fakes(script={"checking": [green()]}))
-    assert states == ["admitted", "preflight", "building", "checking", "reviewing", "merging",
+    assert states == ["planning", "admitted", "building", "checking", "reviewing", "merging",
                       "merged"]  # fmt: skip
 
 

@@ -29,7 +29,7 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel import capabilities
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
-from sortyard.kernel.states import StateTable, merged_states, shipped
+from sortyard.kernel.states import StateTable, merged_states, plans, shipped
 from sortyard.kernel.store import (
     Conn,
     inputs_ready,
@@ -175,11 +175,16 @@ def check(
         if asked.scope is not None:
             reasons.extend(scopes.reasons(asked.scope, list(lane.repositories)))
         needs: list[Need | str] = [Need(REPOSITORY, asked.repository), *asked.needs]
-        for need in needs:
+        # A table with a planning stage asks a person about a well-formed need the lane file
+        # does not declare (G3: add-to-set, re-scope or proceed), so admission leaves it to
+        # that question; the item's own repository is always one the lane declares.
+        asks = plans(table or shipped())
+        for place, need in enumerate(needs):
             try:
                 lane.check(need)
             except CapabilityError as error:
-                reasons.append(str(error))
+                if not (asks and place and error.rule == "undeclared-need"):
+                    reasons.append(str(error))
     known = conn.execute(
         "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
         (asked.tenant, list(asked.blocked_by)),

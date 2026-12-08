@@ -41,7 +41,7 @@ from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
 TABLE = states.shipped_text()
-THIRTY = TABLE.replace('limit = "10m"', 'limit = "30m"', 1)
+THIRTY = TABLE.replace('probe = true\nlimit = "10m"', 'probe = true\nlimit = "30m"', 1)
 SLOW_LANE = replace(LANE, name="slowlane", check_limit=timedelta(minutes=150))
 
 
@@ -145,7 +145,14 @@ def test_a_new_version_reaches_the_next_item_only(api: Api, starts: FakeStarts) 
     adopt(api, THIRTY, project="proj-a")
     admit_ok(api, "ITEM-1")
     first = states.to_record(starts.tables["ITEM-1"])
-    assert adopt(api, TABLE.replace('limit = "10m"', 'limit = "45m"', 1), project="proj-a") == 2
+    assert (
+        adopt(
+            api,
+            TABLE.replace('probe = true\nlimit = "10m"', 'probe = true\nlimit = "45m"', 1),
+            project="proj-a",
+        )
+        == 2
+    )
     admit_ok(api, "ITEM-2")
     assert checking(starts, "ITEM-2") == timedelta(minutes=45)
     # The item in flight keeps what it started on, and says so.
@@ -325,7 +332,11 @@ def test_a_retry_after_a_lost_start_pins_what_the_workflow_runs_on(
     lost = api.ws("POST", "/items", "operator", body("ITEM-1"))
     assert lost.status == 503  # the engine took it; the API's transaction rolled back
     started_on = states.to_record(starts.tables["ITEM-1"])
-    adopt(api, TABLE.replace('limit = "10m"', 'limit = "45m"', 1), project="proj-a")
+    adopt(
+        api,
+        TABLE.replace('probe = true\nlimit = "10m"', 'probe = true\nlimit = "45m"', 1),
+        project="proj-a",
+    )
     admit_ok(api, "ITEM-1")  # the retry: the workflow exists, the item is stored now
     pinned = api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]["state-table"]
     assert pinned["version"] == 1

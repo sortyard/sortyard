@@ -44,6 +44,7 @@ from psycopg.types.json import Jsonb
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import capabilities, item, policy, states
+from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -243,6 +244,9 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # state the second. The executor and the reviewer work in the mode their state's name
     # gives (`sortyard.lane.worker.MODES`).
     workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
+    # The preflight's owner, which the planning stage replaced in the image table (G3): every
+    # lane runtime still registers it, for items and tables that keep preflight.
+    workers.add(CHECKER_OWNER)
     decider = next(s.owner for s in image.states.values() if s.decision)
     modes = {name: ("reviewer" if mode == "review" else "executor") for name, mode in MODES.items()}
     for name, state in body.items():

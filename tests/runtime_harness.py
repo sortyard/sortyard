@@ -291,9 +291,13 @@ async def world(
                 lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
             )
 
-        door = handlers.Kernel(load_lanes(str(lanes)), start)
+        # As the API service builds it (sortyard.services.api): with a connection of its own,
+        # so a new item's pin is kept before its start.
+        conninfo: list[str] = []
+        door = handlers.Kernel(load_lanes(str(lanes)), start, lambda: psycopg.connect(conninfo[0]))
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
+        conninfo.append(api.conninfo)
         try:
             if adopted is not None:
                 body = {"text": adopted, "reason": "the table these tests run on"}

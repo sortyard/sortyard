@@ -118,6 +118,18 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
     answer_the_brief()
+elif action.startswith("missing-once:"):
+    # missing-once:<file>:<need>: the first build finds the need missing and says so on its
+    # last line, as the worker's rule asks; every later one, of any item, commits the file.
+    _, name, need = action.split(":", 2)
+    marker = seen.with_name(seen.name + ".missing")
+    if marker.exists():
+        commit(name)
+        answer_the_brief()
+    else:
+        marker.write_text(need)
+        print("ran the deploy step; the cluster API refused the connection")
+        print(json.dumps({"missing-dependency": {"need": need, "output": "connection refused"}}))
 elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
     handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
     stash = handoff / "stash"

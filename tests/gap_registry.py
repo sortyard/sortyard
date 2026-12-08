@@ -52,6 +52,14 @@ class InMemoryGapRegistry:
         with self._lock:
             return self._gaps[gap_id]
 
+    def note(self, gap_id: str, text: str) -> GapItem:
+        with self._lock:
+            gap = self._gaps[gap_id]
+            if gap.open and text not in gap.output:
+                gap = replace(gap, output=f"{gap.output}\n{text}" if gap.output else text)
+                self._gaps[gap_id] = gap
+            return gap
+
     def close(self, gap_id: str) -> GapItem:
         with self._lock:
             gap = self._gaps[gap_id]

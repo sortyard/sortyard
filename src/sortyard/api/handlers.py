@@ -46,6 +46,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import (
+    UNKNOWN_NEED,
     StateTable,
     merged_states,
     shipped,
@@ -1470,6 +1471,10 @@ BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOC
 # key, or text a service or worker returned, and is withheld.
 NO_RUN = re.compile(r"no check run started for head [0-9a-f]{40}(?:[0-9a-f]{24})?")
 FINDING_WITHHELD = "withheld (not a form the CI adapter writes)"
+# A need (G3: a worker's missing-dependency, the needs a planning stage asks about) is shown
+# only as a name; anything else a worker could have put there is withheld.
+NEEDS = frozenset({"need", "needs"})
+NEED_WITHHELD = "withheld (not a need's name)"
 # What a verify report counts, copied from the worker's termination message as it came: shown
 # only in the shapes the worker gives them, `fixed` one "0" or "1" per recorded finding and the
 # others whole numbers; any other value is withheld.
@@ -1516,6 +1521,8 @@ def _shown(value: Any) -> Any:
             if key in FOUND
             else _finding(inner)
             if key == "finding"
+            else _need(inner)
+            if key in NEEDS
             else _shown(inner)
             for key, inner in value.items()
             if _kept(key, inner)
@@ -1523,6 +1530,14 @@ def _shown(value: Any) -> Any:
     if isinstance(value, list):
         return [_shown(inner) for inner in value]
     return value
+
+
+def _need(value: Any) -> Any:
+    """A need, or a list of them, as names (`redaction.need_name`): a worker reports a need it
+    found missing, and may copy it from what a check printed; any other text is withheld."""
+    if isinstance(value, list):
+        return [_need(inner) for inner in value]
+    return value if redaction.need_name(value) else NEED_WITHHELD
 
 
 def _found(value: Any) -> Any:
@@ -2251,6 +2266,17 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
     return found
 
 
+def handed_findings(conn: Conn, tenant: str, item: str) -> list[Any]:
+    """The findings the item's last stay with findings was handed (a fix's), as the item's
+    workflow holds them to carry on with a person's words."""
+    row = conn.execute(
+        "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND jsonb_typeof(detail->'findings') = 'array' ORDER BY sequence DESC LIMIT 1",
+        (tenant, item),
+    ).fetchone()
+    return list(row[0]) if row is not None and isinstance(row[0], list) else []
+
+
 def gravest(findings: Sequence[Doc]) -> str:
     """The gravest kind of `findings` as the decision policy matches it (`kind`)."""
     kinds = [f.get("kind") for f in findings]
@@ -2473,6 +2499,15 @@ def answer_checked(
             scope = scopes.of(brought.get("scope"), row["repository"])
             held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
         carried["carries"] = [f["index"] for f in held]
+    elif answer == "re-scope" and question is not None and cause == UNKNOWN_NEED:
+        # A need the lane file does not declare stopped the work (G3), perhaps a fix of a
+        # review's findings: the fix the answer starts goes on with the findings that fix was
+        # handed which the new scope keeps (X1), a security or data-loss one wherever it is.
+        scope = scopes.of(brought.get("scope"), row["repository"])
+        handed = handed_findings(req.conn, req.workspace_id, item_id)
+        carried["carries"] = [
+            n for n, f in enumerate(handed) if scopes.inside(scope, row["repository"], f)
+        ]
     rules = row["policy"]
     policy = policies.from_record(rules) if rules else policies.shipped()
     asked = {

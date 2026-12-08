@@ -33,9 +33,11 @@ from tests.worker_harness import LANE
 
 CONTRACT = Contract()
 TABLE = states.shipped_text()
-THIRTY = TABLE.replace('limit = "10m"', 'limit = "30m"', 1)
+CHECKING = '[states.checking]\nowner = "ci-adapter"\nprobe = true\nlimit = '
+assert CHECKING + '"10m"' in TABLE
+THIRTY = TABLE.replace(CHECKING + '"10m"', CHECKING + '"30m"', 1)
 #: The next release's shipped table, as the running service will read it.
-NEXT = TABLE.replace('limit = "10m"', 'limit = "20m"', 1)
+NEXT = TABLE.replace(CHECKING + '"10m"', CHECKING + '"20m"', 1)
 BASE = "/definitions/state-table"
 FOLLOW = {"follow": "default"}
 

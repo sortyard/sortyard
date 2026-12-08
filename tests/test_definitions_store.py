@@ -87,7 +87,7 @@ def test_a_level_8_table_with_a_history_section_still_passes() -> None:
 
 
 def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
-    text = edited(TABLE, 'limit = "10m"', 'limit = "30m"')
+    text = edited(TABLE, 'probe = true\nlimit = "10m"', 'probe = true\nlimit = "30m"')
     text = edited(text, 'conflict = "fixing"', 'conflict = "decision"')
     errors, record = d.check(d.STATE_TABLE, text)
     assert errors == []
@@ -140,7 +140,11 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
         ),
         # A checking limit a lane's check-limit cannot replace.
         (
-            edited(TABLE, 'limit = "10m"', 'limit = { by = "risk-tier", low = "1m" }'),
+            edited(
+                TABLE,
+                'probe = true\nlimit = "10m"',
+                'probe = true\nlimit = { by = "risk-tier", low = "1m" }',
+            ),
             "state 'checking'",
         ),
     ],
@@ -188,7 +192,7 @@ def test_adopting_twice_gives_two_versions_readable_as_text_and_record(
 ) -> None:
     first, made = d.adopt(conn, WS, d.STATE_TABLE, TABLE, actor=ACTOR, project="proj-a")
     assert made and first.version == 1 and first.scope == "project"
-    changed = edited(TABLE, 'limit = "10m"', 'limit = "30m"')
+    changed = edited(TABLE, 'probe = true\nlimit = "10m"', 'probe = true\nlimit = "30m"')
     second, made = d.adopt(
         conn, WS, d.STATE_TABLE, changed, actor=ACTOR, project="proj-a", reason="slow CI"
     )
@@ -259,9 +263,9 @@ def test_a_project_resolves_project_then_workspace_then_image(
     for kind, text in ((d.STATE_TABLE, TABLE), (d.DECISION_POLICY, POLICY)):
         found = d.resolve(conn, WS, kind, "proj-a")
         assert found.scope == "default" and found.version is None and found.text == text
-    workspace = edited(TABLE, 'limit = "10m"', 'limit = "20m"')
+    workspace = edited(TABLE, 'probe = true\nlimit = "10m"', 'probe = true\nlimit = "20m"')
     d.adopt(conn, WS, d.STATE_TABLE, workspace, actor=ACTOR)
-    project = edited(TABLE, 'limit = "10m"', 'limit = "30m"')
+    project = edited(TABLE, 'probe = true\nlimit = "10m"', 'probe = true\nlimit = "30m"')
     d.adopt(conn, WS, d.STATE_TABLE, project, actor=ACTOR, project="proj-a")
     assert d.resolve(conn, WS, d.STATE_TABLE, "proj-a").text == project
     assert d.resolve(conn, WS, d.STATE_TABLE, "proj-b").text == workspace

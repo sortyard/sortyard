@@ -47,6 +47,7 @@ PERSON_ANSWERS = (
 CAUSES = (
     "unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered",
     "unrelated-failure",
+    "unknown-need",  # the planning stage's question (G3): add-to-set, re-scope or proceed
 )  # fmt: skip
 NEW_SPEC = {
     "outcome": "the changed outcome",
@@ -678,3 +679,36 @@ def test_every_stop_reads_its_phase_workflow_and_what_fired_off_the_item(api: Ap
     enter(connect, "s-leak", "decision", cause="request", request={"answer": secret})
     stop = api.ws("GET", "/items/s-leak", "viewer").body["stop"]
     assert stop["fired"]["cause"] == "request" and "request" not in stop["fired"], stop
+
+
+@requires_postgres
+def test_re_scope_of_an_undeclared_need_carries_only_the_findings_the_new_scope_keeps(
+    api: Api,
+) -> None:
+    """A fix stopped by a need the lane file does not declare, answered re-scope (G3): the fix
+    the answer starts carries the findings that fix was handed which the new scope keeps; an
+    ordinary one it leaves out is not the fixer's, a security or data-loss one goes on wherever
+    it is anchored (X1, audit S3)."""
+    item = "rs-unknown"
+    reply = api.ws("POST", "/items", "operator", admit_body(item))
+    assert reply.status == 201, reply.body
+    assert api.signals is not None
+    api.signals.running.add(workflow_id(WS, item))
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    handed = [
+        {"key": "k1", "kind": "security", "file": "docs/leak.md", "text": "a token in docs"},
+        {"key": "k2", "file": "src/app.py", "text": "inside the new scope"},
+        {"key": "k3", "file": "docs/guide.md", "text": "outside the new scope"},
+        {"key": "k4", "kind": "data-loss", "repository": "other/repo", "text": "drops rows"},
+    ]
+    enter(connect, item, "admitted")
+    enter(connect, item, "fixing", detail={"finding": "k1", "findings": handed})
+    asked = {"state": "planning", "cause": "outcome", "outcome": "unknown-need", "action": None,
+             "detail": {"need": "secret:NOT_IN_THE_SET"}}  # fmt: skip
+    enter(connect, item, "escalated", detail={"need": "a-different-answer", "question": asked})
+    scope = {"repositories": ["walwarden/app"], "paths": ["src/"]}
+    sent = api.ws("POST", f"/items/{item}/requests", "operator",
+                  {"answer": "re-scope", "reason": "src only", "scope": scope})  # fmt: skip
+    assert sent.status == 202, sent.body
+    (signal,) = api.signals.sent
+    assert signal[1]["request"]["carries"] == [0, 1, 3]

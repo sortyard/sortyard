@@ -52,6 +52,8 @@ from tests.verify_table import verify_table
 from tests.worker_harness import agent_command
 
 HAPPY = ["admitted", "preflight", "building", "checking", "reviewing", "merging", "merged"]
+# The shipped table plans the item before it takes a slot (G3): planning replaced preflight.
+PLANNED = ["planning", "admitted", "building", "checking", "reviewing", "merging", "merged"]
 
 
 def all_merged(w: World, count: int) -> bool:
@@ -88,8 +90,8 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
                 await drive(w, service, lambda: all_merged(w, 1), "ITEM-1 merged")
             finally:
                 await service.kill()
-            assert w.path("ITEM-1") == HAPPY
-            # Preflight exercised every need before the build: the lane's defaults, the
+            assert w.path("ITEM-1") == PLANNED
+            # Planning exercised every need before the slot and the build: the lane's defaults, the
             # item's repository and the two it listed, each with a recorded result.
             probes = Items(w.connect).probe_results(WS, "ITEM-1")
             assert {probe.need for probe in probes} == {
@@ -213,7 +215,7 @@ def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
             finally:
                 await service.kill()
             assert w.path("ITEM-1") == [
-                *HAPPY[:5],
+                *PLANNED[:5],
                 "fixing",
                 "checking-after-fix",
                 "merging",
