@@ -1196,27 +1196,35 @@ SETTLED = ("fixed", "already-fixed", "stale")
 UNRELATED = "unrelated-failure"
 
 
-def _said(answer: str, key: str) -> Any:
+def _said(answer: str, key: str, stray_braces: bool = False) -> Any:
     """`key` of the last line of the agent's answer that is a JSON object holding it. The
-    estate wrapper may print a notice after the model's answer: the line is looked for. A line
-    whose object is followed only by stray closing braces is read as that object (12-08: a fix
-    that answered all three findings lost every answer to one `}` too many)."""
-    for line in reversed(answer.splitlines()):
+    estate wrapper may print a notice after the model's answer: the line is looked for. With
+    `stray_braces` (a fix's answers only), and only when no line is such an object, the last
+    line that is such an object followed by nothing but closing braces is read as that object
+    (12-08: a fix that answered all three findings lost every answer to one `}` too many)."""
+    lines = list(reversed(answer.splitlines()))
+    for line in lines:
         try:
             said = json.loads(line)
         except ValueError:
-            said = _object_then_braces(line)
-            if said is None:
-                continue
+            continue
         if isinstance(said, Mapping) and key in said:
             return said[key]
+    if stray_braces:
+        for line in lines:
+            said = _object_then_braces(line)
+            if isinstance(said, Mapping) and key in said:
+                return said[key]
     return None
 
 
+_JSON_SPACE = " \t\r\n"  # whitespace as JSON has it; nothing else is taken away
+
+
 def _object_then_braces(line: str) -> Any:
-    """The JSON object a line starts with when all that follows it is closing braces and spaces;
-    None for anything else (nothing is guessed beyond a stray closing brace)."""
-    text = line.strip()
+    """The JSON object a line starts with when all that follows it is closing braces and JSON
+    whitespace; None for anything else (nothing is guessed beyond a stray closing brace)."""
+    text = line.strip(_JSON_SPACE)
     if not text.startswith("{"):
         return None
     try:
@@ -1224,7 +1232,7 @@ def _object_then_braces(line: str) -> Any:
     except ValueError:
         return None
     rest = text[end:]
-    return said if rest and not rest.strip("} \t") else None
+    return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
 
 
 def _fixed_result(
@@ -1244,7 +1252,7 @@ def _fixed_result(
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
     if not handed:
         return None
-    given = _said(answer, "answers")
+    given = _said(answer, "answers", stray_braces=True)
     given = given if isinstance(given, Mapping) else {}
     keys = [str(f["key"]) for f in handed]
     codes, reasons, unresolved = [], {}, []

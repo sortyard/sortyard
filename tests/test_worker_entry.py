@@ -1808,9 +1808,20 @@ def test_an_answers_line_with_a_stray_closing_brace_is_still_read(tmp_path: path
     said = json.loads(text)
     assert status == 0 and said["outcome"] == "fixed", said
     assert said["answers"]["codes"] == "f,f,f" and said["head"] != before
-    # Not a stray brace: text after the object is not guessed at.
-    assert entry._said(ok + " and more", "answers") is None
-    assert entry._said(ok + "}}", "answers") == json.loads(ok)["answers"]
+    # Not a stray brace: text after the object, or any space JSON does not have, is not read.
+    lenient = {"stray_braces": True}
+    assert entry._said(ok + " and more", "answers", **lenient) is None
+    assert entry._said("\u00a0" + ok + "}", "answers", **lenient) is None
+    assert entry._said(ok + "}}", "answers", **lenient) == json.loads(ok)["answers"]
+    # Only the fix's answers read so, and only when no line is a valid object: a brace-ended
+    # line never overrides a valid answers line, and other reports are never read so.
+    valid = answered(naming={"answer": "fixed"})
+    assert entry._said(valid + "\n" + ok + "}", "answers", **lenient) == {
+        "naming": {"answer": "fixed"}
+    }
+    assert entry._said(ok + "}", "answers") is None
+    missing = json.dumps({"missing-dependency": {"need": "tool:x"}}) + "}"
+    assert entry._said(missing, "missing-dependency") is None
 
 
 def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
