@@ -141,6 +141,14 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     assert held["detail"]["fix_diff"] == {
         "rule": "fix-diff-review", "earlier": 2, "answered": [1], "unanswered": [0],
     }  # fmt: skip
+    # An earlier security finding re-raised but moved by the scope to `noticed` holds as well,
+    # whether the diff review's verdict was findings or approve.
+    grave = [{"key": "keep-me", "text": "t", "kind": "security"}, {"key": "done", "text": "t"}]
+    outside = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
+    for verdict in ("findings", "approved"):
+        hidden = fix_diff_bounded({"outcome": verdict, "detail": outside}, grave, None)
+        assert hidden is not None and hidden["outcome"] == "unrunnable", verdict
+        assert hidden["detail"]["fix_diff"]["unanswered"] == [0], verdict
     # A re-raised finding the scope moved to `noticed` is unanswered all the same.
     moved = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
     out = fix_diff_bounded({"outcome": "approved", "detail": moved}, earlier, None)

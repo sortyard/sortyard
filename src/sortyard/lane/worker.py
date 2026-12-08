@@ -917,15 +917,22 @@ def fix_diff_bounded(
         **({"unknown": rest} if cut else {}),
     }
     said = {k: detail[k] for k in ("head", "dropped") if k in detail}
-    if reply.get("outcome") == "approved" and not cut:
-        return {**reply, "detail": {**detail, "fix_diff": record}}
     # A security or data-loss finding holds whether the fix introduced it or left it unanswered
     # (the lead's decision of 12-08 10:00 AM ET, refining 06:16: the lead never merges with an
     # open security finding, so the queue does not either). A re-raised earlier finding holds
-    # by its kind now or by the kind the first review gave it.
+    # by its kind now or by the kind the first review gave it, also when the scope moved it to
+    # `noticed` (it was sent to the fix, so it is the item's).
     graves = {str(f.get("key")) for f in earlier if f.get("kind") in BLOCKING}
+    shown = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
+    reraised = [f for f in shown if str(f.get("key")) in graves]
+    if reply.get("outcome") == "approved" and not cut and not reraised:
+        return {**reply, "detail": {**detail, "fix_diff": record}}
     held = [f for f in findings if f.get("kind") in BLOCKING or str(f.get("key")) in graves]
-    noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
+    held += reraised
+    noticed = [
+        *(f for f in detail.get("noticed") or [] if f not in reraised),
+        *(f for f in findings if f not in held),
+    ]
     # A report cut to fit may have left out a security or data-loss problem: unknown, so held.
     if not held and not cut:
         return {
