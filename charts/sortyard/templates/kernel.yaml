@@ -89,7 +89,7 @@ rules:
     verbs: ["create", "get", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["list"]
+    verbs: ["list", "patch"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]

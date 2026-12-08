@@ -67,6 +67,11 @@ SWEEPS = 5
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
+# On each worker Job's pod: held until the launcher has collected its containers' results and
+# lets it go (`KubeJobs.delete`), so a pod that started is never removed with its results unread
+# (the Job's deadline, an eviction, the garbage collector), and a Job that has ended with no pod
+# listed had none, or had it collected already: positive evidence, not an absence.
+COLLECT_FINALIZER = "sortyard.dev/collect"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -76,6 +81,12 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
+
+
+class DeleteRefused(JobsError):
+    """The cluster refused to delete Jobs whose every result was collected already
+    (`Launcher.sweep`): nothing of them is lost if they are left, unlike any other `JobsError`
+    of a sweep (a listing, a revoke or a read that failed), after which collection is not done."""
 
 
 @dataclass(frozen=True)
@@ -88,6 +99,19 @@ class JobStatus:
     message: str = ""
     exits: dict[str, int] = field(default_factory=dict)
     reason: str = ""
+    #: The termination message of each of its pod's containers that has ended, by name: the
+    #: agent container's carries the worker's credential-use record (SY-DEC-028 (4).1).
+    messages: dict[str, str] = field(default_factory=dict)
+    #: The containers of its pod that started and have not ended yet (read by `results` only):
+    #: what they will write is not there yet, so a later dispatch keeps the Job until it is.
+    live: tuple[str, ...] = ()
+    #: Whether every container's result is final: its pod has ended (Succeeded or Failed), the
+    #: Job has ended with no pod, or its pod will never start (`unstarted`). Only then may it
+    #: be deleted without losing what a container would still write (`Launcher.sweep`).
+    final: bool = False
+    #: Its pod will never start (read after its secret was deleted: bound to no node, no
+    #: container started): the one Job deleted with no result, and that deletion is recorded.
+    unstarted: bool = False
 
 
 class Jobs(Protocol):
@@ -156,6 +180,29 @@ def _decoded(value: Any) -> str:
         return base64.b64decode(value).decode()
     except (ValueError, UnicodeDecodeError):
         return ""
+
+
+def result_line(message: str) -> str:
+    """Push's result in its termination message: the whole message, or, when its first line is
+    the credential-use record its agent's start made it write (`agent-started`), the last line
+    after it, which push appends its report as and never writes over the record with."""
+    lines = message.split("\n")
+    return lines[-1] if len(lines) > 1 else message
+
+
+def _never_starts(pod: Mapping[str, Any]) -> bool:
+    """A pod bound to no node, in no phase past Pending, none of whose containers started."""
+    held = pod.get("status") or {}
+    began = any(
+        (made.get("state") or {}).get("running") is not None
+        or (made.get("state") or {}).get("terminated") is not None
+        for made in [
+            *(held.get("initContainerStatuses") or ()),
+            *(held.get("containerStatuses") or ()),
+        ]
+    )
+    bound = (pod.get("spec") or {}).get("nodeName")
+    return not bound and not began and held.get("phase") in (None, "Pending")
 
 
 def _phase(job: Mapping[str, Any]) -> str:
@@ -297,11 +344,20 @@ class KubeJobs:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
 
     def status(self, name: str) -> JobStatus | None:
+        return self._status(name, containers=False)
+
+    def results(self, name: str) -> JobStatus | None:
+        """The Job's status with what each of its pod's containers that has ended wrote,
+        whatever its Job-level condition says (one still running reads them too): what a later
+        dispatch collects of an earlier Job before deleting it."""
+        return self._status(name, containers=True)
+
+    def _status(self, name: str, *, containers: bool) -> JobStatus | None:
         job = self.get(name)
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING:
+        if phase == RUNNING and not containers:
             return JobStatus(RUNNING)
         # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
         # succeeded first: the report is read from it.
@@ -316,22 +372,44 @@ class KubeJobs:
             )
         ]
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
-        message, exits = "", {}
+        message, exits, messages, live = "", {}, {}, []
+        # Only pods that have ended (Succeeded or Failed: a phase that never goes back) have
+        # every container's final result; an empty, pending or stale status is no evidence that
+        # none started or will. The one exception is a pod that will never start: read after its
+        # per-job secret was deleted (`Launcher.sweep` does that first), it was bound to no node
+        # (`spec.nodeName`, set once by the scheduler), so no kubelet mounted that secret, which
+        # every container needs, and none ever can. A pod that never starts otherwise ends when
+        # the Job's deadline does, which removes it: then the Job has ended with no pod.
+        ended = ("Succeeded", "Failed")
+        never = [pod for pod in pods if _never_starts(pod)]
+        # No pod listed is final only for a Job whose pods are held until collected
+        # (`COLLECT_FINALIZER`): then it never had one. Of any other Job (one made before pods
+        # were held) a pod may have been removed with its results unread: never final.
+        template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
+        held = COLLECT_FINALIZER in (template.get("finalizers") or ())
+        final = all(
+            (pod.get("status") or {}).get("phase") in ended or _never_starts(pod) for pod in pods
+        ) and (bool(pods) or (phase != RUNNING and held))
         for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
+                if (container.get("state") or {}).get("running") is not None:
+                    live.append(str(container.get("name")))
                 terminated = (container.get("state") or {}).get("terminated")
                 if not isinstance(terminated, Mapping):
                     continue
                 if type(code := terminated.get("exitCode")) is int:
                     exits[str(container.get("name"))] = code
+                messages[str(container.get("name"))] = str(terminated.get("message") or "")
                 if container.get("name") == RESULT_CONTAINER:
-                    message = str(terminated.get("message") or "")
+                    message = result_line(str(terminated.get("message") or ""))
         failed = [
             str(c.get("reason") or "")
             for c in (job.get("status") or {}).get("conditions") or ()
             if c.get("type") == "Failed" and c.get("status") == "True"
         ]
-        return JobStatus(phase, message, exits, (failed or [""])[0])
+        reason = (failed or [""])[0]
+        unstarted = bool(pods) and len(never) == len(pods)
+        return JobStatus(phase, message, exits, reason, messages, tuple(live), final, unstarted)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
@@ -355,8 +433,27 @@ class KubeJobs:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
+        self._release(name)
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
+
+    def _release(self, name: str) -> None:
+        """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read):
+        called only by `delete`, which every path takes once the pods' results are collected."""
+        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+            meta = pod.get("metadata") or {}
+            held = list(meta.get("finalizers") or ())
+            if COLLECT_FINALIZER not in held:
+                continue
+            left = [f for f in held if f != COLLECT_FINALIZER]
+            patch = {
+                "metadata": {
+                    "finalizers": left or None,
+                    "resourceVersion": meta.get("resourceVersion"),
+                }
+            }
+            path = f"{self._core}/pods/{meta.get('name')}"
+            self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []

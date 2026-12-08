@@ -94,20 +94,40 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         # Each container's exit status is read with the result's message (fail-fast).
         exits = {"agent": 3, "push": 0}
         # And why the Job failed, as its Failed condition says (shown on its trace: I123).
-        failed = JobStatus(FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded")
+        # And each container's own termination message (the agent's: its credential-use record).
+        said = {"agent": "", "push": '{"outcome":"built"}'}
+        # And whether every container's result is final: its pod has ended.
+        failed = JobStatus(
+            FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded", said, final=True
+        )
         assert jobs.status("sy-one-2") == failed
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0})
+        done = JobStatus(
+            SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0}, "", said, final=True
+        )
         assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED, reason="DeadlineExceeded")
+        # A Job whose deadline ended it before its pod was bound: the pod is held until
+        # collected (marked for deletion), never bound, so known never to start: final.
+        gone = JobStatus(FAILED, reason="DeadlineExceeded", final=True, unstarted=True)
+        assert jobs.status("sy-two-1") == gone
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-1-")]
+        # A pod that started and whose push wrote, then the Job's deadline: the pod is held
+        # with what push wrote, until `delete` lets it go.
+        assert jobs.launch(job("sy-two-2"), brief="{}", token=mint, stamp="100") is True
+        cluster.finish("sy-two-2", '{"outcome":"built"}', running=("agent",))
+        cluster.fail("sy-two-2")
+        held = jobs.status("sy-two-2")
+        assert held is not None and held.final and held.message == '{"outcome":"built"}'
+        jobs.delete("sy-two-2")
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-2-")]
         exchanges = list(cluster.exchanges)
         # The fake itself found nothing out of contract, and no Secret's data was read but a
         # Job's own per-job secret (its tokens).
@@ -155,7 +175,17 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
             assert consumes == ["*/*"] or sent in consumes
         assert contract.errors(exchange.schema, exchange.response) == []
         kinds.add(exchange.response["kind"])
-    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL, "log"}
+    assert kinds == {
+        "Job",
+        "JobList",
+        "ConfigMap",
+        "Secret",
+        "PodList",
+        "Pod",
+        "Status",
+        PARTIAL,
+        "log",
+    }
     # The answers that carry the port's meaning were all seen: created, found, not found,
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
