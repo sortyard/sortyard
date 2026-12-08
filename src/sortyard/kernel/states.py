@@ -417,6 +417,30 @@ def _targets(state: State) -> set[str]:
     return targets
 
 
+#: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
+#: prerequisite items before the item takes a lane slot.
+PLANNER_OWNER = "dependency-planner"
+
+
+def planned_queue(table: StateTable) -> State | None:
+    """The queue a planning stage leads to, or None when the table has no planning stage: its
+    initial state gives the slot back (`slot = "release"`) and leads to a queue (G3). No table
+    before G3 has one (a release state could then lead only to a decision), so work that goes
+    through the queue on a table without one goes, as it did, to the initial state."""
+    first = table.state(table.initial)
+    if not first.release:
+        return None
+    queues = [table.states[t] for t in sorted(_targets(first)) if t in table.states]
+    return next((s for s in queues if s.queue), None)
+
+
+def plans(table: StateTable) -> bool:
+    """Whether the table plans an item before it queues: a planning stage the planner owns,
+    which asks a person about a need the lane file does not declare (so admission need not
+    refuse one)."""
+    return planned_queue(table) is not None and table.state(table.initial).owner == PLANNER_OWNER
+
+
 def load(text: str) -> StateTable:
     """Parse and check a state table; raise `StateTableError` naming the first broken rule."""
     try:

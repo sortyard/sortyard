@@ -1409,6 +1409,10 @@ BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOC
 # key, or text a service or worker returned, and is withheld.
 NO_RUN = re.compile(r"no check run started for head [0-9a-f]{40}(?:[0-9a-f]{24})?")
 FINDING_WITHHELD = "withheld (not a form the CI adapter writes)"
+# A need (G3: a worker's missing-dependency, the needs a planning stage asks about) is shown
+# only as a name; anything else a worker could have put there is withheld.
+NEEDS = frozenset({"need", "needs"})
+NEED_WITHHELD = "withheld (not a need's name)"
 # What a verify report counts, copied from the worker's termination message as it came: shown
 # only in the shapes the worker gives them, `fixed` one "0" or "1" per recorded finding and the
 # others whole numbers; any other value is withheld.
@@ -1455,6 +1459,8 @@ def _shown(value: Any) -> Any:
             if key in FOUND
             else _finding(inner)
             if key == "finding"
+            else _need(inner)
+            if key in NEEDS
             else _shown(inner)
             for key, inner in value.items()
             if _kept(key, inner)
@@ -1462,6 +1468,14 @@ def _shown(value: Any) -> Any:
     if isinstance(value, list):
         return [_shown(inner) for inner in value]
     return value
+
+
+def _need(value: Any) -> Any:
+    """A need, or a list of them, as names (`redaction.need_name`): a worker reports a need it
+    found missing, and may copy it from what a check printed; any other text is withheld."""
+    if isinstance(value, list):
+        return [_need(inner) for inner in value]
+    return value if redaction.need_name(value) else NEED_WITHHELD
 
 
 def _found(value: Any) -> Any:

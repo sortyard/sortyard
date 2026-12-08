@@ -39,7 +39,9 @@ from typing import Any, Protocol
 
 from sortyard.engine import Engine, WorkflowNotFound
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Lane, Need
+from sortyard.kernel.item import UNKNOWN_NEED as UNKNOWN_NEED
 from sortyard.kernel.item import Owner, Payload, send_outcome, workflow_id
+from sortyard.kernel.states import PLANNER_OWNER as PLANNER_OWNER
 
 CHECKER_OWNER = "capability-checker"
 NEED_OWNER = "need"
@@ -433,13 +435,11 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
 
 # --- the planning stage (plan item G3, I116's stage, P9) ------------------------------------
 
-PLANNER_OWNER = "dependency-planner"
 PLANNING_STATE = "planning"
 # What a person may answer a need the lane file does not declare (D3, P9): add it to the lane
 # file (the item waits on a gap item naming that lane-file change, for the lane's resolver;
 # nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, or let it
 # proceed without the need. The shipped table lists them for the cause `unknown-need`.
-UNKNOWN_NEED = "unknown-need"
 UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed")
 
 # From (tenant, item) to the items it must follow that have not merged (its prerequisites).
@@ -516,21 +516,27 @@ class Planner(Preflight):
                 except CapabilityError as error:
                     if error.rule == "undeclared-need":
                         unknown.append(text)
-            if unknown:
+            # Every need the lane file declares is probed first, so no answer to the question
+            # about the others (proceed, re-scope) lets the item past a failing one.
+            lane = task.lane
+            task = TaskNeeds(lane, tuple(text for text in texts if text not in unknown))
+            checked = self._check(call, task)
+            if checked["outcome"] == "ready" and unknown:
                 # Nothing to probe it against: a person says what the item does without it.
                 return {
                     "outcome": UNKNOWN_NEED,
                     "detail": {
-                        "lane": task.lane.name,
+                        **checked["detail"],
+                        "lane": lane.name,
                         "need": unknown[0],
                         "needs": unknown,
                         "options": list(UNKNOWN_OPTIONS),
-                        "resolver": task.lane.resolver,
+                        "resolver": lane.resolver,
                         "finding": f"the lane file does not declare {', '.join(unknown)}",
                     },
                 }
-            task = TaskNeeds(task.lane, tuple(texts))
-        checked = self._check(call, task)
+        else:
+            checked = self._check(call, task)
         if checked["outcome"] != "ready" or self._prerequisites is None:
             return checked
         waiting_on = self._prerequisites(tenant, item)
@@ -547,10 +553,15 @@ class Planner(Preflight):
         found = found_needs(detail)
         if found and call.get("action") != OPEN_GAP_ACTION:
             tenant, item = str(call["tenant"]), str(call["item"])
-            # A need it was linked for before, open or closed, is not opened again: a closed one
-            # sends it back to planning, which probes that need again.
+            # A need found during the work that it was linked for before, open or closed, is not
+            # opened again: a closed one sends it back to planning, which probes that need again.
+            # A person's add-to-set asks for a lane-file change that no gap item it was linked
+            # for before (a closed one for the need a build found) stands for: a gap item is
+            # opened for it unless one is open already.
             linked = self._gaps.for_item(tenant, item)
-            missing = [need for need in found if need not in {gap.need for gap in linked}]
+            added = isinstance(detail, Mapping) and isinstance(detail.get("answered"), Mapping)
+            held = {gap.need for gap in linked if gap.open or not added}
+            missing = [need for need in found if need not in held]
             if missing:
                 task = self._task(tenant, item)
                 assert isinstance(detail, Mapping)

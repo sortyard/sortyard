@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from sortyard import redaction
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
@@ -67,6 +68,7 @@ from sortyard.kernel.capabilities import (
     SECRET,
     SERVICE,
     WORKER_IMAGE,
+    CapabilityError,
     Lane,
     Need,
     Proof,
@@ -859,10 +861,17 @@ def outcome_of(
     if result["outcome"] == MISSING:  # names the need, or is no outcome; a table must take it
         taken = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
         need = result.get("need")
-        if not isinstance(need, str) or not need.strip() or MISSING not in (taken or ()):
+        need = need.strip() if isinstance(need, str) else None
+        # A need as a name of the lane file's kinds, never free text: the worker may copy it
+        # from what a check printed, and an item read serves it (redaction.need_name).
+        try:
+            need = Need.parse(need).text if redaction.need_name(need) else None
+        except CapabilityError:
+            need = None
+        if need is None or MISSING not in (taken or ()):
             return None
         output = str(result.get("output") or f"the work found {need} missing")
-        detail.update(need=need.strip()[:200], output=output[:1000])
+        detail.update(need=need, output=output[:1000])
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
     elif result["outcome"] == "findings":

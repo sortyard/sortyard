@@ -76,6 +76,7 @@ from sortyard.kernel.states import (
     StateTable,
     from_record,
     parse_duration,
+    planned_queue,
     shipped,
     to_record,
 )
@@ -363,6 +364,8 @@ ENDED = "@ended"
 # then ends the stay as ENDED (route failure) instead of being passed over until the limit.
 JOB_ENDED = "job_ended"
 FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `then`
+# A need the lane file does not declare (G3): the planning stage's outcome that asks a person.
+UNKNOWN_NEED = "unknown-need"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -465,6 +468,14 @@ def asked_state(table: StateTable, question: Payload) -> str:
     if found is not None and not (found.decision or found.terminal or found.queue):
         return found.name
     return ORIGIN
+
+
+def _asked_outcome(question: Payload) -> Any:
+    """The outcome of the question a decision answers: the one an escalation recorded in the
+    detail (`{"need": .., "question": {"outcome": ..}}`), else the decision's own."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    return (asked if isinstance(asked, Mapping) else question).get("outcome")
 
 
 def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool) -> str:
@@ -720,6 +731,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = [
                         handed[n] for n in carry if isinstance(n, int) and 0 <= n < len(handed)
                     ]
+                elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
+                    # A need the lane file does not declare stopped the work (G3), perhaps a fix
+                    # of a review's findings: a person's words go on with every finding the last
+                    # fix was handed, never dropped, so the fix answers each again and a security
+                    # or data-loss one not settled comes back to a person. Only a table with a
+                    # planning stage asks this, so an item on an older table replays unchanged.
+                    detail["findings"] = list(handed)
             worked.clear()  # any decision, a person's too, is a new start for the same work
             unchanged.clear()
             if not requested:
@@ -758,10 +776,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if rules.via_queue and slotless and work:
                 # It holds no slot (a person's stay gave it back, or none was granted yet): the
                 # work waits in the queue for the scheduler's grant.
-                # The queue is the initial state, or (G3) the state the planning stage leads to.
-                queue = next((s for s in table.states.values() if s.queue and s.initial), None)
-                queues = (s for s in table.states.values() if s.queue)
-                queue = queue or next(queues, table.state(table.initial))
+                # The queue is the initial state, or (G3) the one the planning stage leads to:
+                # a table without a planning stage goes to its initial state, as it always did.
+                queue = planned_queue(table) or table.state(table.initial)
                 then, state = (state.name, detail), queue
             continue
 

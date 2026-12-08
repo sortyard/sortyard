@@ -112,10 +112,11 @@ async def unknown(engine: Engine, item: str) -> bool:
 
 @requires_postgres
 def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
-    """admitItem refuses a spec with an undeclared need, no acceptance test or an unresolved
-    link, and creates nothing."""
+    """admitItem refuses a spec with a malformed need, a repository its lane does not declare,
+    no acceptance test or an unresolved link, and creates nothing. (A well-formed need the lane
+    file does not declare is the shipped table's planning stage's question, G3.)"""
     refused: dict[str, dict[str, Any]] = {
-        "undeclared-need": {"needs": ["secret:NOT_DECLARED"]},
+        "malformed-need": {"needs": ["secret:"]},
         "no-acceptance-test": {"spec": {"outcome": "it works", "acceptance": []}},
         "unresolved-link": {"blocked_by": ["NO-SUCH-ITEM"]},
     }
@@ -153,7 +154,8 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
                 assert rules(api.ws("POST", "/items", "operator", body(**change))) == [rule], rule
             # Everything wrong at once: every reason is given, not the first.
             everything = body(
-                needs=["secret:NOT_DECLARED", "service:not-declared"],
+                needs=["secret:", "service:not-declared"],
+                repository="walwarden/elsewhere",
                 blocked_by=["NO-SUCH-ITEM", ITEM],
                 spec={"notes": "no outcome, no acceptance"},
                 risk_tier="extreme",
@@ -162,9 +164,9 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
                 id="ITEM:1",
             )
             assert rules(api.ws("POST", "/items", "admin", everything)) == [
+                "malformed-need",
                 "no-acceptance-test",
                 "no-outcome",
-                "undeclared-need",
                 "undeclared-need",
                 "unknown-milestone",
                 "unknown-project",
@@ -211,8 +213,8 @@ def test_an_item_of_a_project_the_lane_does_not_name_is_refused() -> None:
             assert "'walwarden'" in refused.body["reasons"][0]
             assert rows(api) == before and await unknown(engine, "CANARY-1")
             # Given with other failures, it is one reason among all of them.
-            also = api.ws("POST", "/items", "operator", {**canary, "needs": ["secret:NOPE"]})
-            assert rules(also) == ["undeclared-need", "unknown-lane-project"]
+            also = api.ws("POST", "/items", "operator", {**canary, "needs": ["secret:"]})
+            assert rules(also) == ["malformed-need", "unknown-lane-project"]
             # An item of the project the lane names is admitted on it.
             own = api.ws("POST", "/items", "operator", body("WAL-1", project_id="walwarden"))
             assert own.status == 201, own.body
@@ -244,8 +246,8 @@ def test_an_item_on_a_base_the_lane_does_not_list_is_refused() -> None:
             assert "'wardlight/staging'" in refused.body["reasons"][0]
             assert rows(api) == before and await unknown(engine, "STAGING-1")
             # Given with other failures, it is one reason among all of them.
-            also = api.ws("POST", "/items", "operator", {**staging, "needs": ["secret:NOPE"]})
-            assert rules(also) == ["undeclared-base", "undeclared-need"]
+            also = api.ws("POST", "/items", "operator", {**staging, "needs": ["secret:"]})
+            assert rules(also) == ["malformed-need", "undeclared-base"]
             assert rows(api) == before
             # The default base, and main named, are admitted on it.
             default = api.ws("POST", "/items", "operator", body("MAIN-1"))
@@ -698,8 +700,8 @@ def test_the_api_service_admits_on_its_own_configuration(tmp_path: pathlib.Path)
                     assert set(server.kernel.lanes) == {"walwarden"}  # type: ignore[union-attr]
                     recorded = await local.engine.recorded(workflow_id(WS, "ITEM-1"))
                     assert recorded.status == "running"
-                    # The same service refuses what the lane file does not declare.
-                    undeclared = body("ITEM-2", needs=["secret:NOT_DECLARED"])
+                    # The same service refuses a repository the lane file does not declare.
+                    undeclared = body("ITEM-2", repository="walwarden/elsewhere")
                     refused = await asyncio.to_thread(
                         api.ws, "POST", "/items", "operator", undeclared
                     )

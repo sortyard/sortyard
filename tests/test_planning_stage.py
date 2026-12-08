@@ -17,19 +17,23 @@ the scheduler on Postgres, GitHub and the cluster as the strict fakes (tests/run
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from sortyard.api import handlers
 from sortyard.engine import Engine, Registry
 from sortyard.engine.testing import local_engine, time_skipping_engine
+from sortyard.kernel import admission
 from sortyard.kernel import item as current_item
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import KINDS, Lane, Need
 from sortyard.kernel.item import (
     INPUT_SIGNAL,
+    NEED,
     Owner,
     register,
     send_outcome,
@@ -46,7 +50,7 @@ from sortyard.kernel.preflight import (
     TaskNeeds,
     close_gap,
 )
-from sortyard.kernel.states import load, shipped
+from sortyard.kernel.states import load, planned_queue, plans, shipped
 from sortyard.lane.worker import MISSING, outcome_of
 from tests import item_v9_preflight
 from tests.gap_registry import InMemoryGapRegistry
@@ -96,7 +100,7 @@ class World:
 
     def owner(self, call: Mapping[str, Any]) -> Reply:
         self.calls.append(call)
-        if call["state"] not in HAPPY:
+        if call["state"] not in HAPPY and not self.replies.get(call["state"]):
             self.unscripted.append(f"owner {call['state']}")
             raise AssertionError(call["state"])
         scripted = self.replies.get(call["state"])
@@ -269,7 +273,9 @@ async def asked_unknown(k: Kernel, item: str) -> Mapping[str, Any]:
     assert question["detail"]["finding"] == f"the lane file does not declare {', '.join(UNKNOWN)}"
     cause = policies.cause_of(question)
     assert policies.offered(shipped().state("decision").answers, cause) == UNKNOWN_OPTIONS
-    assert k.world.probed == [] and k.gaps.all() == ()
+    # Every need the lane file declares was probed first (and passed); the others never are.
+    assert k.world.probed and not set(UNKNOWN) & set(k.world.probed)
+    assert k.gaps.all() == ()
     return question
 
 
@@ -339,7 +345,7 @@ def test_a_need_the_lane_file_does_not_declare_answered_proceed_queues_the_item_
 
     assert asyncio.run(scenario())["state"] == "merged"
     assert world.states("ITEM-5") == ["planning", "decision", "escalated", "decision", *TO_MERGED]
-    assert world.probed == [] and world.unscripted == []
+    assert not set(UNKNOWN) & set(world.probed) and world.unscripted == []
     assert world.entered("ITEM-5", "admitted")[0]["from_state"] == "decision"
     assert world.dispatches("ITEM-5", "admitted") == 1  # it took a slot only then
 
@@ -362,7 +368,7 @@ def test_a_need_the_lane_file_does_not_declare_answered_re_scope_builds_with_the
     (build,) = [c for c in world.calls if c["item"] == "ITEM-6" and c["state"] == "building"]
     assert build["detail"]["direction"] == "drop the cluster part"
     assert world.dispatches("ITEM-6", "admitted") == 1  # the queue granted the slot
-    assert world.probed == [] and world.unscripted == []
+    assert not set(UNKNOWN) & set(world.probed) and world.unscripted == []
 
 
 def test_a_need_found_during_a_build_returns_the_item_to_the_same_wait() -> None:
@@ -396,6 +402,94 @@ def test_a_need_found_during_a_build_returns_the_item_to_the_same_wait() -> None
     ]
     assert world.probed.count(SSH) == 1  # the need the build found is probed when planned again
     assert world.unscripted == []
+
+
+def test_a_fix_stopped_by_an_undeclared_need_and_answered_re_scope_goes_on_with_its_findings() -> (
+    None
+):
+    """A fix of a security finding finds a need the lane file does not declare; once its gap
+    item closes, planning asks about it and a person answers re-scope: the fix the answer starts
+    is handed the review's findings with the person's words, so a blocking finding is never
+    dropped (it must be answered again, and one not settled comes back to a person)."""
+    world = World()
+    grave = {"key": "k1", "kind": "security", "text": "a token reaches the log"}
+    review = {"outcome": "findings", "detail": {"finding": "k1", "findings": [grave]}}
+    world.replies["reviewing"] = [review]
+    undeclared = UNKNOWN[0]
+    found = {"outcome": MISSING, "detail": {"need": undeclared, "output": "no such secret"}}
+    world.replies["fixing"] = [found, None]
+
+    async def scenario() -> None:
+        async with kernel(world) as k:
+            await k.start("ITEM-7")
+            await k.idle_in("ITEM-7", "waiting")
+            (gap,) = k.gaps.all()
+            assert gap.need == undeclared
+            await close_gap(k.engine, k.gaps, gap.id)
+            await k.idle_in("ITEM-7", "escalated")
+            assert world.questions[-1]["outcome"] == UNKNOWN_NEED
+            await answer(k, "ITEM-7", "re-scope", "leave the secret out")
+            await until(
+                lambda: asyncio.sleep(0, world.dispatches("ITEM-7", "fixing")),
+                lambda n: n == 2,
+                "the fix the answer started",
+            )
+
+    asyncio.run(scenario())
+    first, second = [c for c in world.calls if c["item"] == "ITEM-7" and c["state"] == "fixing"]
+    assert first["detail"]["findings"] == [grave]
+    assert second["detail"]["findings"] == [grave]
+    assert second["detail"]["direction"] == "leave the secret out"
+    assert world.states("ITEM-7")[-2:] == ["admitted", "fixing"]  # through the queue
+
+
+def test_add_to_set_after_a_closed_gap_for_the_same_need_opens_a_gap_item_for_the_lane_file() -> (
+    None
+):
+    """A build found an undeclared need and its gap item closed with the need still undeclared;
+    planning asks, and add-to-set opens a new gap item for the lane-file change (the closed one
+    does not stand for it) and the item waits on it, instead of being asked again."""
+    world = World()
+    undeclared = UNKNOWN[0]
+    found = {"outcome": MISSING, "detail": {"need": undeclared, "output": "no such secret"}}
+    world.replies["building"] = [found]
+
+    async def scenario() -> None:
+        async with kernel(world) as k:
+            await k.start("ITEM-8")
+            await k.idle_in("ITEM-8", "waiting")
+            (closed,) = k.gaps.all()
+            await close_gap(k.engine, k.gaps, closed.id)
+            await k.idle_in("ITEM-8", "escalated")
+            await answer(k, "ITEM-8", "add-to-set", "declare it")
+            await k.idle_in("ITEM-8", "waiting")
+            opened = [g for g in k.gaps.all() if g.open]
+            assert [(g.need, g.items) for g in opened] == [(undeclared, ("ITEM-8",))]
+            assert opened[0].id != closed.id and "lane capability file" in opened[0].output
+
+    asyncio.run(scenario())
+    assert world.states("ITEM-8")[-2:] == ["decision", "waiting"]
+    assert sum(1 for q in world.questions if q["outcome"] == UNKNOWN_NEED) == 1
+
+
+def test_a_failing_declared_need_is_probed_and_waited_on_before_an_undeclared_one_is_asked() -> (
+    None
+):
+    """A failing lane default and an undeclared need together: the default's probe fails and the
+    item waits on its gap item; no question is asked, so no answer can let it past the default."""
+    world = World()
+    failing = DEFAULTS[0]
+    world.findings[failing] = DENIED
+
+    async def scenario() -> None:
+        async with kernel(world) as k:
+            await k.start("ITEM-9", UNKNOWN[0])
+            await k.idle_in("ITEM-9", "waiting")
+            (gap,) = k.gaps.all()
+            assert gap.need == failing
+
+    asyncio.run(scenario())
+    assert world.questions == [] and UNKNOWN[0] not in world.probed
 
 
 def test_a_worker_reports_a_missing_dependency_only_to_a_stay_that_takes_it() -> None:
@@ -532,3 +626,152 @@ def test_an_item_admitted_under_a_table_with_preflight_replays_and_runs_through_
     ]
     assert world.probed.count(SECRET) == 2
     assert world.unscripted == [] and world.questions == []
+
+
+#: A valid table whose initial state is preflight, before the queue: no planning stage.
+PREFLIGHT_FIRST = load(
+    (pathlib.Path(__file__).parent / "item_states_v9_preflight.toml")
+    .read_text()
+    .replace(
+        '[states.admitted]\ninitial = true\nqueue = true\nowner = "scheduler"\nlimit = "none"\n'
+        'default = "none"\nreason = "queued"\nnext = { dispatched = "preflight" }',
+        '[states.admitted]\nqueue = true\nowner = "scheduler"\nlimit = "none"\n'
+        'default = "none"\nreason = "queued"\nnext = { dispatched = "building" }',
+    )
+    .replace(
+        '[states.preflight]\nowner = "capability-checker"',
+        '[states.preflight]\ninitial = true\nowner = "capability-checker"',
+    )
+    .replace(
+        'next = { ready = "building", gap = "waiting" }',
+        'next = { ready = "admitted", gap = "waiting" }',
+    )
+)
+
+
+def test_only_a_planning_stage_routes_queued_work_past_the_initial_state() -> None:
+    """Work a decision sends through the queue goes to the queue a planning stage leads to on
+    the shipped table, and to the initial state, as it always did, on any table without one:
+    a preflight-first table, or the preflight table (whose initial state is the queue)."""
+    assert PREFLIGHT_FIRST.initial == "preflight"
+    assert planned_queue(PREFLIGHT_FIRST) is None and not plans(PREFLIGHT_FIRST)
+    assert planned_queue(PREFLIGHT_TABLE) is None and not plans(PREFLIGHT_TABLE)
+    queue = planned_queue(shipped())
+    assert queue is not None and queue.name == "admitted" and plans(shipped())
+
+
+def test_a_preflight_first_table_sends_a_re_scoped_build_back_through_preflight() -> None:
+    """Replay of the routing: on a valid table whose initial state is preflight, a person's
+    re-scope answered while the item is queued sends the build through preflight again (its
+    initial state), as before G3, never straight to the queue."""
+    world = World()
+    world.tasks["PF"] = ()
+    world.replies["admitted"] = [None]  # queued: no grant, so the person's answer comes first
+    gaps = InMemoryGapRegistry()
+
+    async def scenario() -> Any:
+        async with local_engine() as local, serving(local.engine, world, gaps, current_item):
+            await start_item(local.engine, "PF", tenant=TENANT, table=PREFLIGHT_FIRST)
+            await until(
+                lambda: asyncio.sleep(0, world.dispatches("PF", "admitted")),
+                lambda n: n == 1,
+                "PF queued",
+            )
+            request = {
+                "id": "r1",
+                "answer": "re-scope",
+                "reason": "smaller",
+                "by": {"role": "operator"},
+                "via": policies.CHECKED,
+            }
+            await local.engine.signal(
+                workflow_id(TENANT, "PF"), INPUT_SIGNAL, {"kind": "request", "request": request}
+            )
+            return await asyncio.wait_for(local.engine.result(workflow_id(TENANT, "PF")), 60)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert world.states("PF")[:6] == [
+        "preflight",
+        "admitted",
+        "decision",
+        "preflight",
+        "admitted",
+        "building",
+    ]
+
+
+def test_admission_leaves_an_undeclared_need_to_a_planning_stage_only() -> None:
+    """A well-formed need the lane file does not declare is the planning stage's question: the
+    shipped table admits it; a table without a planning stage refuses it, as before; a malformed
+    need and a repository the lane does not declare are refused on both."""
+
+    class Conn:
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            class Found:
+                def fetchone(self) -> Any:
+                    return (1,)
+
+                def fetchall(self) -> Any:
+                    return []
+
+            return Found()
+
+    spec = {"outcome": "it works", "acceptance": [{"test": "tests/test_x.py", "name": "x"}]}
+
+    def reasons(table: Any, **over: Any) -> list[str]:
+        fields: dict[str, Any] = {
+            "tenant": TENANT,
+            "item": "ITEM-1",
+            "project": "proj-a",
+            "title": "t",
+            "lane": LANE.name,
+            "repository": "walwarden/app",
+            "spec": spec,
+            **over,
+        }
+        found = admission.check(
+            Conn(),  # type: ignore[arg-type]
+            {LANE.name: LANE},
+            admission.Admission(**fields),
+            table,
+        )
+        return [reason.split(":")[0] for reason in found]
+
+    assert reasons(shipped(), needs=(UNKNOWN[0],)) == []
+    assert reasons(None, needs=(UNKNOWN[0],)) == []  # the shipped table, when none is given
+    assert reasons(PREFLIGHT_TABLE, needs=(UNKNOWN[0],)) == ["undeclared-need"]
+    assert reasons(shipped(), needs=("secret:",)) == ["malformed-need"]
+    assert reasons(shipped(), repository="walwarden/elsewhere") == ["undeclared-need"]
+
+
+def test_a_worker_s_missing_need_is_a_name_and_an_item_read_withholds_any_other_text() -> None:
+    """A worker's missing-dependency names a need of the lane file's kinds in the shape of a
+    name; free text, or a bare credential-shaped value, is no outcome. An item read serves a
+    stored need only as such a name and withholds anything else."""
+    head = "a" * 40
+    takes = {"outcomes": sorted(shipped().state("building").next)}
+
+    def reported(need: Any) -> Any:
+        message = json.dumps({"outcome": MISSING, "head": head, "need": need, "output": "x"})
+        return outcome_of("building", message, 0.0, takes)
+
+    assert reported("tool:ssh")["detail"]["need"] == "tool:ssh"
+    assert reported("credential:DEPLOY_KEY")["detail"]["need"] == "credential:DEPLOY_KEY"
+    bare = "q8ZxV2mN7pL4kR9tW3yB6cD1"  # a synthetic bare credential value
+    for leaky in (
+        bare,
+        f"tool:{bare}",
+        "credential:ghp_" + "A" * 36,
+        "secret:token=hunter2",
+        "tool:ssh please use password hunter2",
+        "data:/tmp/3f2a9b1c-4d5e-6f70-8192-a3b4c5d6e7f8",
+    ):
+        assert reported(leaky) is None, leaky
+    served = handlers.redacted(
+        {"need": f"tool:{bare}", "needs": ["tool:ssh", bare], "question": {"need": NEED}}
+    )
+    assert served == {
+        "need": handlers.NEED_WITHHELD,
+        "needs": ["tool:ssh", handlers.NEED_WITHHELD],
+        "question": {"need": NEED},
+    }
