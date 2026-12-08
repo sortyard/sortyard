@@ -1167,6 +1167,15 @@ class Launcher:
                 if not written and (revoke := self._revoker(work)) is not None:
                     revoke(token)  # its Secret went meanwhile: the token is held by no one
             return None
+        # A Job is made before its Secret: a Secret there with its Job there too, after a
+        # status that found no Job, is of a Job a launch is making now, not of one that went.
+        # Retiring it would leave that Job's pod with nothing to mount (it never starts).
+        if (
+            status is None
+            and self._jobs.secret_minted(name) is not None
+            and self._jobs.status(name) is not None
+        ):
+            return None
         if (revoke := self._revoker(self._lookup(tenant, item))) is not None:
             self._jobs.retire_secret(name, revoke)  # a pod in its grace period holds nothing
         else:
