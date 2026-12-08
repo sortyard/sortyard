@@ -449,6 +449,13 @@ def _stopped_by_pin(w: Any, token: str, item: str) -> None:
         }, stopped
 
 
+def _left_building(w: Any, item: str) -> bool:
+    """The item entered its build stay and has left it, read from one look at its timeline (a
+    look at its state before its timeline could see it still queued, then building)."""
+    path = w.path(item)
+    return "building" in path and path[-1] != "building"
+
+
 @requires_postgres
 def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_nothing(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -486,12 +493,10 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
             _setting(w, alice_t, "/items/C4-PINNED/credential-settings", "byok/anthropic/gone")
 
             def done() -> bool:
-                states = w.states()
                 return (
                     all("reviewing" in w.path(i) for i in items[:2])
                     and all((i, "review") in received for i in items[:2])
-                    and "building" in w.path("C4-PINNED")
-                    and states.get("C4-PINNED") != "building"
+                    and _left_building(w, "C4-PINNED")
                 )
 
             service = Service(w)
@@ -558,12 +563,7 @@ def test_case_4_an_exhausted_shared_credential_neither_holds_a_resolved_run_nor_
             _setting(w, alice_t, "/items/C4X-PINNED/credential-settings", "byok/anthropic/gone")
 
             def done() -> bool:
-                states = w.states()
-                return (
-                    ("C4X-PERSONAL", "build") in received
-                    and "building" in w.path("C4X-PINNED")
-                    and states.get("C4X-PINNED") != "building"
-                )
+                return ("C4X-PERSONAL", "build") in received and _left_building(w, "C4X-PINNED")
 
             service = Service(w)
             try:
