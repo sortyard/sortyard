@@ -484,7 +484,9 @@ def adopt(
         return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
 
 
-def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
+def answerable(
+    table: states.StateTable, rules: policy.Policy, offering_name: str | None = None
+) -> list[str]:
     """Every person-owned state of `table` (owner "person", such as escalated) where `rules` let
     no role an ask goes to (`sortyard.kernel.asks.ROUTE`) answer a request (P4, plan item D2):
     an item there would wait on a person nobody can move it with.
@@ -499,15 +501,18 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     answer counts only when it moves the item: not one to @origin, which returns a request to the
     stay it interrupted, nor one to the state itself.
 
-    The API offers the answers of the decision state the stored record puts first (JSONB key
-    order: the shorter key first, then by bytes) and the workflow applies a request at the first
+    The API offers the answers of the decision state the stored record puts first: JSONB key
+    order, `offering_name` as the database orders it (it compares keys in its own encoding),
+    else the shorter key first then by UTF-8 bytes. The workflow applies a request at the first
     of the table as its payload hands it over (keys sorted): with more than one decision state
     these can differ, so an answer counts when the API's state offers it and the workflow's
     state moves the item with it."""
     deciding = [n for n, s in table.states.items() if s.decision]
     if not deciding:
         return [n for n, s in table.states.items() if s.owner == item.PERSON_OWNER]
-    offering = table.states[min(deciding, key=_jsonb_key)]
+    if offering_name is None or offering_name not in deciding:
+        offering_name = min(deciding, key=_jsonb_key)
+    offering = table.states[offering_name]
     applying = table.states[min(deciding)]
 
     def answered(at: str, role: str) -> bool:
@@ -544,6 +549,19 @@ def _jsonb_key(name: str) -> tuple[int, bytes]:
     return len(raw), raw
 
 
+def _first_in_jsonb(conn: Conn, table: states.StateTable) -> str | None:
+    """The decision state the API reads first from the stored table: the database's own JSONB
+    key order, which follows its encoding, not Python's."""
+    deciding = {n: None for n, s in table.states.items() if s.decision}
+    if not deciding:
+        return None
+    row = conn.execute(
+        "SELECT k FROM jsonb_object_keys(%s::jsonb) WITH ORDINALITY AS t(k, n) ORDER BY n LIMIT 1",
+        (json.dumps(deciding),),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
 def _nobody(names: list[str], where: str) -> list[str]:
     roles = " or ".join(asks.ROUTE)
     return [
@@ -565,8 +583,10 @@ def unanswered(
 
     def pair(against: Definition) -> list[str]:
         if kind == STATE_TABLE:
-            return answerable(states.from_record(record), policy_of(against))
-        return answerable(table_of(against), policy.from_record(record))
+            table, rules = states.from_record(record), policy_of(against)
+        else:
+            table, rules = table_of(against), policy.from_record(record)
+        return answerable(table, rules, _first_in_jsonb(conn, table))
 
     named = pair(resolve(conn, workspace, other, project))
     errors = _nobody(named, "")

@@ -13,6 +13,8 @@ permission matrix.
 from __future__ import annotations
 
 import dataclasses
+import os
+import uuid
 from collections.abc import Iterator, Mapping
 
 import pytest
@@ -20,8 +22,9 @@ import pytest
 from sortyard import definitions
 from sortyard.api import auth
 from sortyard.kernel import policy, states
+from tests import api_harness
 from tests.api_harness import WS, Api, Response, project, running_api
-from tests.pg import requires_postgres
+from tests.pg import Database, requires_postgres
 from tests.test_api_scope import project_binding
 
 TABLE = states.shipped_text()
@@ -334,6 +337,61 @@ def test_an_answer_counts_when_the_api_offers_it_and_the_workflow_applies_it() -
     used = dataclasses.replace(table, states={**table.states, "decision": offers_restart, "z": z})
     assert definitions.answerable(used, withdraw) == []
     assert definitions.answerable(used, restart) == ["escalated"]
+
+
+def _latin1_database() -> Iterator[Database]:
+    """A migrated database whose encoding is LATIN1: JSONB orders its keys by their bytes in it."""
+    admin = Database(os.environ.get("PGDATABASE", "postgres"))
+    name = f"sortyard_test_{uuid.uuid4().hex[:12]}"
+    admin.run(
+        f"CREATE DATABASE \"{name}\" ENCODING 'LATIN1' TEMPLATE template0 "
+        "LC_COLLATE 'C' LC_CTYPE 'C'"
+    )
+    try:
+        database = Database(name)
+        proc = database.migrate()
+        assert proc.returncode == 0, proc.stderr
+        yield database
+    finally:
+        admin.run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def _two_more_deciders(first: str, second: str) -> str:
+    """The shipped table with two more decision states, reached from escalated: `first` offers
+    only withdraw to a request, `second` only restart."""
+    a, b = TABLE.index("[states.decision]"), TABLE.index("[states.decision.answers]")
+    block = TABLE[a:b]
+
+    def decider(name: str, answer: str) -> str:
+        head = block.replace("[states.decision]", f'[states."{name}"]')
+        return f'{head}[states."{name}".answers]\nrequest = ["{answer}"]\n\n'
+
+    text = TABLE.replace(
+        'next = { answered = "decision" }',
+        f'next = {{ answered = "decision", ask-first = "{first}", ask-second = "{second}" }}',
+    )
+    at = text.index("[states.escalated]")
+    return text[:at] + decider(first, "withdraw") + decider(second, "restart") + text[at:]
+
+
+@requires_postgres
+def test_the_api_decision_state_is_the_one_the_database_puts_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # In LATIN1 `é` is one byte, so JSONB puts it before `aa` (in UTF-8 it is two, and after):
+    # the API offers only restart from `é` there, which a withdraw-only policy does not give.
+    monkeypatch.setattr(api_harness, "migrated_database", _latin1_database)
+    monkeypatch.setenv("PGCLIENTENCODING", "UTF8")  # the service reads JSON as UTF-8
+    for handle in running_api():
+        table = _two_more_deciders("aa", "é")
+        r = adopt(handle, "state-table", {"text": table, "project_id": "proj-a"})
+        assert r.status == 201, r.body
+        withdraw = _rule("admin", "withdraw", "withdraw", via="answers")
+        r = adopt(handle, "decision-policy", {"text": withdraw, "project_id": "proj-a"})
+        assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
+        restart = _rule("admin", "restart", "restart", via="answers")
+        r = adopt(handle, "decision-policy", {"text": restart, "project_id": "proj-a"})
+        assert r.status == 201, r.body
 
 
 @requires_postgres
