@@ -471,11 +471,12 @@ class ResolvingPool(CredentialPool, Protocol):
     resolved to it (`sortyard.services.credential_pool.StoreCredentialPool`)."""
 
     def credential(
-        self, slot: str, workspace: str | None = None
+        self, slot: str, workspace: str | None = None, run: Mapping[str, Any] | None = None
     ) -> tuple[Mapping[str, str] | None, str | None]:
         """The one credential at `slot` for a Job of `workspace` (a stage run's resolved
-        credential), as `usable` offers one; (None, when it is back) when it is out of
-        capacity, (None, None) when it cannot be run on."""
+        credential, `run` the run's record: its scope and principal), as `usable` offers one;
+        (None, when it is back) when it is out of capacity, (None, None) when it cannot be run
+        on, or is no longer what the run resolved to."""
 
 
 class Unresolved(LookupError):
@@ -861,6 +862,10 @@ def manifest(
     # A stored credential replaces each lane or template secret of its variable and of its kinds.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
     replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
+    if (chosen or {}).get("resolved"):
+        # A Job on its stage run's resolved credential gets that one and no other: no model
+        # variable of any kind reaches it from the lane or the template (SY-DEC-028 (3)).
+        replaced |= model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
@@ -1304,9 +1309,10 @@ class Launcher:
         self._pinned[name] = made
         return made
 
-    def choice(self, tenant: str, mode: str) -> dict[str, Any]:
+    def choice(self, tenant: str, mode: str, pool: bool = True) -> dict[str, Any]:
         """What a Job of `mode` would run if made now (provider, model, argv, secrets and
-        stored credential), pinned for no Job; `LookupError` (or `Exhausted`) as `chosen`."""
+        stored credential), pinned for no Job; `LookupError` (or `Exhausted`) as `chosen`.
+        Without `pool`, no stored credential is chosen (a resolved run's Job names its own)."""
         provider, model, effort = self._choose(tenant, mode)
         if template := self._config.providers.get(provider):
             argv, secrets = template(model, effort, mode)
@@ -1317,7 +1323,7 @@ class Launcher:
                 made["effort"] = str(effort)
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
-                if credential := self._credential(provider, made["kinds"], tenant):
+                if pool and (credential := self._credential(provider, made["kinds"], tenant)):
                     made["credential"] = credential
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
@@ -1420,25 +1426,37 @@ class Launcher:
     ) -> dict[str, Any]:
         """What the Job `name` runs (`chosen`), on the credential its stage run resolved to and
         no other (SY-DEC-028 (3)): a run resolved to none, or to a pin it may not use, makes
-        no Job (`LookupError` with the reason recorded on the run), and so does one whose
-        credential the Job cannot be given (not stored now, or of a kind the stage's provider
-        template does not run on); one out of capacity waits for it (`Exhausted`), never
-        moving to another. A Job already made keeps its own record; a stay with no run (no
-        principal took the action) runs as before, on the pool's choice. Where Jobs cannot read
-        the store (no pool) a resolved credential cannot reach them, and they keep the lane's
-        secrets, as every Job there does."""
-        chosen = self.chosen(tenant, state, name)
+        no Job (`Unresolved`, with the reason recorded on the run), and so does one whose
+        credential the Job cannot be given (not stored now or no longer the run's, of a kind
+        the stage's provider template does not run on, or a deployment whose Jobs cannot read
+        the credential store: no pool); one out of capacity waits for it (`Exhausted`), never
+        moving to another. The run is read before any pool choice: the pool's look at the
+        stage's other credentials (out of capacity, say) never decides a resolved run's Job.
+        A Job already made keeps its own record; a stay with no run (no principal took the
+        action) runs as before, on the pool's choice."""
         if self._resolved is None or self._jobs.get(name):
-            return chosen
+            return self.chosen(tenant, state, name)
         stage = MODES[state]
         run = self._resolved(tenant, item, stage, dispatch)
         if run is None:
-            return chosen
+            return self.chosen(tenant, state, name)
         slot = run.get("credential_id")
         if not slot:
             raise Unresolved(stage, run)
         if self._credentials is None:
-            return chosen
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
+                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
+                " read): it would run on the lane's secrets instead"
+            )
+        # The provider and model as pinned for the stay (its record shows them), without the
+        # pool's credential: the run's replaces it.
+        pinned = self._pinned.get(name)
+        chosen = (
+            {k: v for k, v in pinned.items() if k != "credential"}
+            if pinned is not None
+            else self.choice(tenant, stage, pool=False)
+        )
         slot, kind = str(slot), str(slot).rpartition("/")[0]
         provider = str(chosen.get("provider", ""))
         kinds = list(chosen.get("kinds") or [])
@@ -1450,13 +1468,14 @@ class Launcher:
         one = getattr(self._credentials, "credential", None)
         if one is None:  # a pool that cannot name one credential gives the Job none of them
             raise LookupError(f"no {stage} Job: the credential pool cannot offer one credential")
-        found, again = one(slot, tenant)
+        found, again = one(slot, tenant, run)
         if found is None:
             if again is not None:
                 raise Exhausted(again, [kind])
             raise LookupError(
                 f"no {stage} Job: the credential the {stage} stage run resolved to is not stored"
-                " now (removed or rotated since it was resolved); retry"
+                " now, or no longer the run's (removed, rotated or reassigned since it was"
+                " resolved); retry"
             )
         template = self._config.providers.get(provider)
         path = template.paths.get(kind, "") if template else ""
@@ -1464,8 +1483,8 @@ class Launcher:
             raise LookupError(
                 f"kernel.worker.providers.{provider}.credentialPaths names no path for {kind}"
             )
-        # `kinds` stays the template's: every model variable of them is replaced (none of the
-        # lane's reaches the Job), and `resolved` keeps a capacity failover off another one.
+        # `resolved` keeps every model variable of the lane and the template off the Job
+        # (`manifest`), and a capacity failover off another credential.
         return {**chosen, "credential": {**found, "path": path}, "resolved": slot}
 
     def _closed(self, tenant: str, item: str, dispatch: int) -> bool:

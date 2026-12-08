@@ -23,7 +23,13 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sortyard.credential_precedence import foreign_slots, lock_for_read
+from sortyard.credential_precedence import (
+    PERSONAL,
+    WORKSPACE,
+    foreign_slots,
+    get_credential,
+    lock_for_read,
+)
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
 from sortyard.secrets.kubernetes import SEAL_FILE
@@ -103,25 +109,53 @@ class StoreCredentialPool:
         return usable, again
 
     def credential(
-        self, slot: str, workspace: str | None = None
+        self, slot: str, workspace: str | None = None, run: Mapping[str, Any] | None = None
     ) -> tuple[Mapping[str, str] | None, str | None]:
         """The one credential at ``slot`` for a Job of ``workspace``, as `usable` offers one:
         the credential a stage run resolved to (`sortyard.credential_precedence`), whatever
         its scope, since the resolution decided the run may use it. (None, the time it is back)
         when it is out of capacity; (None, None) when the store holds none there, its write
-        cannot be sealed, it holds only a retired file, or the Job is of another workspace."""
+        cannot be sealed, it holds only a retired file, or the Job is of another workspace.
+
+        The slot is the run's credential only while the registry still holds it as what the
+        run resolved to: ``workspace``'s, of the run's recorded scope (``run``'s
+        `credential_scope`), and, when personal, its principal's (`principal_id`); not pending
+        nor revoked. A slot removed and registered again since (another workspace's, on a
+        reassigned store, or another person's) is not offered. That check, the store's read
+        and the write's seal are made under the registry's lock (`lock_for_read`), so no write
+        lands between them: the Job runs on the write the run's owner holds, or on none."""
         if workspace is not None and self._workspace is not None and workspace != self._workspace:
             return None, None
         kind, _, name = slot.rpartition("/")
-        entry: Mapping[str, Any] | None = self._stored([kind]).get(kind, {}).get(name)
-        if entry is not None:
-            entry = self._sealed(slot, entry)
+        with self._connect() as conn, conn.transaction():
+            lock_for_read(conn)
+            if not self._owned(conn, slot, workspace, run or {}):
+                return None, None
+            entry: Mapping[str, Any] | None = self._stored([kind]).get(kind, {}).get(name)
+            if entry is not None:
+                entry = self._sealed(slot, entry)
         if entry is None or (kind in RETIRED and self._retired(slot)):
             return None, None
         out = out_of_capacity(self._connect, {slot: entry}, self._clock())
         if slot in out:
             return None, out[slot].isoformat()
         return _offer(kind, name, entry), None
+
+    def _owned(self, conn: Any, slot: str, workspace: str | None, run: Mapping[str, Any]) -> bool:
+        """Whether the registry holds ``slot`` now as the credential ``run`` resolved to."""
+        found = get_credential(conn, slot)
+        owner = workspace if workspace is not None else self._workspace
+        if found is None or found.pending or found.revoked_at is not None:
+            return False
+        if owner is None or found.workspace_id != owner:
+            return False
+        scope = run.get("credential_scope")
+        if scope is not None and found.scope != scope:
+            return False
+        if found.scope == PERSONAL:
+            return found.owner_id is not None and found.owner_id == run.get("principal_id")
+        # A shared credential is the credential workspace's: the store's values are its alone.
+        return found.scope == WORKSPACE and found.workspace_id == self._workspace
 
     def _stored(self, kinds: Sequence[str]) -> dict[str, dict[str, Mapping[str, Any]]]:
         return {

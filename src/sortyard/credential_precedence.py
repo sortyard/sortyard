@@ -661,8 +661,10 @@ class SignInChannel(Protocol):
 #: claims `storing` it may claim it (a conditional write on the channel), and in `storing` it
 #: writes. In any other (`cancelled`, `complete`, `failed`, `stopped`) it writes nothing more.
 JOB_MAY_WRITE = ("requested", "starting", "awaiting_code", "verifying", "storing")
-#: Of those, the ones a cancel ends (`ClaudeChannel.cancel`): not `storing`.
-JOB_CANCELLABLE = ("requested", "starting", "awaiting_code", "verifying")
+#: Of those, the ones a removal cancels (`ClaudeChannel.cancel`): before an approval code was
+#: accepted. A Job `verifying` holds the person's accepted code and is about to claim the write
+#: (`storing`): it refuses the removal, as a storing one does, until it ends.
+JOB_CANCELLABLE = ("requested", "starting", "awaiting_code")
 
 
 def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None) -> None:
@@ -674,7 +676,8 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     registry row is what keeps that write the workspace's; a removal under it would have the
     Job's late write recreate the value. A Job whose flow has ended (its row no longer pending)
     and that has not claimed `storing` is cancelled here, a conditional write on the channel
-    after which it never writes; one that won that race to `storing` refuses the removal.
+    after which it never writes; one that won that race to `storing`, or that has accepted a
+    code and is verifying it, refuses the removal.
     Under the slot's lock. One answer whoever's flow it is."""
     store_kind, _, name = slot.rpartition("/")
     live = conn.execute(
@@ -1333,19 +1336,27 @@ def resolved_runs(
 ) -> Callable[[str, str, str, int], dict[str, Any] | None]:
     """The launcher's `resolved` (sortyard.lane.worker): what the run of a stay (tenant, item,
     stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
-    `credential_id`, `credential_scope`, `credential_step` and `credential_reason`; None when
+    `credential_id`, `credential_scope`, `credential_step`, `credential_reason` and the bound
+    `principal_id`; None when
     the stay has no run, or it was never resolved."""
 
     def resolved(tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
         with connect() as conn:
             row = conn.execute(
-                "SELECT credential_id, credential_scope, credential_step, credential_reason"
-                " FROM sortyard.run_binding WHERE id = %s AND resolved_at IS NOT NULL",
+                "SELECT credential_id, credential_scope, credential_step, credential_reason,"
+                " principal_id FROM sortyard.run_binding WHERE id = %s"
+                " AND resolved_at IS NOT NULL",
                 [run_id_of(tenant, item, stage, dispatch)],
             ).fetchone()
         if row is None:
             return None
-        keys = ("credential_id", "credential_scope", "credential_step", "credential_reason")
+        keys = (
+            "credential_id",
+            "credential_scope",
+            "credential_step",
+            "credential_reason",
+            "principal_id",
+        )
         return dict(zip(keys, row, strict=True))
 
     return resolved
