@@ -187,6 +187,22 @@ elif action in ("review-nitpick", "review-reraise"):
     key = "keep-me" if action == "review-reraise" else f"nit-{head}"
     print(json.dumps({"verdict": "findings", "findings": [
         {"key": key, "text": f"Something more to change at {head}.", "kind": "other"}]}))
+elif action in ("review-outside", "review-outside-and-in"):
+    # Findings anchored outside the item's scope (another repository of the lane): noticed, not
+    # worked. review-outside-and-in also finds one inside it, until the fix is in.
+    handed = brief()
+    found = [
+        {"key": "infra-timeout", "text": "The ingress timeout is too short.", "kind": "other",
+         "repository": "walwarden/infra", "file": "ingress.tf", "line": 12},
+        {"key": "infra-tag", "text": "The image tag is not pinned.",
+         "repository": "walwarden/infra", "file": "deploy.tf"},
+    ]
+    if action == "review-outside-and-in" and not pathlib.Path("fix.txt").exists():
+        found.append({"key": "Missing fix.txt", "text": "The change does not add fix.txt."})
+    if "fix-diff-review" in handed.get("text", "") or "recorded" in handed:
+        print(json.dumps({"verdict": "approve", "checked": ["fix.txt"], "evidence": ["ls"]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": found}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).
