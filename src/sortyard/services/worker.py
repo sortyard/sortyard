@@ -87,8 +87,9 @@ told what each changed on the branch: `clone` reads each round's commit subjects
 from the bare clone (beyond the head the round before left, the base branch for the first),
 bounded and marked as data, and leaves them in the workspace (`CHANGES`); `agent` takes them
 out (reads, deletes) before the command starts and gives them after the brief text. A fix whose
-answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and reports
-`stuck` with that reason: the fixer ends the loop.
+answer ends with one line `{"outcome":"stuck","reason":"<why>"}` reports `stuck` with that
+reason: the fixer ends the loop. What it committed is pushed first, as a fix stopped at its
+limit's is, and the result names that head.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
@@ -153,7 +154,7 @@ import termios
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sortyard import telemetry
@@ -164,6 +165,10 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# The time the agent command is stopped, in UTC (the lead, 12-08 2:20 PM ET): an agent that
+# estimated its own time ended a fix at 37% of it, saying time ran out. It gets the deadline
+# itself, in its environment and after the brief text, and is told to check it with `date -u`.
+DEADLINE_ENV = "SORTYARD_DEADLINE"
 # Where the agent command may write its stats (in the workspace, never the clone), and the most
 # of it that is read.
 STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
@@ -325,11 +330,17 @@ def _trace(brief: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def _agent_env(brief: Mapping[str, Any], work: pathlib.Path | None = None) -> dict[str, str]:
-    """The agent's environment: this container's less the token, the seconds it has, where it
-    may write its stats, and the W3C trace context of its Job's span."""
+def _agent_env(
+    brief: Mapping[str, Any], work: pathlib.Path | None = None, deadline: str | None = None
+) -> dict[str, str]:
+    """The agent's environment: this container's less the token, the seconds it has and the
+    time it is stopped (UTC), where it may write its stats, and the W3C trace context of its
+    Job's span."""
     limit = _agent_seconds(brief)
     env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    env.pop(DEADLINE_ENV, None)  # only the deadline this worker sets, never one it inherited
+    if deadline is not None:
+        env[DEADLINE_ENV] = deadline
     if work is not None:
         env[STATS_ENV] = str(work / STATS_FILE)
     if traced := _trace(brief):
@@ -494,6 +505,10 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
             raise WorkerError(f"the review approves with an empty {part}: not an approval")
 
 
+# The name of a runner doctrine rule a review finding says it breaks (R1, R2, ...).
+RULE = re.compile(r"R[0-9]{1,2}")
+
+
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
@@ -507,6 +522,9 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
+    rule = finding.get("rule") if isinstance(finding, Mapping) else None
+    if isinstance(rule, str) and RULE.fullmatch(rule.strip()):  # the doctrine rule it breaks
+        kept["rule"] = rule.strip()
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
@@ -1157,6 +1175,40 @@ def _termination() -> pathlib.Path:
     return pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG)
 
 
+# How long before the worker stops the agent command its published deadline falls (at most half the
+# time it has): the estate agent stops Claude Code a minute before its own budget, from its own
+# start, and the clone took some of the worker's; the deadline is never later than either stop.
+DEADLINE_MARGIN = 60.0
+
+
+def _deadline(limit: float | None) -> str | None:
+    """The time the agent must have ended by, in UTC to the second (`YYYY-MM-DDTHH:MM:SSZ`): the
+    worker's stop (the seconds it has left now) less `DEADLINE_MARGIN`, never earlier than half
+    the time; None when it has no limit. Rounded down, so it is never later than meant."""
+    if limit is None:
+        return None
+    left = max(limit / 2, limit - DEADLINE_MARGIN)
+    at = datetime.now(UTC) + timedelta(seconds=left)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _deadline_said(deadline: str | None, mode: object = None) -> str:
+    """The line after the brief text that gives the agent its deadline; none without one. Only a
+    build or a fix is told to commit: a review changes nothing."""
+    if deadline is None:
+        return ""
+    end = (
+        "end, with your work committed, before it."
+        if mode in ("build", "fix")
+        else "end, with your answer given, before it."
+    )
+    return (
+        f"\nYour deadline: {deadline} (UTC; also in {DEADLINE_ENV}). You are stopped at it or "
+        "soon after. Check the time with `date -u` against it whenever you plan the next step, and "
+        f"never estimate how much time you have left: {end}\n"
+    )
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel. Once the command's program is executed,
@@ -1190,8 +1242,9 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     unrun: Exception | None = None
     try:
         argv = [str(part) for part in brief["agent"]]
-        text = str(brief.get("text") or "") + changes
-        env = _agent_env(brief, work)
+        deadline = _deadline(limit)
+        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
+        env = _agent_env(brief, work, deadline)
 
         seal = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
 
@@ -1481,21 +1534,32 @@ def _report(
             scope if isinstance(scope, Mapping) else None,
             str(brief.get("repository") or ""),
         )
-    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
-        # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
-        # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and
-        # the same words are read as before. The reason is cut until the serialized result
-        # fits, as a review's findings are: cut by characters alone it can still outgrow
-        # the termination message once escaped, and Kubernetes would cut the message
-        # itself, losing the result whole.
-        result = {"outcome": "stuck", "head": before, "reason": reason}
-        while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
-            result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
-        return result
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
     ref = f"refs/heads/{branch}"
+    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
+        # It ends the loop. Only a brief carrying the rounds is a fix of the current table
+        # (SY-DEC-034): an older brief has no stuck outcome to give, and the same words are
+        # read as before. What it committed is pushed, as a fix stopped at its limit's is (the
+        # lead, 12-08 2:20 PM ET: sy-two-party-audit-run-binding-2 lost three commits that
+        # fixed four findings), and the result names that head: the next round starts from
+        # it. The reason is cut until the serialized result fits, as a review's findings
+        # are: cut by characters alone it can still outgrow the termination message once
+        # escaped, and Kubernetes would cut the message itself, losing the result whole.
+        # Only commits on top of the head it began from: a stuck fix that reset behind it
+        # would drop earlier rounds' work from the branch, so it pushes nothing.
+        ahead = int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) > 0
+        pushed: dict[str, str] = {}
+        if ahead and _descends(origin, before, head):
+            _push_head(url, origin, branch, ref, seen, head)
+            pushed = {"pushed": head}  # the lane audits the push as the worker's
+        else:
+            head = before
+        result = {"outcome": "stuck", "head": head, **pushed, "reason": reason}
+        while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
+            result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
+        return result
     if int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) == 0:
         if stopped:
             raise WorkerError("the agent command was stopped at its limit with nothing committed")
@@ -1508,17 +1572,7 @@ def _report(
         if mode == "fix" and (unrelated := _unrelated_result(brief, answer, before)):
             return unrelated
         return {"outcome": "no-change", "head": before}
-    lease = f"--force-with-lease={ref}:{seen}"
-    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    # GitHub accepted the push: from here every failure still names the head pushed (`Pushed`),
-    # the lane's evidence of the push, a read of the branch after it that fails too.
-    try:
-        tip = git("ls-remote", url, ref, cwd=origin, url=url).split()[:1]
-    except WorkerError as error:
-        said = f"{head} was pushed to {branch}; reading the branch back: {error}"
-        raise Pushed(said, head) from error
-    if tip != [head]:
-        raise Pushed(f"{head} was pushed to {branch}, but the remote branch is not at it", head)
+    _push_head(url, origin, branch, ref, seen, head)
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
         said = f"the agent command was stopped at its limit; its work was pushed to {branch}"
         raise Pushed(f"{said} at {head}", head)
@@ -1532,6 +1586,32 @@ def _report(
         return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     return {**fixed, "pushed": head}
+
+
+def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
+    """Whether `head` has `before` among its ancestors (it only adds commits on top of it)."""
+    done = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", before, head],
+        cwd=origin,
+        capture_output=True,
+        check=False,
+    )
+    return done.returncode == 0
+
+
+def _push_head(url: str, origin: pathlib.Path, branch: str, ref: str, seen: str, head: str) -> None:
+    """Push `head` to the work branch, leased on the head the clone saw; then check it is there."""
+    lease = f"--force-with-lease={ref}:{seen}"
+    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    # GitHub accepted the push: from here every failure still names the head pushed (`Pushed`),
+    # the lane's evidence of the push, a read of the branch after it that fails too.
+    try:
+        tip = git("ls-remote", url, ref, cwd=origin, url=url).split()[:1]
+    except WorkerError as error:
+        said = f"{head} was pushed to {branch}; reading the branch back: {error}"
+        raise Pushed(said, head) from error
+    if tip != [head]:
+        raise Pushed(f"{head} was pushed to {branch}, but the remote branch is not at it", head)
 
 
 PROBE_OUTPUT = 160  # characters of one need's output

@@ -302,6 +302,7 @@ async def world(
     adopted: str | None = VERIFY_TABLE,
     actions: Mapping[str, str] | None = None,
     stored: bool = False,
+    doctrine: str = "",
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
@@ -353,7 +354,8 @@ async def world(
                 agents = {mode: agent_command(tmp_path, act, mode) for mode, act in acts.items()}
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
-                    f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
+                    + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
+                    + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"
                     + "".join(f"{mode} = {json.dumps(argv)}\n" for mode, argv in agents.items())
                 )

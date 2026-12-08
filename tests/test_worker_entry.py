@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import tomllib
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -146,6 +147,7 @@ def test_the_agent_is_told_the_seconds_the_job_has_and_its_work_is_pushed_when_i
     assert (status, json.loads(text)["outcome"]) == (0, "built")
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3300"
 
+    (tmp_path / "other").mkdir()
     other = make_remote(tmp_path / "other")
     plain = brief(other, "build", agent_command(tmp_path, "commit:new.txt"))
     status, text = run_worker(tmp_path / "job2", plain)
@@ -1525,6 +1527,47 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
 
 
+def test_the_agent_is_given_its_real_deadline_in_its_environment_and_after_the_brief(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lead, 12-08 2:20 PM ET: a fix ended itself at 37% of its time saying time ran out.
+    The agent now gets the time it is stopped, in UTC: in SORTYARD_DEADLINE and as the last
+    line of what it reads, told to check it with `date -u` and never to estimate it. It is the
+    time the worker stops it: within the seconds it has left once it starts."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    start = datetime.now(UTC)
+    made = brief(
+        bare,
+        "build",
+        agent_command(tmp_path, "commit:new.txt"),
+        limit_seconds=3600,
+        agent_seconds=3300,
+    )
+    status, text = run_worker(tmp_path / "job", made)
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "built", result
+    agent = seen(tmp_path)
+    given = agent["env"]["SORTYARD_DEADLINE"]
+    deadline = datetime.strptime(given, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    # Before the worker's stop (now + the seconds left) by the estate agent's minute, never later.
+    assert start + timedelta(seconds=3140) < deadline <= datetime.now(UTC) + timedelta(seconds=3240)
+    last = agent["stdin"].rstrip().splitlines()[-1]
+    assert last.startswith(f"Your deadline: {given} (UTC; also in SORTYARD_DEADLINE)"), last
+    assert "`date -u`" in last and "never estimate" in last and "work committed" in last
+    # A review is told to end with its answer, never to commit; no limit: no deadline at all,
+    # nor one inherited from the worker's own environment.
+    review = brief(bare, "review", agent_command(tmp_path, "say:x"), agent_seconds=600)
+    run_worker(tmp_path / "job-r", review)
+    told = seen(tmp_path)["stdin"].rstrip().splitlines()[-1]
+    assert told.startswith("Your deadline: ") and "committed" not in told, told
+    os.environ["SORTYARD_DEADLINE"] = "2000-01-01T00:00:00Z"
+    try:
+        assert "SORTYARD_DEADLINE" not in entry._agent_env({"mode": "build"})
+    finally:
+        del os.environ["SORTYARD_DEADLINE"]
+
+
 def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1561,6 +1604,60 @@ def test_a_stuck_reason_that_escapes_past_the_cap_is_cut_until_the_result_fits(
     assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
     assert result["outcome"] == "stuck" and result["head"] == before
     assert 100 < len(result["reason"]) < 600 and set(result["reason"]) == {"漢"}
+
+
+def test_a_stuck_fix_pushes_what_it_committed_and_reports_that_head(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lead, 12-08 2:20 PM ET: a fix that answered stuck after committing the fixes of four
+    findings lost them (nothing was pushed). Now a stuck fix's commits are pushed, as a fix's
+    stopped at its limit are, and the stuck result names the pushed head: the next round
+    starts from it. A stuck fix that committed nothing pushes nothing."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    stuck = json.dumps({"outcome": "stuck", "reason": "two findings are left for another round"})
+    rounds = [{"state": "building", "outcome": "built", "head": before}]
+    fix = brief(
+        bare,
+        "fix",
+        agent_command(tmp_path, "commit-say:repair.txt:" + stuck),
+        finding={"finding": "k"},
+        history=rounds,
+    )
+    status, text = run_worker(tmp_path / "job", fix)
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "stuck", result
+    assert result["reason"] == "two findings are left for another round"
+    assert result["head"] != before and remote_head(bare, BRANCH) == result["head"]
+    # Nothing committed: nothing pushed, the head it began from.
+    (tmp_path / "other").mkdir()
+    other = make_remote(tmp_path / "other")
+    start = push_branch(tmp_path / "other", other, "feature.txt")
+    idle = brief(
+        other,
+        "fix",
+        agent_command(tmp_path, "say:" + stuck),
+        finding={"finding": "k"},
+        history=[{"state": "building", "outcome": "built", "head": start}],
+    )
+    status, text = run_worker(tmp_path / "job-2", idle)
+    assert (status, json.loads(text)["head"]) == (0, start)
+    assert remote_head(other, BRANCH) == start
+    # A stuck fix that reset behind the head it began from and committed there pushes
+    # nothing: earlier rounds' work is never dropped from the branch.
+    (tmp_path / "third").mkdir()
+    third = make_remote(tmp_path / "third")
+    tip = push_branch(tmp_path / "third", third, "one.txt", "two.txt")
+    reset = brief(
+        third,
+        "fix",
+        agent_command(tmp_path, "reset-commit-say:HEAD~1:other.txt:" + stuck),
+        finding={"finding": "k"},
+        history=[{"state": "building", "outcome": "built", "head": tip}],
+    )
+    status, text = run_worker(tmp_path / "job-3", reset)
+    assert (status, json.loads(text)["head"]) == (0, tip)
+    assert remote_head(third, BRANCH) == tip
 
 
 def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
