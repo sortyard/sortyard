@@ -94,6 +94,8 @@ from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.worker import (
     BUILD,
     EXECUTOR_OWNER,
+    FIX_DIFF_REVERSE,
+    FIX_DIFF_RULE,
     REVIEWER_OWNER,
     Launcher,
     Work,
@@ -227,6 +229,7 @@ def build(
         current=items.stay_open,
         holding=items.holding_open,
         serial=items.serial,
+        last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
     )
     preflight = Preflight(
@@ -438,6 +441,11 @@ def build(
     def decide(question: Payload) -> Payload | None:
         # The policy the item pinned, else (an item admitted before pins) the deployment's.
         # Read by this step, not the workflow, so the workflow is unchanged.
+        said = question.get("detail")
+        if isinstance(said, Mapping) and said.get("rule") == FIX_DIFF_RULE:
+            # Rule fix-diff-review: what the review of a fix's diff holds goes to a person,
+            # whatever a table's default or a policy says (never resume: another review).
+            return {"answer": "escalate", "reverse": FIX_DIFF_REVERSE}
         pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
         chosen = policies.from_record(pinned) if pinned else deployment_policy
         reply = chosen.decide(question)

@@ -1824,6 +1824,10 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             handed, fix = None, None
             continue
         verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
+        # A review of a fix's diff that held findings for a person (rule fix-diff-review).
+        verdict = verdict or (
+            row["state"] == "decision" and detail.get("rule") == "fix-diff-review"
+        )
         if before["state"] != "reviewing" or not (verdict or row["cause"] == NO_PROGRESS):
             continue
         report = before["detail"] if isinstance(before["detail"], dict) else {}
