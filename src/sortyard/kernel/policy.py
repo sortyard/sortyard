@@ -39,6 +39,9 @@ GRAVE, OTHER = ("security", "data-loss"), "other"
 #: The answers that close the findings of an unresolved question, and the ones that send the item
 #: to a fix with a person's words.
 CLOSING = ("waive", "defer", "accept-out-of-scope")
+#: The rule a review of a fix's diff is held for a person under (I112/I117, 2026-12-08), as the
+#: held review's detail names it (`rule`): a closing answer to it accepts the head as reviewed.
+FIX_DIFF_RULE = "fix-diff-review"
 #: A need the lane file does not declare, to be added to it (G3): the item waits on a gap item
 #: naming the lane-file change, for the lane's resolver. Nothing is adopted: dependency sets come
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
@@ -158,6 +161,8 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         found["closed"] = {
             "answer": answer,
             "findings": list(request.get("closes") or []),
+            # The held review of a fix's diff it closes (rule fix-diff-review), by its stay.
+            **({"held": request["closes_held"]} if request.get("closes_held") is not None else {}),
             **({"follow_up": request["follow_up"]} if request.get("follow_up") else {}),
         }
         return found

@@ -77,6 +77,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
 from sortyard.kernel.capabilities import (
@@ -283,7 +284,7 @@ USER_FLOW_SINCE = (
 # item and never starts another fix round. An earlier finding the fix leaves unanswered, or a
 # blocking-kind (security, data-loss) problem the fix introduced, goes to a person
 # (UNANSWERED_AFTER_FIX); anything else is approved, and the item merges.
-FIX_DIFF_RULE = "fix-diff-review"
+FIX_DIFF_RULE = policies.FIX_DIFF_RULE
 FIX_DIFF_REVERSE = "A person decides: answer direct (words for one more fix), waive, or withdraw."
 FIX_DIFF_REVIEW = (
     " This is the review of a fix's diff, after the item's one fix round (rule fix-diff-review): "

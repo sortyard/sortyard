@@ -441,6 +441,9 @@ no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdr
 limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unanswered = ["withdraw", "wait"]
 unknown-need = ["add-to-set", "re-scope", "proceed"]
+# A review of a fix's diff the rule fix-diff-review held: a person sends one more fix (direct),
+# accepts the head as reviewed (waive: the item goes to its checks and merges), or withdraws.
+unanswered-after-fix = ["direct", "waive", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 
 [states.escalated]
