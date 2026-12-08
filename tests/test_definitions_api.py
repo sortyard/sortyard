@@ -368,3 +368,31 @@ def test_a_table_and_a_policy_adopted_at_once_cannot_leave_nobody(api: Api) -> N
     assert len(outcome) == 1 and isinstance(outcome[0], definitions.Refused), outcome
     assert "'held'" in str(outcome[0])
     assert rows(api) == held + 1
+
+
+#: The shipped table whose escalated state takes only recheck to a request (no question open).
+RECHECK_ONLY = TABLE.replace(
+    'request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]',
+    'request = ["recheck"]',
+)
+
+
+@requires_postgres
+def test_a_cause_no_item_at_the_person_state_can_have_needs_no_answer(api: Api) -> None:
+    """Only the causes a question at the person-owned state can have must be answerable: the
+    shipped table enters escalated only by recording the decision's question, so a table whose
+    request (no question open) takes recheck alone adopts with an admin-only withdraw policy;
+    a table that also sends a plain decision answer there leaves request asked, and is refused."""
+    proj = with_project(api, "proj-ask-6")
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": RECHECK_ONLY, "project_id": proj})
+    assert r.status == 201, r.body
+    only_admin = asked_by("admin", state="escalated")
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": only_admin, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    plain = RECHECK_ONLY.replace('rebuild = "building"', 'rebuild = "escalated"', 1)
+    assert plain != RECHECK_ONLY
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": plain, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause request" in str(r.body)
+    assert rows(api) == held

@@ -40,7 +40,7 @@ import json
 import os
 import pathlib
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -564,9 +564,10 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     grant no role an ask goes to (`sortyard.kernel.asks.ROUTE`) an answer to a request: an item
     there would wait on a person nobody could be. A request is put as requestItemChange puts it.
     When the table's decision state lists the answers a question takes (D3), every cause it
-    lists must have one the policy grants, and a request carries what the API puts on it: the
-    check mark (`via`), and for an answer that closes findings their gravest kind, a security or
-    data-loss one only from an admin (the API's floor). A table that lists none has its
+    lists that a question at the state can have (`_occurring`) must have one the policy grants,
+    and a request carries what the API puts on it: the check mark (`via`), and for an answer
+    that closes findings their gravest kind, a security or data-loss one only from an admin
+    (the API's floor). A table that lists none has its
     decision states' answers sent as they are, unchecked and with no kind."""
     offered = next((dict(s.answers) for s in table.states.values() if s.decision), {})
     if offered:
@@ -579,7 +580,10 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         if state.owner != item.PERSON_OWNER:
             continue
         asked = {"state": name, "cause": "request", "outcome": None, "action": None}
+        occurs = _occurring(table, name) if offered else None
         for cause, answers in by_cause.items():
+            if occurs is not None and not occurs(cause):
+                continue
             if any(_granted(rules, asked, a, bool(offered)) for a in answers):
                 continue
             of = f" to a question of cause {cause}" if cause else ""
@@ -589,6 +593,33 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
                 "there would wait on nobody who can move it"
             )
     return found
+
+
+def _occurring(table: states.StateTable, name: str) -> Callable[[str], bool] | None:
+    """Which causes a question can have at person-owned state `name`, by how an item enters it
+    (sortyard.kernel.item): a decision's on-repeat answer that leads there records the question
+    the decision was asked (`need`), so any cause but request; any other way in (the initial
+    state, a work state's move or default, a decision's other answers, or any answer of a
+    version 1 table, whose policy answers record none) records none, so request alone. A back
+    answer (@origin, @asked, @fix) returns to a stay as it was and adds no cause. None: the
+    table has no way in, and every cause is checked."""
+    asked, plain = False, name == table.initial
+    for state in table.states.values():
+        default = state.default
+        if state.decision and default is not None:
+            for answer, target in state.next.items():
+                if target != name:
+                    continue
+                if answer == default.on_repeat:
+                    asked = True
+                    plain = plain or table.version < 2
+                else:
+                    plain = True
+        elif name in state.next.values() or (default is not None and default.to == name):
+            plain = True
+    if not (asked or plain):
+        return None
+    return lambda cause: plain if cause == "request" else asked
 
 
 def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, checked: bool) -> bool:
