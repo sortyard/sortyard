@@ -86,7 +86,7 @@ import hashlib
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import psycopg
 import psycopg.pq
@@ -648,12 +648,33 @@ SIGNING_IN = (
 )
 
 
-def check_no_sign_in(conn: Conn, slot: str) -> None:
-    """Refuse removing the credential at ``slot`` while a sign-in flow for it is pending (409
-    `sign_in_pending`): its writer (a Claude sign-in's Job, which writes the store directly, in
-    no transaction of the API's) may still write there, and the slot's registry row is what
-    keeps that write the workspace's. A flow ends only once its write can no longer land (the
-    channel cancelled, or the write found), so the slot is kept reserved through the write.
+class SignInChannel(Protocol):
+    """What `check_no_sign_in` asks of the Claude sign-in channel
+    (`sortyard.api.subscription_ports.ClaudeChannel`)."""
+
+    def notes(self) -> dict[str, str]: ...
+
+    def cancel(self, flow: str) -> bool: ...
+
+
+#: The channel states in which a Claude sign-in Job may still write the store: before it
+#: claims `storing` it may claim it (a conditional write on the channel), and in `storing` it
+#: writes. In any other (`cancelled`, `complete`, `failed`, `stopped`) it writes nothing more.
+JOB_MAY_WRITE = ("requested", "starting", "awaiting_code", "verifying", "storing")
+#: Of those, the ones a cancel ends (`ClaudeChannel.cancel`): not `storing`.
+JOB_CANCELLABLE = ("requested", "starting", "awaiting_code", "verifying")
+
+
+def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None) -> None:
+    """Refuse removing the credential at ``slot`` while a sign-in for it may still write there
+    (409 `sign_in_pending`): a flow of it is pending, or the Claude sign-in ``channel`` serves a
+    flow of its name whose Job may still write (`JOB_MAY_WRITE`), whatever the flow's row says
+    (a listing marks a lapsed flow expired without asking the channel, while its Job may be
+    storing). The Job writes the store directly, in no transaction of the API's, and the slot's
+    registry row is what keeps that write the workspace's; a removal under it would have the
+    Job's late write recreate the value. A Job whose flow has ended (its row no longer pending)
+    and that has not claimed `storing` is cancelled here, a conditional write on the channel
+    after which it never writes; one that won that race to `storing` refuses the removal.
     Under the slot's lock. One answer whoever's flow it is."""
     store_kind, _, name = slot.rpartition("/")
     live = conn.execute(
@@ -663,6 +684,20 @@ def check_no_sign_in(conn: Conn, slot: str) -> None:
     ).fetchone()
     if live is not None:
         raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
+    if channel is None or store_kind != STORE_KIND[("claude", SUBSCRIPTION)]:
+        return
+    try:
+        notes = channel.notes()
+        flow, state = notes.get("flow") or "", notes.get("state") or ""
+        if notes.get("name") != name or state not in JOB_MAY_WRITE:
+            return
+        if state in JOB_CANCELLABLE and channel.cancel(flow):
+            notes = channel.notes()
+            if notes.get("flow") != flow or notes.get("state") not in JOB_MAY_WRITE:
+                return
+    except CredentialStoreError as error:
+        raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+    raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
 
 
 def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:
@@ -730,26 +765,29 @@ def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> di
     sign-in wrote one), or the sign-in flow whose write the store holds there: the store's
     revision of the slot's last write (``slots`` as `Revisions`) is that flow's id. A flow is
     no record of a write by itself: a pending, expired or cancelled one wrote nothing, and one
-    whose write was written over since is not the last writer. A slot with no record, or whose
-    newest record is its removal, is absent. On a tie the record of the workspace that sorts
-    last wins."""
+    whose write was written over since is not the last writer. That exact match decides the
+    slot whatever the times of other records: the store says the value is that flow's write,
+    and a flow's time is when it started, not when its Job wrote (an audit entry of another
+    workspace made in between is older than the value). Otherwise the newest record decides; a
+    slot with no record, or whose newest record is its removal, is absent. On a tie the record
+    of the workspace that sorts last wins."""
     revisions = revisions_of(slots)
     candidates = sorted(revisions)
     if not candidates:
         return {}
     rows = conn.execute(
         "SELECT DISTINCT ON (r.slot) r.slot, r.workspace_id, r.wrote FROM ("
-        " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id,"
+        " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id, false AS exact,"
         " (a.doc ->> 'ts')::timestamptz AS at, a.action IS DISTINCT FROM 'delete' AS wrote"
         " FROM sortyard.audit_log a WHERE a.doc -> 'object' ->> 'kind' = 'credential'"
         " AND a.doc -> 'object' ->> 'id' = ANY(%s)"
         " UNION ALL"
-        " SELECT s.slot, f.workspace_id, f.created_at, true"
+        " SELECT s.slot, f.workspace_id, true, f.created_at, true"
         " FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
         " JOIN sortyard.sign_in_flow f ON f.flow_id = s.revision"
         " AND 'byos/' || f.provider || '/' || f.name = s.slot"
         ") r WHERE NOT EXISTS (SELECT 1 FROM sortyard.model_credential c WHERE c.id = r.slot)"
-        " ORDER BY r.slot, r.at DESC, r.workspace_id DESC",
+        " ORDER BY r.slot, r.exact DESC, r.at DESC, r.workspace_id DESC",
         [candidates, candidates, [revisions[slot] for slot in candidates]],
     ).fetchall()
     return {r[0]: r[1] for r in rows if r[2]}

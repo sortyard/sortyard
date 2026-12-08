@@ -739,9 +739,11 @@ def list_subscriptions(req: Request) -> Reply:
         ]
         items.append({"provider": provider, "kind": kind, "credentials": named})
     body: Doc = {"items": items}
-    # A pending sign-in can be resumed by whoever may finish it: its user code signs the
-    # workspace in, so only a workspace-wide admin or operator sees it (SY-DEC-033).
-    if req.principal.role in SIGNS_IN and req.principal.project_id is None:
+    # A pending sign-in can be resumed by whoever may finish it: its user code (or authorize
+    # link) signs in the account installed as the workspace's shared credential, so only a
+    # caller who may write that credential sees it: a workspace-wide admin or operator token,
+    # and of sessions an owner or admin, never role=member or a viewer (SY-DEC-028 (2).4).
+    if may_see_codes(req):
         _expire_lapsed(req)
         with req.conn.cursor(row_factory=dict_row) as cursor:
             pending = cursor.execute(
@@ -752,6 +754,20 @@ def list_subscriptions(req: Request) -> Reply:
             for r in pending
         ]
     return Reply(200, body)
+
+
+def may_see_codes(req: Request) -> bool:
+    """Whether the caller may be shown a pending sign-in's device code or authorize link:
+    whoever may take each of its steps (`SIGNS_IN`, workspace-wide, and the shared-write right
+    a session's workspace role gives: `credentials.shared_write`). Every read that answers a
+    pending flow's code asks this, or refuses first."""
+    if req.principal.role not in SIGNS_IN or req.principal.project_id is not None:
+        return False
+    try:
+        credentials.shared_write(req)
+    except ApiError:
+        return False
+    return True
 
 
 def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> Doc:
