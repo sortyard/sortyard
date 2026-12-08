@@ -155,10 +155,19 @@ def test_the_registry_api_refuses_to_adopt_a_dependency_set(api: Api) -> None:
 def test_a_set_stored_before_is_never_read_admission_runs_the_lane_file(
     api: Api, lane: capabilities.Lane
 ) -> None:
-    """A set that would declare a new secret and service, stored for proj-a and for the
-    workspace by an earlier release: admission ignores it and decides by the lane file alone,
-    for proj-a as for proj-b."""
-    wider = replace(lane, secrets=(*lane.secrets, "NEW_TOKEN"), services=(*lane.services, "x"))
+    """A set that would declare a new secret, service and repository, stored for proj-a and for
+    the workspace by an earlier release: admission ignores it and decides by the lane file
+    alone, for proj-a as for proj-b. A secret or service the lane file does not declare is the
+    shipped table's planning question (G3), so that item is admitted on the lane file's set; a
+    repository it does not declare is refused, for proj-a as for proj-b."""
+    some = next(iter(lane.repositories.values()))
+    other = replace(some, name="elsewhere/not-in-the-lane-file")
+    wider = replace(
+        lane,
+        secrets=(*lane.secrets, "NEW_TOKEN"),
+        services=(*lane.services, "x"),
+        repositories={**lane.repositories, other.name: other},
+    )
     stored_by_an_earlier_release(api, set_text(wider), "proj-a")
     stored_by_an_earlier_release(api, set_text(wider), None)
     declared = [f"secret:{name}" for name in lane.secrets]
@@ -171,10 +180,13 @@ def test_a_set_stored_before_is_never_read_admission_runs_the_lane_file(
                 reply = api.ws("POST", "/items", "operator", {**asked, "repository": repository})
                 replies[project] = (reply.status, reply.body.get("needs"))
             assert replies["proj-a"] == replies["proj-b"], (repository, needs)
-            assert replies["proj-a"][0] == (201 if k == 0 else 422), replies
-            if k == 0:
-                for project in ("proj-a", "proj-b"):
-                    assert timeline_set(api, f"{project}-{n}-{k}") == DEFAULT_REF
+            assert replies["proj-a"] == (201, needs), replies
+            for project in ("proj-a", "proj-b"):
+                assert timeline_set(api, f"{project}-{n}-{k}") == DEFAULT_REF
+    for project in ("proj-a", "proj-b"):
+        asked = body(f"{project}-elsewhere", project, lane=lane.name, needs=declared)
+        reply = api.ws("POST", "/items", "operator", {**asked, "repository": other.name})
+        assert reply.status == 422, (project, reply.body)
 
 
 @requires_postgres

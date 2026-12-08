@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from sortyard.kernel.capabilities import plain_need
+
 MASK = "***"
 # Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
 # `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
@@ -50,24 +52,8 @@ def masked(value: Any) -> Any:
     return value
 
 
-# A need as a name (G3): what a worker reports missing, and what an item read serves under
-# `need` and `needs`. A worker writes it, and may copy it from what a check printed, so it is
-# taken only in the shape of a name (`kind:name`, or a kernel's own need word): no spaces, no
-# quotes, at most 200 characters, no run of 20 or more letters and digits and at most 8 digits
-# in all (a token, a key or a hash has them; a program, a variable, a service or a path does
-# not), and no name the patterns above mask (the kind `credential:` itself reads as a pair).
-_NEED_TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@_.:/+-]{0,199}")
-_LONG_RUN = re.compile(r"[A-Za-z0-9]{20}")
-MOST_DIGITS = 8
-
-
 def need_name(value: Any) -> bool:
-    """Whether `value` is a need in the shape of a name, which may be stored and served as it is
-    (anything else is withheld)."""
-    return (
-        isinstance(value, str)
-        and _NEED_TEXT.fullmatch(value) is not None
-        and _LONG_RUN.search(value) is None
-        and sum(c.isdigit() for c in value) <= MOST_DIGITS
-        and masked(name := value.partition(":")[2] or value) == name
-    )
+    """Whether `value` is a need in the shape of a name (`capabilities.plain_need`) whose name
+    no pattern above masks, which may be stored and served as it is (anything else is withheld).
+    The kind `credential:` itself reads as a pair, so the name alone is matched."""
+    return plain_need(value) and masked(name := value.partition(":")[2] or value) == name

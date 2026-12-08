@@ -59,7 +59,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sortyard import redaction
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
@@ -72,6 +71,7 @@ from sortyard.kernel.capabilities import (
     Lane,
     Need,
     Proof,
+    plain_need,
     proven,
 )
 from sortyard.kernel.item import (
@@ -863,9 +863,9 @@ def outcome_of(
         need = result.get("need")
         need = need.strip() if isinstance(need, str) else None
         # A need as a name of the lane file's kinds, never free text: the worker may copy it
-        # from what a check printed, and an item read serves it (redaction.need_name).
+        # from what a check printed, and an item read serves it (sortyard.redaction.need_name).
         try:
-            need = Need.parse(need).text if redaction.need_name(need) else None
+            need = Need.parse(need).text if plain_need(need) else None
         except CapabilityError:
             need = None
         if need is None or MISSING not in (taken or ()):
