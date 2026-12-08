@@ -169,7 +169,7 @@ class Tracer:
         self._outbox: collections.deque[dict[str, Any]] = collections.deque(maxlen=outbox)
         self._lock, self._sending = threading.Lock(), threading.Lock()
         self._wake, self._interval = threading.Event(), interval
-        self.exported = self.dropped = 0
+        self.exported = self.dropped = self.failed = 0
         threading.Thread(target=self._run, name="trace-export", daemon=True).start()
 
     @classmethod
@@ -227,14 +227,32 @@ class Tracer:
         }
 
     def flush(self) -> None:
-        """Send everything queued so far, a batch at a time; raises nothing."""
+        """Send everything queued so far, a batch at a time; raises nothing. A batch the
+        collector did not take (refused, unreachable) goes back to the front of the outbox and
+        this flush stops: the next one, an interval later, sends it again. An item's spans are
+        queued once (`sortyard.trace_sent`), so a send that failed once must not lose them (seen
+        on pegasus 12-08: no item's trace reached SigNoz between 13:19Z and 14:46Z). Spans are
+        dropped only when the outbox is full: the oldest go."""
         with self._sending:
             while True:
                 with self._lock:
                     batch = [self._outbox.popleft() for _ in range(min(BATCH, len(self._outbox)))]
                 if not batch:
                     return
-                self._export(batch)
+                if not self._export(batch):
+                    self._requeue(batch)
+                    return
+
+    def _requeue(self, batch: list[dict[str, Any]]) -> None:
+        """Put a batch that was not sent back in front of what was queued since, oldest first;
+        what no longer fits is dropped from the oldest end."""
+        with self._lock:
+            kept = [*batch, *self._outbox]
+            room = self._outbox.maxlen or len(kept)
+            lost = max(0, len(kept) - room)
+            self.dropped += lost
+            self._outbox.clear()
+            self._outbox.extend(kept[lost:])
 
     def close(self, timeout: float = 30.0) -> None:
         """Send what is queued before the process stops, for at most `timeout` seconds."""
@@ -260,25 +278,27 @@ class Tracer:
             request.set_proxy(self._proxy, "http")
         return request
 
-    def _export(self, batch: list[dict[str, Any]]) -> None:
+    def _export(self, batch: list[dict[str, Any]]) -> bool:
+        """Send one batch; False when the collector did not take it (to be sent again)."""
         try:
             request = self.request(batch)
             with self._opener.open(request, timeout=TIMEOUT) as reply:
                 body = reply.read(REPLY_BYTES)
         except Exception as failure:  # refused, unreachable, a redirect, a bad endpoint
             log.warning(
-                "trace export to %s failed (%s): %d spans dropped",
+                "trace export to %s failed (%s): %d spans kept to send again",
                 self._shown,
                 type(failure).__name__,
                 len(batch),
             )
-            self.dropped += len(batch)
-            return
+            self.failed += 1
+            return False
         rejected = _rejected(body)
         if rejected:
             log.warning("trace export to %s: %d spans rejected", self._shown, rejected)
         self.dropped += min(rejected, len(batch))
         self.exported += len(batch) - min(rejected, len(batch))
+        return True
 
     def _run(self) -> None:
         while True:
