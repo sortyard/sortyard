@@ -666,6 +666,29 @@ class FakeCluster:
                         ):
                             made["state"] = {"terminated": {"exitCode": 137, "reason": "Error"}}
                 bound = pod["spec"].get("nodeName") or status.get("containerStatuses")
+                if bound:
+                    # As the kubelet reports a pod it killed: every container of its spec has a
+                    # terminated status, one that never started or reported too (exit 137).
+                    for kind, key in (
+                        ("initContainerStatuses", "initContainers"),
+                        ("containerStatuses", "containers"),
+                    ):
+                        have = {made["name"] for made in status.get(kind) or ()}
+                        status[kind] = [
+                            *(status.get(kind) or ()),
+                            *(
+                                {
+                                    "name": made["name"],
+                                    "image": made["image"],
+                                    "imageID": made["image"],
+                                    "ready": False,
+                                    "restartCount": 0,
+                                    "state": {"terminated": {"exitCode": 137, "reason": "Error"}},
+                                }
+                                for made in pod["spec"].get(key) or ()
+                                if made["name"] not in have
+                            ),
+                        ]
                 status["phase"] = "Failed" if bound else status.get("phase", "Pending")
                 self._remove("pod", pod["metadata"]["name"])
             else:
