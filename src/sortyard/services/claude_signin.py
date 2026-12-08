@@ -14,8 +14,8 @@ time):
   reads it, clears it, and types it into the CLI;
 - the token the CLI prints, read only as a whole line, goes straight to the credential store
   (`byos/claude/<name>`, a merge patch of `sortyard-credential-byos-claude`, its revision the
-  flow): never into an annotation, a log line, the termination message or anything the API
-  reads.
+  flow, conditional on the Secret's version read while the flow holds `storing`): never into
+  an annotation, a log line, the termination message or anything the API reads.
 
 Every write to the channel, by the API, the kernel service or the Job, is conditional (`swap`):
 on what the channel says (its flow and state) and on the version read, so writes never cross.
@@ -137,6 +137,13 @@ class Channel:
         done, _ = swap(self._client, self._mine(after), notes)
         if not done:
             raise SignInError("the sign-in was cancelled")
+
+    def holds(self, state: str) -> bool:
+        """Whether the channel still says this flow is in `state` (metadata only)."""
+        found = self._client._call(
+            "GET", f"{self._client._core}/secrets/{CHANNEL}", absent=404, accept=METADATA_ONLY
+        )
+        return self._mine((state,))(notes_of(found))
 
     def take_code(self) -> str | None:
         """The code the API wrote for this flow, cleared as it is taken; None when none yet."""
@@ -377,9 +384,18 @@ def sign_in(
         channel.report("storing", after=("verifying",), reason="")
         (key,) = keys_of(KIND)
         try:
-            # The write names the flow, so the status the API records is bound to it.
-            store.put(f"{KIND}/{name}", {key: token.group(1).encode()}, revision=channel.flow)
-        except (CredentialStoreError, ValueError):
+            # The write names the flow, so the status the API records is bound to it; and it is
+            # fenced (`put_fenced`): bound to the credential Secret's version read while this
+            # flow holds `storing`, when no removal of the slot is let through. A removal or
+            # replacement made after this Job gave up (a timeout reported as failed, its patch
+            # maybe still in flight) changed that version, so the patch can no longer land.
+            store.put_fenced(
+                f"{KIND}/{name}",
+                {key: token.group(1).encode()},
+                channel.flow,
+                lambda: channel.holds("storing"),
+            )
+        except (CredentialStoreError, JobsError, ValueError):
             raise SignInError("the credential store refused the token") from None
         return "signed in: the token is stored"
     finally:

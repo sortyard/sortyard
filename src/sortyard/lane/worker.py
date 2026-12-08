@@ -385,11 +385,6 @@ MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
 # Every name that is a model credential's: the model variables, and the lane's MODEL_API_KEY
 # (by default read from the `model-api-key` Secret).
 MODEL_NAMES = frozenset({"MODEL_API_KEY", *(v for _, names in MODEL_CREDENTIALS for v in names)})
-# The words a Secret's name or key holding a model credential has: the model providers' and the
-# credential store's (`byok`, `byos`, `models`).
-MODEL_WORDS = frozenset(
-    {"anthropic", "openai", "claude", "codex", "model", "models", "byok", "byos"}
-)
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -419,6 +414,11 @@ class Work:
 WorkLookup = Callable[[str, str], Work]
 
 
+TEMPLATE_KEYS = frozenset(
+    {"argv", "secrets", "effort-flag", "credentials", "credential-paths", "env-from"}
+)
+
+
 @dataclass(frozen=True)
 class Provider:
     """A provider's agent command template: `{model}`, `{effort}` and `{stage}` (build, fix or
@@ -432,12 +432,20 @@ class Provider:
     # kind whose file is not an environment variable name is mounted (kind -> file path).
     credentials: Sequence[str] = ()
     paths: Mapping[str, str] = field(default_factory=dict)
+    # Secrets imported whole into the agent's environment (envFrom), by name.
+    env_from: Sequence[str] = ()
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> Provider:
-        """The template of a configured provider; `ValueError` when argv, secrets or
-        credentials are no lists, or credential-paths no table of absolute paths."""
+        """The template of a configured provider; `ValueError` when argv, secrets, env-from
+        or credentials are no lists, credential-paths no table of absolute paths, or a key is
+        not one of these (a template's entry is never dropped unread)."""
+        if unknown := set(raw) - TEMPLATE_KEYS:
+            raise ValueError(f"a provider template has unknown keys {sorted(unknown)}")
         argv, secrets = raw["argv"], raw.get("secrets", [])
+        imports = raw.get("env-from", [])
+        if not isinstance(imports, list) or not all(isinstance(x, str) and x for x in imports):
+            raise ValueError("a provider's env-from is a list of Secret names")
         kinds, paths = raw.get("credentials", []), raw.get("credential-paths", {})
         if not (isinstance(argv, list) and argv and isinstance(secrets, list)):
             raise ValueError("a provider's argv (not empty) and secrets are lists")
@@ -451,6 +459,7 @@ class Provider:
             str(raw.get("effort-flag", "")),
             [str(k) for k in kinds],
             {str(k): str(v) for k, v in paths.items()},
+            [str(x) for x in imports],
         )
 
     def __call__(
@@ -569,6 +578,10 @@ class WorkerConfig:
     deadline: int = 7200
     ttl: int = 86400
     token_age: int = 1800
+    # The sources the deployment declares hold no model credential: a Secret's name (every key
+    # of it) or `<secret>/<key>`. Of the lane's and the template's entries, only those reading
+    # one of them reach the agent of a Job given a model credential (`may_pass`).
+    plain: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         have = {m for m, a in self.agents.items() if a}
@@ -588,55 +601,45 @@ def model_variables(kinds: Sequence[str]) -> frozenset[str]:
     return frozenset(found)
 
 
-def model_sources(config: WorkerConfig) -> frozenset[str]:
-    """The Secrets that hold model credentials here, by name, beside every Secret of the
-    credential store (`CREDENTIAL_SECRET_PREFIX`): the `models` Secret (the documented
-    `MODEL_API_KEY: {secret: models, key: api-key}` mapping), the Secret each model credential
-    name (`MODEL_NAMES`) is read from in `config` (by default the one named after it:
-    `model-api-key`, `anthropic-api-key`...), and every Secret `config` maps any variable to
-    under a key that is a model credential name."""
-    return frozenset(
-        {
-            MODELS_SECRET,
-            *(config.secret_ref(n)[0] for n in MODEL_NAMES),
-            *(secret for secret, key in config.secrets.values() if key in MODEL_NAMES),
-        }
-    )
-
-
-def reads_model_credential(
-    config: WorkerConfig, secret: str, key: str | None = None, name: str | None = None
-) -> bool:
-    """Whether an environment entry of a Job reads a model credential: one variable `name`
-    from `secret`'s `key`, or (no key) every key of `secret` (an envFrom). The rule is on the
-    reference, whatever the variable is called: a model credential name (`MODEL_NAMES`) read
-    from anywhere; anything read from a Secret of the credential store, from one of
-    `model_sources`, or from a Secret or key that names a model provider or the store
-    (`MODEL_WORDS`, and the providers `config` has templates for), as an alias does."""
-    if name in MODEL_NAMES or key in MODEL_NAMES:
+def known_model_source(config: WorkerConfig, secret: str, key: str | None = None) -> bool:
+    """Whether `secret`'s `key` (no key: any key of it, an envFrom import) is one of the places
+    this deployment is known to keep a model credential, whatever a declaration says: a Secret
+    of the credential store (`CREDENTIAL_SECRET_PREFIX`: every byok/* and byos/* kind), the
+    `models` Secret (the documented `MODEL_API_KEY: {secret: models, key: api-key}` mapping),
+    a key that is a model credential name, or the Secret and key any model credential name
+    (`MODEL_NAMES`) is read from here, mapped or by default (`model-api-key/MODEL_API_KEY`...)."""
+    if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret == MODELS_SECRET:
         return True
-    if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret in model_sources(config):
+    if key in MODEL_NAMES:
         return True
-    words = MODEL_WORDS | {p.lower() for p in config.providers}
-    said = set(re.split(r"[^a-z0-9]+", secret.lower()))
-    said |= set(re.split(r"[^a-z0-9]+", (key or "").lower()))
-    return bool(said & words)
+    sources = [config.secret_ref(n) for n in MODEL_NAMES]
+    if key is None:
+        return any(secret == s for s, _ in sources)
+    return (secret, key) in sources
 
 
-def model_reference(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
-    """Whether a container's `env` or `envFrom` entry reads a model credential
-    (`reads_model_credential`): an env entry by the Secret and key it references, or by its
-    name; an envFrom entry by the Secret it imports, whole. A plain value is no reference, and
-    one by its name alone is a model credential name's."""
+def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
+    """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
+    model credential: the one rule, an allowlist on what the entry reads, never on what it is
+    called. It passes only when it reads a source the deployment declares holds no model
+    credential (`WorkerConfig.plain`: a whole Secret, or one Secret's key) that is no known
+    model credential source (`known_model_source`), under a name no model credential has. Every
+    other entry (an alias of an API key under a Secret and key of any naming, an import of a
+    Secret not declared whole, a ConfigMap import, a plain value under a model credential's
+    name) is left off: what an undeclared Secret holds is not known here, so it may be one."""
     if "secretRef" in entry:  # envFrom: every key of the Secret, under any prefix
-        return reads_model_credential(config, str((entry["secretRef"] or {}).get("name", "")))
+        secret = str((entry.get("secretRef") or {}).get("name", ""))
+        return secret in config.plain and not known_model_source(config, secret)
     if "configMapRef" in entry:
+        return False
+    if str(entry.get("name", "")) in MODEL_NAMES:
         return False
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
-        return str(entry.get("name")) in MODEL_NAMES
+        return "valueFrom" not in entry  # a plain value; any other source is not known
     secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-    return reads_model_credential(config, secret, key, str(entry.get("name", "")))
+    declared = secret in config.plain or f"{secret}/{key}" in config.plain
+    return declared and not known_model_source(config, secret, key)
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -964,12 +967,12 @@ def manifest(
     )
     for mount in mounted:
         mount["readOnly"] = True
-    # One rule, on what an entry reads: with a model credential chosen (the stage run's
-    # resolved one, or the pool's: every stored kind is one), no lane or template entry that
-    # reads a model credential, of any kind, under any name or alias (`model_reference`),
-    # reaches the agent; the chosen one is added after. Entries that read none (a GitHub token,
-    # trace settings) are kept, and so is all but the variable it is given as beside a stored
-    # credential of no model kind.
+    # One rule, at the one place the agent's environment is assembled: with a model credential
+    # chosen (the stage run's resolved one, or the pool's: every stored kind is one), a lane or
+    # template entry (env or envFrom) reaches the agent only when it reads a source declared to
+    # hold no model credential (`may_pass`), whatever it is called; the chosen one is added
+    # after. Without one, every entry is given as declared, but the variable a stored
+    # credential of no model kind is given as.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
     model = bool(credential) and (
         bool((chosen or {}).get("resolved")) or bool(model_variables(kinds))
@@ -980,8 +983,13 @@ def manifest(
         if not (credential and variable == credential.get("file"))
         for secret, key in [config.secret_ref(variable)]
     ]
-    lane_secrets = [e for e in declared if not (model and model_reference(config, e))]
+    imports = [
+        {"secretRef": {"name": str(secret)}}
+        for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
+    ]
+    lane_secrets = [e for e in declared if not model or may_pass(config, e)]
     lane_secrets += stored
+    env_from = [e for e in imports if not model or may_pass(config, e)]
     credential_volume = [
         {
             "name": "credential",
@@ -1007,6 +1015,8 @@ def manifest(
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
     clone = container(CLONE, holds_token, trusted)
     agent = container(AGENT, [*lane_secrets, limit_env], mounted)
+    if env_from:  # listed before `env`, which wins on a name both give (the stored credential)
+        agent["envFrom"] = env_from
     push = container(RESULT_CONTAINER, holds_token, trusted)
     pod = {
         "restartPolicy": "Never",
@@ -1444,6 +1454,8 @@ class Launcher:
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+            if template.env_from:
+                made["env_from"] = list(template.env_from)
             if effort:  # shown on the Job's span (I123, traces), never relied on
                 made["effort"] = str(effort)
             if template.credentials and self._credentials is not None:

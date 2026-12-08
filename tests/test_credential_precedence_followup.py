@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import sys
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -98,10 +99,74 @@ def _signed_in(api: Api, name: str) -> None:
 # --- CASE 1 -----------------------------------------------------------------------------------
 
 
+class _HeldWrite:
+    """A sign-in Job's client whose PATCH of the Claude credential Secret is held in flight:
+    the request (as sent) is kept, the Job waits until `go`, then its client times out. The
+    cluster gets the request only when `land` sends it, late, as it was sent."""
+
+    def __init__(self, cluster: Any) -> None:
+        self.cluster = cluster
+        self.arrived, self.go = threading.Event(), threading.Event()
+        self.sent: list[tuple[str, Any, dict[str, Any]]] = []
+
+    def client(self) -> Any:
+        from sortyard.lane.jobs import JobsError, KubeJobs
+
+        held = self
+
+        class Held(KubeJobs):
+            def _call(self, method: str, path: str, body: Any = None, **kw: Any) -> Any:
+                if method == "PATCH" and path.endswith("/secrets/sortyard-credential-byos-claude"):
+                    held.sent.append((path, body, kw))
+                    held.arrived.set()
+                    held.go.wait(30)
+                    raise JobsError(f"{method} {path} failed: TimeoutError")
+                return super()._call(method, path, body, **kw)
+
+        cluster = self.cluster
+        return Held(cluster.url, cluster.namespace, token=lambda: cluster.token)
+
+    def land(self) -> Any:
+        """The held request reaches the cluster: its answer, None on a conflict (409)."""
+        (path, body, kw) = self.sent[-1]
+        kw = {**kw, "absent": 409}
+        return client(self.cluster)._call("PATCH", path, body, **kw)
+
+
+def _run_held_job(cluster: Any, held: _HeldWrite, flow: str, name: str) -> Any:
+    """The sign-in Job (claude_signin.run) against the fake CLI, on `held`'s client."""
+    from sortyard.services import claude_signin
+    from tests import fake_claude_cli
+
+    ended: list[Any] = []
+    jobs = held.client()
+
+    def job() -> None:
+        ended.append(
+            claude_signin.run(
+                Channel(jobs, flow),
+                KubernetesCredentialStore(jobs),
+                name,
+                [sys.executable, fake_claude_cli.__file__, "setup-token"],
+                claude_signin.cli_env({"PATH": "/usr/bin:/bin"}, "/tmp"),
+                poll_seconds=0.1,
+            )
+        )
+
+    thread = threading.Thread(target=job, daemon=True)
+    thread.start()
+    return thread, ended
+
+
 @requires_postgres
 def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write_lands_nowhere(
     api: Api,
 ) -> None:
+    """A rotation by a second sign-in whose real Job's credential write is held in flight: the
+    Job holds `storing` while its write is out, and the removal is refused; its client then
+    times out, it reports the flow failed (its row still pending: nobody polled), and the
+    removal goes through. The held write lands after: on the removed slot, then on the slot
+    signed in again, and it neither recreates nor overwrites it."""
     cluster = cluster_of(api)
     jobs = client(cluster)
     name, path = "rotating", "/credentials/byos/claude/rotating"
@@ -109,30 +174,47 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     _signed_in(api, name)
     assert _registered(api, slot) == [("workspace", False)]
 
-    # A second sign-in of the same name (a rotation). Its Job claims `storing`: from there it
-    # writes the store, and no cancel stops it.
     started = api.ws("POST", START, "admin", {"name": name})
     assert started.status == 201, started.body
     flow = started.body["flow_id"]
     launcher(cluster).pass_once()
-    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "storing"})[0]
-    # Pending: refused.
+    held = _HeldWrite(cluster)
+    thread, ended = _run_held_job(cluster, held, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    assert held.arrived.wait(30), "the Job never wrote the credential"
+    # The write is out: the Job holds `storing`, and the removal is refused.
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "storing"
     refused = api.ws("DELETE", path, "admin")
     assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
-    # Its window passes and a listing marks the flow expired, while the Job is still storing:
-    # still refused, and the slot stays the workspace's.
-    _expire_by_listing(api, flow)
-    refused = api.ws("DELETE", path, "admin")
-    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
-    assert _registered(api, slot) == [("workspace", False)]
-    # The Job's write lands, and it reports the end: it can no longer write, and the removal
-    # goes through, taking the value with it.
-    store = KubernetesCredentialStore(jobs)
-    store.put(slot, {KEY: b"sk-ant-oat01-rotated"}, revision=flow)
-    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "complete"})[0]
-    launcher(cluster).pass_once()
+    # The Job's client gives up on the write (a timeout: its outcome unknown) and reports the
+    # flow failed; the flow's row is still pending, and the removal goes through.
+    held.go.set()
+    thread.join(timeout=30)
+    assert ended == [1]
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "failed"
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT state FROM sortyard.sign_in_flow WHERE flow_id = %s", (flow,)
+        ).fetchone()
+    assert row == ("pending",)
     assert api.ws("DELETE", path, "admin").status == 204
     assert _stored(api, name) is None and _registered(api, slot) == []
+    # The held write lands now: it does not recreate the slot.
+    assert held.land() is None
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    assert name not in [c["name"] for c in claude["credentials"]]
+    # Signed in again: the held write does not overwrite the replacement either.
+    assert poll(api, flow)["state"] in ("failed", "expired")
+    launcher(cluster).pass_once()
+    _signed_in(api, name)
+    replacement = _stored(api, name)
+    assert replacement is not None
+    assert held.land() is None
+    assert _stored(api, name) == replacement
+    launcher(cluster).pass_once()
 
     # Again, with a real Job that has not claimed `storing` yet when its flow is marked expired:
     # the removal stops it, and it never writes.
@@ -232,6 +314,56 @@ def test_case_2_the_flow_the_stores_revision_names_owns_the_value_whatever_the_t
     assert row is None or row[0] == OTHER_WS
     assert _stored(api, name) == b"sk-ant-oat01-workspace-b"
     assert api.ws("DELETE", f"/credentials/{slot}", "admin").status == 404
+
+
+@requires_postgres
+def test_case_2_a_registry_row_main_misattributed_yields_to_the_stores_revision(
+    api: Api,
+) -> None:
+    """An earlier version registered ``adopted`` as this workspace's (ws-a) by its newer audit
+    entry, though the store's value is workspace B's (ws-b) sign-in's write: its revision is
+    B's flow. After the upgrade ws-a neither lists, rotates, signs in over nor removes it, and
+    a listing moves the registry row to B; B's value stays as it was."""
+    cluster = cluster_of(api)
+    name, slot = "adopted", "byos/claude/adopted"
+    flow = "claude-b-adopted"
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " reason, expires_at, created_at, ended_at, created_by) VALUES (%s, %s, 'claude',"
+            " %s, 'complete', 'signed in', now() - interval '45 minutes',"
+            " now() - interval '1 hour', now() - interval '40 minutes', %s)",
+            (OTHER_WS, flow, name, Jsonb(SYSTEM)),
+        )
+        audit(conn, WS, SYSTEM, "create", "credential", slot, None, None)
+        # What the earlier version's sync registered, by that newer audit entry.
+        conn.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot)"
+            " VALUES (%s, %s, 'workspace', NULL, 'claude', 'subscription', %s, %s)",
+            (slot, WS, name, slot),
+        )
+    KubernetesCredentialStore(client(cluster)).put(
+        slot, {KEY: b"sk-ant-oat01-workspace-b-adopted"}, revision=flow
+    )
+    removed = api.ws("DELETE", f"/credentials/{slot}", "admin")
+    assert removed.status == 404, removed.body
+    rotated = api.ws("PUT", f"/credentials/{slot}", "admin", {"files": {KEY: "sk-ant-oat01-a"}})
+    assert rotated.status in (404, 409, 422), rotated.body
+    taken = api.ws("POST", START, "admin", {"name": name})
+    assert taken.status == 422 and taken.body["reason_code"] == "credential_slot", taken.body
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    assert name not in [c["name"] for c in claude["credentials"]]
+    every = api.ws("GET", "/credentials", "admin").body
+    shown = [c["name"] for k in every["kinds"] for c in k["credentials"]]
+    assert name not in shown, every
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT workspace_id FROM sortyard.model_credential WHERE id = %s", (slot,)
+        ).fetchone()
+    assert row == (OTHER_WS,)
+    assert _stored(api, name) == b"sk-ant-oat01-workspace-b-adopted"
 
 
 @requires_postgres

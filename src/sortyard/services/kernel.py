@@ -138,7 +138,7 @@ _WORKER_KEYS = {
     "secrets",
     "providers",
 }
-_WORKER_KEYS |= {"services"}
+_WORKER_KEYS |= {"services", "no-model-credential"}
 
 
 class SettingsError(Exception):
@@ -162,6 +162,10 @@ def worker_config(text: str) -> WorkerConfig:
             if key in raw
         }
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
+        # The sources declared to hold no model credential (`WorkerConfig.plain`).
+        plain = raw.get("no-model-credential", [])
+        if not isinstance(plain, list) or not all(isinstance(x, str) and x for x in plain):
+            raise ValueError("no-model-credential is a list of Secret names or <secret>/<key>")
         for name, template in providers.items():  # kinds the store knows, file kinds placed
             for kind in template.credentials:
                 if kind not in KINDS:
@@ -177,6 +181,7 @@ def worker_config(text: str) -> WorkerConfig:
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
+            plain=frozenset(plain),
             **options,
         )
     except (ValueError, KeyError, TypeError) as error:

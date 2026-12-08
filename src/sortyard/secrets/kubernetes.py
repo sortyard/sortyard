@@ -55,6 +55,8 @@ GENERATION = "generation.sortyard.io/"
 SEALED = "sealed.sortyard.io/"
 SEAL_FILE = "sortyard-seal"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
+# How many times a fenced write reads the Secret again after another write came first.
+_TRIES = 5
 
 
 class KubernetesCredentialStore:
@@ -95,6 +97,56 @@ class KubernetesCredentialStore:
         self, slot: str, files: dict[str, bytes], revision: str | None = None
     ) -> dict[str, Any]:
         kind, name = split(slot)
+        answer = self._patch(kind, self._write(slot, files, revision))
+        if answer is None:
+            raise CredentialStoreError(
+                f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
+                "(a helm upgrade of the release puts it back)"
+            )
+        # Described from the write's own answer (metadata only): no second call can fail after it.
+        return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
+
+    def put_fenced(
+        self,
+        slot: str,
+        files: dict[str, bytes],
+        revision: str | None,
+        still: Callable[[], bool],
+    ) -> dict[str, Any]:
+        """`put`, fenced: each try reads the credential Secret's version, asks `still` (the
+        writer still may write: its sign-in still holds `storing`), and patches only that
+        version (a precondition the cluster checks). A removal or any other write of the Secret
+        since the read makes the patch fail with a conflict, and the next try asks `still`
+        again. So a write whose answer was lost (a timeout: it may still be in flight) can
+        never land after a removal or a replacement made once the writer gave up: that write
+        changed the version the patch is bound to. CredentialStoreError when `still` no longer
+        holds, or the Secret keeps changing."""
+        kind, name = split(slot)
+        path = f"{self._path}/{secret_name(kind)}"
+        patch = self._write(slot, files, revision)
+        for _ in range(_TRIES):
+            found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+            if found is None:
+                raise CredentialStoreError(
+                    f"credential Secret {secret_name(kind)} does not exist: the chart creates it"
+                )
+            if not still():
+                raise CredentialStoreError("the write is no longer this writer's to make")
+            version = (found.get("metadata") or {}).get("resourceVersion")
+            if not version:
+                raise CredentialStoreError("the credential Secret has no resourceVersion")
+            fenced = {**patch, "metadata": {**patch["metadata"], "resourceVersion": version}}
+            answer = self._call(
+                "PATCH", path, fenced, absent=409, accept=METADATA_ONLY, content=MERGE_PATCH
+            )
+            if answer is not None:
+                labels = (answer.get("metadata") or {}).get("labels") or {}
+                return _described(kind, name, labels)
+        raise CredentialStoreError("the credential Secret kept changing under this write")
+
+    def _write(self, slot: str, files: dict[str, bytes], revision: str | None) -> dict[str, Any]:
+        """The merge patch that writes ``files`` at ``slot``, sealed, its revision ``revision``."""
+        kind, name = split(slot)
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
@@ -110,14 +162,7 @@ class KubernetesCredentialStore:
             GENERATION + name: generation,
             SEALED + name: generation,
         }
-        answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
-        if answer is None:
-            raise CredentialStoreError(
-                f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
-                "(a helm upgrade of the release puts it back)"
-            )
-        # Described from the write's own answer (metadata only): no second call can fail after it.
-        return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
+        return {"metadata": {"labels": labels}, "data": data}
 
     def remove(self, slot: str) -> None:
         kind, name = split(slot)

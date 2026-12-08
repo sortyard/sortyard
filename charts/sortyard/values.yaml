@@ -259,12 +259,18 @@ kernel:
     # one by reference to its Secret (an API key as the environment variable of its name, in
     # place of the lane secret of that name; a login file mounted read-only at
     # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
-    # (DECISIONS.md SY-DEC-031). A Job given a stored credential gets no other model credential:
-    # every lane or template secret that reads one (a model variable's name or key, the
-    # `models` or `model-api-key` Secret, a credential store Secret, or a Secret or key naming a
-    # model provider, under any alias) is left off. With no stored credential of those kinds
-    # the Job runs as before.
+    # (DECISIONS.md SY-DEC-031). `envFrom` (optional) lists Secrets imported whole into the
+    # agent's environment. A Job given a stored credential gets no other model credential: of
+    # the lane's secrets and the template's `secrets` and `envFrom`, only those reading a source
+    # listed in `noModelCredential` below reach it (never one of the credential store's
+    # Secrets, the `models` Secret, or the Secret and key a model variable or MODEL_API_KEY is
+    # read from). With no stored credential of those kinds the Job runs as before.
     providers: {}
+    # The Secrets (a name: every key of it) and keys (`<secret>/<key>`) that hold no model
+    # credential: what a Job given a stored credential still gets of the lane's and the
+    # templates' secrets, e.g. ["trace-settings", "deploy-token/token"]. Any other is left off
+    # such a Job, whatever its name: an undeclared Secret may hold an API key.
+    noModelCredential: []
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git
     # No credential belongs in this URL (or in any URL below): it is rendered into a ConfigMap

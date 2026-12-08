@@ -1893,8 +1893,11 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     """With a stored credential chosen, no lane or template secret of the same purpose reaches
     the agent (no fallback the quota mark would not see); others still do. The preflight's
     secret probe passes for a model variable while a credential that stands in is stored."""
-    lane = replace(LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN"))
-    config = WorkerConfig(agents=AGENTS)
+    lane = replace(
+        LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN", "LLM_KEY")
+    )
+    # DEPLOY_TOKEN's Secret is declared to hold no model credential; LLM_KEY's is not.
+    config = WorkerConfig(agents=AGENTS, plain=frozenset({"deploy-token"}))
     key = {
         "slot": "byok/anthropic/default",
         "secret": "sortyard-credential-byok-anthropic",
@@ -1909,6 +1912,7 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
     env = {e["name"]: e for e in agent["env"]}
     assert "DEPLOY_TOKEN" in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert "LLM_KEY" not in env
     assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "sortyard-credential-byok-anthropic",
         "key": "default.ANTHROPIC_API_KEY",

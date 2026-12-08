@@ -726,7 +726,6 @@ def list_subscriptions(req: Request) -> Reply:
     # registry lock, held until the request ends, keeps every credential write out from here
     # until after the store is listed, so the registry read says whose each listed value is.
     credential_precedence.lock_for_read(req.conn)
-    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     items = []
     for provider, kind in PROVIDERS.items():
         try:
@@ -734,8 +733,9 @@ def list_subscriptions(req: Request) -> Reply:
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
         stored = {f"{kind}/{found['name']}": found for found in listed}
-        # One the registry does not hold that another workspace last wrote is not this one's.
-        foreign |= credential_precedence.unregistered_foreign(req.conn, req.workspace_id, stored)
+        # One the registry does not hold that another workspace last wrote is not this one's,
+        # and the store's revision naming a sign-in flow decides over the registry's row.
+        foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, stored)
         slots_of = {
             f"{kind}/{found['name']}": found
             for found in listed
