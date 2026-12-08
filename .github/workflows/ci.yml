@@ -54,7 +54,10 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
     steps:
+      # The whole history: the new-tests guard below reads the pull request's base commit.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # The image builds from the checkout alone, so it builds while the checks below run
       # (I103); "Container image build" waits for it and fails the job on its failure.
       - name: Container image build (started)
@@ -108,6 +111,25 @@ jobs:
       # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
       - name: Test
         run: pytest tests -n auto --durations=50
+      # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
+      # on the old code proves nothing. A pull request that touches code adds or changes a test
+      # file, and at least one fails when run against the base commit (with the change's test
+      # files and helpers copied in); others it adapted may pass there. The guard runs as the base commit has it, so a pull request
+      # cannot change what judges it (the pull request that adds it is judged by its own copy).
+      - name: New tests fail on the base (I123)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/ci/new_tests_fail_on_base.py
+          # The base's copy; only a base from before the guard existed (its own pull request)
+          # takes the change's.
+          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
+            git show "$BASE:$guard" > "$RUNNER_TEMP/guard.py"
+          else
+            cp "$guard" "$RUNNER_TEMP/guard.py"
+          fi
+          python "$RUNNER_TEMP/guard.py" "$BASE" HEAD
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)
         run: pytest spec

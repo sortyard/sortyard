@@ -16,6 +16,7 @@ import copy
 import json
 import os
 import re
+import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -35,7 +36,15 @@ from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
-from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
+from sortyard.kernel.item import (
+    INPUT_SIGNAL,
+    ITEM_WORKFLOW,
+    NEED,
+    NO_PROGRESS,
+    PERSON_OWNER,
+    workflow_id,
+)
+from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import (
     StateTable,
     merged_states,
@@ -44,12 +53,16 @@ from sortyard.kernel.states import (
     with_history_limit,
 )
 from sortyard.kernel.store import (
+    LOG_PAGE,
     inputs_ready,
     latest_input,
+    log_dispatch,
     longest_check,
     pins_ready,
+    read_log,
     scope_of,
     scope_ready,
+    stay_log,
 )
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
@@ -1357,6 +1370,57 @@ def get_item_timeline(req: Request) -> Reply:
     )
 
 
+#: A whole-number query parameter: ASCII decimal digits, at most nine.
+WHOLE = re.compile(r"[0-9]{1,9}")
+
+
+def _whole(req: Request, name: str, low: int) -> int | None:
+    """The query parameter `name` as a whole number of at least `low`; None when absent."""
+    raw = req.query.get(name)
+    if raw is None:
+        return None
+    if not WHOLE.fullmatch(raw) or int(raw) < low:
+        raise store.bad_request(f"{name} is a whole number from {low}, in decimal digits")
+    return int(raw)
+
+
+def log_path(workspace: str, item: str, dispatch: int) -> str:
+    """Where getItemLog serves the log of one dispatch of an item."""
+    ws, it = urllib.parse.quote(workspace, safe=""), urllib.parse.quote(item, safe="")
+    return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
+
+
+@handles("getItemLog")
+def get_item_log(req: Request) -> Reply:
+    """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
+    their containers printed, as the kernel kept it. `dispatch` defaults to the item's open
+    worker stay's, else its latest that has a log; `after` is the last line read. The text is
+    served as it is stored: masked once, as it was written, with the one redaction (S1) every
+    item read uses."""
+    item_id = load_item(req)
+    after = _whole(req, "after", 0) or 0
+    dispatch = _whole(req, "dispatch", 1)
+    if dispatch is None:
+        dispatch = log_dispatch(req.conn, req.workspace_id, item_id)
+    read = (
+        read_log(req.conn, req.workspace_id, item_id, dispatch, after, LOG_PAGE)
+        if dispatch is not None
+        else None
+    )
+    lines = [{**line, "at": line["at"].isoformat()} for line in (read.lines if read else [])]
+    return Reply(
+        200,
+        {
+            "item_id": item_id,
+            "dispatch": dispatch,
+            "lines": lines,
+            "next": lines[-1]["seq"] if lines else after,
+            "complete": bool(read and read.complete),
+            "incomplete": bool(read and read.incomplete),
+        },
+    )
+
+
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
 # stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
 # stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
@@ -1994,6 +2058,7 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
+    stop = stop_of(req.conn, req.workspace_id, found, pinned)
     # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
     # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
     # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
@@ -2007,8 +2072,101 @@ def get_item(req: Request) -> Reply:
             "entered_at": entered.isoformat() if entered else None,
             "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
+            "stop": stop,
         },
     )
+
+
+#: What a stop's fields may hold: a name (a state, a cause, an outcome, an answer, a need), never
+#: free text, so nothing a person or a worker wrote reaches them.
+STOP_WORD = re.compile(r"[a-z0-9][a-z0-9@_.:-]{0,63}")
+#: The item's latest Events read to find what entered its current stay.
+STOP_EVENTS = 50
+
+
+def _doc(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _word(value: Any) -> str | None:
+    """`value` when it is a name, and one the one redaction (S1) leaves as it is; else None."""
+    if isinstance(value, str) and STOP_WORD.fullmatch(value) and _masked(value) == value:
+        return value
+    return None
+
+
+def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -> Doc | None:
+    """Why the item stopped, in plain fields (owner, I112 addendum), or None while it is not
+    stopped. A stop is what the project's open asks list (`kernel.asks`): a stay a decision or
+    a person owns (a decision, an escalation), a wait on model capacity the lane escalated, and
+    an ended item whose Job cleanup was refused. Each serves the phase it stopped from, the
+    workflow (the item workflow, the pinned state-table ref and its version) and what fired,
+    read from the Events that entered the stay (its question, for an escalation): names only."""
+    state, kind = found.get("state"), found.get("state_kind")
+    rows = conn.execute(
+        "SELECT doc FROM sortyard.event WHERE workspace_id = %s AND object_kind = 'item'"
+        " AND object_id = %s ORDER BY seq DESC LIMIT %s",
+        (workspace, found["id"], STOP_EVENTS),
+    ).fetchall()
+    events = [row[0] for row in rows if isinstance(row[0], dict)]
+    entered = next(
+        (
+            e
+            for e in events
+            if (e.get("transition") or {}).get("to") == state
+            and (e.get("transition") or {}).get("name") != "escalation"
+        ),
+        None,
+    )
+    escalations = [
+        e.get("facts") or {}
+        for e in events
+        if (e.get("transition") or {}).get("name") == "escalation"
+    ]
+    detail = _doc(found.get("detail"))
+    came = _doc(_doc(entered).get("transition")).get("from")
+    fired: dict[str, Any] = {}
+    phase = None
+    if kind == "decision" or found.get("owner") == PERSON_OWNER:
+        facts = _doc(_doc(entered).get("facts"))
+        decision, request = _doc(facts.get("decision")), _doc(facts.get("request"))
+        asked = _doc(detail.get("question")) or _doc(decision.get("question"))
+        phase = _word(asked.get("state")) or _word(came)
+        fired = {
+            "cause": _word(asked.get("cause")) or _word(facts.get("cause")),
+            "outcome": _word(asked.get("outcome")) or _word(facts.get("outcome")),
+            "action": _word(asked.get("action")) or _word(facts.get("action")),
+            "request": _word(request.get("answer")),
+            "decision": _word(decision.get("answer")),
+            "decided_by": _word(decision.get("source")),
+            "need": _word(detail.get("need")),
+        }
+    elif (
+        kind == "need"
+        and detail.get("need") == CAPACITY_NEED
+        and any(f.get("need") == CAPACITY_NEED for f in escalations)
+    ):
+        phase = _word(came)
+        fired = {"cause": "model-capacity", "need": CAPACITY_NEED}
+    elif kind == "terminal" and any("job_cleanup_refused" in f for f in escalations):
+        phase = _word(state)
+        fired = {"cause": "job-cleanup-refused"}
+    else:
+        return None
+    ref = (found.get("definitions") or {}).get("state-table")
+    version = pinned.get("version") if isinstance(pinned, dict) else None
+    # The log of the dispatch the stop came from: its latest stay in the phase (I123).
+    logged = None if phase is None else stay_log(conn, workspace, str(found["id"]), phase)
+    return {
+        "phase": phase,
+        "log": None if logged is None else log_path(workspace, str(found["id"]), logged),
+        "workflow": {
+            "name": ITEM_WORKFLOW,
+            "table": ref if isinstance(ref, dict) else None,
+            "table_version": version if type(version) is int else None,
+        },
+        "fired": {key: value for key, value in fired.items() if value is not None},
+    }
 
 
 #: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,

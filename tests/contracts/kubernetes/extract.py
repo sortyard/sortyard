@@ -3,7 +3,8 @@
 Usage: python tests/contracts/kubernetes/extract.py path/to/swagger.json
 
 Writes openapi.json next to this file: the operations in OPERATIONS with their parameters
-resolved, and every definition they reach. Descriptions are dropped; nothing else is changed.
+resolved and the media types they consume and produce, and every definition they reach.
+Descriptions are dropped; nothing else is changed.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ OPERATIONS = {
     "/api/v1/namespaces/{namespace}/secrets": ("post",),
     "/api/v1/namespaces/{namespace}/secrets/{name}": ("get", "patch", "delete"),
     "/api/v1/namespaces/{namespace}/pods": ("get",),
+    "/api/v1/namespaces/{namespace}/pods/{name}/log": ("get",),
 }
 PREFIX = "#/definitions/"
 
@@ -69,6 +71,7 @@ def main(source: str) -> None:
             method: {
                 "operationId": item[method]["operationId"],
                 "consumes": item[method].get("consumes", []),
+                "produces": item[method].get("produces", []),
                 "parameters": shared
                 + [parameter(raw) for raw in item[method].get("parameters", [])],
                 "responses": {

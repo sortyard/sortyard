@@ -28,7 +28,7 @@ from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
-from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
+from sortyard.kernel.item import ENDED, register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
@@ -44,7 +44,9 @@ from sortyard.lane.worker import (
     ANSWER_RULE,
     BRIEF_DIR,
     BRIEF_ENV,
+    BUILD_STEPS,
     CHOSEN,
+    FIX_STEPS,
     LIMIT_ENV,
     MIN_RUN,
     PUSH_MARGIN,
@@ -52,6 +54,8 @@ from sortyard.lane.worker import (
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    USER_FLOW_REVIEW,
+    USER_FLOW_SINCE,
     CredentialPool,
     Launcher,
     Provider,
@@ -65,7 +69,6 @@ from sortyard.lane.worker import (
     manifest,
     outcome_of,
     probes,
-    proof_rule,
     stored_wait,
 )
 from tests.fake_jobs import FakeCluster
@@ -579,8 +582,13 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "dropped": 0,
             },
         }
-        assert launcher.observe(keyless) is None
-        assert launcher.observe(cut) is None
+        # Neither can be used, and nothing more will come from a Job that ended: the stay
+        # ends now (ENDED, with why), not at its limit.
+        for unusable in (keyless, cut):
+            said = launcher.observe(unusable)
+            assert said is not None and said["outcome"] == ENDED
+            # It succeeded and only its report is unusable: dispatched again at once.
+            assert said["detail"]["route"] == "retry" and "can use" in said["detail"]["reason"]
         assert w.job_secrets() == []
     for blank in ("", "   ", None, 7):
         assert (
@@ -588,6 +596,18 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             is None
         )
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
+    # A verify report the workflow could not judge is none (#238 review).
+    pinned = {"recorded": ["k1"], "head": HEAD}
+    for bad in ({"fixed": "1", "new": 1}, {"fixed": 1, "new": []}, {"fixed": "2", "new": []}):
+        assert outcome_of("reviewing", result("approved", **bad), 0.0, pinned) is None
+    assert outcome_of("reviewing", result("approved", fixed="1", new=[]), 0.0, pinned)
+    with world() as w:
+        launcher = w.launcher()
+        review = call("ITEM-1", "reviewing", 6)
+        launcher.launch(review)
+        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"), exits={"agent": 137})
+        said = launcher.observe(review)
+    assert said is not None and said["outcome"] == ENDED and said["detail"]["route"] == "failure"
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
 
@@ -669,7 +689,9 @@ def test_a_capacity_result_with_a_long_reset_fits_the_termination_message(
 
 
 def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None:
-    """A failed Job gives no reply and its per-job secret is deleted."""
+    """A Job that ended without a usable result reports ENDED, at once and on every look, so
+    the stay ends now; a Job that is gone gives no reply (its limit applies). Every per-job
+    secret is deleted."""
     with world() as w:
         launcher = w.launcher()
         deadline, crashed, vanished, wrong = (
@@ -685,15 +707,55 @@ def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None
         w.cluster.finish(job_name(TENANT, "ITEM-4", 3), result("built"), 1)
         w.cluster.vanish(job_name(TENANT, "ITEM-3", 3))
         assert job_name(TENANT, "ITEM-3", 3) in w.job_secrets()  # left behind by the cluster
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
-        assert w.job_secrets() == []
-        # Asked again (the stay is still open until its limit passes): still nothing, no error.
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
+        for _ in range(2):  # asked again (the report may be read late): the same, no error
+            for made in (deadline, crashed, wrong):
+                said = launcher.observe(made)
+                assert said is not None and said["outcome"] == ENDED, made
+                assert (
+                    said["detail"]["route"] == "failure"
+                    and "ended failed" in said["detail"]["reason"]
+                )
+            assert launcher.observe(vanished) is None
+            assert w.job_secrets() == []
         # A stay whose Job was never launched is the same as a vanished one.
         assert launcher.observe(call("ITEM-9", "building", 3)) is None
         assert len(w.tokens.minted) == 4
+
+
+def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_message() -> None:
+    """Owner, 2026-12-08: once a Job has terminated the stay ends at once, read from the Job's
+    status and its containers' exit statuses. A report is read only from a Job that succeeded
+    with push at 0. A message that is missing or cut: a Job that succeeded is dispatched again
+    (route retry); anything else takes the table's failure route."""
+    takes = {"outcomes": ["built", "no-change", "unproven", "unrunnable"]}
+    with world() as w:
+        launcher = w.launcher()
+        stays = [call(f"ITEM-{n}", "building", 3, detail=takes) for n in range(1, 6)]
+        for n, made in enumerate(stays, 1):
+            w.repositories[f"ITEM-{n}"] = "walwarden/infra"  # its lane declares proof
+            launcher.launch(made)
+        names = [job_name(TENANT, f"ITEM-{n}", 3) for n in range(1, 6)]
+        pod = w.cluster.get("job", names[0])["spec"]["template"]["spec"]
+        assert len(pod["initContainers"]) + len(pod["containers"]) == 3
+        long = result("built", padding="x" * 5000)
+        assert len(long.encode()) > 4096
+        # 1: succeeded, the report cut at the kubelet's 4096-byte share.
+        w.cluster.finish(names[0], long)
+        # 2: another container exited 1, push exited 0 with a report: the Job failed.
+        w.cluster.finish(names[1], result("unproven"), exits={"agent": 1})
+        # 3: the same, push says built: the Job failed, never built.
+        w.cluster.finish(names[2], result("built"), exits={"agent": 1})
+        # 4: the Job failed and push's report is cut.
+        w.cluster.finish(names[3], long, exits={"agent": 1})
+        # 5: push itself failed.
+        w.cluster.finish(names[4], '{"outcome":"failed","reason":"x"}', 1)
+        said = [launcher.observe(made) for made in stays]
+    assert said[0] is not None and said[0]["outcome"] == ENDED
+    assert said[0]["detail"]["route"] == "retry" and "cut short" in said[0]["detail"]["reason"]
+    # A failed Job's report never moves the item on, even with push at 0 (#238 review).
+    for other in said[1:]:
+        assert other is not None and other["outcome"] == ENDED
+        assert other["detail"]["route"] == "failure"
 
 
 def test_the_probes_exercise_a_named_secret_a_named_service_and_the_worker_image() -> None:
@@ -1109,6 +1171,10 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert verify["recorded"] == ["k1", "k2"]
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
+    # I123: the full review confirms the acceptance test exercises the stated user flow.
+    assert USER_FLOW_REVIEW in full["text"] and "acceptance-not-user-flow" in full["text"]
+    assert "CI step that selects it" in full["text"]
+    assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
     assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
@@ -2036,12 +2102,11 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
         assert "earlier build and fix rounds" in brief["text"]
 
 
-def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per_finding() -> None:
-    """SY-DEC-043: the stay's detail names the outcomes its state takes. A build whose state
-    takes unproven gets its repository's declared proof commands to be run by the worker (T1),
-    and is told so (never a deployed environment); a fix whose state takes replied is handed
-    the findings' keys and kinds and told to answer each. A stay that names no outcomes (an
-    older table) is briefed as before; the names are not shown to the agent."""
+def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_finding() -> None:
+    """SY-DEC-043 with I123: a build or a fix is told the evidence is CI and runs no proof (no
+    proof in the brief, whatever its lane file declares or its state takes); a fix whose state
+    takes replied is handed the findings' keys and kinds and told to answer each. A stay that
+    names no outcomes (an older table) is briefed as before; the names are not shown."""
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
     fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
@@ -2060,128 +2125,30 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
             json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
             for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
         )
-    # walwarden/app declares no proof commands: asked for proof, it cannot be proven.
-    assert proven["proof"] is True and "proof_run" not in proven
-    assert proof_rule(None, "walwarden/app") in proven["text"]
-    assert "never a deployed environment" in proven["text"]
-    assert "proof" not in plain and "proof" not in plain["text"]
+    # A state that takes unproven (an older table) asks for nothing more: the evidence is CI.
+    for made in (proven, plain):
+        assert "proof" not in made and "proof_run" not in made
+        assert BUILD_STEPS in made["text"] and FIX_STEPS not in made["text"]
+    # The four steps of I123, in order: build, test here, a user-flow test CI runs, commit.
+    steps = proven["text"]
+    order = [
+        "1. Build",
+        "2. Test",
+        "never a deployed environment",
+        "3. Write the item's acceptance test",
+        "user flow",
+        "fail on the base branch",
+        "4. Commit",
+    ]
+    assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)
+    for made in (answering, old):
+        assert FIX_STEPS in made["text"] and BUILD_STEPS not in made["text"]
+        assert "1. Fix" in made["text"] and "user flow" in made["text"]
+        assert "when it is missing or falls short, add or change it" in made["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
     assert "answers" not in old and ANSWER_RULE not in old["text"]
-
-
-def test_a_build_or_fix_asked_for_proof_carries_the_repositorys_declared_commands() -> None:
-    """T1: the worker, not the model, runs the proof. A build or a fix whose state takes
-    unproven, on a repository whose lane file declares proof commands, carries them in the brief
-    (`proof_run`) for the entry point, and the agent is given the proof's seconds less; a state
-    that does not take unproven gets neither."""
-    takes = ["built", "fixed", "no-change", "replied", "unproven"]
-    with world() as w:
-        launcher = w.launcher()
-        for item, state, dispatch, detail in (
-            ("ITEM-1", "building", 1, {"outcomes": takes}),
-            ("ITEM-2", "fixing-checks", 2, {"head": HEAD, "finding": "x", "outcomes": takes}),
-            ("ITEM-3", "building", 3, {"outcomes": ["built", "no-change"]}),
-            ("ITEM-4", "reviewing", 4, {"head": HEAD, "outcomes": takes}),
-        ):
-            w.repositories[item] = "walwarden/infra"
-            launcher.launch(call(item, state, dispatch, detail=detail, limit_seconds=3600))
-        build, fix, plain, review = (
-            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
-            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
-        )
-    declared = {"tests": "./test.sh", "system": "./smoke.sh", "seconds": 600}
-    for made in (build, fix):
-        assert made["proof"] is True and made["proof_run"] == declared
-        assert made["agent_seconds"] == agent_seconds(3600) - 600
-        assert "`./test.sh`" in made["text"] and "`./smoke.sh`" in made["text"]
-        assert "the worker itself proves the change" in made["text"]
-    for made in (plain, review):
-        assert "proof_run" not in made and "proof" not in made
-        assert made["agent_seconds"] == agent_seconds(3600)
-    # A stay too short for the declared proof: it gets half the agent's seconds at most.
-    with world() as w:
-        w.repositories["ITEM-5"] = "walwarden/infra"
-        short = call("ITEM-5", "building", 5, detail={"outcomes": takes}, limit_seconds=900)
-        w.launcher().launch(short)
-        made = json.loads(
-            w.cluster.get("configmap", job_name(TENANT, "ITEM-5", 5))["data"][BRIEF_KEY]
-        )
-    half = agent_seconds(900) // 2
-    assert (
-        made["proof_run"]["seconds"] == half and made["agent_seconds"] == agent_seconds(900) - half
-    )
-    assert f"within {half} seconds" in made["text"]
-
-
-def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -> None:
-    """T1, the kernel's side, whatever worker image reports: on a stay that takes unproven, a
-    built, fixed or replied moves on only with a proof of both kinds, each with exit 0 on the
-    result's head. A model-printed proof (no exit status), a red exit, a proof of another head
-    or of one kind alone is unproven; a fix's answers are kept with it."""
-
-    def run(exit_tests: Any = 0, exit_system: Any = 0, head: str = HEAD) -> list[dict[str, Any]]:
-        return [
-            {"what": "tests", "command": "t", "digest": "d", "exit": exit_tests, "head": head},
-            {"what": "system", "command": "s", "digest": "d", "exit": exit_system, "head": head},
-        ]
-
-    printed = [
-        {"what": "tests", "command": "pytest -q", "output": "12 passed"},
-        {"what": "system", "command": "curl", "output": "200 ok"},
-    ]
-    building = {"outcomes": ["built", "no-change", "unproven"]}
-    for proof in (printed, run(1), run(0, 2), run(head="1" * 40), run()[:1], run("0"), run(True)):
-        got = outcome_of("building", result("built", proof=proof), 0.0, building)
-        assert got is not None and got["outcome"] == "unproven", proof
-    got = outcome_of("building", result("built", proof=run()), 0.0, building)
-    assert got is not None and got["outcome"] == "built"
-    fixing: dict[str, Any] = {
-        "outcomes": ["fixed", "replied", "unproven", "unresolved"],
-        "head": "0" * 40,
-        "findings": [{"key": "naming", "text": "t"}],
-    }
-    said = {"codes": "f"}
-    red = outcome_of("fixing", result("fixed", answers=said, proof=run(1)), 0.0, fixing)
-    assert red is not None and red["outcome"] == "unproven"
-    assert red["detail"]["answers"] == {"codes": "f"}
-    green = outcome_of("fixing", result("fixed", answers=said, proof=run()), 0.0, fixing)
-    assert green is not None and green["outcome"] == "fixed"
-    checks = {"outcomes": ["fixed", "no-change", "unproven"]}
-    got = outcome_of("fixing-checks", result("fixed", proof=printed), 0.0, checks)
-    assert got is not None and got["outcome"] == "unproven"
-    # A state that does not take unproven (an older table) is judged as before.
-    got = outcome_of("fixing-checks", result("fixed"), 0.0, {"outcomes": ["fixed"]})
-    assert got is not None and got["outcome"] == "fixed"
-
-
-def test_a_job_that_proves_runs_the_proof_in_a_container_with_no_secret_and_no_workspace() -> None:
-    """T1: the proof runs in a container of its own: no lane secret, no stored credential, not
-    the agent's workspace or the token; it shares only the handoff with the agent and `push`,
-    and its keys volume with `clone`. A Job that does not prove has no such container."""
-    takes = ["built", "no-change", "unproven"]
-    with world() as w:
-        launcher = w.launcher()
-        for item, repository in (("ITEM-1", "walwarden/infra"), ("ITEM-2", "walwarden/app")):
-            w.repositories[item] = repository
-            launcher.launch(call(item, "building", 1, detail={"outcomes": takes}))
-        proving = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
-        plain = w.cluster.get("job", job_name(TENANT, "ITEM-2", 1))["spec"]["template"]["spec"]
-    containers = {c["name"]: c for c in proving["containers"]}
-    assert list(containers) == ["agent", "proof", "push"]
-    proof = containers["proof"]
-    assert not any("valueFrom" in env for env in proof["env"])
-    assert {m["name"] for m in proof["volumeMounts"]} == {
-        "brief",
-        "handoff",
-        "proofkeys",
-        "proofwork",
-    }
-    mounts = {c["name"]: {m["name"] for m in c["volumeMounts"]} for c in proving["containers"]}
-    assert "handoff" in mounts["agent"] and "proofkeys" not in mounts["agent"]
-    assert {"proofkeys"} <= {m["name"] for m in proving["initContainers"][0]["volumeMounts"]}
-    assert [c["name"] for c in plain["containers"]] == ["agent", "push"]
 
 
 def test_every_result_fits_the_termination_message_share_of_the_largest_job() -> None:
@@ -2199,59 +2166,13 @@ def test_every_result_fits_the_termination_message_share_of_the_largest_job() ->
         )
         pod = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
     count = len(pod["initContainers"]) + len(pod["containers"])
-    assert count == 4
+    assert count == 3  # clone, agent, push: no proof container since I123
     share = min(entry.TERMINATION_MOST, entry.TERMINATION_TOTAL // count)
-    assert share == 3072 and share > entry.RESULT_BUDGET
+    assert share == 4096 and share > entry.RESULT_BUDGET
 
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
-    """T1: the launcher gives the kernel the commands the lane declares; a proof entry of any
-    other command (or a repository that declares none) is unproven, whatever its exits."""
-    proof = [
-        {
-            "what": "tests",
-            "command": "./test.sh",
-            "digest": sha("./test.sh"),
-            "exit": 0,
-            "head": HEAD,
-        },
-        {
-            "what": "system",
-            "command": "./smoke.sh",
-            "digest": sha("./smoke.sh"),
-            "exit": 0,
-            "head": HEAD,
-        },
-    ]
-    stay = {"outcomes": ["built", "unproven"]}
-    declared = {"tests": "./test.sh", "system": "./smoke.sh"}
-    message = result("built", proof=proof)
-    assert outcome_of("building", message, 0.0, stay, declared)["outcome"] == "built"  # type: ignore[index]
-    other = {**declared, "tests": "true"}
-    assert outcome_of("building", message, 0.0, stay, other)["outcome"] == "unproven"  # type: ignore[index]
-    assert outcome_of("building", message, 0.0, stay, {})["outcome"] == "unproven"  # type: ignore[index]
-    # A declared command longer than what an entry keeps of it: the whole command's digest, so
-    # an entry whose kept start matches but which ran another command is unproven.
-    whole = "./test.sh " + "x" * 300
-    cut = [{**proof[0], "command": whole[:200], "digest": sha(whole[:200])}, proof[1]]
-    longer = {**declared, "tests": whole}
-    got = outcome_of("building", result("built", proof=cut), 0.0, stay, longer)
-    assert got is not None and got["outcome"] == "unproven"
-    ran = [{**proof[0], "command": whole[:200], "digest": sha(whole)}, proof[1]]
-    got = outcome_of("building", result("built", proof=ran), 0.0, stay, longer)
-    assert got is not None and got["outcome"] == "built"
-    # A model-printed entry (no exit), a malformed one, or one kind twice is no proof at all.
-    printed = [{"what": "tests", "command": "pytest", "output": "ok"}]
-    twice = [proof[0], proof[0]]
-    odd = [{**proof[0], "what": ["tests"]}, proof[1]]
-    for bad in (printed, twice, odd, {"what": "tests"}, "green"):
-        got = outcome_of("building", result("built", proof=bad), 0.0, stay, declared)
-        assert got is not None and got["outcome"] == "unproven", bad
-        assert got["detail"]["proof"] == [], bad
 
 
 def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_launched() -> None:
@@ -2272,12 +2193,17 @@ def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_lau
         )
     assert "since" not in first and "since" not in same
     assert again["since"] == "a" * 40 and f"git diff {'a' * 40} HEAD" in again["text"]
+    # I123: a full review checks the acceptance test's user flow and CI run; a review of the
+    # commits since asks only about a gap those commits made.
+    assert USER_FLOW_REVIEW in first["text"] and USER_FLOW_SINCE not in first["text"]
+    assert USER_FLOW_SINCE in again["text"] and USER_FLOW_REVIEW not in again["text"]
 
 
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
-    """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
-    that takes unproven a bare built is unproven, and on one that takes replied a fix without
-    answers leaves every finding to a person."""
+    """An older worker image ignores the brief's asks and reports built or fixed bare: a bare
+    built is built (I123: the evidence is CI, also on a stay of an older table that takes
+    unproven, and a proof an older image sends is not kept); on a stay that takes replied a fix
+    without answers leaves every finding to a person."""
     proof = [
         {"what": kind, "command": "x", "digest": "d", "exit": 0, "head": HEAD, "output": "ok"}
         for kind in ("tests", "system")
@@ -2286,11 +2212,23 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}
     assert outcome_of("building", result("built"), 0.0, building) == {
-        "outcome": "unproven",
+        "outcome": "built",
         "detail": {"head": HEAD},
     }
     built = outcome_of("building", result("built", proof=proof), 0.0, building)
-    assert built is not None and built["outcome"] == "built" and built["detail"]["proof"] == proof
+    assert built == {"outcome": "built", "detail": {"head": HEAD}}
+    # A Job of a T1 image still running reports unproven when its own proof failed: since I123
+    # that is read as what it stood for, and the item goes on to CI (#244 review).
+    t1 = outcome_of("building", result("unproven", proof=proof), 0.0, building)
+    assert t1 == {"outcome": "built", "detail": {"head": HEAD}}
+    answered = {"codes": "f,f"}
+    moved = outcome_of(
+        "fixing", result("unproven", answers=answered), 0.0, {**fixing, "head": "0" * 40}
+    )
+    assert moved is not None and moved["outcome"] == "fixed", moved
+    said = {"codes": "s,s", "reasons": {"0": "already so", "1": "already so"}}
+    still = outcome_of("fixing", result("unproven", answers=said), 0.0, {**fixing, "head": HEAD})
+    assert still is not None and still["outcome"] == "replied", still
     assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
     # A fix without answers leaves every finding unanswered: each is a person's (audit S3).
     bare = outcome_of("fixing", result("fixed"), 0.0, fixing)

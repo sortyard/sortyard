@@ -176,10 +176,9 @@ class Repository:
 
 @dataclass(frozen=True)
 class Proof:
-    """A repository's proof commands (T1): `tests` runs its tests, `system` starts the changed
-    system and exercises it (a smoke). Each is one shell command (`sh -c`), run by the worker in
-    a fresh checkout of the head it pushes, inside the lane's worker; `seconds` bounds the two
-    together. Never a deployed environment: the proof is local (owner intent I118)."""
+    """A repository's proof commands (T1), as a lane file may still give them. Since owner intent
+    I123 nothing runs them (the evidence is the repository's CI on the pull request): the key is
+    read and checked so that lane files that give it keep loading, and is otherwise ignored."""
 
     tests: str
     system: str
@@ -189,25 +188,6 @@ class Proof:
 #: The proof's limit in seconds when the file gives none, and the most it may give.
 PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
 PROOF_KINDS = ("tests", "system")
-
-
-def proven(proof: Any, head: str) -> bool:
-    """Whether `proof` (a worker result's `proof`, as the worker records it) shows that the
-    worker ran each proof command on `head` and that each exited 0 (T1). A proof a model printed
-    carries no exit status and no head of the worker's: it is never proof."""
-    if not isinstance(proof, list) or not proof:
-        return False
-    kinds = set()
-    for entry in proof:
-        if not isinstance(entry, Mapping):
-            return False
-        code, what = entry.get("exit"), entry.get("what")
-        if type(code) is not int or code != 0 or entry.get("head") != head:
-            return False
-        if not isinstance(what, str) or what in kinds:  # one entry of each kind
-            return False
-        kinds.add(what)
-    return kinds >= set(PROOF_KINDS)
 
 
 def _repository(entry: Mapping[str, Any], lane: str) -> Repository:

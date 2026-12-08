@@ -11,7 +11,11 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
   no second Job (the API server refuses the name); it only puts back a brief or a secret a
   died launch left out, and touches nothing once the Job has ended.
 - read a Job's **status**: its phase and the termination message of its result container,
-  which is how a worker reports (no log scraping, no side channel).
+  which is how a worker reports (its log is never read for a result, and there is no side
+  channel).
+- read the **logs** of the containers of a Job's pod, each line stamped with when it was
+  printed, from a time on and up to a size: what the kernel keeps of a dispatch (owner intent
+  I123, the job-log addendum; `sortyard.lane.worker.Launcher.observe`).
 - **delete** the per-job secret alone, a Job with everything it created, or every earlier
   dispatch's Job of an item (found by label).
 - read when a Secret's token was minted, from its metadata only (never its data), and
@@ -32,7 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
@@ -51,6 +55,8 @@ BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
+# A pod's log is plain text.
+LOG = "text/plain"
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
@@ -60,10 +66,12 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`) and its result container's message."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, and
+    the exit status of each of its pod's containers that has ended (`exits`, by name)."""
 
     phase: str
     message: str = ""
+    exits: dict[str, int] = field(default_factory=dict)
 
 
 class Jobs(Protocol):
@@ -101,6 +109,12 @@ class Jobs(Protocol):
     def refresh_secret(self, name: str, token: str, stamp: str) -> None:
         """Replace the token of the per-job secret, if the secret exists."""
 
+    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
+        """The log of each container of the Job's pod that has started, by container name:
+        each line led by the RFC 3339 time it was printed and a space, from `since[container]`
+        seconds ago (all of it when the container is not named), at most `limit` bytes of it
+        (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
+
 
 def _phase(job: Mapping[str, Any]) -> str:
     for condition in (job.get("status") or {}).get("conditions") or ():
@@ -137,6 +151,7 @@ class KubeJobs:
         *,
         root: pathlib.Path = IN_CLUSTER,
         environ: Mapping[str, str] = os.environ,
+        timeout: float = 15.0,
     ) -> KubeJobs:
         """The client a pod gets from its service account (the files under `root`)."""
         host, port = environ["KUBERNETES_SERVICE_HOST"], environ["KUBERNETES_SERVICE_PORT"]
@@ -146,6 +161,7 @@ class KubeJobs:
             namespace or (root / "namespace").read_text().strip(),
             token=lambda: (root / "token").read_text().strip(),
             context=ssl.create_default_context(cafile=str(root / "ca.crt")),
+            timeout=timeout,
         )
 
     def _call(
@@ -159,6 +175,29 @@ class KubeJobs:
         content: str = "application/json",
     ) -> dict[str, Any] | None:
         """One request. The status `absent` (404 on a read, 409 on a create) answers nothing."""
+        raw = self._raw(method, path, body, absent=absent, accept=accept, content=content)
+        if raw is None:
+            return None
+        what = f"{method} {path.split('?')[0]}"
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            raise JobsError(f"{what} failed: ValueError") from None
+        if not isinstance(answer, dict):
+            raise JobsError(f"{what} answered something that is not an object")
+        return answer
+
+    def _raw(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        absent: int | tuple[int, ...] | None = None,
+        accept: str = "application/json",
+        content: str = "application/json",
+    ) -> bytes | None:
+        """One request, its answer's bytes; the status `absent` answers nothing."""
         request = urllib.request.Request(
             self.base_url + path,
             method=method,
@@ -172,7 +211,7 @@ class KubeJobs:
             with urllib.request.urlopen(
                 request, timeout=self._timeout, context=self.context
             ) as response:
-                answer = json.loads(response.read())
+                return bytes(response.read())
         except urllib.error.HTTPError as error:
             with error:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
@@ -180,9 +219,6 @@ class KubeJobs:
                 raise JobsError(f"{what} answered {error.code} {error.reason}") from None
         except (OSError, ValueError) as error:
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
-        if not isinstance(answer, dict):
-            raise JobsError(f"{what} answered something that is not an object")
-        return answer
 
     def _labelled(self, path: str, label: str, value: str) -> Any:
         """The objects listed at `path` that carry the label with that value."""
@@ -225,12 +261,30 @@ class KubeJobs:
         phase = _phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
-        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+        # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
+        # succeeded first: the report is read from it.
+        uid = (job.get("metadata") or {}).get("uid")
+        pods = [
+            pod
+            for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name)
+            if uid is None
+            or any(
+                o.get("uid") == uid
+                for o in (pod.get("metadata") or {}).get("ownerReferences") or ()
+            )
+        ]
+        pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
+        message, exits = "", {}
+        for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
-                if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""))
-        return JobStatus(phase)
+                if not isinstance(terminated, Mapping):
+                    continue
+                if type(code := terminated.get("exitCode")) is int:
+                    exits[str(container.get("name"))] = code
+                if container.get("name") == RESULT_CONTAINER:
+                    message = str(terminated.get("message") or "")
+        return JobStatus(phase, message, exits)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
@@ -272,3 +326,28 @@ class KubeJobs:
     def refresh_secret(self, name: str, token: str, stamp: str) -> None:
         patch = {"metadata": {"annotations": {MINTED: stamp}}, "stringData": {TOKEN_KEY: token}}
         self._call("PATCH", f"{self._core}/secrets/{name}", patch, absent=404, content=MERGE_PATCH)
+
+    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
+        pods = sorted(
+            self._labelled(f"{self._core}/pods", JOB_LABEL, name),
+            key=lambda pod: str((pod.get("metadata") or {}).get("creationTimestamp") or ""),
+        )
+        if not pods:
+            return None
+        pod = pods[-1]  # a Job runs one pod (backoffLimit 0): the latest, should there be more
+        spec = pod.get("spec") or {}
+        found: dict[str, str] = {}
+        for container in [*(spec.get("initContainers") or ()), *(spec.get("containers") or ())]:
+            step = str(container.get("name"))
+            query = {"container": step, "timestamps": "true", "limitBytes": str(limit)}
+            if step in since:
+                query["sinceSeconds"] = str(max(1, int(since[step])))
+            path = f"{self._core}/pods/{pod['metadata']['name']}/log"
+            # 400: the container has not started yet. A pod gone meanwhile (404) is an error:
+            # its log was not read whole, and the next read finds it gone.
+            raw = self._raw(
+                "GET", f"{path}?{urllib.parse.urlencode(query)}", absent=400, accept=LOG
+            )
+            if raw is not None:
+                found[step] = raw.decode(errors="replace")
+        return found

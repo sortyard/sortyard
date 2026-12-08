@@ -9,8 +9,9 @@ fakes, each over real HTTP and held to its provider's published schema: GitHub
 `World.turn` plays what the outside does between two looks of the observer, and nothing else:
 
 - the cluster runs the pod of every Job that can start, with the real `sortyard-worker` entry
-  point against a git remote on disk and a scripted agent (`tests/worker_harness.py`), and
-  keeps the termination message;
+  point against a git remote on disk and a scripted agent (`tests/worker_harness.py`),
+  keeps what each container prints, as it prints it (its log), and keeps the termination
+  message;
 - GitHub's hosting side shows what was pushed (the branch head on disk becomes the branch head
   the fake's API serves);
 - CI reports the check `test` on the head of every open pull request.
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import pathlib
@@ -66,8 +68,6 @@ ci = "registry.test/walwarden/ci@{DIGEST}"
 [[repositories]]
 name = "{REPO}"
 checks = ["{CHECK}"]
-# The proof the worker runs (T1): the agent's committed file is in the checkout it runs in.
-proof = {{ tests = "git ls-files | grep -q . && echo tests ok", system = "echo up", seconds = 60 }}
 
 [[repositories]]
 name = "{OTHER_REPO}"
@@ -151,6 +151,11 @@ class World:
         """The states the item entered, in order."""
         return [event["transition"]["to"] for event in self.timeline(item)]
 
+    def _printed(self, job: str, step: str, line: str) -> None:
+        """A container of the Job's pod printed `line`: the kubelet keeps it."""
+        with contextlib.suppress(KeyError, StopIteration):  # deleted while its pod ran
+            self.cluster.write(job, step, line)
+
     def _job_ended(self, name: str) -> bool:
         return bool(self.cluster.get("job", name)["status"].get("conditions"))
 
@@ -167,7 +172,11 @@ class World:
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
                 continue
             status, text = await asyncio.to_thread(
-                run_worker, self.root / "jobs" / name, brief, token
+                run_worker,
+                self.root / "jobs" / name,
+                brief,
+                token,
+                forward=functools.partial(self._printed, name),
             )
             self.ran.append(brief)
             if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":
@@ -180,7 +189,8 @@ class World:
         if self.ci_held:
             return
         for pull in self.repo.pulls:
-            if pull.open and not self.repo.runs.get(pull.head):
+            # GitHub starts no pull_request workflow for a pull request in conflict with its base.
+            if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
                 item = pull.branch.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
@@ -207,9 +217,24 @@ class Service:
     """
 
     def __init__(self, world: World) -> None:
-        self._passes = 0
-        self._go = asyncio.Event()
-        self._task = asyncio.create_task(kernel.serve(world.settings(), sleep=self._sleep))
+        self._passes = self._collected = 0
+        self._go, self._collect = asyncio.Event(), asyncio.Event()
+        self._task = asyncio.create_task(
+            kernel.serve(world.settings(), sleep=self._sleep, collect_sleep=self._collect_sleep)
+        )
+
+    async def _collect_sleep(self, interval: float) -> None:
+        self._collected += 1
+        self._collect.clear()
+        await self._collect.wait()
+
+    async def collect_pass(self) -> None:
+        """Let the log collector's loop pass once more (I123), and wait for that pass to end."""
+        wanted = self._collected + 1
+        self._collect.set()
+        while self._collected < wanted:
+            assert not self._task.done(), self._task
+            await asyncio.sleep(0.01)
 
     async def _sleep(self, interval: float) -> None:
         self._passes += 1

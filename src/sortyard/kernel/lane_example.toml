@@ -68,19 +68,12 @@ ci = "registry.example/lanes/example-ci@sha256:0123456789abcdef0123456789abcdef0
 # files there; the probe for the repository exercises that too. checks names the checks a pull
 # request there must pass before review and merge: left out, the base branch's required checks
 # (and when it requires none, every check that runs); an empty list, the repository runs none.
-# proof gives the commands that prove a build or a fix works (T1): the worker itself, never the
-# model, runs them in a fresh checkout of the head it pushes, in a container of the Job that holds
-# no secret and cannot see the agent's workspace, and
-# records each one's exit status and the end of its output (masked). tests runs the tests;
-# system starts the changed system and exercises it. Both must exit 0, or the build or fix is
-# unproven and a person decides. seconds bounds the two together (900 when left out). The
-# proof is local: never point it at a deployed environment. A repository without proof has
-# every build of a workflow that asks for proof unproven.
+# proof (T1) is no longer run (owner intent I123: the evidence is CI); a file that still gives it
+# loads, and the key is ignored.
 [[repositories]]
 name = "example/app"
 workflow-files = true
 checks = ["test"]
-proof = { tests = "python -m pytest -q", system = "./scripts/smoke.sh", seconds = 600 }
 
 [[repositories]]
 name = "example/charts"

@@ -79,12 +79,26 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         assert jobs.launch(job("sy-one-2"), brief="{}", token=mint, stamp="100") is True
         jobs.delete_earlier("one", 2)
         assert jobs.status("sy-one-1") is None
-        cluster.finish("sy-one-2", '{"outcome":"built"}')
-        assert jobs.status("sy-one-2") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
+        # Its containers' logs: only those that printed (started), each line stamped.
+        assert jobs.logs("sy-one-2", {}, 4096) == {}
+        cluster.write("sy-one-2", "clone", "cloned\n")
+        cluster.write("sy-one-2", "agent", "first\nsecond, not ended")
+        read = jobs.logs("sy-one-2", {"agent": 60}, 4096)
+        assert read is not None
+        assert set(read) == {"clone", "agent"}
+        stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z "
+        assert re.fullmatch(f"{stamp}first\n{stamp}second, not ended", read["agent"])
+        assert (jobs.logs("sy-one-2", {}, 10) or {})["clone"] == read["clone"][:10]
+        assert jobs.logs("sy-none", {}, 4096) is None
+        cluster.finish("sy-one-2", '{"outcome":"built"}', exits={"agent": 3})
+        # Each container's exit status is read with the result's message (fail-fast).
+        exits = {"agent": 3, "push": 0}
+        assert jobs.status("sy-one-2") == JobStatus(FAILED, '{"outcome":"built"}', exits)
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        assert jobs.status("sy-one-1") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
+        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0})
+        assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
@@ -117,6 +131,12 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         body = next((p["schema"]["$ref"] for p in operation["parameters"] if p["in"] == "body"), "")
         if exchange.request is not None:
             assert body and contract.errors(body, exchange.request) == []
+        if exchange.status < 300 and isinstance(exchange.response, str):
+            # A pod's log: the string the operation's schema says, as text/plain.
+            assert operation["responses"]["200"]["schema"] == {"type": "string"}
+            assert "text/plain" in operation["produces"] and exchange.schema == "string"
+            kinds.add("log")
+            continue
         if exchange.status < 300:
             expected = operation["responses"][str(exchange.status)]["schema"]["$ref"]
             if exchange.response["kind"] == PARTIAL:
@@ -125,14 +145,14 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
                 assert expected.endswith(exchange.schema)
                 assert expected.rsplit(".", 1)[1] == exchange.response["kind"]
         else:
-            assert exchange.status in (404, 409) and exchange.schema == STATUS
+            assert exchange.status in (400, 404, 409) and exchange.schema == STATUS
         if exchange.request is not None:
             consumes = operation["consumes"]
             sent = "application/merge-patch+json" if method == "PATCH" else "application/json"
             assert consumes == ["*/*"] or sent in consumes
         assert contract.errors(exchange.schema, exchange.response) == []
         kinds.add(exchange.response["kind"])
-    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL}
+    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL, "log"}
     # The answers that carry the port's meaning were all seen: created, found, not found,
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
