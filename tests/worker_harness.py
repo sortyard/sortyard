@@ -166,6 +166,15 @@ elif action == "review":
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "Missing fix.txt", "text": "The change does not add fix.txt."},
             {"key": "style", "text": "Second finding."}]}))
+elif action in ("review-nitpick", "review-reraise"):
+    # A reviewer that is never done: every review gives findings. review-nitpick finds something
+    # new in each diff (a key of the head it read); review-reraise raises its first finding again.
+    handed = brief()
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+    key = "keep-me" if action == "review-reraise" else f"nit-{head}"
+    print(json.dumps({"verdict": "findings", "findings": [
+        {"key": key, "text": f"Something more to change at {head}.", "kind": "other"}]}))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action.startswith("say-wait:"):
