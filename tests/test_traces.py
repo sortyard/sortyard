@@ -344,13 +344,18 @@ def test_an_attribute_is_a_name_a_number_or_a_flag() -> None:
     assert telemetry.span_id(WS, ITEM, "job", 3) != telemetry.span_id(WS, ITEM, "stay", 3)
 
 
-def test_an_export_that_fails_never_reaches_the_kernel(caplog: pytest.LogCaptureFixture) -> None:
+def test_an_export_that_fails_never_reaches_the_kernel_and_is_sent_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A collector that is down, or no collector at all: queueing a span returns at once, a send
-    raises nothing, the spans are counted dropped, and the log names the host only."""
+    raises nothing, and the log names the host only. The spans a failed send held stay queued
+    and the next send delivers them once the collector takes them (an item's spans are queued
+    once, so a failure must not lose them: pegasus 12-08, 13:19Z to 14:46Z); only a full outbox
+    drops spans, the oldest first."""
     now = datetime.now(UTC)
 
-    def queue(tracer: telemetry.Tracer, count: int) -> None:
-        for n in range(count):
+    def queue(tracer: telemetry.Tracer, count: int, first: int = 0) -> None:
+        for n in range(first, first + count):
             started = time.monotonic()
             tracer.span(
                 "stay building",
@@ -367,11 +372,22 @@ def test_an_export_that_fails_never_reaches_the_kernel(caplog: pytest.LogCapture
         down = telemetry.Tracer("t", otlp.url + "/v1/traces?key=hidden", interval=3600, outbox=3)
         queue(down, 5)  # past the outbox: the oldest two are dropped
         down.flush()
-        assert (down.dropped, down.exported) == (5, 0)
+        down.flush()  # refused twice: kept both times, nothing more dropped
+        assert (down.dropped, down.exported, down.failed) == (2, 0, 2)
         otlp.refusing = False
-        queue(down, 1)
+        down.flush()  # the collector is back: the three kept spans arrive
+        assert (down.exported, len(otlp.spans)) == (3, 3) and otlp.violations == []
+        otlp.refusing = True
+        queue(down, 3, first=10)
         down.flush()
-        assert (down.exported, len(otlp.spans)) == (1, 1) and otlp.violations == []
+        queue(down, 1, first=13)  # the outbox is full of kept spans: the oldest (10) goes
+        assert down.dropped == 3
+        otlp.refusing = False
+        down.flush()
+        assert (down.exported, len(otlp.spans)) == (6, 6) and otlp.violations == []
+        # Kept in order: the requeued batch stays oldest first, so the overflow dropped 10.
+        last = [span.raw["spanId"] for span in otlp.spans[3:]]
+        assert last == [telemetry.span_id(WS, ITEM, "stay", n) for n in (11, 12, 13)]
     gone = telemetry.Tracer("t", "http://127.0.0.1:9/v1/traces", interval=3600)
     queue(gone, 1)
     finished = threading.Event()
@@ -381,7 +397,7 @@ def test_an_export_that_fails_never_reaches_the_kernel(caplog: pytest.LogCapture
         finished.set()
 
     threading.Thread(target=send, daemon=True).start()
-    assert finished.wait(30) and gone.dropped == 1
+    assert finished.wait(30) and (gone.failed, gone.dropped, gone.exported) == (1, 0, 0)
     assert "hidden" not in caplog.text
 
 
