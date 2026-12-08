@@ -55,6 +55,7 @@ from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
+    JOB_ENDED,
     LIMIT_STATUS,
     PERSON_OWNER,
     Decide,
@@ -110,6 +111,11 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+
+
+def _ended_job(reply: Payload | None) -> Payload | None:
+    """A worker Job's reply, marked as from a Job that has ended (`item.JOB_ENDED`)."""
+    return None if reply is None else {**reply, JOB_ENDED: True}
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -321,8 +327,10 @@ def build(
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
-        EXECUTOR_OWNER: worked,
-        REVIEWER_OWNER: launcher.observe,
+        # A worker Job's outcome is given only once the Job has ended (JOB_ENDED): one the
+        # item's table does not take for the state then ends the stay as a failure.
+        EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
+        REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: lambda stay: (
             ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),

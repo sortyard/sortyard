@@ -387,6 +387,7 @@ class FakeKernelApi:
             "entered_at": WHEN,
             "detail": {},
             "definitions": DEFAULTS,
+            "stop": None,  # the fake's items are never stopped (getItem's `stop`)
         }
 
     def _get_item_timeline(
