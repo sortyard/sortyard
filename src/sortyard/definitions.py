@@ -43,7 +43,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import capabilities, item, policy, states
+from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -476,12 +476,78 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
+        if kind in KINDS:
+            errors = unanswered(conn, workspace, kind, record, project)
+            if errors:
+                raise Refused(errors)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
         return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
     with conn.transaction():
         return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+
+
+def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
+    """Every person-owned state of `table` (owner "person", such as escalated) where `rules` let
+    no role an ask goes to (`sortyard.kernel.asks.ROUTE`) answer a request (P4, plan item D2):
+    an item there would wait on a person nobody can move it with. A rule counts when the
+    decision step would apply it to a request from such a role at that state, with any answer
+    the policy gives, checked or not, whatever kind of finding it closes."""
+    answers = sorted({rule["answer"] for rule in rules.rules})
+    kinds = (None, policy.OTHER, *policy.GRAVE)
+    found: list[str] = []
+    for name, state in table.states.items():
+        if state.owner != item.PERSON_OWNER:
+            continue
+        if not any(
+            policy.decide_request(rules, name, answer, role, via, kind) == answer
+            for role in asks.ROUTE
+            for answer in answers
+            for via in (None, policy.CHECKED)
+            for kind in kinds
+        ):
+            found.append(name)
+    return found
+
+
+def _nobody(names: list[str], where: str) -> list[str]:
+    roles = " or ".join(asks.ROUTE)
+    return [
+        f"state {name!r}: owned by a person, and the decision policy lets no role it is asked of "
+        f"({roles}) answer a request there{where}; an item escalated there could not be moved"
+        for name in names
+    ]
+
+
+def unanswered(
+    conn: Conn, workspace: str, kind: str, record: Mapping[str, Any], project: str | None
+) -> list[str]:
+    """Why adopting `record` as `kind` in a scope would leave a person-owned state nobody on the
+    ask's route can answer, with the scope's other definition (P4): a table is checked against
+    the scope's resolved decision policy, a policy against its resolved state table. A
+    workspace's adoption is checked for every project of the workspace that inherits it (has no
+    version of `kind` of its own) too. Nothing stored or pinned is checked again."""
+    other = DECISION_POLICY if kind == STATE_TABLE else STATE_TABLE
+
+    def pair(against: Definition) -> list[str]:
+        if kind == STATE_TABLE:
+            return answerable(states.from_record(record), policy_of(against))
+        return answerable(table_of(against), policy.from_record(record))
+
+    named = pair(resolve(conn, workspace, other, project))
+    errors = _nobody(named, "")
+    if project is not None:
+        return errors
+    rows = conn.execute(
+        "SELECT id FROM sortyard.project WHERE workspace_id = %s ORDER BY id", (workspace,)
+    ).fetchall()
+    for (pid,) in rows:
+        if latest(conn, workspace, kind, pid) is not None:
+            continue  # the project's own version applies to it, not the workspace's
+        names = [n for n in pair(resolve(conn, workspace, other, pid)) if n not in named]
+        errors += _nobody(names, f" under project {pid!r}'s {other}")
+    return errors
 
 
 def _adopt(

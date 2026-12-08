@@ -78,6 +78,17 @@ def grants(policy: Policy, question: Mapping[str, Any], answer: str, role: str) 
     return decided is not None and decided["answer"] == answer
 
 
+def decide_request(
+    policy: Policy, state: str, answer: str, role: str, via: str | None, kind: str | None
+) -> str | None:
+    """The answer the policy gives a request for `answer` from `role` at `state` (with no open
+    question's outcome or action), or None when no rule matches."""
+    request = {"answer": answer, "by": {"role": role}, "via": via, "kind": kind}
+    question = {"state": state, "cause": "request", "outcome": None, "action": None}
+    decided = policy.decide({**question, "request": request})
+    return decided["answer"] if decided is not None else None
+
+
 def cause_of(question: Mapping[str, Any] | None) -> str:
     """The cause a person's question is listed by (D3): a work state's outcome (unproven,
     unresolved, no-change, stuck), no-progress, unanswered (an escalation nobody answered by its

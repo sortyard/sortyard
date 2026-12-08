@@ -12,13 +12,13 @@ permission matrix.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 
 import pytest
 
 from sortyard.api import auth
 from sortyard.kernel import policy, states
-from tests.api_harness import WS, Api, running_api
+from tests.api_harness import WS, Api, Response, project, running_api
 from tests.pg import requires_postgres
 from tests.test_api_scope import project_binding
 
@@ -162,3 +162,89 @@ def test_malformed_scopes_and_versions_are_refused(api: Api) -> None:
     r = api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW, "project_id": None})
     assert r.status == 422 and rows(api) == held
     assert api.ws("GET", f"{BASE}/versions/%C2%B2", "viewer").status in (404, 422)
+
+
+# --- every ask has someone to answer it (plan item D2, P4) ------------------------------------
+
+POLICY = "/definitions/decision-policy"
+#: A policy that answers an escalated item nobody answered, and no person's request at all.
+NOBODY = (
+    'version = 1\n[[rules]]\nstate = "escalated"\ncause = "limit"\naction = "unanswered"\n'
+    'answer = "withdraw"\nreverse = "Admit the work again."\n'
+)
+#: A policy that lets an operator answer a request at escalated, and at no other state.
+AT_ESCALATED = (
+    'version = 1\n[[rules]]\nstate = "escalated"\ncause = "request"\nrole = "operator"\n'
+    'answer = "withdraw"\nreverse = "Admit the work again."\n'
+)
+#: A policy that lets only an admin answer.
+ADMIN_ONLY = (
+    'version = 1\n[[rules]]\ncause = "request"\nrole = "admin"\n'
+    'answer = "withdraw"\nreverse = "Admit the work again."\n'
+)
+#: The shipped table with its person-owned state named parked instead of escalated.
+PARKED = TABLE.replace("escalated", "parked")
+
+
+def adopt(api: Api, kind: str, body: Mapping[str, object]) -> Response:
+    return api.ws("POST", f"/definitions/{kind}/versions", "operator", body)
+
+
+@requires_postgres
+def test_a_policy_that_lets_no_one_on_the_route_answer_is_refused(api: Api) -> None:
+    held = rows(api)
+    for body in ({"text": NOBODY}, {"text": NOBODY, "project_id": "proj-b"}):
+        r = adopt(api, "decision-policy", body)
+        assert r.status == 422 and r.body["reason_code"] == "definition", r.body
+        errors = r.body["errors"]
+        assert any("'escalated'" in e and "operator or admin" in e for e in errors), r.body
+    # A policy whose request rules answer another role only is refused the same way.
+    viewer = ADMIN_ONLY.replace('"admin"', '"viewer"')
+    r = adopt(api, "decision-policy", {"text": viewer, "project_id": "proj-b"})
+    assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
+    assert rows(api) == held
+    assert api.ws("GET", f"{POLICY}?project_id=proj-b", "viewer").body["scope"] == "default"
+
+
+@requires_postgres
+def test_a_table_whose_person_state_the_policy_lets_no_one_answer_is_refused(api: Api) -> None:
+    api.insert("project", project("proj-c"))
+    api.insert("project", project("proj-d"))
+    # The policy answers a request at escalated only: with the shipped table it adopts.
+    for pid in ("proj-c", "proj-d"):
+        r = adopt(api, "decision-policy", {"text": AT_ESCALATED, "project_id": pid})
+        assert r.status == 201, r.body
+    assert api.ws("POST", f"{BASE}/check", "operator", {"text": PARKED}).body["ok"] is True
+    held = rows(api)
+    r = adopt(api, "state-table", {"text": PARKED, "project_id": "proj-c"})
+    assert r.status == 422 and r.body["reason_code"] == "definition", r.body
+    assert any("'parked'" in e and "operator or admin" in e for e in r.body["errors"]), r.body
+    # A workspace's table is checked for every project that inherits it too, naming the project.
+    r = adopt(api, "state-table", {"text": PARKED})
+    assert r.status == 422, r.body
+    assert any("'parked'" in e and "'proj-c'" in e for e in r.body["errors"]), r.body
+    assert any("'parked'" in e and "'proj-d'" in e for e in r.body["errors"]), r.body
+    assert rows(api) == held
+    # A project with a table of its own does not inherit the workspace's.
+    assert adopt(api, "state-table", {"text": TABLE, "project_id": "proj-c"}).status == 201
+    r = adopt(api, "state-table", {"text": PARKED})
+    assert [e for e in r.body["errors"] if "proj-c" in e] == [], r.body
+    assert any("'proj-d'" in e for e in r.body["errors"]), r.body
+
+
+@requires_postgres
+def test_the_shipped_pair_and_an_admin_only_policy_adopt_as_before(api: Api) -> None:
+    api.insert("project", project("proj-e"))
+    for kind, text in (("state-table", TABLE), ("decision-policy", policy.shipped_text())):
+        for body in ({"text": text, "project_id": "proj-e"}, {"text": text}):
+            r = adopt(api, kind, body)
+            assert r.status in (200, 201), (kind, body, r.body)
+    r = adopt(api, "decision-policy", {"text": ADMIN_ONLY, "project_id": "proj-e"})
+    assert r.status == 201, r.body
+    # A table with any person-owned state adopts under it: an admin can answer there.
+    r = adopt(api, "state-table", {"text": PARKED, "project_id": "proj-e"})
+    assert r.status == 201, r.body
+    # Following the default is never refused by this rule.
+    for kind in ("state-table", "decision-policy"):
+        r = adopt(api, kind, {"follow": "default", "project_id": "proj-e"})
+        assert r.status == 201, r.body
