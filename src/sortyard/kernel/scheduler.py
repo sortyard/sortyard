@@ -24,7 +24,8 @@ same moment (SORTYARD-190).
 
 A lane's slot count is `slots` in its capability file. A slot is held from the grant until the
 item ends (merged or withdrawn), a wait on a need and a decision included; only a merge clears
-a link, so what a withdrawn item blocks stays queued.
+a link, so what a withdrawn item blocks stays queued, and asks a person to relink or withdraw it
+(`sortyard.kernel.asks`, cause `blocker-withdrawn`).
 So a lane never has more than `slots` items out of the queue: a need that fails for the whole
 lane parks at most that many and the rest stay queued, and no build starts beside them. The
 cost is that an item waiting on a need of its own keeps one slot until its wait ends.

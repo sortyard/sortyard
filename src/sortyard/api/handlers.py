@@ -1244,8 +1244,14 @@ def list_project_asks(req: Request) -> Reply:
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
     found = asks.open_asks(req.conn, req.workspace_id, project_id)
-    questions = ask_questions(req, [ask["item_id"] for ask in found])
-    return Reply(200, {"asks": [{**ask, **questions[ask["item_id"]]} for ask in found]})
+    # An ask with a cause of its own (a withdrawn blocker) asks no question of the item's table:
+    # it is answered by relinking the item (amendItem, or a replacement) or withdrawing it.
+    questions = ask_questions(req, [ask["item_id"] for ask in found if ask["cause"] is None])
+    own: Doc = {"answers": []}
+    return Reply(
+        200,
+        {"asks": [{**ask, **questions.get(ask["item_id"], own)} for ask in found]},
+    )
 
 
 def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:

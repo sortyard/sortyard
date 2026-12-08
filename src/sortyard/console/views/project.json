@@ -39,6 +39,7 @@
                 {"key": "asked", "header": "Asked", "kind": "list"},
                 {"key": "held", "header": "Items waiting", "kind": "count"},
                 {"key": "held_ids", "header": "Waiting items", "kind": "list"},
+                {"key": "blockers", "header": "Withdrawn blockers", "kind": "list"},
                 {"key": "entered_at", "header": "Asked for", "kind": "age"}
               ],
               "empty": "Nothing waits on a person in this project"
