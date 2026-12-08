@@ -122,7 +122,13 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           guard=scripts/ci/new_tests_fail_on_base.py
-          git show "$BASE:$guard" > "$RUNNER_TEMP/guard.py" 2>/dev/null || cp "$guard" "$RUNNER_TEMP/guard.py"
+          # The base's copy; only a base from before the guard existed (its own pull request)
+          # takes the change's.
+          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
+            git show "$BASE:$guard" > "$RUNNER_TEMP/guard.py"
+          else
+            cp "$guard" "$RUNNER_TEMP/guard.py"
+          fi
           python "$RUNNER_TEMP/guard.py" "$BASE" HEAD
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)

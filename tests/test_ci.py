@@ -185,7 +185,9 @@ def test_the_required_check_holds_new_tests_to_fail_on_the_base() -> None:
     (step,) = [s for s in job["steps"] if s.get("name") == "New tests fail on the base (I123)"]
     assert step["if"] == "github.event_name == 'pull_request'"
     assert step["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
-    assert 'git show "$BASE:$guard"' in step["run"]
+    assert (
+        'git show "$BASE:$guard"' in step["run"] and 'git cat-file -e "$BASE:$guard"' in step["run"]
+    )
     assert 'guard.py" "$BASE" HEAD' in step["run"]
     checkout = job["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@") and checkout["with"]["fetch-depth"] == 0

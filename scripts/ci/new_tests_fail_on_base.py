@@ -5,14 +5,24 @@ nothing.
     python3 new_tests_fail_on_base.py BASE_SHA [HEAD]
 
 Run by CI's one job on a pull request, from the base commit's copy of this file (a pull request
-cannot change the guard it is judged by). When the change touches code (`CODE`: src/, charts/,
-replica/), it must add or change a test file (`tests/**/test_*.py`, `spec/test_*.py`), and each
-such file, run against the base commit with the change's own test files and helpers copied in,
-must fail there: at least one of its tests fails or errors. A file that passes, or collects
-nothing, on the base proves nothing and fails the check. A change that touches no code (docs,
-tests alone) is not held to it.
+cannot change the guard it is judged by; queue-built pull requests cannot change the workflow
+either: the sortyard lane's token has no workflows permission). When the change touches shipped
+code (`CODE`: added, changed or deleted there), it must add or change a test file (a pytest file
+`tests/**/test_*.py`, `spec/test_*.py`, or a console Vitest file `console/src/**/*.test.ts(x)`),
+and each such file, run against the base commit, must fail there:
 
-Exit status 0 when the change passes the check, 1 when it does not; what was found is printed.
+- the base commit is checked out apart, and only the change's test files and test support
+  (`tests/`, and `spec/test_*.py`) are copied in; contracts, schemas and code stay the base's;
+- pytest files run in a virtual environment of the base's own install, never the change's (what
+  the change installed into the job cannot reach the run), with the console bundle built from
+  the base when a selected file reads it; Vitest files run under the base's console install;
+- a file fails there when a test of it fails (pytest exit 1, Vitest exit 1), or when it cannot
+  be collected against the base (a pytest collection error naming that file: it imports what the
+  base lacks). Anything else (it passes, collects nothing, a usage or internal error, a timeout)
+  is no proof and fails the check.
+
+A change that touches no shipped code (docs, tests alone) is not held to it. Exit status 0 when
+the change passes, 1 when it does not; what was found is printed.
 """
 
 from __future__ import annotations
@@ -20,15 +30,15 @@ from __future__ import annotations
 import fnmatch
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
 
-CODE = ("src/", "charts/", "replica/")
-TESTS = ("tests/test_*.py", "tests/*/test_*.py", "spec/test_*.py")
-# What a test run against the base may take, in seconds, per file.
-FILE_SECONDS = 600
+CODE = ("src/", "charts/", "replica/", "console/")
+PYTESTS = ("tests/test_*.py", "tests/*/test_*.py", "spec/test_*.py")
+VITESTS = ("console/src/*.test.ts", "console/src/*.test.tsx")
+# What one run against the base may take, in seconds, and what installs may.
+RUN_SECONDS, INSTALL_SECONDS = 900, 900
 
 
 def git(*args: str, cwd: pathlib.Path | None = None) -> str:
@@ -37,60 +47,132 @@ def git(*args: str, cwd: pathlib.Path | None = None) -> str:
     ).stdout
 
 
-def changed(base: str, head: str) -> list[str]:
-    """The files the change adds, modifies or renames into place (not the ones it deletes)."""
-    out = git("diff", "--name-only", "--diff-filter=AMR", f"{base}...{head}")
+def diff(base: str, head: str, which: str) -> list[str]:
+    out = git("diff", "--name-only", f"--diff-filter={which}", f"{base}...{head}")
     return [line for line in out.splitlines() if line]
 
 
-def is_test(path: str) -> bool:
-    return any(fnmatch.fnmatch(path, pattern) for pattern in TESTS)
+def matches(path: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+
+
+def is_support(path: str) -> bool:
+    """A test file or test support: copied into the base. Contracts and code are not."""
+    return path.startswith("tests/") or matches(path, PYTESTS) or matches(path, VITESTS)
+
+
+def run(argv: list[str], cwd: pathlib.Path, env: dict[str, str], seconds: int) -> tuple[int, str]:
+    try:
+        done = subprocess.run(
+            argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=seconds, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return -1, "timed out"
+    return done.returncode, done.stdout + done.stderr
+
+
+def last(text: str) -> str:
+    return (text.strip().splitlines() or [""])[-1][:200]
 
 
 def check(base: str, head: str = "HEAD") -> tuple[bool, list[str]]:
     """Whether the change between `base` and `head` passes, and what was found."""
-    files = changed(base, head)
-    touched = [path for path in files if path.startswith(CODE)]
-    tests = [path for path in files if is_test(path)]
+    touched = [p for p in diff(base, head, "ACDMRT") if p.startswith(CODE)]
+    added = diff(base, head, "AMR")
+    pytests = [p for p in added if matches(p, PYTESTS)]
+    vitests = [p for p in added if matches(p, VITESTS)]
     if not touched:
-        return True, ["the change touches no code: not held to new tests"]
-    if not tests:
+        return True, ["the change touches no shipped code: not held to new tests"]
+    if not (pytests or vitests):
         return False, [f"the change touches code ({', '.join(touched[:5])}) and no test file"]
-    said, ok = [], True
+    said: list[str] = []
+    ok = True
     with tempfile.TemporaryDirectory(prefix="base-") as tmp:
-        tree = pathlib.Path(tmp) / "base"
+        root = pathlib.Path(tmp)
+        tree = root / "base"
         git("worktree", "add", "--quiet", "--detach", str(tree), base)
         try:
-            # The change's test files and their helpers, as the change has them.
-            for path in files:
-                if path.startswith(("tests/", "spec/")):
+            for path in added:
+                if is_support(path):
                     target = tree / path
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(subprocess.run(
+                    shown = subprocess.run(
                         ["git", "show", f"{head}:{path}"], check=True, capture_output=True
-                    ).stdout)  # fmt: skip
-            env = {**os.environ, "PYTHONPATH": str(tree / "src")}
-            env.pop("SORTYARD_REQUIRE_CONSOLE", None)  # the base has no console bundle built
-            for path in tests:
-                run = subprocess.run(
-                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", path],
-                    cwd=tree,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=FILE_SECONDS,
-                    check=False,
-                )
-                last = (run.stdout.strip().splitlines() or [""])[-1]
-                if run.returncode in (0, 5):  # passed, or collected nothing
-                    ok = False
-                    said.append(f"{path} passes on the base {base[:12]}: proves nothing ({last})")
-                else:
-                    said.append(f"{path} fails on the base {base[:12]}, as it must ({last})")
+                    )
+                    target.write_bytes(shown.stdout)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "VIRTUAL"))}
+            if pytests:
+                ok &= _pytests(tree, root / "venv", env, pytests, base, said)
+            if vitests:
+                ok &= _vitests(tree, env, vitests, base, said)
         finally:
             git("worktree", "remove", "--force", str(tree))
-            shutil.rmtree(tree, ignore_errors=True)
     return ok, said
+
+
+def _pytests(
+    tree: pathlib.Path,
+    venv: pathlib.Path,
+    env: dict[str, str],
+    files: list[str],
+    base: str,
+    said: list[str],
+) -> bool:
+    """The pytest files, each run in a virtual environment of the base's own install."""
+    python = venv / "bin" / "python"
+    code, out = run([sys.executable, "-m", "venv", str(venv)], tree, env, INSTALL_SECONDS)
+    if code == 0:
+        install = [str(python), "-m", "pip", "install", "-q", "-e", f"{tree}[dev]"]
+        code, out = run(install, tree, env, INSTALL_SECONDS)
+    if code != 0:
+        said.append(f"the base {base[:12]} could not be installed: {last(out)}")
+        return False
+    if any("console" in (tree / f).read_text(errors="replace") for f in files):
+        built, out = _console(tree, env, build=True)
+        if not built:
+            said.append(f"the base {base[:12]} console bundle could not be built: {last(out)}")
+            return False
+    ok = True
+    for path in files:
+        argv = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", path]
+        code, out = run(argv, tree, env, RUN_SECONDS)
+        collected_against_base = code == 2 and f"ERROR collecting {path}" in out
+        if code == 1 or collected_against_base:
+            said.append(f"{path} fails on the base {base[:12]}, as it must ({last(out)})")
+        else:
+            ok = False
+            why = "passes" if code == 0 else f"gives no failure (exit {code})"
+            said.append(f"{path} {why} on the base {base[:12]}: proves nothing ({last(out)})")
+    return ok
+
+
+def _console(tree: pathlib.Path, env: dict[str, str], *, build: bool) -> tuple[bool, str]:
+    console = tree / "console"
+    code, out = run(["npm", "ci", "--no-audit", "--no-fund"], console, env, INSTALL_SECONDS)
+    if code == 0 and build:
+        code, out = run(["npm", "run", "build"], console, env, INSTALL_SECONDS)
+    return code == 0, out
+
+
+def _vitests(
+    tree: pathlib.Path, env: dict[str, str], files: list[str], base: str, said: list[str]
+) -> bool:
+    """The console's Vitest files, each run under the base's console install."""
+    installed, out = _console(tree, env, build=False)
+    if not installed:
+        said.append(f"the base {base[:12]} console could not be installed: {last(out)}")
+        return False
+    ok = True
+    for path in files:
+        inside = path.removeprefix("console/")
+        code, out = run(["npx", "vitest", "run", inside], tree / "console", env, RUN_SECONDS)
+        if code == 1:
+            said.append(f"{path} fails on the base {base[:12]}, as it must ({last(out)})")
+        else:
+            ok = False
+            why = "passes" if code == 0 else f"gives no failure (exit {code})"
+            said.append(f"{path} {why} on the base {base[:12]}: proves nothing ({last(out)})")
+    return ok
 
 
 def main(argv: list[str]) -> int:
@@ -99,7 +181,7 @@ def main(argv: list[str]) -> int:
         return 2
     ok, said = check(*argv)
     for line in said:
-        print(line if ok else f"::error::{line}" if "passes" in line or "no test" in line else line)
+        print(line if ok or "as it must" in line else f"::error::{line}")
     return 0 if ok else 1
 
 

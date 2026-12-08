@@ -16,6 +16,17 @@ SCRIPT = (
 SAFE = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
 
 
+# The small package each case is: installed by the guard into a virtual environment of its own.
+PYPROJECT = """[project]
+name = "app"
+version = "0"
+[project.optional-dependencies]
+dev = ["pytest"]
+[tool.setuptools.packages.find]
+where = ["src"]
+"""
+
+
 def git(repo: pathlib.Path, *args: str) -> str:
     env = {"PATH": "/usr/bin:/bin", **SAFE, "HOME": str(repo)}
     who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
@@ -39,6 +50,7 @@ def repo_with_base(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str]:
     write(
         repo,
         {
+            "pyproject.toml": PYPROJECT,
             "src/app/__init__.py": "",
             "src/app/greet.py": "def greet(name):\n    return 'hi ' + name\n",
             "tests/test_greet.py": "from app.greet import greet\n\n\ndef test_hi():\n"
@@ -51,10 +63,11 @@ def repo_with_base(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str]:
 
 
 def judge(repo: pathlib.Path, base: str) -> tuple[int, str]:
+    path = f"{pathlib.Path(sys.executable).parent}:/usr/bin:/bin"
     done = subprocess.run(
         [sys.executable, str(SCRIPT), base],
         cwd=repo,
-        env={"PATH": "/usr/bin:/bin", **SAFE, "HOME": str(repo)},
+        env={"PATH": path, **SAFE, "HOME": str(repo)},
         capture_output=True,
         text=True,
         timeout=300,
@@ -100,6 +113,43 @@ def test_a_test_that_passes_on_the_base_proves_nothing(tmp_path: pathlib.Path) -
     assert "tests/test_again.py passes on the base" in said and "proves nothing" in said
 
 
+def test_a_test_file_that_collects_nothing_on_the_base_proves_nothing(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, base = repo_with_base(tmp_path)
+    change(
+        repo,
+        {
+            "src/app/greet.py": "def greet(name):\n    return 'hey ' + name\n",
+            "tests/test_empty.py": "VALUE = 1\n",
+        },
+    )
+    status, said = judge(repo, base)
+    assert status == 1 and "gives no failure (exit 5)" in said, said
+
+
+def test_a_deletion_of_code_is_held_and_a_contract_stays_the_bases(tmp_path: pathlib.Path) -> None:
+    """Deleting shipped code is touching it; and what is copied into the base is test files
+    and support only, never a contract the test reads."""
+    repo, base = repo_with_base(tmp_path)
+    write(repo, {"spec/contract.json": '{"v": 1}\n'})
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "contract")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "rm", "-q", "src/app/greet.py")
+    change(
+        repo,
+        {
+            "spec/contract.json": '{"v": 2}\n',
+            "tests/test_contract.py": "import json, pathlib\n\n\ndef test_v2():\n"
+            "    assert json.loads(pathlib.Path('spec/contract.json').read_text())['v'] == 2\n",
+        },
+    )
+    status, said = judge(repo, base)
+    assert status == 0, said  # the base's contract is v1: the test fails there, as it must
+    assert "tests/test_contract.py fails on the base" in said
+
+
 def test_code_changed_with_no_test_fails_and_a_change_of_no_code_is_not_held(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -110,4 +160,4 @@ def test_code_changed_with_no_test_fails_and_a_change_of_no_code_is_not_held(
     repo2, base2 = repo_with_base(tmp_path / "docs")
     change(repo2, {"README.md": "words\n"})
     status, said = judge(repo2, base2)
-    assert status == 0 and "touches no code" in said, said
+    assert status == 0 and "touches no shipped code" in said, said
