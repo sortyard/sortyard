@@ -32,7 +32,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
 from sortyard.api.store import audit
-from sortyard.secrets.kubernetes import SEAL_FILE, KubernetesCredentialStore
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services.claude_signin import CHANNEL, Channel, SignInError, notes_of, swap
 from tests.api_harness import OTHER_WS, WS, Api, running_api
 from tests.pg import requires_postgres
@@ -323,9 +323,24 @@ def test_case_3_a_pending_signins_code_is_shown_only_to_the_shared_write_right(
 
 # --- CASE 4 -----------------------------------------------------------------------------------
 
-#: The Secrets of the model credential store that are not a credential kind's: the documented
-#: `MODEL_API_KEY: {secret: models, key: api-key}` mapping's, and the lane model keys' own.
-MODEL_STORE = frozenset({"models", "openai-api-key", "anthropic-api-key"})
+#: The model credentials the test world plants outside the credential store, each its own
+#: value: the strict pod counts every reference that reads one of these (or a stored one),
+#: whatever its name, Secret or key, so no name list of the test decides what a credential is.
+PLANTED = {
+    # A lane's own OpenAI key, which the test's worker config maps MODEL_API_KEY to by default.
+    "openai-api-key": {"OPENAI_API_KEY": "the-lanes-openai-value"},
+    # The documented `MODEL_API_KEY: {secret: models, key: api-key}` mapping's Secret.
+    "models": {"api-key": "the-models-value", "claude": "the-claude-value"},
+    # The chart's default reference: MODEL_API_KEY unmapped reads model-api-key/MODEL_API_KEY.
+    "model-api-key": {"MODEL_API_KEY": "the-default-model-api-key-value"},
+    # An OpenAI key a deployment keeps under a Secret and key of its own naming.
+    "openai": {"api-key": "the-openai-alias-value"},
+}
+#: Secrets that hold no model credential: what a Job's agent keeps whatever it runs on.
+UNPLANTED = {
+    "deploy-token": {"token": "not-a-model-credential"},
+    "trace-settings": {"level": "debug"},
+}
 
 DISPATCH = r"""
 import os, sys
@@ -338,7 +353,7 @@ os.execv(python, [python, agent, seen + "-" + stage, actions[stage]])
 def _worker_config(
     root: pathlib.Path,
     cluster_url: str,
-    secrets: dict[str, tuple[str, str]] | None = None,
+    secrets: dict[str, tuple[str, str] | None] | None = None,
     claude_secrets: tuple[str, ...] = (),
 ) -> None:
     """Each stage's provider runs the scripted agent through a template that runs on stored
@@ -357,7 +372,9 @@ def _worker_config(
         f'credentials = ["{kind}"]\nsecrets = {json.dumps(declared[provider])}\n'
         for provider, kind in (("claude", "byok/anthropic"), ("codex", "byok/openai"))
     )
-    mapped = {"MODEL_API_KEY": ("openai-api-key", "OPENAI_API_KEY"), **(secrets or {})}
+    given = {"MODEL_API_KEY": ("openai-api-key", "OPENAI_API_KEY"), **(secrets or {})}
+    # None: the name is left unmapped, read from the Secret named after it (the default).
+    mapped = {name: ref for name, ref in given.items() if ref is not None}
     (root / "worker.toml").write_text(
         f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
         f'[services]\ncluster-api = "{cluster_url}/healthz"\n'
@@ -371,41 +388,51 @@ def _worker_config(
 
 
 def _strict_pods(
-    monkeypatch: pytest.MonkeyPatch, cluster_box: list[Any], received: dict[Any, Any]
+    monkeypatch: pytest.MonkeyPatch,
+    cluster_box: list[Any],
+    received: dict[Any, Any],
+    stored: dict[str, str] | None = None,
 ) -> None:
     """The fake cluster's pod: its agent container's environment as its manifest says (each
     Secret reference read from the cluster), then the real worker. The agent's model
-    credentials are asserted here, as the agent would find them: exactly one, and from the
-    credential store's Secrets only (never a lane's or a template's)."""
+    credentials are asserted here, as the agent would find them, before any collapse by name:
+    every env and envFrom entry that reads a model credential (by what it reads: a value the
+    world planted in `PLANTED`, a stored credential's value of `stored`, or a variable named as
+    a model credential) is counted, and there is exactly one, read from the credential store's
+    Secrets (never a lane's, a template's or a deployment's)."""
     from sortyard.lane import worker as lane_worker
     from tests import runtime_harness, worker_harness
 
     every = lane_worker.model_variables(["byok/anthropic", "byok/openai", "byos/claude"])
-    every |= lane_worker.model_variables(["byos/codex"])
+    every |= lane_worker.model_variables(["byos/codex"]) | {"MODEL_API_KEY"}
     real_run_worker = worker_harness.run_worker
 
     def strict_worker(root: pathlib.Path, brief: dict[str, Any], *a: Any, **kw: Any) -> Any:
         cluster = cluster_box[0]
+        models = {v for data in PLANTED.values() for v in data.values()}
+        models |= set((stored or {}).values())
+
+        def read(secret: str) -> dict[str, str]:
+            if ("secret", secret) not in cluster.objects:
+                return {}
+            data = cluster.get("secret", secret).get("data") or {}
+            return {k: cluster.secret_value(secret, k) for k in data}
+
         pod = cluster.get("job", root.name)["spec"]["template"]["spec"]
         (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
-        # Every reference that reads a model credential, by the variable's name or by the
-        # Secret key it reads (a lane's MODEL_API_KEY mapped to an OPENAI_API_KEY key is one),
-        # each validated and counted before they are collapsed by name.
         model_refs: list[tuple[str, dict[str, Any]]] = []
         for env in agent.get("env", []):
             ref = (env.get("valueFrom") or {}).get("secretKeyRef")
             if ref is None:
+                assert env["name"] not in every, env  # no model credential as a plain value
                 continue
             secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-            if (
-                env["name"] in every
-                or key in every
-                # Whatever its name or key: a reference into the model credential store (the
-                # documented `models` Secret, a credential kind's Secret, a model key's Secret).
-                or secret in MODEL_STORE
-                or (secret.startswith("sortyard-credential-") and not key.endswith(SEAL_FILE))
-            ):
+            if env["name"] in every or read(secret).get(key) in models:
                 model_refs.append((env["name"], ref))
+        for source in agent.get("envFrom", []):
+            secret = str((source.get("secretRef") or {}).get("name", ""))
+            if set(read(secret).values()) & models:
+                model_refs.append((f"envFrom {secret}", {"name": secret}))
         # A model credential reaches the agent only from the credential store's Secrets, and
         # only the one resolved.
         assert all(
@@ -414,7 +441,10 @@ def _strict_pods(
         assert len(model_refs) == 1, (brief["item"], brief["mode"], model_refs)
         got = {n: cluster.secret_value(r["name"], r["key"]) for n, r in model_refs}
         received[(brief["item"], brief["mode"])] = got
-        received[("env", brief["item"], brief["mode"])] = [e["name"] for e in agent["env"]]
+        received[("env", brief["item"], brief["mode"])] = {
+            e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") or e.get("value")
+            for e in agent["env"]
+        }
         saved = {k: os.environ.get(k) for k in got}
         os.environ.update(got)
         try:
@@ -434,7 +464,7 @@ def _c4_world(
     tmp_path: pathlib.Path,
     folk: dict[str, Any],
     values: dict[str, str],
-    alias: tuple[str, dict[str, tuple[str, str]], tuple[str, ...]] = ("", {}, ()),
+    alias: tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...]] = ("", {}, ()),
 ) -> None:
     """Olivia (owner) and Alice (role=member); review runs on Codex; the workspace's shared
     Claude and OpenAI keys and Alice's personal Claude key, through the API, and the store the
@@ -451,12 +481,11 @@ def _c4_world(
     (w.root / "lanes" / "walwarden.toml").write_text(
         LANE
         + '\n[[secrets]]\nname = "OPENAI_API_KEY"\n'
-        + "".join(f'\n[[secrets]]\nname = "{n}"\n' for n in alias[0].split())
+        + "".join(f'\n[[secrets]]\nname = "{n}"\n' for n in [*alias[0].split(), *KEPT])
     )
-    w.cluster.add_secret("openai-api-key", {"OPENAI_API_KEY": "the-lanes-openai-value"})
-    w.cluster.add_secret("deploy-token", {"token": "not-a-model-credential"})
-    w.cluster.add_secret("models", {"api-key": "the-models-value", "claude": "the-claude-value"})
-    _worker_config(tmp_path, w.cluster.url, alias[1], alias[2])
+    for secret, data in {**PLANTED, **UNPLANTED}.items():
+        w.cluster.add_secret(secret, data)
+    _worker_config(tmp_path, w.cluster.url, {**KEPT, **alias[1]}, alias[2])
     w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
     folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
     owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
@@ -518,11 +547,11 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
 
     received: dict[tuple[str, str], dict[str, str]] = {}
     cluster_box: list[Any] = []
-    _strict_pods(monkeypatch, cluster_box, received)
     values = {
         "byok/anthropic/team": "sk-shared-anthropic",
         "byok/openai/team": "sk-shared-openai",
     }
+    _strict_pods(monkeypatch, cluster_box, received, values)
     folk: dict[str, Any] = {}
 
     async def run() -> None:
@@ -571,23 +600,38 @@ def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_
     assert not [k for k in received if k[0] == "C4-PINNED"]
 
 
-#: (lane variables, worker secret mapping, Claude template variables): each maps a variable of
-#: a name no model variable has into the model credential store.
-ALIASES = {
+#: (lane variables, worker secret mapping, Claude template variables): each gives the agent a
+#: model credential under a name no model variable has, or by the chart's default reference
+#: (None: unmapped). Every case also declares two lane variables that read no model credential
+#: (CASE 4d): they reach the Job unchanged.
+KEPT = {"DEPLOY_TOKEN": ("deploy-token", "token"), "TRACE_LEVEL": ("trace-settings", "level")}
+Alias = tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...]]
+ALIASES: dict[str, Alias] = {
+    # CASE 4a: the chart's default, MODEL_API_KEY unmapped: model-api-key/MODEL_API_KEY.
+    "default-model-api-key": ("", {"MODEL_API_KEY": None}, ()),
     # The documented mapping (charts/sortyard/values.yaml): MODEL_API_KEY -> models/api-key.
-    "documented-model-api-key": (
-        "DEPLOY_TOKEN",
-        {"MODEL_API_KEY": ("models", "api-key"), "DEPLOY_TOKEN": ("deploy-token", "token")},
-        (),
-    ),
-    # A lane variable that reads the workspace's named OpenAI credential from its kind's Secret.
+    "documented-model-api-key": ("", {"MODEL_API_KEY": ("models", "api-key")}, ()),
+    # CASE 4b: a lane variable of another name reading an OpenAI key under a Secret and key of
+    # the deployment's naming.
+    "lane-alias-openai-key": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, ()),
+    # CASE 4b: a lane variable that reads the workspace's named OpenAI credential from its
+    # kind's Secret in the credential store.
     "lane-alias-named-openai": (
         "TEAM_OPENAI",
         {"TEAM_OPENAI": ("sortyard-credential-byok-openai", "team.OPENAI_API_KEY")},
         (),
     ),
-    # A variable the Claude template itself declares, read from the models Secret.
-    "template-alias": ("", {"CLAUDE_FALLBACK": ("models", "claude")}, ("CLAUDE_FALLBACK",)),
+    # CASE 4c: variables the Claude template itself declares: one read from the models Secret,
+    # one the OpenAI alias, and MODEL_API_KEY by the default reference.
+    "template-alias": (
+        "",
+        {
+            "MODEL_API_KEY": None,
+            "CLAUDE_FALLBACK": ("models", "claude"),
+            "LLM_KEY": ("openai", "api-key"),
+        },
+        ("CLAUDE_FALLBACK", "LLM_KEY", "MODEL_API_KEY"),
+    ),
 }
 
 
@@ -597,10 +641,12 @@ def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, alias: str
 ) -> None:
     """Olivia's item builds on the workspace's shared Claude key, which its run resolved to.
-    The deployment, the lane or the Claude template also gives the agent a variable of another
-    name that reads the model credential store (the documented MODEL_API_KEY -> models/api-key,
-    a lane alias of the named OpenAI credential, a template alias): the Job's manifest carries
-    exactly one model credential reference, the resolved one, and the worker gets it alone."""
+    The deployment, the lane or the Claude template also gives the agent a model credential by
+    another reference (the chart's default MODEL_API_KEY -> model-api-key, the documented
+    MODEL_API_KEY -> models/api-key, a lane alias of an OpenAI key or of the named OpenAI
+    credential, the template's own variables): the Job's agent carries exactly one model
+    credential reference, the resolved one, and the worker gets it alone; the lane's variables
+    that read no model credential are kept as they are."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
@@ -608,11 +654,11 @@ def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
 
     received: dict[Any, Any] = {}
     cluster_box: list[Any] = []
-    _strict_pods(monkeypatch, cluster_box, received)
     values = {
         "byok/anthropic/team": "sk-shared-anthropic",
         "byok/openai/team": "sk-shared-openai",
     }
+    _strict_pods(monkeypatch, cluster_box, received, values)
     folk: dict[str, Any] = {}
 
     async def run() -> None:
@@ -635,8 +681,12 @@ def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
     asyncio.run(run())
     assert _resolved(folk["run"])[:2] == ("byok/anthropic/team", "workspace")
     assert received[("C4-ALIAS", "build")] == {"ANTHROPIC_API_KEY": values["byok/anthropic/team"]}
-    if "DEPLOY_TOKEN" in ALIASES[alias][0]:  # a lane variable that is no model credential stays
-        assert "DEPLOY_TOKEN" in received[("env", "C4-ALIAS", "build")]
+    # CASE 4d: the lane variables that read no model credential reach the agent unchanged, and
+    # so does its limit.
+    env = received[("env", "C4-ALIAS", "build")]
+    for name, (secret, key) in KEPT.items():
+        assert env[name] == {"name": secret, "key": key}, env
+    assert int(env["SORTYARD_LIMIT_SECONDS"]) > 0, env
 
 
 @requires_postgres
@@ -656,11 +706,11 @@ def test_case_4_an_exhausted_shared_credential_neither_holds_a_resolved_run_nor_
 
     received: dict[tuple[str, str], dict[str, str]] = {}
     cluster_box: list[Any] = []
-    _strict_pods(monkeypatch, cluster_box, received)
     values = {
         "byok/anthropic/team": "sk-shared-anthropic",
         "byok/openai/team": "sk-shared-openai",
     }
+    _strict_pods(monkeypatch, cluster_box, received, values)
     folk: dict[str, Any] = {}
 
     async def run() -> None:

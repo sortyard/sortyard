@@ -259,7 +259,11 @@ kernel:
     # one by reference to its Secret (an API key as the environment variable of its name, in
     # place of the lane secret of that name; a login file mounted read-only at
     # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
-    # (DECISIONS.md SY-DEC-031). With no stored credential of those kinds the Job runs as before.
+    # (DECISIONS.md SY-DEC-031). A Job given a stored credential gets no other model credential:
+    # every lane or template secret that reads one (a model variable's name or key, the
+    # `models` or `model-api-key` Secret, a credential store Secret, or a Secret or key naming a
+    # model provider, under any alias) is left off. With no stored credential of those kinds
+    # the Job runs as before.
     providers: {}
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git

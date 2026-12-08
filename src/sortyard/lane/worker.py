@@ -382,6 +382,14 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 # The Secret the documented lane mapping reads model keys from (`MODEL_API_KEY`: models/api-key),
 # and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
 MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
+# Every name that is a model credential's: the model variables, and the lane's MODEL_API_KEY
+# (by default read from the `model-api-key` Secret).
+MODEL_NAMES = frozenset({"MODEL_API_KEY", *(v for _, names in MODEL_CREDENTIALS for v in names)})
+# The words a Secret's name or key holding a model credential has: the model providers' and the
+# credential store's (`byok`, `byos`, `models`).
+MODEL_WORDS = frozenset(
+    {"anthropic", "openai", "claude", "codex", "model", "models", "byok", "byos"}
+)
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -580,13 +588,55 @@ def model_variables(kinds: Sequence[str]) -> frozenset[str]:
     return frozenset(found)
 
 
-def model_secrets(config: WorkerConfig) -> frozenset[str]:
-    """The Secrets of the model credential store, by name, beside the credential kinds' own
-    (`CREDENTIAL_SECRET_PREFIX`): the `models` Secret (`MODEL_API_KEY: {secret: models, key:
-    api-key}`, the documented mapping), and each Secret a model credential variable is read
-    from in `config`."""
-    variables = model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
-    return frozenset({MODELS_SECRET, *(config.secret_ref(v)[0] for v in variables)})
+def model_sources(config: WorkerConfig) -> frozenset[str]:
+    """The Secrets that hold model credentials here, by name, beside every Secret of the
+    credential store (`CREDENTIAL_SECRET_PREFIX`): the `models` Secret (the documented
+    `MODEL_API_KEY: {secret: models, key: api-key}` mapping), the Secret each model credential
+    name (`MODEL_NAMES`) is read from in `config` (by default the one named after it:
+    `model-api-key`, `anthropic-api-key`...), and every Secret `config` maps any variable to
+    under a key that is a model credential name."""
+    return frozenset(
+        {
+            MODELS_SECRET,
+            *(config.secret_ref(n)[0] for n in MODEL_NAMES),
+            *(secret for secret, key in config.secrets.values() if key in MODEL_NAMES),
+        }
+    )
+
+
+def reads_model_credential(
+    config: WorkerConfig, secret: str, key: str | None = None, name: str | None = None
+) -> bool:
+    """Whether an environment entry of a Job reads a model credential: one variable `name`
+    from `secret`'s `key`, or (no key) every key of `secret` (an envFrom). The rule is on the
+    reference, whatever the variable is called: a model credential name (`MODEL_NAMES`) read
+    from anywhere; anything read from a Secret of the credential store, from one of
+    `model_sources`, or from a Secret or key that names a model provider or the store
+    (`MODEL_WORDS`, and the providers `config` has templates for), as an alias does."""
+    if name in MODEL_NAMES or key in MODEL_NAMES:
+        return True
+    if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret in model_sources(config):
+        return True
+    words = MODEL_WORDS | {p.lower() for p in config.providers}
+    said = set(re.split(r"[^a-z0-9]+", secret.lower()))
+    said |= set(re.split(r"[^a-z0-9]+", (key or "").lower()))
+    return bool(said & words)
+
+
+def model_reference(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
+    """Whether a container's `env` or `envFrom` entry reads a model credential
+    (`reads_model_credential`): an env entry by the Secret and key it references, or by its
+    name; an envFrom entry by the Secret it imports, whole. A plain value is no reference, and
+    one by its name alone is a model credential name's."""
+    if "secretRef" in entry:  # envFrom: every key of the Secret, under any prefix
+        return reads_model_credential(config, str((entry["secretRef"] or {}).get("name", "")))
+    if "configMapRef" in entry:
+        return False
+    ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+    if ref is None:
+        return str(entry.get("name")) in MODEL_NAMES
+    secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
+    return reads_model_credential(config, secret, key, str(entry.get("name", "")))
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -914,39 +964,24 @@ def manifest(
     )
     for mount in mounted:
         mount["readOnly"] = True
-    # A stored credential replaces each lane or template secret of its variable and of its kinds.
+    # One rule, on what an entry reads: with a model credential chosen (the stage run's
+    # resolved one, or the pool's: every stored kind is one), no lane or template entry that
+    # reads a model credential, of any kind, under any name or alias (`model_reference`),
+    # reaches the agent; the chosen one is added after. Entries that read none (a GitHub token,
+    # trace settings) are kept, and so is all but the variable it is given as beside a stored
+    # credential of no model kind.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
-    replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
-    resolved = bool(credential) and bool((chosen or {}).get("resolved"))
-    if resolved:
-        # A Job on its stage run's resolved credential gets that one and no other: no model
-        # variable of any kind reaches it from the lane or the template (SY-DEC-028 (3)).
-        replaced |= model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
-    # The filter is on what a variable reads, not only on its name: a lane variable of another
-    # name mapped to a replaced credential's Secret or key (MODEL_API_KEY read from the
-    # OPENAI_API_KEY key, say) is that credential, and is left off too.
-    replaced_refs = {config.secret_ref(variable) for variable in replaced}
-    # A resolved Job's filter is on the Secret a variable reads, whatever its name or key: none
-    # that reads the model credential store (the credential kinds' Secrets, the `models` Secret
-    # the documented MODEL_API_KEY mapping reads, a Secret a model variable is mapped to)
-    # reaches it beside the resolved one, which is added after.
-    store = model_secrets(config) if resolved else frozenset()
-
-    def reads_replaced(declared: str, secret: str, key: str) -> bool:
-        return (
-            declared in replaced
-            or key in replaced
-            or (secret, key) in replaced_refs
-            or secret in store
-            or secret.startswith(CREDENTIAL_SECRET_PREFIX)
-        )
-
-    lane_secrets = [
-        {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
-        for secret, key in [config.secret_ref(declared)]
-        if not reads_replaced(declared, secret, key)
-    ] + stored
+    model = bool(credential) and (
+        bool((chosen or {}).get("resolved")) or bool(model_variables(kinds))
+    )
+    declared = [
+        {"name": variable, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for variable in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
+        if not (credential and variable == credential.get("file"))
+        for secret, key in [config.secret_ref(variable)]
+    ]
+    lane_secrets = [e for e in declared if not (model and model_reference(config, e))]
+    lane_secrets += stored
     credential_volume = [
         {
             "name": "credential",
