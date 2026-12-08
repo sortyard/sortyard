@@ -1217,13 +1217,24 @@ def run_id_of(workspace_id: str, item_id: str, stage: str, dispatch: int) -> str
     return f"run-{digest.hexdigest()[:40]}"
 
 
-def _principal(conn: Conn, workspace_id: str, actor: Any) -> str | None:
-    """The workspace member an action's actor ({"kind": "operator", "id": ...}) is; None for
-    any other (an agent, a role binding's token naming no principal)."""
-    if not isinstance(actor, Mapping) or actor.get("kind") != "operator":
+def _principal(conn: Conn, workspace_id: str, actor: Any) -> tuple[str, str | None] | None:
+    """The workspace member an action's actor is, and the acting identity it acted through:
+    (principal id, None) for a person acting directly ({"kind": "operator", "id": ...}),
+    (principal id, identity id) for one of a member's acting identities ({"kind": "identity",
+    ...}, not revoked); None for any other (an agent, a role binding's token naming no
+    principal)."""
+    if not isinstance(actor, Mapping):
+        return None
+    if actor.get("kind") == "identity":
+        identity = p.get_identity(conn, workspace_id, str(actor.get("id", "")))
+        if identity is None or identity.revoked_at is not None:
+            return None
+        owner = p.member(conn, workspace_id, identity.principal_id)
+        return None if owner is None else (owner.principal_id, identity.id)
+    if actor.get("kind") != "operator":
         return None
     found = p.member(conn, workspace_id, str(actor.get("id", "")))
-    return None if found is None else found.principal_id
+    return None if found is None else (found.principal_id, None)
 
 
 def _admitted_by(conn: Conn, workspace_id: str, item_id: str) -> Any:
@@ -1268,7 +1279,8 @@ def record_stage_run(
                 workspace_id=workspace_id,
                 item_id=item_id,
                 stage=stage,
-                principal_id=requester,
+                principal_id=requester[0],
+                acting_identity_id=requester[1],
                 action=REQUEST_ACTION[stage],
                 run_id=run_id,
             )
@@ -1283,11 +1295,67 @@ def record_stage_run(
                 workspace_id=workspace_id,
                 item_id=item_id,
                 stage=stage,
-                principal_id=admitter,
+                principal_id=admitter[0],
+                acting_identity_id=admitter[1],
                 action="start",
                 run_id=run_id,
             )
-    return run, resolve_run(conn, run.id, secrets=secrets)
+    resolution = resolve_run(conn, run.id, secrets=secrets)
+    record_credential_use(conn, run, resolution)
+    return run, resolution
+
+
+#: The service account a stage run's worker Job acts as (the `sortyard-worker` entry point):
+#: its push and report, and its use of the run's credential, are this actor's, on behalf of
+#: the principal the run is bound to (SY-DEC-028 (4).1).
+WORKER = {"kind": "agent", "id": "sortyard-worker"}
+
+
+def run_parties(run: Run) -> dict[str, Any]:
+    """What an action a service account takes on ``run`` records besides its actor: the
+    principal the run is bound to, its acting identity (None when the principal started it
+    directly) and the run, from the run's own stored binding."""
+    return {
+        "on_behalf_of": {"kind": "principal", "id": run.binding.principal_id},
+        "acting_identity_id": run.binding.acting_identity_id,
+        "run_id": run.id,
+    }
+
+
+def record_credential_use(conn: Conn, run: Run, resolution: Resolution) -> None:
+    """The use of the credential ``run`` resolved to, recorded once per run and credential:
+    an AuditLog entry (action ``use``) and its Event naming the credential by id and scope
+    (never its value), by the worker's service account on behalf of the run's principal, with
+    its acting identity and the run. Nothing is recorded for a run that uses no credential."""
+    if resolution.credential_id is None:
+        return
+    used = conn.execute(
+        "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'use'"
+        " AND doc ->> 'run_id' = %s AND doc -> 'object' ->> 'id' = %s LIMIT 1",
+        [run.workspace_id, run.id, resolution.credential_id],
+    ).fetchone()
+    if used is not None:
+        return
+    store.record(
+        conn,
+        run.workspace_id,
+        dict(WORKER),
+        "credential",
+        resolution.credential_id,
+        action="use",
+        transition="use",
+        before=None,
+        after={
+            "credential_id": resolution.credential_id,
+            "credential_scope": resolution.scope,
+            "credential_step": resolution.step,
+            "provider": resolution.provider,
+            "stage": run.stage,
+            "item_id": run.item_id,
+        },
+        channel="system",
+        **run_parties(run),
+    )
 
 
 def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
