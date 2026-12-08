@@ -537,10 +537,12 @@ def build(
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         try:
             # What each Job's worker did (a running build that pushed, say) is audited from its
-            # containers' own results before the Jobs, and those results, are deleted.
+            # containers' own results, and a Job deleted only once they are final or its pod
+            # never starts (`Launcher.sweep`, the one rule every deletion takes): one still
+            # running is kept, its token revoked, and the step looks again until it is final.
             label = worker.item_label(tenant, item)
-            launcher.collect_all(tenant, item)
-            jobs.delete_earlier(label, 2**31)
+            if kept := launcher.collect_all(tenant, item):
+                raise JobsError(f"Jobs kept until their containers' results are final: {kept}")
         except JobsError as error:  # past the limit: escalated once, then no longer retried
             if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
                 raise

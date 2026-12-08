@@ -94,6 +94,11 @@ class JobStatus:
     #: The containers of its pod that started and have not ended yet (read by `results` only):
     #: what they will write is not there yet, so a later dispatch keeps the Job until it is.
     live: tuple[str, ...] = ()
+    #: Whether every container's result is final: its pod has ended (Succeeded or Failed), it
+    #: started no container (read after its token is revoked: it never starts one that holds a
+    #: live token), or the Job has ended with no pod, which then never starts. Only then may it
+    #: be deleted without losing what a container would still write (`Launcher.sweep`).
+    final: bool = False
 
 
 class Jobs(Protocol):
@@ -332,7 +337,21 @@ class KubeJobs:
         ]
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
         message, exits, messages, live = "", {}, {}, []
+        final = not pods and phase != RUNNING
         for pod in pods[:1]:
+            held = pod.get("status") or {}
+            # No container of it has started (`clone`, the first, holds the token): once its
+            # token is revoked and its secret deleted (`Launcher.sweep` does that first), it never
+            # starts one that could push or run the agent.
+            began = any(
+                (made.get("state") or {}).get("running") is not None
+                or (made.get("state") or {}).get("terminated") is not None
+                for made in [
+                    *(held.get("initContainerStatuses") or ()),
+                    *(held.get("containerStatuses") or ()),
+                ]
+            )
+            final = held.get("phase") in ("Succeeded", "Failed") or not began
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 if (container.get("state") or {}).get("running") is not None:
                     live.append(str(container.get("name")))
@@ -349,7 +368,8 @@ class KubeJobs:
             for c in (job.get("status") or {}).get("conditions") or ()
             if c.get("type") == "Failed" and c.get("status") == "True"
         ]
-        return JobStatus(phase, message, exits, (failed or [""])[0], messages, tuple(live))
+        reason = (failed or [""])[0]
+        return JobStatus(phase, message, exits, reason, messages, tuple(live), final)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

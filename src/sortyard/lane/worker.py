@@ -66,8 +66,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import re
+import secrets as tokens
 import threading
 import time
 import urllib.error
@@ -182,11 +184,10 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # worker entry point prints it (sortyard.services.worker.FULL_MARKER; a test holds them equal).
 # Read lines are (container, text); the push container prints it.
 FULL_MARKER = "sortyard-worker: full result "
-# The line the agent container prints to the Job's log when its agent process started on the
-# Job's stored credential, naming the Job attempt and its credential-use record's digest
-# (sortyard.services.worker.USE_MARKER, `use_line`):
-# the evidence the agent cannot take back, read when its termination message has no record.
-USE_MARKER = "sortyard-worker: credential used "
+# The variable that gives `clone` and `push` (never `agent`) the Job attempt's start key, which
+# its credential-use record is sealed with (sortyard.services.worker.START_KEY_ENV), and the
+# field of the Job's choice annotation the launcher keeps it in, to check the seal.
+START_KEY_ENV, START_KEY = "SORTYARD_START_KEY", "start_key"
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
 
 
@@ -849,6 +850,8 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
+    if (chosen or {}).get(START_KEY):  # the key the agent's credential-use record is sealed with
+        holds_token += envs({START_KEY_ENV: str((chosen or {})[START_KEY])})
     # The stored credential the Job runs on, by reference to its Secret (never a copy): a variable
     # of the kind's file name, which the lane secret of that name yields to, or a read-only file.
     credential = dict((chosen or {}).get("credential") or {})
@@ -1282,28 +1285,43 @@ def _loaded(text: str) -> Any:
         return None
 
 
-def use_record(message: str, job: Mapping[str, Any] | None, name: str) -> dict[str, Any] | None:
-    """The credential-use record an agent container's termination message carries (`used`,
-    written by the worker at the single point its agent process started on the Job's stored
-    credential), when it is the record of this Job attempt `name` on the credential it was made
-    with (`job`'s own choice: id and the scope captured at selection); None otherwise: no Job,
-    no stored credential, an agent that never started (no record), or a record of another."""
-    try:
-        said = json.loads(message)
-    except ValueError:
+def use_record(
+    messages: Mapping[str, str], job: Mapping[str, Any] | None, name: str
+) -> dict[str, Any] | None:
+    """The credential-use record of the Job attempt `name`, as its containers' termination
+    messages carry it (`used`: push's, which carries what the agent's entry point sealed in the
+    workspace, or the agent container's own), written at the single point its agent process
+    started on the Job's stored credential. Only a record sealed under the attempt's start key
+    (which the launcher keeps on the Job, and the agent command cannot read), naming this Job
+    attempt and the credential it was made with (`job`'s own choice: id and the scope captured
+    at selection) is one; None otherwise: no Job, no stored credential, no key, an agent that
+    never started (no record), or a record of another or not sealed with the key."""
+    if job is None:
         return None
-    used = said.get("used") if isinstance(said, Mapping) else None
-    if not isinstance(used, Mapping) or job is None:
+    kept = _kept(job)
+    held, key = kept.get("credential") or {}, kept.get(START_KEY)
+    if not held.get("slot") or not isinstance(key, str) or not key:
         return None
-    held = _kept(job).get("credential") or {}
     expected = {
         "credential_id": held.get("slot"),
         "credential_scope": held.get("scope"),
         "job": name,
     }
-    if not held.get("slot") or any(used.get(key) != value for key, value in expected.items()):
-        return None
-    return dict(used)
+    for container in (RESULT_CONTAINER, AGENT):
+        said = _loaded(messages.get(container) or "")
+        used = said.get("used") if isinstance(said, Mapping) else None
+        if not isinstance(used, Mapping) or not isinstance(used.get("seal"), str):
+            continue
+        whole = json.dumps(
+            {k: v for k, v in used.items() if k != "seal"}, sort_keys=True, separators=(",", ":")
+        )
+        seal = hmac.new(key.encode(), whole.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(used["seal"].encode(), seal.encode()):
+            continue
+        if any(used.get(field) != value for field, value in expected.items()):
+            continue
+        return {k: v for k, v in used.items() if k != "seal"}
+    return None
 
 
 class Launcher:
@@ -1489,17 +1507,7 @@ class Launcher:
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
         # locks held: no token of an earlier Job is live once the later Job is made.
-        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
-        for job in earlier:
-            self._jobs.revoke_secret(job, self._revoke)
-        for job in earlier:
-            # What an earlier Job did (a build stopped at its limit that pushed after its stay
-            # ended, say) is audited from its containers' own results before it is deleted,
-            # read once its token is revoked. A Job with a container still running is kept
-            # (its token is revoked, so it holds no live one): what that container writes is
-            # read, and the Job deleted, by the next dispatch or the item's end.
-            if not self._collect(tenant, item, job):
-                self._jobs.delete(job)
+        self.sweep(tenant, item, dispatch)
         try:
             chosen = self.chosen(tenant, state, name)
         except Exhausted as every:
@@ -1531,6 +1539,9 @@ class Launcher:
         mint: Callable[[], str],
     ) -> None:
         """Create the Job `name` of the call's dispatch, running `chosen`."""
+        # This attempt's own start key, which its credential-use record is sealed with: kept on
+        # the Job's choice (an annotation the pod cannot read) and given to clone and push only.
+        chosen = {**chosen, START_KEY: tokens.token_hex(32)}
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         detail = call.get("detail") or {}
         if MODES[state] == REVIEW and isinstance(detail.get("recorded"), list) and self._reviewed:
@@ -1674,6 +1685,9 @@ class Launcher:
 
     def _observe(self, stay: Payload) -> Payload | None:
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
+        # An earlier Job kept by a later dispatch's launch (a container of it was still running)
+        # is collected, and deleted once final, on each look of the later stay.
+        self.sweep(tenant, item, int(stay["dispatch"]))
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
         # Not running: it may have handed the dispatch on to another credential's Job.
         dispatch = int(stay["dispatch"])
@@ -1754,80 +1768,57 @@ class Launcher:
         if self._used is None:
             return
         held = self._jobs.get(name)
-        record = use_record(status.messages.get(AGENT, ""), held, name)
-        if record is None and held is not None:
-            # Code the agent ran can rewrite the termination log, or the container is stopped
-            # before its last write: the line printed to the kept log when the agent process
-            # started stands all the same.
-            record = self._logged_use(tenant, item, dispatch, name, held)
+        messages = {**status.messages, RESULT_CONTAINER: status.message}
+        record = use_record(messages, held, name)
         if record is not None:
             # A Job whose pod never started, whose credential was refused, or whose command
             # could not be launched wrote no record: no use.
             given = {**record, "provider": _kept(held or {}).get("provider")}
             self._used(tenant, item, stage, dispatch, attempt, name, given)
 
-    def _logged_use(
-        self, tenant: str, item: str, dispatch: int, name: str, held: Mapping[str, Any]
-    ) -> dict[str, Any] | None:
-        """The credential-use record the agent container of `name` printed to the Job's log
-        (USE_MARKER) when its agent process started, held to the Job's own choice as
-        `use_record` holds the termination message's; None when there is none or no log."""
-        credential = _kept(held).get("credential") or {}
-        if self._full_log is None or not credential.get("slot"):
-            return None  # a Job on no stored credential uses none: its log is not read
-        stage = str(((held.get("metadata") or {}).get("labels") or {}).get(STAGE_LABEL, ""))
-        # The record the Job's brief gave its agent container (`Launcher.launch`), rebuilt.
-        record = {
-            "credential_id": credential["slot"],
-            "credential_scope": credential.get("scope"),
-            "run_id": run_id(tenant, item, stage, dispatch),
-            "stage": stage,
-            "dispatch": dispatch,
-            "attempt": attempt_of(name, job_name(tenant, item, dispatch)),
-            "job": name,
-        }
-        whole = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        expected = {"job": name, "sha256": hashlib.sha256(whole.encode()).hexdigest()}
-        try:
-            lines = self._full_log(tenant, item, dispatch, name) or []
-        except Exception:  # the database or the pod could not be read: tried at the next look
-            return None
-        said = [
-            _loaded(text[len(USE_MARKER) :])
-            for container, text in lines
-            if container == AGENT and text.startswith(USE_MARKER)
-        ]
-        return record if expected in said else None
-
     def _collect(self, tenant: str, item: str, name: str) -> bool:
-        """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:
-        its stay may have ended before its result was read (it ran past the stay's limit), and
-        once it is deleted its result is gone. Each container's own result is read, whatever the
-        Job-level condition says: an agent that started has its use recorded though push never
-        wrote. A Job made before Jobs were labelled with their stage is not audited. Answers
-        whether a container of it is still running (its result is not all there yet)."""
-        # What each of its containers wrote, whatever its Job-level condition says.
+        """Audit the earlier Job `name` from its containers' own results, whatever its Job-level
+        condition says: its stay may have ended before its result was read (it ran past the
+        stay's limit), and once it is deleted its result is gone. An agent that started has its
+        use recorded though push never wrote. A Job made before Jobs were labelled with their
+        stage is not audited. Answers whether the Job may be deleted (`JobStatus.final`): its
+        pod has ended, so every container's final result is there and was read, or it has no
+        pod and never will. Each audit is recorded once, however often it is read."""
         results = getattr(self._jobs, "results", None)
         status = results(name) if results is not None else self._jobs.status(name)
         if status is None:
-            return False
-        live = bool(status.live)
-        if self._acted is None and self._used is None:
-            return live
-        held = self._jobs.get(name)
-        labels = (held or {}).get("metadata", {}).get("labels") or {}
-        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
-        if stage not in set(MODES.values()) or not number.isdigit():
-            return live
-        self._audit(tenant, item, str(stage), int(number), name, status)
-        return live
+            return True  # gone already: nothing is left to read
+        if self._acted is not None or self._used is not None:
+            held = self._jobs.get(name)
+            labels = (held or {}).get("metadata", {}).get("labels") or {}
+            stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+            if stage in set(MODES.values()) and number.isdigit():
+                self._audit(tenant, item, str(stage), int(number), name, status)
+        return bool(status.final)
 
-    def collect_all(self, tenant: str, item: str) -> None:
-        """Audit every Job of the item from its containers' own results, whatever its
-        Job-level condition says: what the item's end does before it deletes them (a
-        withdrawn item's running build that pushed, say)."""
-        for name in self._jobs.earlier(item_label(tenant, item), 2**31):
-            self._collect(tenant, item, name)
+    def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
+        """The one rule for every path that deletes a Job of the item's dispatches before
+        `dispatch` (a later dispatch's launch and observation, the item's end): each one's tokens
+        are revoked, then its secret deleted only as the version read (a refresh written after
+        the read is read and revoked first), so no token of an earlier Job is live; then its
+        containers' results are collected (`_collect`), and it is deleted only once they are
+        final or its pod is known never to start. Any other is kept, its token revoked, and
+        collected again by the next look. Answers the names kept."""
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        for job in earlier:
+            self._jobs.revoke_secret(job, self._revoke)
+        kept = []
+        for job in earlier:
+            if self._collect(tenant, item, job):
+                self._jobs.delete(job)
+            else:
+                kept.append(job)
+        return kept
+
+    def collect_all(self, tenant: str, item: str) -> list[str]:
+        """The item's end: every Job of the item swept (`sweep`); the names kept, which the
+        item's end looks at again before it is done."""
+        return self.sweep(tenant, item, 2**31)
 
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str

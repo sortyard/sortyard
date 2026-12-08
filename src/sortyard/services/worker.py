@@ -183,11 +183,11 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
-# The line the agent step prints to its log at the single point its agent process started on the
-# Job's stored credential, with the credential-use record (sortyard.lane.worker.USE_MARKER; a
-# test holds them equal). The log is kept by the kernel and nothing the agent runs can take a
-# line back out of it, as it can rewrite the termination log: the evidence that stands.
-USE_MARKER = "sortyard-worker: credential used "
+# The key a Job attempt's credential-use record is sealed with: minted by the launcher for that
+# attempt and given to `clone` and `push` only (sortyard.lane.worker.START_KEY_ENV; a test holds
+# them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
+# read; the launcher, which holds it on the Job, accepts only a record sealed with it.
+START_KEY_ENV = "SORTYARD_START_KEY"
 
 
 def canonical(result: Any) -> str:
@@ -229,6 +229,9 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # In the workspace: the agent's clone, the sentinel the entry point seals once the agent ended
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
+# In the workspace too: the sealed credential-use record the entry point writes once the agent
+# process started on the Job's credential (`_started`), which `push` carries on its own result.
+STARTED, STARTED_LIMIT = "agent-started", 4096
 # In the workspace too, for a fix: what each earlier round changed, until `agent` takes it; the
 # most commit subjects and diffstat lines shown of one round, and the characters of a subject.
 CHANGES, CHANGED_COMMITS, CHANGED_FILES, SUBJECT = "agent-changes", 10, 15, 200
@@ -681,7 +684,9 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         _put(work / CHANGES, changes)
     if continued:
         _put(work / CHANGES, _continued(brief, origin, base, seen))
-    key = secrets.token_hex(32)
+    # The Job attempt's start key, when the launcher minted one: the credential-use record is
+    # sealed with it, so the launcher can check it.
+    key = os.environ.get(START_KEY_ENV) or secrets.token_hex(32)
     record = {"before": before, "seen": seen, "key": key, "continued": continued}
     record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
     (state / RECORD).write_text(json.dumps(record))
@@ -1065,29 +1070,62 @@ def _use_record(brief: Mapping[str, Any]) -> dict[str, Any] | None:
     return {key: named.get(key) for key in keys}
 
 
-def use_line(record: Mapping[str, Any]) -> dict[str, Any]:
-    """What the log line of a credential-use record says (USE_MARKER): the Job attempt and
-    the SHA-256 of the record (its keys sorted, compact): no credential's name."""
-    whole = json.dumps(dict(record), sort_keys=True, separators=(",", ":"))
-    return {"job": record.get("job"), "sha256": hashlib.sha256(whole.encode()).hexdigest()}
+def use_seal(key: str, record: Mapping[str, Any]) -> str:
+    """The seal of a credential-use record (its fields but the seal, keys sorted, compact):
+    HMAC-SHA256 under the Job attempt's start key, which the agent command cannot read."""
+    whole = json.dumps(
+        {k: v for k, v in record.items() if k != "seal"}, sort_keys=True, separators=(",", ":")
+    )
+    return hmac.new(key.encode(), whole.encode(), hashlib.sha256).hexdigest()
 
 
-def _started(brief: Mapping[str, Any]) -> None:
+def _started(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
     """The agent process has started with the Job's credential (seal checked, program
-    executed): the single point a credential use is recorded (SY-DEC-028 (4).1). The record is
-    written at once as this container's termination message, so it stands whatever happens to
-    the agent or to `push` afterwards (killed, cut short); nothing else writes one."""
+    executed): the single point a credential use is recorded (SY-DEC-028 (4).1). The record
+    (the Job attempt, the credential id and the scope captured at selection, the run) is sealed
+    under the attempt's start key and written to the workspace, where `push` reads it, checks
+    its seal and carries it on its own result, and as this container's termination message;
+    nothing else writes one. Code the agent runs can remove or rewrite either, but cannot seal
+    another: the launcher accepts only a record whose seal checks and that names its Job."""
     record = _use_record(brief)
     if record is None:
         return
-    _USED.update(record)
-    # First to the log, which code the agent runs cannot rewrite: the evidence that stands
-    # whatever happens to the termination log afterwards (overwritten, or never written).
-    # The kept log masks credential names, so the line names the Job attempt and the digest
-    # of its record, which the launcher holds to the record it rebuilds from the Job.
-    print(USE_MARKER + json.dumps(use_line(record), separators=(",", ":")), flush=True)
+    sealed = {**record, "seal": use_seal(key, record)}
+    _USED.update(sealed)
+    with contextlib.suppress(OSError):
+        _put(work / STARTED, json.dumps(sealed))
     with contextlib.suppress(OSError):  # then the step's own last message carries it
-        _termination().write_text(_fit({"outcome": "agent-started", "used": record}))
+        _termination().write_text(_fit({"outcome": "agent-started", "used": sealed}))
+
+
+def _start_record(work: pathlib.Path, key: str) -> dict[str, Any] | None:
+    """The credential-use record the agent's entry point sealed in the workspace, when its seal
+    checks under `key`; None otherwise (none, unreadable, or not sealed with the key)."""
+    try:
+        with os.fdopen(
+            os.open(work / STARTED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            said = json.loads(file.read(STARTED_LIMIT))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(said, dict) or not isinstance(said.get("seal"), str):
+        return None
+    if not hmac.compare_digest(said["seal"].encode(), use_seal(key, said).encode()):
+        return None
+    return said
+
+
+def _carry(work: pathlib.Path, key: str) -> None:
+    """`push` takes the sealed credential-use record, once, and writes it at once as its own
+    termination message (which the agent cannot write), so it stands though `push` is killed
+    before its result; every later message of the step carries it too."""
+    if _USED or (found := _start_record(work, key)) is None:
+        return
+    _USED.update(found)
+    with contextlib.suppress(OSError):
+        _termination().write_text(_fit({"outcome": "agent-started", "used": found}))
 
 
 def _termination() -> pathlib.Path:
@@ -1132,7 +1170,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
 
         def began_on_credential() -> None:
             ran.append(True)
-            _started(brief)
+            _started(brief, work, key)
 
         status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace, began_on_credential)
     except OSError as error:
@@ -1164,7 +1202,9 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, dict[str, int]]:
     `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
+        _carry(work, key)  # the agent's start, carried as soon as it is there
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
+    _carry(work, key)
     try:
         # Not through a link, and never blocking on what was put there.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
@@ -1618,7 +1658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _with_stats(result, getattr(error, "stats", None))
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
-    if step == ["agent"] and _USED:  # its agent started: the use record stays on its message
+    if step in (["agent"], ["push"]) and _USED:  # its agent started: the sealed use record
         result = {**result, "used": dict(_USED)}
     text = _fit(result)
     print(text, flush=True)

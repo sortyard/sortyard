@@ -329,6 +329,7 @@ def run_worker(
     block_sigterm: bool = False,
     forward: Callable[[str, str], None] | None = None,
     stats: bool = False,
+    start_key: str | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -349,6 +350,8 @@ def run_worker(
     the termination message, keep them.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
+    if start_key:  # the Job attempt's start key, which the pod gives clone and push only
+        trusted["SORTYARD_START_KEY"] = start_key
     status, text = 0, ""
     for step in ("clone", "agent", "push"):
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
@@ -377,8 +380,8 @@ def run_worker(
             break
     if not stats:
         result = json.loads(text)
-        if isinstance(result, dict) and {"stats", "ran"} & result.keys():
-            kept = {k: v for k, v in result.items() if k not in ("stats", "ran")}
+        if isinstance(result, dict) and {"stats", "ran", "used"} & result.keys():
+            kept = {k: v for k, v in result.items() if k not in ("stats", "ran", "used")}
             text = json.dumps(kept, separators=(",", ":"))
     return status, text
 

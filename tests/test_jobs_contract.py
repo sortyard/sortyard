@@ -96,18 +96,25 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         # And why the Job failed, as its Failed condition says (shown on its trace: I123).
         # And each container's own termination message (the agent's: its credential-use record).
         said = {"agent": "", "push": '{"outcome":"built"}'}
-        failed = JobStatus(FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded", said)
+        # And whether every container's result is final: its pod has ended.
+        failed = JobStatus(
+            FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded", said, final=True
+        )
         assert jobs.status("sy-one-2") == failed
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0}, "", said)
+        done = JobStatus(
+            SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0}, "", said, final=True
+        )
         assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED, reason="DeadlineExceeded")
+        # A Job that failed with no pod: nothing more is written, so it is final.
+        gone = JobStatus(FAILED, reason="DeadlineExceeded", final=True)
+        assert jobs.status("sy-two-1") == gone
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)

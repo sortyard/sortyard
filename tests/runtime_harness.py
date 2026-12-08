@@ -42,6 +42,7 @@ from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY
+from sortyard.lane.worker import START_KEY_ENV
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from tests.api_harness import WS, Api, Response, running_api
@@ -176,6 +177,17 @@ class World:
                     continue  # ended, or its brief or its token is not there yet
                 brief = json.loads(self.cluster.get("configmap", name)["data"][BRIEF_KEY])
                 token = self.cluster.secret_value(name, TOKEN_KEY)
+                start_key = next(
+                    (
+                        str(variable.get("value"))
+                        for variable in self.cluster.get("job", name)["spec"]["template"]["spec"][
+                            "initContainers"
+                        ][0].get("env")
+                        or ()
+                        if variable["name"] == START_KEY_ENV
+                    ),
+                    None,
+                )
             except (KeyError, StopIteration):
                 continue  # deleted meanwhile: a later dispatch of the item replaced it
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
@@ -187,6 +199,7 @@ class World:
                 token,
                 forward=functools.partial(self._printed, name),
                 stats=True,
+                start_key=start_key,
             )
             self.ran.append(brief)
             if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":
