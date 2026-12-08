@@ -30,6 +30,9 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+- **Each item's trace** (I123, the traces addendum). With a tracer, the launcher keeps each Job
+  attempt (`sortyard.lane.traces.JobTraces`), and `Runtime.exporter`, a loop beside the
+  observer, sends an item's trace once it has ended. The record step does nothing for it.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -87,9 +90,12 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import LogCollector, Mask
 from sortyard.lane.jobs import Jobs, JobsError
+from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.worker import (
     BUILD,
     EXECUTOR_OWNER,
+    FIX_DIFF_REVERSE,
+    FIX_DIFF_RULE,
     REVIEWER_OWNER,
     Launcher,
     Work,
@@ -145,6 +151,8 @@ class Runtime:
     table: StateTable | None = None
     #: Keeps each dispatch's Job log (I123), a loop beside the observer; None: none is kept.
     collector: LogCollector | None = None
+    #: Sends each item's trace once it has ended (I123, traces); None: tracing is off.
+    exporter: TraceExporter | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -171,6 +179,7 @@ def build(
     credentials: worker.CredentialPool | None = None,
     mask: Mask | None = None,
     log_jobs: Jobs | None = None,
+    tracer: Spans | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -180,7 +189,9 @@ def build(
     secrets alone. `mask` is the one redaction (sortyard.redaction.masked): with it the runtime
     has a log collector that keeps each dispatch's Job log masked in the same database (I123),
     reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
-    `jobs`); without it none is kept."""
+    `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
+    `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
+    `exporter` sends it once the item has ended; without it nothing is kept or sent."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -214,6 +225,8 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        last_findings=getattr(items, "last_findings", None),
+        traced=None if tracer is None else JobTraces(connect),
     )
     preflight = Preflight(
         lookup=needs,
@@ -424,6 +437,11 @@ def build(
     def decide(question: Payload) -> Payload | None:
         # The policy the item pinned, else (an item admitted before pins) the deployment's.
         # Read by this step, not the workflow, so the workflow is unchanged.
+        said = question.get("detail")
+        if isinstance(said, Mapping) and said.get("rule") == FIX_DIFF_RULE:
+            # Rule fix-diff-review: what the review of a fix's diff holds goes to a person,
+            # whatever a table's default or a policy says (never resume: another review).
+            return {"answer": "escalate", "reverse": FIX_DIFF_REVERSE}
         pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
         chosen = policies.from_record(pinned) if pinned else deployment_policy
         reply = chosen.decide(question)
@@ -442,4 +460,5 @@ def build(
             jobs=log_jobs or jobs, logs=JobLogs(connect), stays=items.open_stays, mask=mask
         )
     )
-    return Runtime(owners, looks, decide, record, items, gaps, table, collector)
+    exporter = None if tracer is None else TraceExporter(tracer, connect)
+    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter)

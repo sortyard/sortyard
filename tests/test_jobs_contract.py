@@ -93,7 +93,9 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         cluster.finish("sy-one-2", '{"outcome":"built"}', exits={"agent": 3})
         # Each container's exit status is read with the result's message (fail-fast).
         exits = {"agent": 3, "push": 0}
-        assert jobs.status("sy-one-2") == JobStatus(FAILED, '{"outcome":"built"}', exits)
+        # And why the Job failed, as its Failed condition says (shown on its trace: I123).
+        failed = JobStatus(FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded")
+        assert jobs.status("sy-one-2") == failed
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
@@ -103,7 +105,7 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED)
+        assert jobs.status("sy-two-1") == JobStatus(FAILED, reason="DeadlineExceeded")
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)
@@ -358,3 +360,28 @@ def test_the_vendored_fragment_names_its_source_and_version() -> None:
         "io.k8s.api.core.v1.Secret",
     } <= set(document["definitions"])
     assert "io.k8s.api.core.v1.ConfigMap" in document["definitions"]
+
+
+def test_a_pods_log_is_asked_for_as_the_api_server_answers_it() -> None:
+    """The API server answers a pod's log to `Accept: */*` and refuses `text/plain` with 406,
+    though the document lists `text/plain` (tests/contracts/kubernetes/README.md). On pegasus
+    every read of the job-log collector failed so (12-08): the port's log read is accepted, and
+    a read asking for `text/plain` is refused here as it is there."""
+    import urllib.error
+    import urllib.request
+
+    with cluster_with_lane_secrets() as cluster:
+        jobs: Jobs = client(cluster)
+        assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
+        cluster.write("sy-one-1", "agent", "working\n")
+        read = jobs.logs("sy-one-1", {}, 4096)
+        assert read is not None and read["agent"].endswith(" working\n"), read
+        pod = cluster.names("pod")[0]
+        asked = urllib.request.Request(
+            f"{cluster.url}/api/v1/namespaces/{cluster.namespace}/pods/{pod}/log",
+            headers={"Accept": "text/plain", "Authorization": f"Bearer {cluster.token}"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(asked, timeout=10)
+        assert refused.value.code == 406
+        cluster.violations.clear()  # the refused read above was this test's own

@@ -22,6 +22,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from sortyard.kernel import scope as scopes
+from sortyard.kernel import trace_ids
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]
@@ -271,6 +272,28 @@ class Items:
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
+    def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The findings the item's last review sent to a fix (key, kind, text), as the ledger
+        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        fix-diff-review). Empty when no review sent findings to a fix, or when the last verdict
+        was an approval (commits after it are no fix: their review is an ordinary one)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->'findings' FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
+                "   AND r.cause = 'outcome'"
+                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        found = row[0] if row else None  # an approval's stay lists none: no fix round since
+        return [
+            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+            for f in (found if isinstance(found, list) else [])
+            if isinstance(f, dict) and f.get("key")
+        ]
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:
@@ -400,6 +423,7 @@ LOG_PAGE = 1000
 WORKER_OWNERS = ("executor", "reviewer")
 
 _LOGS_READY = False
+_TRACES_READY = False
 
 #: Where a Job's container log was kept to: the time of its last kept printed line, and how
 #: many kept printed lines have that time.
@@ -413,6 +437,31 @@ def logs_ready(conn: Conn) -> bool:
         row = conn.execute("SELECT to_regclass('sortyard.job_log_line') IS NOT NULL").fetchone()
         _LOGS_READY = bool(row and row[0])
     return _LOGS_READY
+
+
+def traces_ready(conn: Conn) -> bool:
+    """Whether the database keeps what traces are built from (migration 0027); once seen, kept."""
+    global _TRACES_READY
+    if not _TRACES_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.trace_job') IS NOT NULL").fetchone()
+        _TRACES_READY = bool(row and row[0])
+    return _TRACES_READY
+
+
+def _open_log(conn: Conn, tenant: str, item: str, dispatch: int) -> None:
+    """The dispatch's log row, with the item's trace id from 0027 on (I123, traces)."""
+    if traces_ready(conn):
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch, trace_id)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, dispatch, trace_ids.trace_id(tenant, item)),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+            " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, dispatch),
+        )
 
 
 @dataclass(frozen=True)
@@ -438,11 +487,7 @@ class JobLogs:
         """The dispatch runs worker Jobs: its log exists, empty until a line is kept."""
         with self._connect() as conn:
             if logs_ready(conn):
-                conn.execute(
-                    "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
-                    " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    (tenant, item, dispatch),
-                )
+                _open_log(conn, tenant, item, dispatch)
 
     def unfinished(self) -> list[tuple[str, str, int]]:
         """Every dispatch whose log has not ended, oldest item first."""
@@ -495,11 +540,7 @@ class JobLogs:
         with self._connect() as conn:
             if not logs_ready(conn):
                 return 0
-            conn.execute(
-                "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
-                " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                key,
-            )
+            _open_log(conn, *key)
             row = conn.execute(
                 "SELECT lines, bytes, truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
                 f" WHERE {_KEY} FOR UPDATE",
@@ -609,6 +650,8 @@ class LogRead:
     lines: list[dict[str, Any]]
     complete: bool
     incomplete: bool
+    #: The item's trace (I123, traces), as the log row keeps it; None before 0027 or no row.
+    trace_id: str | None = None
 
 
 def read_log(
@@ -624,11 +667,13 @@ def read_log(
             f" WHERE {_KEY} AND seq > %s ORDER BY seq LIMIT %s",
             (tenant, item, dispatch, after, limit),
         ).fetchall()
+    trace = "trace_id" if traces_ready(conn) else "NULL"
     row = conn.execute(
-        f"SELECT lines, complete_at IS NOT NULL, incomplete FROM sortyard.job_log WHERE {_KEY}",
+        f"SELECT lines, complete_at IS NOT NULL, incomplete, {trace} FROM sortyard.job_log"
+        f" WHERE {_KEY}",
         (tenant, item, dispatch),
     ).fetchone()
     if row is None:
         return LogRead(lines, False, False)
     reached = row[1] and (lines[-1]["seq"] if lines else after) >= row[0]
-    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]))
+    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]), row[3])

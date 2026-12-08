@@ -177,6 +177,7 @@ class World:
                 brief,
                 token,
                 forward=functools.partial(self._printed, name),
+                stats=True,
             )
             self.ran.append(brief)
             if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":

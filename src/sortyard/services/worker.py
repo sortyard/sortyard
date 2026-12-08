@@ -105,6 +105,20 @@ characters, trailing findings are dropped (and counted in `dropped`), and the le
 finding's text is cut further until the result is under `RESULT_BUDGET` (2900) bytes. A
 verify result is under it by construction (`_verified`).
 
+The agent command may report its own run in the file `SORTYARD_STATS_FILE` names (in the
+workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
+numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions, peak
+context tokens, input, output and cache tokens, its duration in milliseconds, and the turn and
+tool-call limits it ran with). Without it the worker still records what it knows itself: the
+agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns` and
+`max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
+agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
+what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
+alone, and seals them with the exit status and the answer; `push` puts them on the result as
+`stats`, a failed result's too, when they fit its budget. Nothing else of the file is kept. The
+brief's `trace` (the item's trace id and this Job's span id) is printed by `clone` as the Job's
+first log line and given to the agent as `TRACEPARENT`.
+
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
 `SORTYARD_GITHUB_TOKEN` (the token, for `clone` and `push`) and `SORTYARD_RESULT` (where the
@@ -140,12 +154,17 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from sortyard import telemetry
 from sortyard.kernel import scope as scopes
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# Where the agent command may write its stats (in the workspace, never the clone), and the most
+# of it that is read.
+STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
+_TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
 TERMINATION_LOG = "/dev/termination-log"
 # The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB across
 # all of a pod's containers, init containers included, shared equally (a Job has three: clone,
@@ -236,10 +255,59 @@ def _agent_seconds(brief: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _agent_env(brief: Mapping[str, Any]) -> dict[str, str]:
-    """The agent's environment: this container's less the token, and the seconds it has."""
+def _trace(brief: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The brief's trace id and this Job's span id, when both are well formed."""
+    trace = brief.get("trace")
+    if not isinstance(trace, Mapping):
+        return None
+    trace_id, span_id = str(trace.get("trace_id", "")), str(trace.get("span_id", ""))
+    if _TRACE_ID.fullmatch(trace_id) and _SPAN_ID.fullmatch(span_id):
+        return trace_id, span_id
+    return None
+
+
+def _agent_env(brief: Mapping[str, Any], work: pathlib.Path | None = None) -> dict[str, str]:
+    """The agent's environment: this container's less the token, the seconds it has, where it
+    may write its stats, and the W3C trace context of its Job's span."""
     limit = _agent_seconds(brief)
-    return {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    if work is not None:
+        env[STATS_ENV] = str(work / STATS_FILE)
+    if traced := _trace(brief):
+        env["TRACEPARENT"] = f"00-{traced[0]}-{traced[1]}-01"
+    return env
+
+
+def _stats(work: pathlib.Path) -> dict[str, int]:
+    """The numbers the agent command reported in its stats file, if any; the file is removed."""
+    path = work / STATS_FILE
+    found: dict[str, int] = {}
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                found = telemetry.clean_stats(json.loads(file.read(STATS_LIMIT)))
+    except (OSError, ValueError, RecursionError):
+        found = {}
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return found
+
+
+def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dict[str, int]:
+    """What the worker records of the agent's run without the agent: how long it ran, the
+    seconds it was given, and the turn and tool-call limits when the brief sets them."""
+    given = {key: brief.get(key) for key in ("max_turns", "max_tool_calls")}
+    own = {**given, "duration_ms": int(ran * 1000)}
+    if limit is not None:
+        own["agent_seconds"] = int(limit)
+    return telemetry.clean_stats(own)
+
+
+def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
+    """`result` with the agent's `stats`, when there are some and they fit its budget."""
+    if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
+        return result
+    return {**result, "stats": dict(stats)}
 
 
 def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
@@ -644,8 +712,8 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str) -> str:
-    sealed = json.dumps([status, answer]).encode()
+def _digest(key: str, status: str, answer: str, stats: Any = None) -> str:
+    sealed = json.dumps([status, answer, *([stats] if stats else [])], sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -910,23 +978,34 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     status, answer = "127", ""
+    _stats(work)  # nothing left there before the command starts is taken for its report
+    began = time.monotonic()
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
-        status, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace)
+        env = _agent_env(brief, work)
+        status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
+        # Read once the command and all it left are gone; with what the worker knows itself.
+        stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
+        sealed = {
+            "status": status,
+            "answer": answer,
+            **({"stats": stats} if stats else {}),
+            "digest": _digest(key, status, answer, stats),
+        }
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
-    """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them. Anything else at that path is `WorkerError`."""
+def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, dict[str, int]]:
+    """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
+    entry point of the agent container sealed them. Anything else at that path is
+    `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -937,15 +1016,16 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
+        stats = sealed.get("stats")
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer).encode()):
+        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, stats).encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer
+    return status, answer, telemetry.clean_stats(stats)
 
 
 def _stuck(answer: str) -> str:
@@ -1086,11 +1166,37 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
     return result
 
 
+class Reported(WorkerError):
+    """A failed result that carries the agent's stats all the same, and says when the agent
+    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces)."""
+
+    def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
+        super().__init__(str(error))
+        self.stats, self.timeout = dict(stats), timeout
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report: push its commits, or read its review."""
-    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
+    """Wait for the agent to end, then report (`_report`), with the agent's stats."""
     record = json.loads((state / RECORD).read_text())
-    status, answer = _sealed(work, str(record["key"]))
+    status, answer, stats = _sealed(work, str(record["key"]))
+    try:
+        result = _report(brief, work, state, record, status, answer)
+    except WorkerError as error:
+        timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
+        raise Reported(error, stats, timeout) from error
+    return _with_stats(result, stats)
+
+
+def _report(
+    brief: Mapping[str, Any],
+    work: pathlib.Path,
+    state: pathlib.Path,
+    record: Mapping[str, Any],
+    status: str,
+    answer: str,
+) -> dict[str, Any]:
+    """Push the agent's commits, or read its review."""
+    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
@@ -1283,6 +1389,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
             result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
+        elif step == ["clone"] and (traced := _trace(brief)):  # the Job log names its trace
+            print(f"sortyard-worker: trace_id={traced[0]} span_id={traced[1]}", flush=True)
+            result = clone(
+                brief, pathlib.Path(os.environ[WORK_ENV]), pathlib.Path(os.environ[STATE_ENV])
+            )
         else:
             run = clone if step == ["clone"] else push
             result = run(
@@ -1300,6 +1411,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait
                 _put(pathlib.Path(os.environ[WORK_ENV]) / SENTINEL, "no agent")
         result = {"outcome": FAILED, "reason": reason}
+        if getattr(error, "timeout", False):
+            result["timeout"] = True
+        result = _with_stats(result, getattr(error, "stats", None))
     text = _fit(result)
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)

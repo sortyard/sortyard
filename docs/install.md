@@ -21,6 +21,7 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs (and their pods' logs, which it keeps masked) | `kernel.*` |
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
+| Traces (optional) | Sent by the kernel to an OTLP/HTTP collector you run (SigNoz) | `observability.otlpEndpoint` |
 
 Every object is namespaced; nothing is cluster-wide.
 
@@ -266,6 +267,35 @@ sortyard logs <item> --dispatch 3
 
 An item that stopped (getItem's `stop`) links to the log of the dispatch it stopped from
 (`stop.log`).
+
+### Traces
+
+The kernel sends one trace per item to an OTLP/HTTP collector, SigNoz's ingest for example, when
+`observability.otlpEndpoint` names it (the kernel's `OTEL_EXPORTER_OTLP_ENDPOINT`; spans go to
+`<endpoint>/v1/traces` in OTLP's JSON encoding). Empty, the default, tracing is off:
+
+```sh
+helm upgrade sortyard charts/sortyard -n sortyard --reuse-values \
+  --set observability.otlpEndpoint=https://signoz.ts.noncelogic.com
+```
+
+An item's trace is sent once the item has ended (merged or withdrawn), from what the kernel
+recorded as it worked, so every span says whether the item merged; a running item has no trace
+in SigNoz yet. Items that ended more than a day before tracing was turned on are not sent. The
+trace's root span is the item's workflow; under it, one span per stay (preflight, the build, CI,
+the review, the merge, any fix or decision); under a build, fix or review, a span per worker Job
+attempt (a credential failover is an attempt of its own), with the workflow and table version,
+the item's kind and risk tier, the provider, model, effort and time limits the Job ran with, the
+agent's measured duration and given seconds, what the agent reported of its run (turns, tool
+calls, compactions, tokens, when its command writes them; see "What an agent command may rely
+on" in the README for the stats file) and how it ended (built, fixed, stuck, approved, findings,
+`timed-out`, failed, withdrawn, interrupted). Attributes hold names, numbers and flags only:
+never log text, prompts, findings or credentials. getItem's `trace_id` is the item's trace id
+(the same whether or not tracing is on); getItemLog serves it with each dispatch's log, and each
+worker Job prints it as the first line of its log. A collector that is down or refuses costs
+only spans: they are sent from a bounded queue in the background, and the kernel logs the
+failure and goes on. The kernel also reads `OTEL_EXPORTER_OTLP_HEADERS` (`key=value,key=value`)
+for a collector that needs an ingestion key; the chart does not set it.
 
 ## Smoke test
 
