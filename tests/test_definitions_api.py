@@ -12,11 +12,14 @@ permission matrix.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from typing import Any
 
+import psycopg
 import pytest
 
+from sortyard import definitions
 from sortyard.api import auth
 from sortyard.kernel import policy, states
 from tests.api_harness import WS, Api, project, running_api
@@ -268,3 +271,100 @@ def test_the_default_pair_and_an_admin_only_policy_adopt_as_before(api: Api) -> 
             "POST", f"{path}/versions", "operator", {"follow": "default", "project_id": proj}
         )
         assert r.status == 201, r.body
+
+
+def granting(rule: str) -> str:
+    """A policy whose only grant of a request is `rule` (a [[rules]] body), at escalated."""
+    return (
+        "version = 1\n" + ESCALATED_UNANSWERED + '\n[[rules]]\nstate = "escalated"\n'
+        'cause = "request"\n' + rule + 'reverse = "Admit the work again."\n'
+    )
+
+
+@requires_postgres
+def test_a_grant_the_request_api_never_sends_answers_nobody(api: Api) -> None:
+    """A grant counts only for an answer the table lets a request give and the metadata the
+    request API puts on it: rebuild (no question takes it), and withdraw only of a security
+    finding (a withdrawal closes none) are refused; recheck alone leaves an unanswered
+    escalation (it takes withdraw or wait) with nobody, naming that cause."""
+    proj = with_project(api, "proj-ask-4")
+    held = rows(api)
+    for rule in (
+        'request = "rebuild"\nanswer = "rebuild"\n',
+        'request = "withdraw"\nkind = "security"\nanswer = "withdraw"\n',
+    ):
+        r = api.ws(
+            "POST", f"{POLICY}/versions", "admin", {"text": granting(rule), "project_id": proj}
+        )
+        refused_naming(r, "escalated")
+    r = api.ws(
+        "POST",
+        f"{POLICY}/versions",
+        "admin",
+        {"text": granting('request = "recheck"\nanswer = "recheck"\n'), "project_id": proj},
+    )
+    refused_naming(r, "escalated")
+    assert "unanswered" in str(r.body)
+    assert rows(api) == held
+    # wait, which every question takes, answers them all.
+    r = api.ws(
+        "POST",
+        f"{POLICY}/versions",
+        "admin",
+        {"text": granting('request = "wait"\nanswer = "wait"\n'), "project_id": proj},
+    )
+    assert r.status == 201, r.body
+
+
+@requires_postgres
+def test_the_same_adoption_again_returns_its_version_unchecked(api: Api) -> None:
+    """A repeated request returns the version it made (200), though the scope's other definition
+    changed since so that the check would now refuse it."""
+    proj = with_project(api, "proj-ask-5")
+    r = api.ws("POST", f"{BASE}/versions", "operator", {"text": HELD, "project_id": proj})
+    assert r.status == 201, r.body
+    body = {"text": asked_by("operator", state="held"), "project_id": proj}
+    first = api.ws("POST", f"{POLICY}/versions", "operator", body)
+    assert first.status == 201, first.body
+    r = api.ws("POST", f"{BASE}/versions", "operator", {"follow": "default", "project_id": proj})
+    assert r.status == 201, r.body
+    again = api.ws("POST", f"{POLICY}/versions", "operator", body)
+    assert again.status == 200 and again.body["version"] == first.body["version"], again.body
+
+
+@requires_postgres
+def test_a_table_and_a_policy_adopted_at_once_cannot_leave_nobody(api: Api) -> None:
+    """A table adoption not yet committed holds a policy adoption for the same workspace back;
+    the policy is then checked against that table, and refused."""
+    proj = with_project(api, "proj-ask-6")
+    actor = {"kind": "operator", "id": "op-test"}
+    held = rows(api)
+    with psycopg.connect(api.conninfo) as table_conn:
+        definitions.adopt(table_conn, WS, "state-table", HELD, actor=actor, project=proj)
+        outcome: list[object] = []
+
+        def adopt_policy() -> None:
+            with psycopg.connect(api.conninfo, autocommit=True) as conn:
+                try:
+                    outcome.append(
+                        definitions.adopt(
+                            conn,
+                            WS,
+                            "decision-policy",
+                            asked_by("operator", state="escalated"),
+                            actor=actor,
+                            project=proj,
+                        )
+                    )
+                except definitions.Refused as refused:
+                    outcome.append(refused)
+
+        other = threading.Thread(target=adopt_policy)
+        other.start()
+        other.join(1.0)
+        assert other.is_alive(), outcome  # waits for the table's adoption
+        table_conn.commit()
+    other.join(10.0)
+    assert len(outcome) == 1 and isinstance(outcome[0], definitions.Refused), outcome
+    assert "'held'" in str(outcome[0])
+    assert rows(api) == held + 1

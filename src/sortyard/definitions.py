@@ -484,9 +484,6 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
-        errors = _unanswered(conn, workspace, kind, record, project)
-        if errors:
-            raise Refused(errors)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
@@ -507,6 +504,10 @@ def _adopt(
     follow: str | None = None,
 ) -> tuple[Definition, bool]:
     ident = definition_id(kind, workspace, project)
+    # A table and a policy are checked against each other (`_unanswered`), in the workspace and
+    # every project of it: one adoption of either at a time per workspace, so two that each
+    # pass against the other's last version cannot both be written. Then this definition's.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions:{workspace}",))
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
     current = latest(conn, workspace, kind, project)
     if (
@@ -516,7 +517,11 @@ def _adopt(
         and current.adopted_by == dict(actor)
         and current.reason == reason
     ):
-        return current, False  # the same request again: one adoption
+        return current, False  # the same request again: one adoption, never checked again
+    if follow is None and kind in (STATE_TABLE, DECISION_POLICY):
+        errors = _unanswered(conn, workspace, kind, record, project)
+        if errors:
+            raise Refused(errors)
     number = (current.version or 0) + 1 if current is not None else 1
     doc: Doc = {
         "id": ident,
@@ -556,33 +561,53 @@ def _adopt(
 
 def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     """Every person-owned state of `table` (owner "person", such as escalated) at which `rules`
-    grant no role an ask goes to (`sortyard.kernel.asks.ROUTE`) any answer to a request: an item
-    there would wait on a person nobody could be. A request is put as requestItemChange puts it
-    (cause request, checked against the question), for every answer of the table's decision
-    states and every kind of finding it might close."""
-    answers = sorted({a for s in table.states.values() if s.decision for a in s.next})
+    grant no role an ask goes to (`sortyard.kernel.asks.ROUTE`) an answer to a request: an item
+    there would wait on a person nobody could be. A request is put as requestItemChange puts it.
+    When the table's decision state lists the answers a question takes (D3), every cause it
+    lists must have one the policy grants, and a request carries what the API puts on it: the
+    check mark (`via`), and for an answer that closes findings their gravest kind, a security or
+    data-loss one only from an admin (the API's floor). A table that lists none has its
+    decision states' answers sent as they are, unchecked and with no kind."""
+    offered = next((dict(s.answers) for s in table.states.values() if s.decision), {})
+    if offered:
+        by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in offered}
+    else:
+        decided = sorted({a for s in table.states.values() if s.decision for a in s.next})
+        by_cause = {"": tuple(decided)}
     found: list[str] = []
     for name, state in table.states.items():
         if state.owner != item.PERSON_OWNER:
             continue
         asked = {"state": name, "cause": "request", "outcome": None, "action": None}
-        if not any(
-            policy.grants(
-                rules,
-                {**asked, "request": {"answer": answer, **({"kind": k} if k else {})}},
-                answer,
-                role,
-            )
-            for answer in answers
-            for role in ROUTE
-            for k in (None, policy.OTHER, *policy.GRAVE)
-        ):
+        for cause, answers in by_cause.items():
+            if any(_granted(rules, asked, a, bool(offered)) for a in answers):
+                continue
+            of = f" to a question of cause {cause}" if cause else ""
             found.append(
                 f"state {name!r} is owned by a person, and the decision policy lets none of the "
-                f"roles asked there ({' or '.join(ROUTE)}) answer a request at it: an item there "
-                "would wait on nobody who can move it"
+                f"roles asked there ({' or '.join(ROUTE)}) answer a request at it{of}: an item "
+                "there would wait on nobody who can move it"
             )
     return found
+
+
+def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, checked: bool) -> bool:
+    """Whether a role of the route can send `answer` at `asked` and have the policy apply it."""
+    for role in ROUTE:
+        if not checked:  # no answers listed: the request goes as sent, and the workflow decides
+            request = {"answer": answer, "by": {"role": role}}
+            decided = rules.decide({**asked, "request": request})
+            if decided is not None and decided["answer"] == answer:
+                return True
+            continue
+        kinds: tuple[str | None, ...] = (None,)
+        if answer in policy.CLOSING:
+            kinds = (policy.OTHER, *(policy.GRAVE if role == "admin" else ()))
+        for kind in kinds:
+            request = {"answer": answer, **({"kind": kind} if kind else {})}
+            if policy.grants(rules, {**asked, "request": request}, answer, role):
+                return True
+    return False
 
 
 def _unanswered(
