@@ -16547,7 +16547,7 @@
                   },
                   "spec": {
                     "x-sortyard-api-defined": true,
-                    "description": "The item's spec. It states an `outcome` and lists `acceptance`: at least one test, each {test, name}. Anything else in it is handed to the worker as written.",
+                    "description": "The item's spec. It states an `outcome` and lists `acceptance`: at least one test, each {test, name}. An acceptance entry may add `user-flow`: true, saying that check, which the repository already has, is the item's user-flow acceptance test: the build and the fix are told to run it and add no other test, and the review takes it as the acceptance test and asks only that CI runs it. Any other value of `user-flow` is refused (422, `malformed-acceptance`). Anything else in it is handed to the worker as written.",
                     "type": "object"
                   },
                   "scope": {
