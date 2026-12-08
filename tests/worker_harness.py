@@ -333,10 +333,11 @@ def run_worker(
     `forward`, each line a step prints (standard output and standard error, as they come) is
     handed to it with the step's name while the step runs: its container's log.
 
-    The result's `stats` (the run's numbers, which the worker now always adds: I123, traces) are
-    set aside unless `stats`, so a test of what else the result says compares it whole; the
-    trace tests and the runtime harness, which hand the result on as the termination message,
-    keep them.
+    The result's `stats` (the run's numbers, which the worker now always adds: I123, traces) and
+    its `ran` (the evidence that the agent ran, which every result after a sealed sentinel
+    carries: SY-DEC-028 (4).1) are set aside unless `stats`, so a test of what else the result
+    says compares it whole; the trace tests and the runtime harness, which hand the result on as
+    the termination message, keep them.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
@@ -364,8 +365,8 @@ def run_worker(
             break
     if not stats:
         result = json.loads(text)
-        if isinstance(result, dict) and "stats" in result:
-            kept = {k: v for k, v in result.items() if k != "stats"}
+        if isinstance(result, dict) and {"stats", "ran"} & result.keys():
+            kept = {k: v for k, v in result.items() if k not in ("stats", "ran")}
             text = json.dumps(kept, separators=(",", ":"))
     return status, text
 

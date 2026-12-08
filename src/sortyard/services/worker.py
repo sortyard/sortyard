@@ -152,7 +152,7 @@ import tempfile
 import termios
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -984,6 +984,7 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    started: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -994,6 +995,8 @@ def _run(
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
+        if started is not None:
+            started()  # its program was executed: a command that could not be is OSError
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
@@ -1065,25 +1068,39 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     status, answer = "127", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
+    # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
+    # sentinel is the lane's evidence that the agent ran on the Job's credential (`push` reads
+    # it as `ran`), so a command that could not be launched leaves an unsealed one, and `push`
+    # reports a failed result that does not say the agent ran (SY-DEC-028 (4).1).
+    ran: list[bool] = []
+    unrun: OSError | None = None
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
         env = _agent_env(brief, work)
-        status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
+        status, answer = _run(
+            argv, text, work / CLONE_DIR, env, limit, grace, lambda: ran.append(True)
+        )
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
+        unrun = error
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        # Read once the command and all it left are gone; with what the worker knows itself.
-        stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
-        sealed = {
-            "status": status,
-            "answer": answer,
-            **({"stats": stats} if stats else {}),
-            "digest": _digest(key, status, answer, stats),
-        }
-        _put(work / SENTINEL, json.dumps(sealed))
+        if ran:
+            # Read once the command and all it left are gone; with what the worker knows.
+            stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
+            sealed = {
+                "status": status,
+                "answer": answer,
+                **({"stats": stats} if stats else {}),
+                "digest": _digest(key, status, answer, stats),
+            }
+            _put(work / SENTINEL, json.dumps(sealed))
+        else:
+            _put(work / SENTINEL, "no agent")
+    if not ran:
+        raise WorkerError(f"the agent command could not be run: {unrun}")
     return {"outcome": "agent-ended", "status": status}
 
 
@@ -1251,17 +1268,35 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
     return result
 
 
+class Pushed(WorkerError):
+    """A failed result of work that was pushed all the same (an agent stopped at its limit):
+    `pushed` is the head now on the work branch, which the result names."""
+
+    def __init__(self, message: str, pushed: str) -> None:
+        super().__init__(message)
+        self.pushed = pushed
+
+
 class Reported(WorkerError):
     """A failed result that carries the agent's stats all the same, and says when the agent
-    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces)."""
+    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces),
+    and the head it pushed when it pushed (`pushed`). It is a result of an agent that ran
+    (`ran`): the sentinel was sealed by its entry point."""
+
+    ran = True
 
     def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
         self.stats, self.timeout = dict(stats), timeout
+        self.pushed = getattr(error, "pushed", None)
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report (`_report`), with the agent's stats."""
+    """Wait for the agent to end, then report (`_report`), with the agent's stats. Every
+    result after the sentinel's seal held, a failed one too, says the agent ran (`ran`): its
+    entry point passed the credential's seal check and started the agent command, which is the
+    lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
+    agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
     status, answer, stats = _sealed(work, str(record["key"]))
     try:
@@ -1269,7 +1304,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
-    return _with_stats(result, stats)
+    ran = {**result, "ran": True}
+    if isinstance(result, Whole):  # a review's whole result stays beside it, for `main` to print
+        ran = Whole(ran, result.whole)
+    return _with_stats(ran, stats)
 
 
 def _report(
@@ -1344,20 +1382,28 @@ def _report(
         return {"outcome": "no-change", "head": before}
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
-        raise WorkerError(f"the remote branch {branch} is not at the pushed head")
+    # GitHub accepted the push: from here every failure still names the head pushed (`Pushed`),
+    # the lane's evidence of the push, a read of the branch after it that fails too.
+    try:
+        tip = git("ls-remote", url, ref, cwd=origin, url=url).split()[:1]
+    except WorkerError as error:
+        said = f"{head} was pushed to {branch}; reading the branch back: {error}"
+        raise Pushed(said, head) from error
+    if tip != [head]:
+        raise Pushed(f"{head} was pushed to {branch}, but the remote branch is not at it", head)
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
-        raise WorkerError(
-            f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
-        )
+        said = f"the agent command was stopped at its limit; its work was pushed to {branch}"
+        raise Pushed(f"{said} at {head}", head)
+    # Every result of work pushed names the head it pushed (`pushed`): the lane's evidence of
+    # the push, which it audits as the worker's (SY-DEC-028 (4).1).
     if mode == "build":
-        return {"outcome": "built", "head": head}
+        return {"outcome": "built", "head": head, "pushed": head}
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return unrelated
+        return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    return fixed
+    return {**fixed, "pushed": head}
 
 
 PROBE_OUTPUT = 160  # characters of one need's output
@@ -1455,10 +1501,13 @@ def _fit(result: dict[str, Any]) -> str:
     if _size(result) <= RESULT_BUDGET:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
+    # The evidence of what the worker did (its push, and that its agent ran) is kept.
+    kept = {key: result[key] for key in ("pushed", "ran") if key in result}
     return json.dumps(
         {
             "outcome": FAILED,
             "reason": f"the result does not fit the termination message ({size} bytes)",
+            **kept,
         },
         separators=(",", ":"),
     )
@@ -1508,6 +1557,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = {"outcome": FAILED, "reason": reason}
         if getattr(error, "timeout", False):
             result["timeout"] = True
+        if isinstance(pushed := getattr(error, "pushed", None), str):
+            result["pushed"] = pushed  # failed, but its work is on the branch
+        if getattr(error, "ran", False):
+            result["ran"] = True  # failed, but its agent ran on the Job's credential
         result = _with_stats(result, getattr(error, "stats", None))
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)

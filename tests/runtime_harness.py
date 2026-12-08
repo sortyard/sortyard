@@ -113,6 +113,11 @@ class World:
     red_once: set[str] = field(default_factory=set)
     red_always: set[str] = field(default_factory=set)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
+    # The API's credential store is on the Jobs' cluster (`world(stored=True)`): its credential
+    # Secrets are read there, by the API writing them and by the kernel's credential pool,
+    # which reads a stored credential to tell a retired format and drops the value at once
+    # (sortyard.services.credential_pool, SY-DEC-031; tests/test_lane_worker.py).
+    stored: bool = False
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -202,7 +207,9 @@ class World:
         the ledger."""
         self.fake.verify()
         assert self.cluster.violations == []
-        assert self.cluster.foreign_secret_reads == 0 and self.cluster.secret_data_answers == 0
+        if not self.stored:
+            assert self.cluster.foreign_secret_reads == 0
+            assert self.cluster.secret_data_answers == 0
         with self.connect() as conn:
             row = conn.execute("SELECT coalesce(json_agg(doc), '[]')::text FROM sortyard.event")
             ledger = str(row.fetchone())
@@ -273,10 +280,14 @@ async def world(
     tmp_path: pathlib.Path,
     adopted: str | None = VERIFY_TABLE,
     actions: Mapping[str, str] | None = None,
+    stored: bool = False,
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
-    (tests/verify_table.py) unless a test asks for the shipped default (None)."""
+    (tests/verify_table.py) unless a test asks for the shipped default (None). With `stored`,
+    Jobs run in the cluster the API's credential store writes to (as the chart has it: the
+    credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
+    credentials the API was given (SY-DEC-031); without it the two are separate fakes."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
@@ -303,7 +314,11 @@ async def world(
                 body = {"text": adopted, "reason": "the table these tests run on"}
                 reply = api.ws("POST", "/definitions/state-table/versions", "operator", body)
                 assert reply.status == 201, reply.body
-            with serving(fake) as github_url, FakeCluster() as cluster:
+            assert api.cluster is not None
+            jobs_cluster: contextlib.AbstractContextManager[FakeCluster] = (
+                contextlib.nullcontext(api.cluster) if stored else FakeCluster()
+            )
+            with serving(fake) as github_url, jobs_cluster as cluster:
                 repo = fake.repo(REPO)
                 fake.protect(repo, "main", [CHECK])
                 cluster.add_secret("model-api-key", {"MODEL_API_KEY": "the-lane-secret-value"})
@@ -342,6 +357,7 @@ async def world(
                 made = World(
                     api, local.engine, local.target, fake, repo, cluster, tmp_path, bare, env
                 )
+                made.stored = stored
                 yield made
                 made.verify()
         finally:

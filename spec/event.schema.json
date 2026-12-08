@@ -17,6 +17,10 @@
       "description": "The acting identity the actor is, when it acts through one; null when the principal acts directly. Absent on entries written before two-party audit.",
       "type": ["string", "null"]
     },
+    "run_id": {
+      "description": "The stage run a service account's action was taken on (SY-DEC-028 (4).1): the Event is on behalf of the principal that run is bound to. Absent on an Event no run applies to.",
+      "type": ["string", "null"]
+    },
     "object": {
       "type": "object",
       "required": ["kind", "id"],

@@ -1231,6 +1231,38 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
     return "fixed" if committed or outcome == "fixed" else "replied"
 
 
+#: Records a Job attempt's use of its stored credential: (tenant, item, stage, dispatch,
+#: attempt, Job name, the credential the Job holds with its provider).
+CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+#: Records what an ended Job attempt's own result shows its worker did: (tenant, item, stage,
+#: dispatch, attempt, Job name, {"report": the outcome it reported, "pushed": the head it
+#: pushed or None, "ran": whether its agent ran}).
+WorkerActs = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+#: The label of a worker Job naming the stage (build, fix, review) it runs: what an earlier
+#: Job's result is audited under when a later dispatch collects it before deleting it.
+STAGE_LABEL = "sortyard.dev/stage"
+
+
+def worker_acts(message: str) -> dict[str, Any] | None:
+    """What a Job's termination message shows its worker did: it reported (the outcome its
+    result names, a failed one too) and, when the result names a head it pushed, that it pushed
+    it. None for a message that is no result the worker wrote (none, cut short, not JSON)."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or not isinstance(result.get("outcome"), str):
+        return None
+    pushed = result.get("pushed")
+    return {
+        "report": result["outcome"][:40],
+        "pushed": pushed if isinstance(pushed, str) and _HEAD.fullmatch(pushed) else None,
+        # The agent ran: its entry point passed the credential's seal check, started the
+        # command and sealed the sentinel push read (sortyard.services.worker.push).
+        "ran": result.get("ran") is True,
+    }
+
+
 class Launcher:
     """The `executor` and `reviewer` owners and their observer. `clock` gives the time in
     seconds, for the age of a token."""
@@ -1253,9 +1285,18 @@ class Launcher:
         holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        used: CredentialUse | None = None,
+        acted: WorkerActs | None = None,
         full_log: FullLog | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Records the push and report an ended Job's own result shows (SY-DEC-028 (4).1): from
+        # that evidence, never from the outcome the workflow takes. None: none recorded.
+        self._acted = acted
+        # Records each Job attempt's use of the stored credential it was made with (SY-DEC-028
+        # (4).1): what the Job holds, not what was resolved for its run, once its own result
+        # says its agent ran on it. None: none recorded.
+        self._used = used
         # The lines of a dispatch's Job log, read to the end of the Job named (the kept log,
         # brought up to date first): where a review's whole result is read from. None: none
         # can be read, so a result that names a whole one is unreadable.
@@ -1405,7 +1446,12 @@ class Launcher:
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
         # locks held: no token of an earlier Job is live once the later Job is made.
-        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        for job in earlier:
+            # What an earlier Job that ended did (a build stopped at its limit that pushed
+            # after its stay ended, say) is audited before the Job and its result are deleted.
+            self._collect(tenant, item, job)
+        for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
@@ -1460,7 +1506,11 @@ class Launcher:
             "trace_id": trace_ids.trace_id(tenant, item),
             "span_id": trace_ids.span_id(tenant, item, "job", dispatch, attempt),
         }
-        labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
+        labels = {
+            ITEM_LABEL: item_label(tenant, item),
+            DISPATCH_LABEL: str(call["dispatch"]),
+            STAGE_LABEL: MODES[state],
+        }
         job = manifest(
             name,
             work.lane,
@@ -1591,6 +1641,7 @@ class Launcher:
             dispatch = int(stay["dispatch"])
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
+        self._audit(tenant, item, MODES[state], dispatch, name, status)
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
@@ -1625,6 +1676,46 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _audit(
+        self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus
+    ) -> None:
+        """Record what the ended Job `name` of `dispatch` shows its worker did: its report,
+        its push, and its use of the stored credential it holds when its agent ran on it. Each
+        is recorded once per Job attempt, however often it is seen."""
+        if (acts := worker_acts(status.message)) is None:
+            return
+        attempt = attempt_of(name, job_name(tenant, item, dispatch))
+        if self._acted is not None:
+            # The worker's report, and its push when its result names one: a failed Job's
+            # too (a build stopped at its limit pushes, then fails), whatever follows.
+            self._acted(tenant, item, stage, dispatch, attempt, name, acts)
+        used = self._used if acts["ran"] else None
+        held = self._jobs.get(name) if used is not None else None
+        if used is not None and held and (credential := _kept(held).get("credential")):
+            # The worker's evidence that its agent ran on the credential the Job holds
+            # (seal checked, command started): a Job whose pod never started, whose command
+            # could not be launched, or whose credential was refused, says no such thing and
+            # records no use.
+            given = {**credential, "provider": _kept(held).get("provider")}
+            used(tenant, item, stage, dispatch, attempt, name, given)
+
+    def _collect(self, tenant: str, item: str, name: str) -> None:
+        """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:
+        its stay may have ended before its result was read (it ran past the stay's limit), and
+        once it is deleted its result is gone. A Job still running has no result to read; a
+        Job made before Jobs were labelled with their stage is not audited."""
+        if self._acted is None and self._used is None:
+            return
+        held = self._jobs.get(name)
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        if stage not in set(MODES.values()) or not number.isdigit():
+            return
+        status = self._jobs.status(name)
+        if status is None or status.phase == RUNNING:
+            return
+        self._audit(tenant, item, str(stage), int(number), name, status)
 
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str

@@ -44,6 +44,12 @@ Three things happen here that no single adapter owns:
   person's granted request that sent the item there, else the item's latest run, else whoever
   admitted it) and resolves the credential it would run on; the binding and the credential's
   id and scope go on the recorded transition (`detail.stage_run`). Resolved, not enforced.
+  Its Event names the run's parties (SY-DEC-028 (4).1): the item workflow sending the item
+  there (an automatic fix after a review names its own inherited run), or taking it out on an
+  outcome, on behalf of the principal the run is bound to, with its acting identity and the
+  run's id, read from that stay's own run, not from the item's latest activity. What the
+  worker did is recorded from its Job's own result (`worker_acts`): its push when the result
+  names a pushed head, a failed result's too, and its report, as the worker's service account.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -76,7 +82,7 @@ from sortyard.kernel.item import (
     Record,
     register,
 )
-from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.ledger import ACTOR, Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import (
     CAPACITY_NEED,
@@ -137,6 +143,10 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+_STAY_RUN = (
+    "SELECT detail -> 'stage_run' FROM sortyard.item_run"
+    " WHERE (workspace_id, item_id, sequence, state) = (%s, %s, %s, %s)"
+)
 #: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
 #: what the transition records of it, or None (no binding).
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
@@ -225,6 +235,8 @@ def build(
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
+    credential_use: worker.CredentialUse | None = None,
+    worker_acts: worker.WorkerActs | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -239,7 +251,12 @@ def build(
     `exporter` sends it once the item has ended; without it nothing is kept or sent.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
-    records of it, or None when the run has no binding; none: no run is bound."""
+    records of it, or None when the run has no binding; none: no run is bound.
+    `credential_use` records each worker Job attempt's use of the stored credential it was
+    made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
+    (`worker.CredentialUse`); none: none recorded.
+    `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
+    stay's run (`worker.WorkerActs`); none: none recorded."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -279,6 +296,8 @@ def build(
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
+        used=credential_use,
+        acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
     )
     merged = merged_states(table)
@@ -422,6 +441,37 @@ def build(
             return transition
         return {**transition, "detail": {**transition["detail"], "stage_run": dict(run)}}
 
+    def parties(actor: Payload, run: Any) -> Payload | None:
+        if not isinstance(run, Mapping) or not run.get("principal_id") or not run.get("id"):
+            return None
+        return {
+            "actor": actor,
+            "on_behalf_of": {"kind": "principal", "id": run["principal_id"]},
+            "acting_identity_id": run.get("acting_identity_id"),
+            "run_id": run["id"],
+        }
+
+    def acted_on(tenant: str, item: str, transition: Payload) -> Payload | None:
+        """The stage run a transition of the item workflow acts on (SY-DEC-028 (4).1), and on
+        whose behalf: the run of the bound stay it sends the item into (an automatic fix after
+        a review's findings names the inherited fix run), else the run of the bound stay an
+        outcome takes it out of; each from that run's own stored binding, never the item's
+        latest actor. Its actor is the item workflow: what the worker did (its push and report)
+        is recorded from the Job's own result (`worker_acts`), never read off an outcome the
+        workflow took (a launcher's unrunnable is no Job's)."""
+        if transition["state"] in worker.MODES:
+            entered = parties(ACTOR, (transition.get("detail") or {}).get("stage_run"))
+            if entered is not None:
+                return entered
+        left = transition.get("from_state")
+        if stage_run and left in worker.MODES and transition.get("cause") == "outcome":
+            with connect() as conn:
+                row = conn.execute(
+                    _STAY_RUN, [tenant, item, int(transition["sequence"]) - 1, left]
+                ).fetchone()
+            return parties(ACTOR, None if row is None else row[0])
+        return None
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if (
@@ -439,7 +489,7 @@ def build(
                 named = {k: got[k] for k in ("provider", "model") if k in got}
                 transition = {**transition, "detail": {**transition["detail"], **named}}
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
-            ledger.record(transition)
+            ledger.record(transition, acted_on(tenant, item, transition))
             person = transition["owner"] == PERSON_OWNER
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.

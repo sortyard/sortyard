@@ -128,7 +128,15 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
                 assert follow.code is None and follow.thread.is_alive()
                 gate.touch()  # the agent ends
                 await running
-                await drive(w, service, lambda: w.states().get(ITEM) == "decision", "the decision")
+                # The build changed nothing: the item stops for a person. The table may not
+                # answer no-change, so the engine's decide step escalates it in the pass that
+                # asks, not paced by this test: it is seen in decision or already escalated.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states().get(ITEM) in ("decision", "escalated"),
+                    "the decision",
+                )
                 for _ in range(100):  # the stay has closed: the log ends
                     if follow.code is not None:
                         break

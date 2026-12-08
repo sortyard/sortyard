@@ -375,6 +375,10 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
         stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # SY-DEC-028 (4).1: each Job attempt's use of its stored credential, once its agent ran.
+        credential_use=credential_precedence.credential_uses(connect),
+        # And the push and report each ended Job's own result shows, on behalf of its run.
+        worker_acts=credential_precedence.worker_acts(connect),
         connect=connect,
         lanes=settings.lanes,
         github=github,

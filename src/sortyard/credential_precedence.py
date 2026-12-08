@@ -742,7 +742,7 @@ def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> di
         " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id,"
         " (a.doc ->> 'ts')::timestamptz AS at, a.action IS DISTINCT FROM 'delete' AS wrote"
         " FROM sortyard.audit_log a WHERE a.doc -> 'object' ->> 'kind' = 'credential'"
-        " AND a.doc -> 'object' ->> 'id' = ANY(%s)"
+        " AND a.doc -> 'object' ->> 'id' = ANY(%s) AND a.action IN ('create', 'update', 'delete')"
         " UNION ALL"
         " SELECT s.slot, f.workspace_id, f.created_at, true"
         " FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
@@ -1217,13 +1217,24 @@ def run_id_of(workspace_id: str, item_id: str, stage: str, dispatch: int) -> str
     return f"run-{digest.hexdigest()[:40]}"
 
 
-def _principal(conn: Conn, workspace_id: str, actor: Any) -> str | None:
-    """The workspace member an action's actor ({"kind": "operator", "id": ...}) is; None for
-    any other (an agent, a role binding's token naming no principal)."""
-    if not isinstance(actor, Mapping) or actor.get("kind") != "operator":
+def _principal(conn: Conn, workspace_id: str, actor: Any) -> tuple[str, str | None] | None:
+    """The workspace member an action's actor is, and the acting identity it acted through:
+    (principal id, None) for a person acting directly ({"kind": "operator", "id": ...}),
+    (principal id, identity id) for one of a member's acting identities ({"kind": "identity",
+    ...}, not revoked); None for any other (an agent, a role binding's token naming no
+    principal)."""
+    if not isinstance(actor, Mapping):
+        return None
+    if actor.get("kind") == "identity":
+        identity = p.get_identity(conn, workspace_id, str(actor.get("id", "")))
+        if identity is None or identity.revoked_at is not None:
+            return None
+        owner = p.member(conn, workspace_id, identity.principal_id)
+        return None if owner is None else (owner.principal_id, identity.id)
+    if actor.get("kind") != "operator":
         return None
     found = p.member(conn, workspace_id, str(actor.get("id", "")))
-    return None if found is None else found.principal_id
+    return None if found is None else (found.principal_id, None)
 
 
 def _admitted_by(conn: Conn, workspace_id: str, item_id: str) -> Any:
@@ -1268,7 +1279,8 @@ def record_stage_run(
                 workspace_id=workspace_id,
                 item_id=item_id,
                 stage=stage,
-                principal_id=requester,
+                principal_id=requester[0],
+                acting_identity_id=requester[1],
                 action=REQUEST_ACTION[stage],
                 run_id=run_id,
             )
@@ -1283,11 +1295,148 @@ def record_stage_run(
                 workspace_id=workspace_id,
                 item_id=item_id,
                 stage=stage,
-                principal_id=admitter,
+                principal_id=admitter[0],
+                acting_identity_id=admitter[1],
                 action="start",
                 run_id=run_id,
             )
     return run, resolve_run(conn, run.id, secrets=secrets)
+
+
+#: The service account a stage run's worker Job acts as (the `sortyard-worker` entry point):
+#: its push and report, and its use of the run's credential, are this actor's, on behalf of
+#: the principal the run is bound to (SY-DEC-028 (4).1).
+WORKER = {"kind": "agent", "id": "sortyard-worker"}
+
+
+def run_parties(run: Run) -> dict[str, Any]:
+    """What an action a service account takes on ``run`` records besides its actor: the
+    principal the run is bound to, its acting identity (None when the principal started it
+    directly) and the run, from the run's own stored binding."""
+    return {
+        "on_behalf_of": {"kind": "principal", "id": run.binding.principal_id},
+        "acting_identity_id": run.binding.acting_identity_id,
+        "run_id": run.id,
+    }
+
+
+def record_credential_use(
+    conn: Conn,
+    *,
+    workspace_id: str,
+    item_id: str,
+    stage: str,
+    dispatch: int,
+    attempt: int,
+    job: str,
+    credential: Mapping[str, Any],
+) -> bool:
+    """A worker Job attempt's use of the stored credential it was made with (``credential``:
+    the launcher's choice the Job holds, its ``slot`` the credential's id), recorded once per
+    attempt: an AuditLog entry (action ``use``) and its Event naming the credential by id and
+    scope (never its value), by the worker's service account on behalf of the principal the
+    stay's run is bound to, with its acting identity and the run, from the run's stored binding.
+    What the resolver chose is not what is recorded: only what a Job was made to run on, once
+    the Job's own result says its agent ran on it (seal checked, command started).
+    Nothing is recorded for a Job on no stored credential or a stay whose run has no binding;
+    answers whether a use was recorded."""
+    slot = str(credential.get("slot") or "")
+    if not slot or stage not in MODEL_STAGES:
+        return False
+    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    if run is None:
+        return False
+    used = conn.execute(
+        "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'use'"
+        " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
+        [run.workspace_id, run.id, job],
+    ).fetchone()
+    if used is not None:
+        return False
+    row = conn.execute(
+        "SELECT scope FROM sortyard.model_credential WHERE id = %s", [slot]
+    ).fetchone()
+    # A slot the registry has no row for is the store's own: the credential workspace's.
+    scope = WORKSPACE if row is None else str(row[0])
+    named = {"credential_id": slot, "credential_scope": scope}
+    store.record(
+        conn,
+        run.workspace_id,
+        dict(WORKER),
+        "credential",
+        slot,
+        action="use",
+        transition="use",
+        before=None,
+        after={
+            **named,
+            "provider": credential.get("provider"),
+            "stage": run.stage,
+            "item_id": run.item_id,
+            "attempt": attempt,
+            "job": job,
+        },
+        facts={**named, "attempt": attempt},
+        channel="system",
+        **run_parties(run),
+    )
+    return True
+
+
+def record_worker_acts(
+    conn: Conn,
+    *,
+    workspace_id: str,
+    item_id: str,
+    stage: str,
+    dispatch: int,
+    attempt: int,
+    job: str,
+    acts: Mapping[str, Any],
+) -> list[str]:
+    """What a worker Job attempt's own result shows it did on its stay's run (SY-DEC-028
+    (4).1): its push, when the result names the head it pushed (a failed result's too: a build
+    stopped at its limit pushes, then fails), and its report of the outcome. Each is an AuditLog
+    entry (action ``push`` or ``report``) and its Event, by the worker's service account on
+    behalf of the principal the run is bound to, with its acting identity and the run, from the
+    run's stored binding; recorded once per attempt. Nothing for a stay whose run has no
+    binding; answers the actions recorded."""
+    if stage not in MODEL_STAGES:
+        return []
+    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    if run is None:
+        return []
+    done: list[str] = []
+    pushed, reported = acts.get("pushed"), acts.get("report")
+    for action, after in (
+        ("push", {"head": pushed} if isinstance(pushed, str) and pushed else None),
+        ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
+    ):
+        if after is None:
+            continue
+        seen = conn.execute(
+            "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = %s"
+            " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
+            [run.workspace_id, action, run.id, job],
+        ).fetchone()
+        if seen is not None:
+            continue
+        store.record(
+            conn,
+            run.workspace_id,
+            dict(WORKER),
+            "item",
+            run.item_id,
+            action=action,
+            transition=action,
+            before=None,
+            after={**after, "stage": run.stage, "attempt": attempt, "job": job},
+            facts={**after, "attempt": attempt},
+            channel="system",
+            **run_parties(run),
+        )
+        done.append(action)
+    return done
 
 
 def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
@@ -1332,3 +1481,63 @@ def stage_runs(
         return None if got is None else run_record(*got)
 
     return stage_run
+
+
+def credential_uses(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], bool]:
+    """The lane launcher's `used` (sortyard.lane.worker.CredentialUse): `record_credential_use`
+    of a worker Job attempt whose result says its agent ran, in its own transaction."""
+
+    def used(
+        tenant: str,
+        item: str,
+        stage: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        credential: Mapping[str, Any],
+    ) -> bool:
+        with connect() as conn:
+            return record_credential_use(
+                conn,
+                workspace_id=tenant,
+                item_id=item,
+                stage=stage,
+                dispatch=dispatch,
+                attempt=attempt,
+                job=job,
+                credential=credential,
+            )
+
+    return used
+
+
+def worker_acts(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], list[str]]:
+    """The lane launcher's `acted` (sortyard.lane.worker.WorkerActs): `record_worker_acts` of
+    a worker Job attempt that ended, in its own transaction."""
+
+    def acted(
+        tenant: str,
+        item: str,
+        stage: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        acts: Mapping[str, Any],
+    ) -> list[str]:
+        with connect() as conn:
+            return record_worker_acts(
+                conn,
+                workspace_id=tenant,
+                item_id=item,
+                stage=stage,
+                dispatch=dispatch,
+                attempt=attempt,
+                job=job,
+                acts=acts,
+            )
+
+    return acted
