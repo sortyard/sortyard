@@ -571,7 +571,10 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     decision states' answers sent as they are, unchecked and with no kind."""
     offered = next((dict(s.answers) for s in table.states.values() if s.decision), {})
     if offered:
-        by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in offered}
+        # Every cause a question can have reads its answers as the API does: one the table does
+        # not name takes the limit's, and none when the table lists no limit (or no request).
+        causes = [*offered, *(c for c in ("limit", "request") if c not in offered)]
+        by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in causes}
     else:
         decided = sorted({a for s in table.states.values() if s.decision for a in s.next})
         by_cause = {"": tuple(decided)}
@@ -598,9 +601,11 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
 def _occurring(table: states.StateTable, name: str) -> Callable[[str], bool] | None:
     """Which causes a question can have at person-owned state `name`, by how an item enters it
     (sortyard.kernel.item): a decision's on-repeat answer that leads there records the question
-    the decision was asked (`need`), so any cause but request; any other way in (the initial
-    state, a work state's move or default, a decision's other answers, or any answer of a
-    version 1 table, whose policy answers record none) records none, so request alone. A back
+    the decision was asked (`need`), so any cause but request (and request too on a version 1
+    table, whose policy answers record none); a decision's other answers record none or keep
+    the question the item held when it was asked (an answer that brings no detail of its own
+    keeps the item's), so any cause; any other way in (the initial state, a work state's move
+    or default) records none, so request alone. A back
     answer (@origin, @asked, @fix) returns to a stay as it was and adds no cause. None: the
     table has no way in, and every cause is checked."""
     asked, plain = False, name == table.initial
@@ -614,7 +619,9 @@ def _occurring(table: states.StateTable, name: str) -> Callable[[str], bool] | N
                     asked = True
                     plain = plain or table.version < 2
                 else:
-                    plain = True
+                    # An answer with no detail of its own (wait, resume, a table's or policy's
+                    # answer) keeps the item's: the question it was asked with goes on with it.
+                    asked = plain = True
         elif name in state.next.values() or (default is not None and default.to == name):
             plain = True
     if not (asked or plain):

@@ -396,3 +396,45 @@ def test_a_cause_no_item_at_the_person_state_can_have_needs_no_answer(api: Api) 
     refused_naming(r, "escalated")
     assert "cause request" in str(r.body)
     assert rows(api) == held
+
+
+#: The shipped table whose decision lists answers for a request alone: any other question (a
+#: limit's, an outcome's) is offered none, as requestItemChange offers them.
+REQUEST_ONLY = TABLE.split("[states.decision.answers]")[0] + (
+    '[states.decision.answers]\nrequest = ["withdraw"]\n\n[states.escalated]'
+    + TABLE.split("[states.escalated]", 1)[1]
+)
+#: The shipped table with a second person-owned state, held, that wait leads to: an item waits
+#: there with the question it was asked with, which wait brings no detail to replace.
+WAIT_HELD = TABLE.replace('wait = "waiting", escalate', 'wait = "held", escalate', 1).replace(
+    "[states.escalated]",
+    '[states.held]\nowner = "person"\nslot = "release"\n'
+    'limit = { by = "need", otherwise = "24h" }\n'
+    'default = { to = "decision", action = "unanswered" }\nreason = "person-must-answer"\n'
+    'next = { answered = "decision" }\n\n[states.escalated]',
+    1,
+)
+
+
+@requires_postgres
+def test_a_question_offered_no_answer_or_carried_into_a_person_state_is_asked(api: Api) -> None:
+    """A table whose decision offers an escalated question no answer is refused, whatever the
+    policy; and a person-owned state a plain answer (wait) leads to keeps the question the item
+    was asked with, so a policy granting there only an answer no question takes (recheck) is
+    refused, naming that state."""
+    proj = with_project(api, "proj-ask-7")
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": REQUEST_ONLY, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause limit" in str(r.body)
+    assert REQUEST_ONLY != TABLE and WAIT_HELD != TABLE
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": WAIT_HELD, "project_id": proj})
+    assert r.status == 201, r.body
+    recheck_held = asked_by("operator", state="escalated") + (
+        '\n[[rules]]\nstate = "held"\ncause = "request"\nrequest = "recheck"\n'
+        'answer = "recheck"\nreverse = "Wait again."\n'
+    )
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": recheck_held, "project_id": proj})
+    refused_naming(r, "held")
+    assert "cause no-change" in str(r.body)
+    assert rows(api) == held + 1
