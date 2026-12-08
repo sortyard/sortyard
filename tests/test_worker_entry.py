@@ -1799,6 +1799,42 @@ def answered(**answers: Any) -> str:
 STALE = {"answer": "stale", "reason": "already `x = 1` at this head"}
 
 
+def test_an_answers_line_with_a_stray_closing_brace_is_still_read(tmp_path: pathlib.Path) -> None:
+    """Seen on 12-08 (sy-two-party-audit-run-binding-2, dispatch 27): a fix committed the fixes
+    of all three findings and answered each, but its answers line ended `}}}`, one brace too
+    many; the line was not read and every finding went to a person unanswered. An object
+    followed only by closing braces is read as that object; anything else after it is not."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    detail = {"finding": "naming", "findings": HANDED}
+    ok = answered(naming={"answer": "fixed"}, leak={"answer": "fixed"}, order={"answer": "fixed"})
+    fix = brief(
+        bare,
+        "fix",
+        agent_command(tmp_path, "commit-say:fix.txt:" + ok + "}"),
+        finding=detail,
+        answers=HANDED,
+    )
+    status, text = run_worker(tmp_path / "a", fix)
+    said = json.loads(text)
+    assert status == 0 and said["outcome"] == "fixed", said
+    assert said["answers"]["codes"] == "f,f,f" and said["head"] != before
+    # Not a stray brace: text after the object, or any space JSON does not have, is not read.
+    lenient = {"stray_braces": True}
+    assert entry._said(ok + " and more", "answers", **lenient) is None
+    assert entry._said("\u00a0" + ok + "}", "answers", **lenient) is None
+    assert entry._said(ok + "}}", "answers", **lenient) == json.loads(ok)["answers"]
+    # Only the fix's answers read so, and only when no line is a valid object: a brace-ended
+    # line never overrides a valid answers line, and other reports are never read so.
+    valid = answered(naming={"answer": "fixed"})
+    assert entry._said(valid + "\n" + ok + "}", "answers", **lenient) == {
+        "naming": {"answer": "fixed"}
+    }
+    assert entry._said(ok + "}", "answers") is None
+    missing = json.dumps({"missing-dependency": {"need": "tool:x"}}) + "}"
+    assert entry._said(missing, "missing-dependency") is None
+
+
 def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
