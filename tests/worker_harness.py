@@ -115,6 +115,11 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
     _, name, said = action.split(":", 2)
     commit(name)
     print(said)
+elif action.startswith("reset-commit-say:"):  # reset the branch, commit there, then answer
+    _, to, name, said = action.split(":", 3)
+    git("reset", "-q", "--hard", to)
+    commit(name)
+    print(said)
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
     answer_the_brief()

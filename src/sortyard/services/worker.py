@@ -1329,7 +1329,10 @@ def _report(
         # it. The reason is cut until the serialized result fits, as a review's findings
         # are: cut by characters alone it can still outgrow the termination message once
         # escaped, and Kubernetes would cut the message itself, losing the result whole.
-        if int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) > 0:
+        # Only commits on top of the head it began from: a stuck fix that reset behind it
+        # would drop earlier rounds' work from the branch, so it pushes nothing.
+        ahead = int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) > 0
+        if ahead and _descends(origin, before, head):
             _push_head(url, origin, branch, ref, seen, head)
         else:
             head = before
@@ -1362,6 +1365,17 @@ def _report(
         return unrelated
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     return fixed
+
+
+def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
+    """Whether `head` has `before` among its ancestors (it only adds commits on top of it)."""
+    done = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", before, head],
+        cwd=origin,
+        capture_output=True,
+        check=False,
+    )
+    return done.returncode == 0
 
 
 def _push_head(url: str, origin: pathlib.Path, branch: str, ref: str, seen: str, head: str) -> None:

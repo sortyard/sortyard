@@ -1590,6 +1590,21 @@ def test_a_stuck_fix_pushes_what_it_committed_and_reports_that_head(
     status, text = run_worker(tmp_path / "job-2", idle)
     assert (status, json.loads(text)["head"]) == (0, start)
     assert remote_head(other, BRANCH) == start
+    # A stuck fix that reset behind the head it began from and committed there pushes
+    # nothing: earlier rounds' work is never dropped from the branch.
+    (tmp_path / "third").mkdir()
+    third = make_remote(tmp_path / "third")
+    tip = push_branch(tmp_path / "third", third, "one.txt", "two.txt")
+    reset = brief(
+        third,
+        "fix",
+        agent_command(tmp_path, "reset-commit-say:HEAD~1:other.txt:" + stuck),
+        finding={"finding": "k"},
+        history=[{"state": "building", "outcome": "built", "head": tip}],
+    )
+    status, text = run_worker(tmp_path / "job-3", reset)
+    assert (status, json.loads(text)["head"]) == (0, tip)
+    assert remote_head(third, BRANCH) == tip
 
 
 def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
