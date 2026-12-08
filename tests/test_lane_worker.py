@@ -160,10 +160,11 @@ def world(config: WorkerConfig | None = None) -> Iterator[World]:
         cluster.add_secret("model-api-key", {"MODEL_API_KEY": LANE_SECRET_VALUE})
         made = World(cluster, config or WorkerConfig(agents=AGENTS))
         yield made
-        # Whatever a test did, it stayed inside the Kubernetes contract, read no Secret's
-        # data, and no lane secret value travelled in a request.
+        # Whatever a test did, it stayed inside the Kubernetes contract, read no Secret's data
+        # but a Job's own per-job secret (its tokens, to revoke them), and no lane secret value
+        # travelled in a request.
         assert cluster.violations == []
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0 and cluster.secret_data_answers == 0
         sent = json.dumps([exchange.request for exchange in cluster.exchanges])
         assert LANE_SECRET_VALUE not in sent
 
@@ -1754,7 +1755,7 @@ def _allow_claude_reads(w: World) -> None:
     """The pool reads a byos/claude credential (kernel-side, as the Codex keeper does) to tell
     one of the retired format; no other kind's is read, which every other test holds."""
     assert w.cluster.secret_data_reads > 0
-    w.cluster.secret_data_reads = 0
+    w.cluster.secret_data_reads = w.cluster.foreign_secret_reads = 0
 
 
 @requires_postgres

@@ -123,6 +123,9 @@ class FakeCluster:
     secret_data_reads: int = 0
     # Answers to a Secret patch that carried its data (the patch did not ask for metadata only).
     secret_data_answers: int = 0
+    # Of those reads, the ones of a Secret that is not a Job's own per-job secret (a lane's
+    # secret, a stored credential): the launcher reads a per-job secret's tokens to revoke them.
+    foreign_secret_reads: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
@@ -275,12 +278,14 @@ class FakeCluster:
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
         if method == "DELETE":
-            # A uid precondition, as the API server holds it: 409 Conflict on another object.
-            uid = ((request or {}).get("preconditions") or {}).get("uid")
-            if uid is not None and uid != current["metadata"].get("uid"):
-                return self._status(
-                    409, "Conflict", f'{resource}s "{name}": the precondition on uid failed'
-                )
+            # A uid precondition, as the API server holds it: 409 Conflict on another object;
+            # and a resourceVersion one: 409 Conflict on another version of the object.
+            pre = (request or {}).get("preconditions") or {}
+            for key in ("uid", "resourceVersion"):
+                if pre.get(key) is not None and pre[key] != current["metadata"].get(key):
+                    return self._status(
+                        409, "Conflict", f'{resource}s "{name}": the precondition on {key} failed'
+                    )
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
@@ -332,6 +337,9 @@ class FakeCluster:
                     "metadata": copy.deepcopy(current["metadata"]),
                 }
             self.secret_data_reads += 1
+            owners = current["metadata"].get("ownerReferences") or ()
+            if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                self.foreign_secret_reads += 1  # not a Job's own per-job secret
         return 200, copy.deepcopy(current)
 
     def _log(self, pod_name: str, query: dict[str, str]) -> tuple[int, Any]:

@@ -14,7 +14,8 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
 from typing import Any
 
@@ -182,6 +183,34 @@ class ItemSpec:
     scope: Mapping[str, Any] = field(default_factory=dict)
 
 
+class Hold:
+    """A stay held open by `Items.holding_open`: true when it was open as the hold began."""
+
+    _QUERY = (
+        "SELECT i.state_kind = ANY(%s) AND r.dispatch IS NOT DISTINCT FROM %s"
+        " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s FOR SHARE OF i"
+    )
+
+    def __init__(self, conn: Conn, args: tuple[Any, ...]) -> None:
+        self._conn, self._args = conn, args
+        self._open = self._asked()
+
+    def __bool__(self) -> bool:
+        return self._open
+
+    def still(self) -> bool:
+        """Whether the stay is open and held open now, asked on the hold's own connection and
+        transaction: an error when the connection, and with it the row's lock, was lost (a
+        PostgreSQL restart or failover), so the workflow may have closed the stay since."""
+        return self._open and self._asked()
+
+    def _asked(self) -> bool:
+        row = self._conn.execute(self._QUERY, self._args).fetchone()
+        return bool(row and row[0])
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -215,6 +244,44 @@ class Items:
                 " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
                 (list(OPEN_KINDS),),
             ).fetchall()
+
+    def stay_open(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Whether the item's current stay is open and is the one of `dispatch`: a worker Job of
+        any other dispatch belongs to a closed stay (SY-DEC-040 P11, plan item X2)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+                "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+                " WHERE i.workspace_id = %s AND i.id = %s AND i.state_kind = ANY(%s)"
+                "   AND r.dispatch = %s",
+                (tenant, item, list(OPEN_KINDS), dispatch),
+            ).fetchone()
+        return row is not None
+
+    @contextmanager
+    def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[Hold]:
+        """Whether the stay of `dispatch` is the item's open one (as `stay_open`: the `Hold` is
+        true), with the item's row share-locked while the block runs: the workflow moves the
+        item (an UPDATE of its row) only once the block is done, so the stay cannot close inside
+        it. A token the block mints and hands to the stay's Job is handed while the stay is
+        open, never across its closing (SY-DEC-040 P11, plan item X2). The lock goes with its
+        connection (a restart or failover of PostgreSQL): `Hold.still` says whether it held."""
+        with self._connect() as conn, conn.transaction():
+            hold = Hold(conn, (list(OPEN_KINDS), dispatch, tenant, item))
+            yield hold
+
+    @contextmanager
+    def serial(self, tenant: str, item: str) -> Iterator[None]:
+        """Hold the item's lock (a session advisory lock) while the block runs: the lane's
+        launches and observations of one item's worker Jobs run one at a time, in every process
+        (SY-DEC-040 P11, plan item X2). Released when the block ends, or with its connection."""
+        key = f"sortyard.worker:{tenant}/{item}"
+        with self._connect() as conn:
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
+            try:
+                yield
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
 
     def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
         """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,
