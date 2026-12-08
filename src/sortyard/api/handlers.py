@@ -2611,6 +2611,12 @@ def answer_checked(
             scope = scopes.of(brought.get("scope"), row["repository"])
             held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
         carried["carries"] = [f["index"] for f in held]
+    elif answer == "direct" and question is not None and _held_detail(question):
+        # A person's words for a review the fix-diff rule held go on with that review's held
+        # findings (the lead, 12-08 12:20 PM ET): the workflow hands them to the fix whole,
+        # which answers each by key. Marked on the request, so a request from before this was
+        # read replays as it was (Temporal keeps the signal's input in the history).
+        carried["carry_held"] = True
     elif answer == "re-scope" and question is not None and cause == UNKNOWN_NEED:
         # A need the lane file does not declare stopped the work (G3), perhaps a fix of a
         # review's findings: the fix the answer starts goes on with the findings that fix was

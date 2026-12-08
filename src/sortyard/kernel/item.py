@@ -790,17 +790,19 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
                 carry = detail.pop("carry", None)
+                carry_held = detail.pop("carry_held", None) is True
                 if isinstance(carry, list):  # the findings a person's answer goes on with
                     detail["findings"] = [
                         handed[n] for n in carry if isinstance(n, int) and 0 <= n < len(handed)
                     ]
-                elif "finding" in detail and (held_found := _held_review_findings(question)):
-                    # A person's words for a review the fix-diff rule held (direct, re-scope)
-                    # go on with that review's held findings, whole as the reviewer wrote them
-                    # (key, kind, text, anchor): the fix answers each by key, and one of kind
-                    # security or data-loss not settled comes back to a person. Without them
-                    # the fix had only the person's summary of one instance (12-08, two items
-                    # each needed a second person round for a narrower re-raise).
+                elif carry_held and (held_found := _held_review_findings(question)):
+                    # A person's direct on a review the fix-diff rule held (the request marks
+                    # it, so an answer from before this replays unchanged) goes on with that
+                    # review's held findings, whole as the reviewer wrote them (key, kind,
+                    # text, anchor): the fix answers each by key, and one of kind security or
+                    # data-loss not settled comes back to a person. Without them the fix had
+                    # only the person's summary of one instance (12-08, two items each needed
+                    # a second person round for a narrower re-raise).
                     detail["findings"] = held_found
                 elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
                     # A need the lane file does not declare stopped the work (G3), perhaps a fix

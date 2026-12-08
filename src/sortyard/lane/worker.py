@@ -995,6 +995,16 @@ def fix_diff_bounded(
         return {**reply, "detail": {**detail, "fix_diff": record}}
     held = [f for f in findings if f.get("kind") in BLOCKING or str(f.get("key")) in graves]
     held += reraised
+    # A re-raised earlier finding keeps the blocking kind the first review gave it, whatever the
+    # review of the fix calls it now: what a person's direct hands the fix, and what the fix's
+    # answer is judged by, is that kind.
+    first = {str(f.get("key")): f.get("kind") for f in earlier if f.get("kind") in BLOCKING}
+    held = [
+        {**f, "kind": first[str(f.get("key"))]}
+        if f.get("kind") not in BLOCKING and str(f.get("key")) in first
+        else f
+        for f in held
+    ]
     noticed = [
         *(f for f in detail.get("noticed") or [] if f not in reraised),
         *(f for f in findings if f not in held),

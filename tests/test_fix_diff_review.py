@@ -246,6 +246,9 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
     def fixes(w: World) -> list[dict[str, Any]]:
         return [b for b in w.ran if b["mode"] == "fix"]
 
+    def reviews(w: World) -> list[dict[str, Any]]:
+        return [b for b in w.ran if b["mode"] == "review"]
+
     async def scenario() -> None:
         actions = {
             "build": "commit:feature.txt",
@@ -265,6 +268,7 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
                 reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
                 assert reply.status in (200, 201, 202), reply.body
                 await drive(w, service, lambda: len(fixes(w)) == 2, "the directed fix")
+                await drive(w, service, lambda: len(reviews(w)) == 3, "the directed fix's review")
             finally:
                 await service.kill()
             directed = fixes(w)[1]
@@ -281,5 +285,22 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
             assert "fix its cause, not only that instance" in text
             assert "The acceptance test covers the class" in text
             assert "Fix this finding and nothing else" not in text
+            # The review of the directed fix checks the findings that fix was handed (the held
+            # one), not the first review's.
+            third = reviews(w)[2]["text"]
+            assert '"key": "leak"' in third and '"key": "keep-me"' not in third, third
 
     asyncio.run(scenario())
+
+
+def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> None:
+    """A finding the first review called security, re-raised by the review of the fix under
+    kind "other", is held as security: what a person's direct hands the fix, and what its
+    answer is judged by."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    earlier = [{"key": "token-in-log", "text": "t", "kind": "security"}]
+    again = {"head": "a" * 40, "findings": [{"key": "token-in-log", "text": "u", "kind": "other"}]}
+    held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
+    assert held is not None and held["outcome"] == "unrunnable"
+    assert held["detail"]["findings"] == [{"key": "token-in-log", "text": "u", "kind": "security"}]
