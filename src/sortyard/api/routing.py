@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, unquote
 
 import psycopg
 
-from sortyard.api import auth, credentials, handlers, permissions, signin
+from sortyard.api import auth, credentials, handlers, permissions, signin, store
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
@@ -53,6 +53,12 @@ def match(method: str, path: str) -> tuple[permissions.Operation, dict[str, str]
 
 def problem(error: ApiError) -> Answer:
     return Answer(error.status, error.problem(), PROBLEM)
+
+
+def header(headers: Mapping[str, str], name: str) -> str | None:
+    """A request header by name, in any casing (HTTP header names are case-insensitive)."""
+    wanted = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == wanted), None)
 
 
 def bearer(headers: Mapping[str, str]) -> str | None:
@@ -173,6 +179,12 @@ def _authorized(
                     "session_changed",
                 )
             )
+    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
+    if identity_id:
+        try:
+            principal = auth.act_as(conn, principal, identity_id)
+        except ApiError as error:
+            return problem(error)
     if principal.role not in op.roles:
         return problem(
             ApiError(
@@ -206,8 +218,13 @@ def _authorized(
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
-        with conn.transaction():
+        with conn.transaction(), store.caller(principal.actor, auth.on_behalf_of(conn, principal)):
             reply = handlers.HANDLERS[op.operation_id](request)
+            read = PROTECTED_READS.get(op.operation_id)
+            if read is not None and 200 <= reply.status < 300:
+                kind, param = read
+                oid = params.get(param) if param else workspace_id
+                store.audit_read(conn, workspace_id, principal.actor, kind, oid or workspace_id)
         if request.after_commit:
             conn.commit()  # what the handler wrote is seen before what waited for it is done
             for then in request.after_commit:
@@ -215,6 +232,17 @@ def _authorized(
     except ApiError as error:
         return problem(error)
     return Answer(reply.status, reply.body, JSON)
+
+
+#: The reads of protected resources (SY-DEC-028 (4)): each answered one writes an AuditLog
+#: entry, action ``read``, naming the resource kind and id (the path parameter named here, or
+#: the workspace for a workspace-wide resource) and both parties, never the content.
+PROTECTED_READS: dict[str, tuple[str, str | None]] = {
+    "getItem": ("item", "item_id"),
+    "getItemLog": ("item_log", "item_id"),
+    "getView": ("view", "view_id"),
+    "listCredentials": ("credentials", None),
+}
 
 
 # The largest body an operation reads, where it is capped: the service refuses a longer one

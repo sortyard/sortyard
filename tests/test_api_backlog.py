@@ -454,6 +454,7 @@ def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
         audited = conn.execute(
             "SELECT count(*) FROM sortyard.audit_log"
             ' WHERE doc -> \'object\' = \'{"kind": "item", "id": "ad-1"}\'::jsonb'
+            " AND doc ->> 'action' <> 'read'"  # the getItem above is audited as a read
         ).fetchone()
     assert audited is not None and audited[0] == 1
     # Admitted: neither changed, ranked nor dropped any more.
