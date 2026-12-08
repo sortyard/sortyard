@@ -115,6 +115,11 @@ if action.startswith("commit-say:"):  # commit the file, then answer the rest
     _, name, said = action.split(":", 2)
     commit(name)
     print(said)
+elif action.startswith("reset-commit-say:"):  # reset the branch, commit there, then answer
+    _, to, name, said = action.split(":", 3)
+    git("reset", "-q", "--hard", to)
+    commit(name)
+    print(said)
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
     answer_the_brief()
@@ -155,6 +160,15 @@ elif action.startswith("fix-or-stuck:"):
         for r in rounds
     ):
         print(json.dumps({"outcome": "stuck", "reason": "the same finding came back after a fix"}))
+    else:
+        commit(action.split(":", 1)[1])
+        answer_the_brief()
+elif action.startswith("stuck-until-answered:"):
+    # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
+    # then it commits a repair and answers the findings it was handed.
+    handed = brief()
+    if not (handed.get("finding") or {}).get("answered"):
+        print(json.dumps({"outcome": "stuck", "reason": "cannot tell how to fix it"}))
     else:
         commit(action.split(":", 1)[1])
         answer_the_brief()
