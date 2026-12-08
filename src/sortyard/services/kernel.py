@@ -377,6 +377,8 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
         # SY-DEC-028 (4).1: each Job attempt's use of the stored credential it was made with.
         credential_use=credential_precedence.credential_uses(connect),
+        # And the push and report each ended Job's own result shows, on behalf of its run.
+        worker_acts=credential_precedence.worker_acts(connect),
         connect=connect,
         lanes=settings.lanes,
         github=github,

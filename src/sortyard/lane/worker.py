@@ -1181,6 +1181,27 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
 #: Records a Job attempt's use of its stored credential: (tenant, item, stage, dispatch,
 #: attempt, Job name, the credential the Job holds with its provider).
 CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+#: Records what an ended Job attempt's own result shows its worker did: (tenant, item, stage,
+#: dispatch, attempt, Job name, {"report": the outcome it reported, "pushed": the head it
+#: pushed or None}).
+WorkerActs = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+
+
+def worker_acts(message: str) -> dict[str, Any] | None:
+    """What a Job's termination message shows its worker did: it reported (the outcome its
+    result names, a failed one too) and, when the result names a head it pushed, that it pushed
+    it. None for a message that is no result the worker wrote (none, cut short, not JSON)."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or not isinstance(result.get("outcome"), str):
+        return None
+    pushed = result.get("pushed")
+    return {
+        "report": result["outcome"][:40],
+        "pushed": pushed if isinstance(pushed, str) and _HEAD.fullmatch(pushed) else None,
+    }
 
 
 class Launcher:
@@ -1206,8 +1227,12 @@ class Launcher:
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
         used: CredentialUse | None = None,
+        acted: WorkerActs | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Records the push and report an ended Job's own result shows (SY-DEC-028 (4).1): from
+        # that evidence, never from the outcome the workflow takes. None: none recorded.
+        self._acted = acted
         # Records each Job attempt's use of the stored credential it was made with (SY-DEC-028
         # (4).1): what the Job holds, not what was resolved for its run. None: none recorded.
         self._used = used
@@ -1483,6 +1508,11 @@ class Launcher:
             dispatch = int(stay["dispatch"])
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
+        if self._acted is not None and (acts := worker_acts(status.message)) is not None:
+            # The worker's report, and its push when its result names one: a failed Job's too
+            # (a build stopped at its limit pushes, then fails), whatever outcome follows.
+            attempt = attempt_of(name, job_name(tenant, item, dispatch))
+            self._acted(tenant, item, MODES[state], dispatch, attempt, name, acts)
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.

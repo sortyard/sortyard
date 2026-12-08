@@ -1184,13 +1184,24 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
     return result
 
 
+class Pushed(WorkerError):
+    """A failed result of work that was pushed all the same (an agent stopped at its limit):
+    `pushed` is the head now on the work branch, which the result names."""
+
+    def __init__(self, message: str, pushed: str) -> None:
+        super().__init__(message)
+        self.pushed = pushed
+
+
 class Reported(WorkerError):
     """A failed result that carries the agent's stats all the same, and says when the agent
-    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces)."""
+    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces),
+    and the head it pushed when it pushed (`pushed`)."""
 
     def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
         self.stats, self.timeout = dict(stats), timeout
+        self.pushed = getattr(error, "pushed", None)
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -1280,17 +1291,18 @@ def _report(
     if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
         raise WorkerError(f"the remote branch {branch} is not at the pushed head")
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
-        raise WorkerError(
-            f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
-        )
+        said = f"the agent command was stopped at its limit; its work was pushed to {branch}"
+        raise Pushed(f"{said} at {head}", head)
+    # Every result of work pushed names the head it pushed (`pushed`): the lane's evidence of
+    # the push, which it audits as the worker's (SY-DEC-028 (4).1).
     if mode == "build":
-        return {"outcome": "built", "head": head}
+        return {"outcome": "built", "head": head, "pushed": head}
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return unrelated
+        return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    return fixed
+    return {**fixed, "pushed": head}
 
 
 PROBE_OUTPUT = 160  # characters of one need's output
@@ -1441,6 +1453,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = {"outcome": FAILED, "reason": reason}
         if getattr(error, "timeout", False):
             result["timeout"] = True
+        if isinstance(pushed := getattr(error, "pushed", None), str):
+            result["pushed"] = pushed  # failed, but its work is on the branch
         result = _with_stats(result, getattr(error, "stats", None))
     text = _fit(result)
     print(text, flush=True)

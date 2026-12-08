@@ -1382,6 +1382,62 @@ def record_credential_use(
     return True
 
 
+def record_worker_acts(
+    conn: Conn,
+    *,
+    workspace_id: str,
+    item_id: str,
+    stage: str,
+    dispatch: int,
+    attempt: int,
+    job: str,
+    acts: Mapping[str, Any],
+) -> list[str]:
+    """What a worker Job attempt's own result shows it did on its stay's run (SY-DEC-028
+    (4).1): its push, when the result names the head it pushed (a failed result's too: a build
+    stopped at its limit pushes, then fails), and its report of the outcome. Each is an AuditLog
+    entry (action ``push`` or ``report``) and its Event, by the worker's service account on
+    behalf of the principal the run is bound to, with its acting identity and the run, from the
+    run's stored binding; recorded once per attempt. Nothing for a stay whose run has no
+    binding; answers the actions recorded."""
+    if stage not in MODEL_STAGES:
+        return []
+    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    if run is None:
+        return []
+    done: list[str] = []
+    pushed, reported = acts.get("pushed"), acts.get("report")
+    for action, after in (
+        ("push", {"head": pushed} if isinstance(pushed, str) and pushed else None),
+        ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
+    ):
+        if after is None:
+            continue
+        seen = conn.execute(
+            "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = %s"
+            " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
+            [run.workspace_id, action, run.id, job],
+        ).fetchone()
+        if seen is not None:
+            continue
+        store.record(
+            conn,
+            run.workspace_id,
+            dict(WORKER),
+            "item",
+            run.item_id,
+            action=action,
+            transition=action,
+            before=None,
+            after={**after, "stage": run.stage, "attempt": attempt, "job": job},
+            facts={**after, "attempt": attempt},
+            channel="system",
+            **run_parties(run),
+        )
+        done.append(action)
+    return done
+
+
 def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
     """What the transition into the stay records of its run: the binding and the credential's
     id and scope (never its value), the step and the reason."""
@@ -1454,3 +1510,33 @@ def credential_uses(
             )
 
     return used
+
+
+def worker_acts(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], list[str]]:
+    """The lane launcher's `acted` (sortyard.lane.worker.WorkerActs): `record_worker_acts` of
+    a worker Job attempt that ended, in its own transaction."""
+
+    def acted(
+        tenant: str,
+        item: str,
+        stage: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        acts: Mapping[str, Any],
+    ) -> list[str]:
+        with connect() as conn:
+            return record_worker_acts(
+                conn,
+                workspace_id=tenant,
+                item_id=item,
+                stage=stage,
+                dispatch=dispatch,
+                attempt=attempt,
+                job=job,
+                acts=acts,
+            )
+
+    return acted

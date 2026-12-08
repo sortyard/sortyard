@@ -296,8 +296,9 @@ class AuditLogEntry(Model):
     channel: Literal["ui", "api", "mcp", "system"]
     #: read: a read of a protected resource; it names the resource and carries none of its content.
     #: use: a stage run's use of a model credential; it names the credential by id and scope, never
-    #: its value.
-    action: Literal["create", "update", "delete", "read", "use"]
+    #: its value. push, report: a stage run's worker Job pushed its work, or reported its result, as
+    #: the Job's own result says.
+    action: Literal["create", "update", "delete", "read", "use", "push", "report"]
     object: AuditLogEntryObject
     before: dict[str, Any] | None
     after: dict[str, Any] | None

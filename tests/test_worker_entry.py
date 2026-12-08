@@ -256,6 +256,8 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     assert first is not None and git("rev-parse", f"{first}^", cwd=bare) == base
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert "stopped at its limit" in json.loads(text)["reason"] and first in text
+    # The failed result names the head it pushed: the lane's evidence of the push (SY-DEC-028).
+    assert json.loads(text)["pushed"] == first
 
     # One that runs on past its seconds is stopped by the entry point (SIGTERM), commits what it
     # has, and that is pushed.
@@ -266,6 +268,7 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     second = remote_head(bare, BRANCH)
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert second is not None and git("rev-parse", f"{second}^", cwd=bare) == first
+    assert json.loads(text)["pushed"] == second
     assert seen(tmp_path)["head"] == first  # it started from the pushed work
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "1"
 
@@ -285,6 +288,7 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert "stopped at its limit" in json.loads(text)["reason"]
     assert remote_head(bare, BRANCH) == second
+    assert "pushed" not in json.loads(text)  # nothing pushed: none named
     # One that exits 124 with nothing committed pushes nothing either.
     empty = brief(bare, "build", [sys.executable, "-c", "raise SystemExit(124)"])
     status, text = run_worker(tmp_path / "job3b", empty)

@@ -36,9 +36,6 @@ LIFECYCLE_KINDS = frozenset(
     | {"tunable_default", "secret_repaired", "capacity_step"}
 )
 ACTOR = {"kind": "system", "id": "item-workflow"}
-#: The service account of a stage run's worker Job (the `sortyard-worker` entry point): the
-#: actor of the transition its reported result makes (its push and report).
-WORKER_ACTOR = {"kind": "agent", "id": "sortyard-worker"}
 #: What an Event of a stage run's transition records of the run (SY-DEC-028 (4).1).
 RUN_PARTIES = ("on_behalf_of", "acting_identity_id", "run_id")
 _APPEND_ONCE = "INSERT INTO sortyard.event (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING"

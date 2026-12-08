@@ -45,9 +45,11 @@ Three things happen here that no single adapter owns:
   admitted it) and resolves the credential it would run on; the binding and the credential's
   id and scope go on the recorded transition (`detail.stage_run`). Resolved, not enforced.
   Its Event names the run's parties (SY-DEC-028 (4).1): the item workflow sending the item
-  there, and the worker's reported result leaving it (`ledger.WORKER_ACTOR`), each on behalf of
-  the principal the run is bound to, with its acting identity and the run's id, read from that
-  stay's own run, not from the item's latest activity.
+  there (an automatic fix after a review names its own inherited run), or taking it out on an
+  outcome, on behalf of the principal the run is bound to, with its acting identity and the
+  run's id, read from that stay's own run, not from the item's latest activity. What the
+  worker did is recorded from its Job's own result (`worker_acts`): its push when the result
+  names a pushed head, a failed result's too, and its report, as the worker's service account.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -80,7 +82,7 @@ from sortyard.kernel.item import (
     Record,
     register,
 )
-from sortyard.kernel.ledger import ACTOR, WORKER_ACTOR, Ledger
+from sortyard.kernel.ledger import ACTOR, Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import (
     CAPACITY_NEED,
@@ -233,6 +235,7 @@ def build(
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
     credential_use: worker.CredentialUse | None = None,
+    worker_acts: worker.WorkerActs | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -249,7 +252,9 @@ def build(
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound.
     `credential_use` records each worker Job attempt's use of the stored credential it was
-    made with, on behalf of its stay's run (`worker.CredentialUse`); none: none recorded."""
+    made with, on behalf of its stay's run (`worker.CredentialUse`); none: none recorded.
+    `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
+    stay's run (`worker.WorkerActs`); none: none recorded."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -290,6 +295,7 @@ def build(
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
         used=credential_use,
+        acted=worker_acts,
     )
     merged = merged_states(table)
 
@@ -443,19 +449,24 @@ def build(
         }
 
     def acted_on(tenant: str, item: str, transition: Payload) -> Payload | None:
-        """The service account a transition is an action of, and the stage run it acts on
-        (SY-DEC-028 (4).1): the worker's reported result (its push and report) on the run of
-        the stay it leaves, or the item workflow sending the item into a bound stay; each on
-        behalf of that run's own stored binding, never the item's latest actor."""
+        """The stage run a transition of the item workflow acts on (SY-DEC-028 (4).1), and on
+        whose behalf: the run of the bound stay it sends the item into (an automatic fix after
+        a review's findings names the inherited fix run), else the run of the bound stay an
+        outcome takes it out of; each from that run's own stored binding, never the item's
+        latest actor. Its actor is the item workflow: what the worker did (its push and report)
+        is recorded from the Job's own result (`worker_acts`), never read off an outcome the
+        workflow took (a launcher's unrunnable is no Job's)."""
+        if transition["state"] in worker.MODES:
+            entered = parties(ACTOR, (transition.get("detail") or {}).get("stage_run"))
+            if entered is not None:
+                return entered
         left = transition.get("from_state")
         if stage_run and left in worker.MODES and transition.get("cause") == "outcome":
             with connect() as conn:
                 row = conn.execute(
                     _STAY_RUN, [tenant, item, int(transition["sequence"]) - 1, left]
                 ).fetchone()
-            return parties(WORKER_ACTOR, None if row is None else row[0])
-        if transition["state"] in worker.MODES:
-            return parties(ACTOR, (transition.get("detail") or {}).get("stage_run"))
+            return parties(ACTOR, None if row is None else row[0])
         return None
 
     def record(transition: Payload) -> None:

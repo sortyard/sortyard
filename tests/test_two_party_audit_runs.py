@@ -34,6 +34,7 @@ from tests.test_credential_precedence import (
 )
 
 WORKER = {"kind": "agent", "id": "sortyard-worker"}
+WORKFLOW = {"kind": "system", "id": "item-workflow"}
 IDENTITY_HEADER = "X-Sortyard-Acting-Identity"
 
 
@@ -91,13 +92,18 @@ def _moves(w: Any, item: str, *, left: str | None = None, entered: str | None = 
     ]
 
 
-def _uses(w: Any, run_id: str) -> list[dict[str, Any]]:
-    """The AuditLog entries of a credential use on the run, and each one's Event."""
-    with w.connect() as conn:
+def _uses(w: Any, run_id: str, actions: tuple[str, ...] = ("use",)) -> list[dict[str, Any]]:
+    """The AuditLog entries of ``actions`` (a credential use) on the run, and each one's
+    Event."""
+    return _audited(w.connect, WS, run_id, actions)
+
+
+def _audited(connect: Any, ws: str, run_id: str, actions: tuple[str, ...]) -> list[dict[str, Any]]:
+    with connect() as conn:
         rows = conn.execute(
-            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'use'"
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND action = ANY(%s)"
             " AND doc ->> 'run_id' = %s ORDER BY recorded_at, id",
-            [WS, run_id],
+            [ws, list(actions), run_id],
         ).fetchall()
         entries = [row[0] for row in rows]
         for entry in entries:
@@ -133,13 +139,20 @@ def _identity(w: Any, pid: str, name: str) -> str:
     return identity.id
 
 
-def _worker_did(w: Any, item: str, stage_state: str, pid: str, identity: Any, run: Any) -> None:
-    """The worker's push and report on the run (its result leaves the stay) is the worker's
-    service account's, on behalf of the run's principal, with its identity and the run."""
-    reported = _moves(w, item, left=stage_state)
-    assert reported, f"no reported result of {item}'s {stage_state} stay: {_events(w, item)}"
-    for event in reported:
-        assert _parties(event) == (WORKER, _principal(pid), identity, run["id"]), event
+def _worker_did(
+    w: Any, item: str, pid: str, identity: Any, run: Any, *, pushed: bool
+) -> list[dict[str, Any]]:
+    """The worker's push (when its Job pushed) and report on the run, as its Job's own result
+    shows them, are the worker's service account's, on behalf of the run's principal, with its
+    identity and the run: each an AuditLog entry and its Event."""
+    did = _uses(w, run["id"], ("push", "report"))
+    did.sort(key=lambda entry: entry["action"])  # one transaction records both: push, report
+    assert [d["action"] for d in did] == (["push", "report"] if pushed else ["report"]), did
+    for entry in did:
+        both = (WORKER, _principal(pid), identity, run["id"])
+        assert _parties(entry) == both and _parties(entry["event"]) == both, entry
+        assert entry["object"] == {"kind": "item", "id": item}
+    return did
 
 
 @requires_postgres
@@ -161,9 +174,10 @@ def test_case_1_a_worker_action_on_a_direct_run_records_service_account_principa
         alice, token = folk["alice"]
         build = _first(w, token, "TPR1")
         assert (build["principal_id"], build["acting_identity_id"]) == (alice, None)
-        _worker_did(w, "TPR1", "building", alice, None, build)
+        push, report = _worker_did(w, "TPR1", alice, None, build, pushed=True)
+        assert push["after"]["head"] and report["after"]["outcome"] == "built"
         (entered,) = _moves(w, "TPR1", entered="building")
-        assert _parties(entered)[1:] == (_principal(alice), None, build["id"])
+        assert _parties(entered) == (WORKFLOW, _principal(alice), None, build["id"])
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"))
 
@@ -194,9 +208,8 @@ def test_case_2_acting_identities_of_one_principal_are_told_apart(tmp_path: Any)
         for item, which in (("TPR2-ONE", "one"), ("TPR2-TWO", "two")):
             build = _first(w, token, item)
             assert (build["principal_id"], build["acting_identity_id"]) == (alice, ids[which])
-            _worker_did(w, item, "building", alice, ids[which], build)
-            (left,) = _moves(w, item, left="building")
-            seen.add((left["acting_identity_id"], left["run_id"]))
+            for entry in _worker_did(w, item, alice, ids[which], build, pushed=True):
+                seen.add((entry["acting_identity_id"], entry["run_id"]))
         assert len(seen) == 2 and len({identity for identity, _ in seen}) == 2
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"))
@@ -223,9 +236,15 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
         review = _first(w, token, "TPR3", "reviewing")
         assert review["bound_by"] == "inherit" and review["principal_id"] == alice
         (entered,) = _moves(w, "TPR3", entered="reviewing")
-        assert _parties(entered)[1:] == (_principal(alice), None, review["id"])
-        _worker_did(w, "TPR3", "reviewing", alice, None, review)
+        assert _parties(entered) == (WORKFLOW, _principal(alice), None, review["id"])
+        (report,) = _worker_did(w, "TPR3", alice, None, review, pushed=False)
+        assert report["after"]["outcome"] == "findings"
         assert review["id"] != build["id"]
+        # The review's findings start a fix at once: its dispatch names its own inherited run.
+        fix = _first(w, token, "TPR3", "fixing")
+        assert fix["bound_by"] == "inherit" and fix["id"] not in (build["id"], review["id"])
+        (dispatched,) = _moves(w, "TPR3", left="reviewing", entered="fixing")
+        assert _parties(dispatched) == (WORKFLOW, _principal(alice), None, fix["id"])
 
     # The review finds something: the reviewer's report leaves the review stay for a fix.
     _flow(
@@ -343,3 +362,65 @@ def test_case_4_each_job_attempt_records_the_credential_it_ran_on_with_both_part
                 assert use["after"]["attempt"] == attempt
                 assert {k: event["facts"][k] for k in named} == named
                 assert "sk-USED" not in json.dumps([use, event])
+
+
+@requires_postgres
+def test_case_1_a_build_stopped_at_its_limit_that_pushed_records_its_push_and_report() -> None:
+    """CASE 1: a build Job whose agent was stopped at its limit pushes its committed work, then
+    reports a failed result naming the head it pushed: the push and the report are recorded,
+    as the worker's service account on behalf of the run's principal, from that Job's own
+    result, though the outcome the workflow takes is the stay's failure. A Job still running
+    records nothing yet (the lane's launcher on the strict Kubernetes fake)."""
+    from datetime import UTC, datetime
+
+    from psycopg.types.json import Jsonb
+
+    from sortyard import credential_precedence as cp
+    from sortyard.kernel.item import ENDED
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.api_harness import INSTALLATION
+    from tests.test_lane_worker import HEAD, TENANT, call, result, stored_world
+
+    for connect in kernel_db.database():
+        with stored_world(connect) as (w, _store):
+            run_id = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            with connect() as conn:
+                ws = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+                conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
+                alice_id = p.ensure_principal(conn, "https://idp.example", "alice")
+                p._make_owner(conn, TENANT, alice_id)
+                cp.bind_run(
+                    conn,
+                    workspace_id=TENANT,
+                    item_id="ITEM-1",
+                    stage="build",
+                    principal_id=alice_id,
+                    acting_identity_id=None,
+                    action="start",
+                    run_id=run_id,
+                )
+            launcher = w.launcher()
+            launcher._acted = cp.worker_acts(connect)  # as the kernel's runtime builds it
+            deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+            stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+            assert launcher.launch(stay) is None
+            assert launcher.observe(stay) is None  # running: nothing done yet
+            assert _audited(connect, TENANT, run_id, ("push", "report")) == []
+            stopped = "the agent command was stopped at its limit; its work was pushed"
+            message = result("failed", reason=stopped, timeout=True, pushed=HEAD)
+            w.cluster.finish(job_name(TENANT, "ITEM-1", 1), message, exit_code=1)
+            reply = launcher.observe(stay)
+            assert reply is not None and reply["outcome"] == ENDED
+            assert launcher.observe(stay) is not None  # observed again: recorded once
+            did = sorted(
+                _audited(connect, TENANT, run_id, ("push", "report")), key=lambda d: d["action"]
+            )
+            job = {"stage": "build", "attempt": 0, "job": job_name(TENANT, "ITEM-1", 1)}
+            assert [(d["action"], d["after"]) for d in did] == [
+                ("push", {"head": HEAD, **job}),
+                ("report", {"outcome": "failed", **job}),
+            ]
+            both = (WORKER, _principal(alice_id), None, run_id)
+            for entry in did:
+                assert _parties(entry) == both and _parties(entry["event"]) == both
