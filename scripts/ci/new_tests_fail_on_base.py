@@ -30,6 +30,7 @@ the change passes, 1 when it does not; what was found is printed.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import pathlib
 import subprocess
@@ -194,17 +195,34 @@ def _vitests(
     if not installed:
         said.append(f"the base {base[:12]} console could not be installed: {last(out)}")
         return 0, True
+    report = tree / "console" / ".guard-vitest.json"
+
+    def runs(path: str) -> tuple[int, str]:
+        report.unlink(missing_ok=True)
+        argv = ["npx", "vitest", "run", path.removeprefix("console/"), "--reporter=default"]
+        argv += ["--reporter=json", f"--outputFile.json={report}"]
+        return run(argv, tree / "console", env, RUN_SECONDS)
+
     return _verdicts(
-        files,
-        lambda path: run(
-            ["npx", "vitest", "run", path.removeprefix("console/")],
-            tree / "console",
-            env,
-            RUN_SECONDS,
-        ),
-        lambda path, code, out: code == 1,
-        base,
-        said,
+        files, runs, lambda path, code, out: code == 1 and vitest_failed(report), base, said
+    )
+
+
+def vitest_failed(report: pathlib.Path) -> bool:
+    """Whether Vitest's JSON report shows a test that ran and failed, or the file failing to load
+    against the base (a failed suite with no tests, for a reason other than having none). An
+    empty file (no test suite found) or a missing report is no verdict."""
+    try:
+        results = json.loads(report.read_text())
+    except (OSError, ValueError):
+        return False
+    if results.get("numFailedTests", 0) > 0:
+        return True
+    return any(
+        suite.get("status") == "failed"
+        and suite.get("message")
+        and "No test suite found" not in suite["message"]
+        for suite in results.get("testResults", [])
     )
 
 

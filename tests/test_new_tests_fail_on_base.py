@@ -184,3 +184,31 @@ def test_code_changed_with_no_test_fails_and_a_change_of_no_code_is_not_held(
     change(repo2, {"README.md": "words\n"})
     status, said = judge(repo2, base2)
     assert status == 0 and "touches no shipped code" in said, said
+
+
+def test_a_vitest_run_counts_only_a_test_that_failed_or_a_file_that_would_not_load(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Vitest exits 1 for an empty file too: the guard reads its JSON report (shapes as Vitest
+    5.1.2 writes them) and takes only a failed test, or a suite that failed to load."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location("guard", SCRIPT)
+    assert spec and spec.loader
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    report = tmp_path / "r.json"
+
+    def reads(results: dict[str, object]) -> bool:
+        report.write_text(json.dumps(results))
+        return bool(guard.vitest_failed(report))
+
+    assert reads({"numFailedTests": 1, "testResults": [{"status": "failed", "message": ""}]})
+    load = {"status": "failed", "message": "Failed to load url ./missing"}
+    assert reads({"numFailedTests": 0, "testResults": [load]})
+    empty = {"status": "failed", "message": "No test suite found in file /x/empty.test.ts"}
+    assert not reads({"numFailedTests": 0, "testResults": [empty]})
+    assert not reads({"numFailedTests": 0, "testResults": [{"status": "passed", "message": ""}]})
+    report.unlink()
+    assert not guard.vitest_failed(report)
