@@ -762,7 +762,7 @@ async def _planned(
         "dispatch": dispatch,
     }
     if added:
-        call["added"] = added  # the needs a person answered add-to-set for (the workflow's)
+        call["added"] = added  # the gap items an add-to-set's wait named (the workflow's ledger)
     return await asyncio.to_thread(planner.plan, call)
 
 
@@ -836,10 +836,11 @@ def test_an_add_to_set_wait_whose_own_gap_item_closed_untold_returns_to_planning
     detail = policies.detail(question, "add-to-set")
     assert detail is not None and "(request r9)" in detail["output"]
     call = {"tenant": TENANT, "item": "ITEM-11", "state": "waiting", "detail": detail}
-    assert planner.wait(call) is None
+    waits = planner.wait(call)  # it waits, on the gap item opened for this answer alone
     (own,) = [gap for gap in gaps.all() if gap.open]
     assert own.id != before.id and own.items == ("ITEM-11",)
-    assert planner.wait(call) is None  # a retry while it is open opens nothing more
+    assert waits == {"gaps": [own.id]}
+    assert planner.wait(call) == waits  # a retry while it is open opens nothing more
     gaps.close(own.id)  # closed, and the close never reached the item
     replied = planner.wait(call)
     assert replied is not None and replied["outcome"] == "closed"
@@ -986,8 +987,9 @@ def test_planning_after_one_of_two_add_to_set_gap_items_closes_waits_on_the_othe
     detail = policies.detail(question, "add-to-set")
     assert detail is not None
     call = {"tenant": TENANT, "item": "ITEM-22", "state": "waiting", "detail": detail}
-    assert planner.wait(call) is None
+    waits = planner.wait(call)  # it waits, and names the gap items the answer asked for
     opened = {gap.need: gap for gap in gaps.all()}
+    assert waits == {"gaps": [opened[first].id, opened[second].id]}
     assert set(opened) == {first, second}
     gaps.close(opened[first].id)
     # The lane file now declares the first need (its secret), which the probe finds.
@@ -1004,7 +1006,7 @@ def test_planning_after_one_of_two_add_to_set_gap_items_closes_waits_on_the_othe
         probes=dict.fromkeys(KINDS, world.probe),
         gaps=gaps,
     )
-    planned = asyncio.run(_planned(planner, "ITEM-22", 4, [first, second]))
+    planned = asyncio.run(_planned(planner, "ITEM-22", 4, waits["gaps"]))
     assert planned["outcome"] == "gap", planned
     assert planned["detail"]["needs"] == [second]
     assert planned["detail"]["gaps"] == [opened[second].id]
@@ -1043,8 +1045,8 @@ def test_add_to_set_joining_a_gap_item_a_build_opened_tells_the_resolver_of_the_
     detail = policies.detail(question, "add-to-set")
     assert detail is not None
     call = {"tenant": TENANT, "item": "ITEM-23", "state": "waiting", "detail": detail}
-    assert planner.wait(call) is None
-    assert planner.wait(call) is None  # again: told once
+    assert planner.wait(call) == {"gaps": [gap.id]}
+    assert planner.wait(call) == {"gaps": [gap.id]}  # again: told once
     (joined,) = gaps.all()
     assert joined.id == gap.id and joined.open
     assert joined.output.startswith("connection refused\n")
@@ -1070,15 +1072,16 @@ def test_an_open_add_to_set_request_is_waited_on_before_another_need_is_asked_ab
     detail = policies.detail(question, "add-to-set")
     assert detail is not None
     call = {"tenant": TENANT, "item": "ITEM-24", "state": "waiting", "detail": detail}
-    assert planner.wait(call) is None
+    waits = planner.wait(call)  # it waits, and names the gap items the answer asked for
     opened = {gap.need: gap for gap in gaps.all()}
+    assert waits == {"gaps": [opened[first].id, opened[second].id]}
     gaps.close(opened[first].id)  # the lane file still does not declare it
-    planned = asyncio.run(_planned(planner, "ITEM-24", 4, [first, second]))
+    planned = asyncio.run(_planned(planner, "ITEM-24", 4, waits["gaps"]))
     assert planned["outcome"] == "gap", planned
     assert planned["detail"]["needs"] == [second]
     assert planned["detail"]["gaps"] == [opened[second].id]
     gaps.close(opened[second].id)
-    asked = asyncio.run(_planned(planner, "ITEM-24", 5, [first, second]))
+    asked = asyncio.run(_planned(planner, "ITEM-24", 5, waits["gaps"]))
     assert asked["outcome"] == UNKNOWN_NEED, asked
     assert asked["detail"]["needs"] == [first, second]
     assert first not in world.probed and second not in world.probed

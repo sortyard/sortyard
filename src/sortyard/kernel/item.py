@@ -373,8 +373,8 @@ UNKNOWN_NEED = "unknown-need"
 # The answers to it by which the item goes on without the need: the planning stage is told so.
 SETTLING = ("proceed", "re-scope")
 # The answer to it by which a person asks for a lane-file change: the planning stage is told
-# the needs it was given for, so it waits on that request's gap item while it is open, and on
-# no other gap item (a probe's or a build's), whatever its output says.
+# the ids of the gap items that answer's wait opened or joined, so it waits on those while they
+# are open, and on no other gap item (a probe's or a build's, of the same need too).
 ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
@@ -636,8 +636,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # (G3): the planning stage is told them, so planning again (after a later wait) does not ask
     # again. Only a table with a planning stage asks, so an older item's calls are unchanged.
     settled: list[str] = []
-    # The needs whose last answer was add-to-set (G3): the ledger of the lane-file changes a
-    # person asked for, which the planning stage is told, as it is told `settled`.
+    # The gap items an add-to-set answer's wait waits on (G3), by id: the ledger of the
+    # lane-file changes a person asked for, which the planning stage is told, as `settled`.
     added: list[str] = []
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
@@ -772,10 +772,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = list(handed)
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
-            if _asked_outcome(question) == UNKNOWN_NEED:
-                named = _asked_needs(question)
-                added = [n for n in added if n not in named]
-                added += named if answer == ADDING else []
             worked.clear()  # any decision, a person's too, is a new start for the same work
             unchanged.clear()
             if not requested:
@@ -879,6 +875,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:
                 outcome = _outcome(reply)
+                answered = detail.get("answered")
+                if (
+                    outcome is None
+                    and isinstance(reply, Mapping)
+                    and isinstance(reply.get("gaps"), list)
+                    and isinstance(answered, Mapping)
+                    and answered.get("answer") == ADDING
+                ):
+                    # An add-to-set's wait names the gap items it waits on (G3): kept with the
+                    # decision, by id. Only the planning stage's wait names them, so an item on
+                    # an older table replays unchanged.
+                    added += [g for g in reply["gaps"] if isinstance(g, str) and g not in added]
                 if outcome is not None and outcome[0] not in state.next:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.

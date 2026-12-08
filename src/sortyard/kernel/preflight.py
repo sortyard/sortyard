@@ -511,11 +511,11 @@ class Planner(Preflight):
 
         A need a person already answered proceed or re-scope for (the call's `settled`, which
         the item workflow keeps) is not asked about again, nor probed: the item goes on without
-        it. A need a person answered add-to-set for (the call's `added`, kept by the item
-        workflow from its recorded decisions) whose gap item (the lane-file change) is still
-        open is not asked about again either: the item waits on that gap item, before any other
-        need is asked about. A gap item of a need no add-to-set asked for (a probe's or a
-        build's) holds back no question, whatever its output says."""
+        it. A need whose add-to-set gap item (the lane-file change a person asked for: the
+        call's `added` names those gap items by id, kept by the item workflow with the decision)
+        is still open is not asked about again either: the item waits on that gap item, before
+        any other need is asked about. Any other gap item (a probe's or a build's, for the same
+        need too) holds back no question, whatever its output says."""
         tenant, item = str(call["tenant"]), str(call["item"])
         listed = call.get("settled")
         settled = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
@@ -544,17 +544,17 @@ class Planner(Preflight):
             # item closes, still asks about them (or waits on the open one). Only a need the
             # lane file now declares is probed and let go.
             kept = [gap.id for gap in found if gap.need in unknown]
-            # A need a person answered add-to-set for (the call's `added`, which the item
-            # workflow keeps from the decisions it recorded) is pending while the gap item the
-            # item is linked to for it (the lane-file change) is open. A gap item of a need no
-            # person asked a lane-file change for (a probe's or a build's) is no such request,
-            # whatever its output says: that need is asked.
+            # A person's add-to-set is pending while a gap item it was answered for (the call's
+            # `added`: the ids of those gap items, which the item workflow keeps with the
+            # decision) is open. Any other gap item (a probe's or a build's, one opened after
+            # the answer for the same need too) is no such request, whatever its need or output:
+            # that need is asked.
             given = call.get("added")
             asked_for = (
-                {n for n in given if isinstance(n, str)} if isinstance(given, list) else set()
+                {g for g in given if isinstance(g, str)} if isinstance(given, list) else set()
             )
             pending = [
-                gap for gap in found if gap.need in unknown and gap.need in asked_for and gap.open
+                gap for gap in found if gap.id in asked_for and gap.need in unknown and gap.open
             ]
             asking = [text for text in unknown if text not in {gap.need for gap in pending}]
             checked = self._check(call, task, keep=kept)
@@ -606,7 +606,9 @@ class Planner(Preflight):
         the work, or added to the set by a person's answer) first opens or joins the gap item for
         each, for the lane's resolver. A person's add-to-set that joins a gap item already open
         for the need (a build's report opened it) adds its request to that gap item's output,
-        so the resolver is told of the lane-file change asked for."""
+        so the resolver is told of the lane-file change asked for. While an add-to-set's wait
+        waits, it replies with the ids of the gap items it waits on (`gaps`, no outcome), which
+        the item workflow keeps with the decision for the planning stage."""
         detail = call.get("detail")
         if call.get("action") == OPEN_GAP_ACTION or not isinstance(detail, Mapping):
             return super().wait(call)
@@ -633,10 +635,14 @@ class Planner(Preflight):
                 for gap in self._gaps.for_item(tenant, item):
                     if gap.open and gap.need in found and own not in gap.output:
                         self._gaps.note(gap.id, own)
-            if missing:
-                return None
             mine = [gap for gap in self._gaps.for_item(tenant, item) if gap.need in found]
-            return self._judged(mine)
+            judged = None if missing else self._judged(mine)
+            if judged is None and added:
+                # The gap items this answer's request waits on, by id: the item workflow keeps
+                # them with the decision, and planning waits on those and no other gap item of
+                # the same need (a probe's, opened after the request was answered).
+                return {"gaps": [gap.id for gap in mine if gap.open]}
+            return judged
         listed = detail.get("gaps")
         named = [g for g in listed if isinstance(g, str)] if isinstance(listed, list) else []
         linked = self._gaps.for_item(tenant, item)

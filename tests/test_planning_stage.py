@@ -375,3 +375,99 @@ def test_a_probe_diagnostic_naming_an_add_to_set_answer_does_not_hold_back_the_d
             assert asked["detail"]["needs"] == [dropped]
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_probe_gap_item_opened_after_an_add_to_set_answer_does_not_inherit_that_request(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P declares the service, which the lane file does not declare, and a repository GitHub
+    has. A person answers the decision add-to-set: P waits on that lane-file change's gap item.
+    The lane file then declares the service (whose endpoint does not answer) and the repository
+    leaves GitHub; the gap item closes. Planned again, both probes fail: P waits on two new gap
+    items. The lane file drops the service again; the repository comes back and its gap item
+    closes. Planned again, P is asked the decision (add-to-set, re-scope, proceed) about the
+    service: its open gap item is a probe's, not the lane-file change a person asked for."""
+    dropped = UNDECLARED
+    repository = f"repository:{OTHER_REPO}"
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            lane_file = tmp_path / "lanes" / "walwarden.toml"
+            config = tmp_path / "worker.toml"
+            url = "http://127.0.0.1:9/metrics"
+            config.write_text(
+                config.read_text().replace(
+                    "[services]\n", f"[services]\nmetrics-api = {json.dumps(url)}\n", 1
+                )
+            )
+            w.fake.repo(OTHER_REPO)
+            assert w.admit("P", needs=[dropped, repository]).status == 201
+            gaps = PgGapRegistry(w.connect)
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("P") == "escalated", "P asked")
+                await passes(w, service)
+                question = get(w, "P")["question"]
+                assert question["cause"] == "unknown-need"
+                body = {"answer": "add-to-set", "reason": "declare the metrics service"}
+                reply = w.api.ws("POST", "/items/P/requests", "operator", body)
+                assert reply.status == 202, reply.body
+                await drive(w, service, lambda: w.states().get("P") == "waiting", "P waiting")
+                await passes(w, service)
+            finally:
+                await service.kill()
+            (asked,) = gaps.for_item(WS, "P")
+            assert (asked.need, asked.open) == (dropped, True)
+            assert "lane capability file" in asked.output
+
+            # The lane file declares the service; the repository leaves GitHub; the lane-file
+            # change's gap item closes. Both probes fail: two new gap items.
+            lane_file.write_text(LANE + '\n[[services]]\nname = "metrics-api"\n')
+            del w.fake.repos[OTHER_REPO]
+            service = Service(w)
+            try:
+                await close_gap(w.engine, gaps, asked.id)
+                await drive(
+                    w,
+                    service,
+                    lambda: (
+                        len([g for g in gaps.for_item(WS, "P") if g.open]) == 2
+                        and w.states().get("P") == "waiting"
+                    ),
+                    "P waiting on the probes' gap items",
+                )
+                await passes(w, service)
+            finally:
+                await service.kill()
+            found = {gap.need: gap for gap in gaps.for_item(WS, "P") if gap.open}
+            assert set(found) == {dropped, repository}, found
+            assert found[dropped].id != asked.id
+
+            # The lane file drops the service; the repository comes back and its gap closes.
+            lane_file.write_text(LANE)
+            w.fake.repo(OTHER_REPO)
+            service = Service(w)
+            try:
+                await close_gap(w.engine, gaps, found[repository].id)
+                await drive(
+                    w,
+                    service,
+                    lambda: (
+                        w.path("P").count("decision") == 3 and w.states().get("P") == "escalated"
+                    ),
+                    "P asked again",
+                )
+                await passes(w, service)
+            finally:
+                await service.kill()
+            assert gaps.get(found[dropped].id).open
+            seen = get(w, "P")
+            assert seen["state"] == "escalated", seen["state"]
+            question = seen["question"]
+            assert question["cause"] == "unknown-need"
+            assert question["answers"] == ["add-to-set", "re-scope", "proceed"]
+            again = entered(w, "P", "decision")[-1]
+            assert again["detail"]["needs"] == [dropped], again
+
+    asyncio.run(scenario())
