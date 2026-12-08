@@ -71,9 +71,14 @@ def exercise(gaps: GapRegistry) -> list[Any]:
     gaps.settle(WS, "A", keep=[service.id])
     waits("A")
     seen.append(shape(gaps.get(secret.id), names))
+    # A later request is added to the open gap item's output once (a person's add-to-set
+    # joining the gap item a build opened); a closed one is not changed.
+    seen.append(shape(gaps.note(service.id, "change the lane file"), names))
+    seen.append(shape(gaps.note(service.id, "change the lane file"), names))
     # Closing is recorded once, and a closed gap item keeps the items it held up.
     seen.append(shape(gaps.close(secret.id), names))
     seen.append(shape(gaps.close(secret.id), names))
+    seen.append(shape(gaps.note(secret.id, "too late"), names))
     waits("B")
     # The need fails again after the gap item closed: a new one is opened.
     link("B", "secret:X")
@@ -99,6 +104,9 @@ def test_the_postgres_gap_registry_answers_as_the_in_memory_one_does(connect: Co
     reference = exercise(InMemoryGapRegistry())
     assert exercise(PgGapRegistry(connect)) == reference
     assert len(reference) > 15  # the history is the one above, not an empty one
+    noted = [entry for entry in reference if isinstance(entry, tuple) and "change" in str(entry)]
+    assert [entry[5] for entry in noted] == ["service:y failed\nchange the lane file"] * 2
+    assert not any("too late" in str(entry) for entry in reference)
 
 
 @requires_postgres

@@ -166,6 +166,11 @@ class GapRegistry(Protocol):
     def get(self, gap_id: str) -> GapItem:
         """The gap item, or `KeyError`."""
 
+    def note(self, gap_id: str, text: str) -> GapItem:
+        """Add `text` to the open gap item's output, once, and return it, or `KeyError`: a later
+        request for the same need (a person's add-to-set, after a build opened the gap item)
+        reaches its resolver too. A closed gap item, or one that has the text, is unchanged."""
+
     def close(self, gap_id: str) -> GapItem:
         """Close the gap item and return it as closed, or `KeyError`. Closing a closed one
         changes nothing."""
@@ -502,8 +507,15 @@ class Planner(Preflight):
 
     def plan(self, call: Payload) -> Payload:
         """The planner: unknown-need, gap, prerequisite or ready (above). Safe to run again for
-        the same dispatch, as the preflight's check is."""
+        the same dispatch, as the preflight's check is.
+
+        A need a person already answered proceed or re-scope for (the call's `settled`, which
+        the item workflow keeps) is not asked about again, nor probed: the item goes on without
+        it. A need a person answered add-to-set for whose gap item (the lane-file change) is
+        still open is not asked about again either: the item waits on that gap item."""
         tenant, item = str(call["tenant"]), str(call["item"])
+        listed = call.get("settled")
+        settled = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
         task = self._task(tenant, item)
         if not isinstance(task, str):
             texts = dict.fromkeys(
@@ -511,37 +523,53 @@ class Planner(Preflight):
             )
             found = self._found(tenant, item)
             texts.update(dict.fromkeys(gap.need for gap in found))
-            unknown = []
+            undeclared = []
             for text in texts:
                 try:
                     task.lane.check(text)
                 except CapabilityError as error:
                     if error.rule == "undeclared-need":
-                        unknown.append(text)
+                        undeclared.append(text)
+            unknown = [text for text in undeclared if text not in settled]
             # Every need the lane file declares is probed first, so no answer to the question
             # about the others (proceed, re-scope) lets the item past a failing one.
             lane = task.lane
-            task = TaskNeeds(lane, tuple(text for text in texts if text not in unknown))
+            task = TaskNeeds(lane, tuple(text for text in texts if text not in undeclared))
             # The item stays linked to the gap items of the found needs the lane file still
-            # does not declare: they are the record that it lacks them, so a retry of this
-            # dispatch, or planning again once a failing declared need's gap item closes, still
-            # asks about them. Only a need the lane file now declares is probed and let go.
+            # does not declare and no person settled: they are the record that it lacks them,
+            # so a retry of this dispatch, or planning again once a failing declared need's gap
+            # item closes, still asks about them (or waits on the open one). Only a need the
+            # lane file now declares is probed and let go.
             kept = [gap.id for gap in found if gap.need in unknown]
+            pending = [gap for gap in found if gap.need in unknown and gap.open]
+            asking = [text for text in unknown if text not in {gap.need for gap in pending}]
             checked = self._check(call, task, keep=kept)
-            if checked["outcome"] == "ready" and unknown:
+            if checked["outcome"] == "ready" and asking:
                 # Nothing to probe it against: a person says what the item does without it.
                 return {
                     "outcome": UNKNOWN_NEED,
                     "detail": {
                         **checked["detail"],
                         "lane": lane.name,
-                        "need": unknown[0],
-                        "needs": unknown,
+                        "need": asking[0],
+                        "needs": asking,
                         "options": list(UNKNOWN_OPTIONS),
                         "resolver": lane.resolver,
-                        "finding": f"the lane file does not declare {', '.join(unknown)}",
+                        "finding": f"the lane file does not declare {', '.join(asking)}",
                     },
                 }
+            if checked["outcome"] == "ready" and pending:
+                # Asked already: the lane-file change for it is open. The item waits on it.
+                detail = {
+                    **checked["detail"],
+                    "need": pending[0].need,
+                    "needs": [gap.need for gap in pending],
+                    "gaps": [gap.id for gap in pending],
+                    "resolver": lane.resolver,
+                }
+                if lane.gap_limit_text is not None:
+                    detail["limit"] = lane.gap_limit_text
+                return {"outcome": "gap", "detail": detail}
         else:
             checked = self._check(call, task)
         if checked["outcome"] != "ready" or self._prerequisites is None:
@@ -553,32 +581,65 @@ class Planner(Preflight):
         return {"outcome": "prerequisite", "detail": detail}
 
     def wait(self, call: Payload) -> Payload | None:
-        """The need, as the preflight's; and a wait entered with a need no planning opened a gap
-        item for (`found_needs`: found during the work, or added to the set by a person's answer)
-        first opens or joins the gap item for each, for the lane's resolver."""
+        """The need, as the preflight's, judged by the wait's own need: the gap items its detail
+        names (as linked), else those of the need or needs it names. A wait that names a need no
+        gap item stands for (model capacity, say) is not ended by any other gap item the item
+        is linked to: its limit ends it.
+
+        A wait entered with a need no planning opened a gap item for (`found_needs`: found during
+        the work, or added to the set by a person's answer) first opens or joins the gap item for
+        each, for the lane's resolver. A person's add-to-set that joins a gap item already open
+        for the need (a build's report opened it) adds its request to that gap item's output,
+        so the resolver is told of the lane-file change asked for."""
         detail = call.get("detail")
+        if call.get("action") == OPEN_GAP_ACTION or not isinstance(detail, Mapping):
+            return super().wait(call)
+        tenant, item = str(call["tenant"]), str(call["item"])
         found = found_needs(detail)
-        if found and call.get("action") != OPEN_GAP_ACTION:
-            tenant, item = str(call["tenant"]), str(call["item"])
+        if found:
             # A need found during the work that it was linked for before, open or closed, is not
             # opened again: a closed one sends it back to planning, which probes that need again.
             # A person's add-to-set asks for a lane-file change that no gap item it was linked
             # for before (a closed one for the need a build found) stands for: a gap item is
             # opened for it unless one is open already, or one opened for this answer (its
-            # output is this answer's, which names the request) has closed: then it goes back
-            # to planning, as when that gap item's close was told, and opens no other.
+            # output names this answer's request) has closed: then it goes back to planning, as
+            # when that gap item's close was told, and opens no other.
             linked = self._gaps.for_item(tenant, item)
-            added = isinstance(detail, Mapping) and isinstance(detail.get("answered"), Mapping)
-            own = str(detail["output"]) if isinstance(detail, Mapping) else None
-            held = {gap.need for gap in linked if gap.open or not added or gap.output == own}
+            added = isinstance(detail.get("answered"), Mapping)
+            own = str(detail["output"])
+            held = {gap.need for gap in linked if gap.open or not added or own in gap.output}
             missing = [need for need in found if need not in held]
+            task = self._task(tenant, item) if missing else None
+            for need in missing:
+                assert task is not None
+                self._open(tenant, item, task, need, own)
+            if added:
+                for gap in self._gaps.for_item(tenant, item):
+                    if gap.open and gap.need in found and own not in gap.output:
+                        self._gaps.note(gap.id, own)
             if missing:
-                task = self._task(tenant, item)
-                assert isinstance(detail, Mapping)
-                for need in missing:
-                    self._open(tenant, item, task, need, str(detail["output"]))
                 return None
-            if any(gap.open for gap in linked):
-                return None
-            return {"outcome": "closed", "detail": {"closed_gaps": [gap.id for gap in linked]}}
+            mine = [gap for gap in self._gaps.for_item(tenant, item) if gap.need in found]
+            return self._judged(mine)
+        listed = detail.get("gaps")
+        named = [g for g in listed if isinstance(g, str)] if isinstance(listed, list) else []
+        linked = self._gaps.for_item(tenant, item)
+        if named:
+            mine = [gap for gap in linked if gap.id in named]
+            if mine:
+                return self._judged(mine)
+            if all(self._closed(gap_id) for gap_id in named):
+                return {"outcome": "closed", "detail": {"closed_gaps": named}}
+            return None
+        needs = [detail.get("need"), *(detail.get("needs") or ())]
+        wanted = {need for need in needs if isinstance(need, str)}
+        if wanted:
+            return self._judged([gap for gap in linked if gap.need in wanted])
         return super().wait(call)
+
+    @staticmethod
+    def _judged(gaps: Collection[GapItem]) -> Payload | None:
+        """`closed` when the wait's gap items are all closed; none, or one open: it waits."""
+        if not gaps or any(gap.open for gap in gaps):
+            return None
+        return {"outcome": "closed", "detail": {"closed_gaps": [gap.id for gap in gaps]}}

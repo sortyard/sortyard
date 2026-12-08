@@ -19,6 +19,7 @@ are plain functions.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import pathlib
 from collections.abc import AsyncIterator, Mapping
@@ -904,3 +905,138 @@ def test_a_table_whose_planner_does_not_ask_about_an_undeclared_need_is_refused(
     without = {k: v for k, v in planning.next.items() if k != UNKNOWN_NEED}
     states = {**table.states, "planning": replace(planning, next=without)}
     assert plans(table) and not plans(replace(table, states=states))
+
+
+def test_a_need_answered_proceed_is_not_asked_again_when_a_later_wait_sends_the_item_back_to_planning() -> (  # noqa: E501
+    None
+):
+    """A person answered proceed for the needs the lane file does not declare. The build then
+    runs out of model capacity: the item waits, and that wait ends at its own limit (no old gap
+    item ends it early). Planned again, the item is not asked the same question again: it goes
+    on without the needs to merged."""
+    import time
+
+    from sortyard.kernel.preflight import capacity_wait
+
+    world = World()
+    world.replies["building"] = [
+        # No reset given: an hour's wait, of which a few seconds are left.
+        {"outcome": "capacity", "detail": capacity_wait(None, time.time() - 3597)},
+        {"outcome": "built"},
+    ]
+
+    async def scenario() -> Any:
+        async with kernel(world) as k:
+            await asked_unknown(k, "ITEM-20")
+            await answer(k, "ITEM-20", "proceed", "it does not need them")
+            return await k.result("ITEM-20")
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert len(world.questions) == 2  # the question, and the person's answer: nothing more
+    states = world.states("ITEM-20")
+    assert states[states.index("waiting") :] == ["waiting", "planning", *TO_MERGED], states
+    assert not set(UNKNOWN) & set(world.probed)
+    assert world.unscripted == []
+
+
+def test_a_capacity_wait_is_not_ended_by_an_old_closed_gap_item() -> None:
+    """The item is still linked to the closed gap item of a need a worker found; a later wait
+    on model capacity is judged by its own need, so it waits for its limit."""
+    import time
+
+    from sortyard.kernel.preflight import capacity_wait
+
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    old = gaps.open_or_link(
+        tenant=TENANT, lane=LANE.name, need=UNKNOWN[0], resolver="platform", output="x",
+        item="ITEM-21",
+    )  # fmt: skip
+    gaps.close(old.id)
+    detail = {"head": "a" * 40, **capacity_wait(None, time.time())}
+    call = {"tenant": TENANT, "item": "ITEM-21", "state": "waiting", "detail": detail}
+    assert planner.wait(call) is None
+
+
+def test_planning_after_one_of_two_add_to_set_gap_items_closes_waits_on_the_other() -> None:
+    """One add-to-set answer opened a gap item for each of two needs. One closes (the lane file
+    now declares that need): planning again probes it, and waits on the other's open gap item
+    instead of asking a second decision about a need whose lane-file change is asked for."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    first, second = UNKNOWN
+    world.tasks["ITEM-22"] = (first, second)
+    question = {
+        "cause": "request",
+        "request": {"id": "r7", "answer": "add-to-set", "via": policies.CHECKED},
+        "detail": {"need": NEED, "question": {"outcome": UNKNOWN_NEED, "detail": {
+            "lane": LANE.name, "need": first, "needs": [first, second]}}},
+    }  # fmt: skip
+    detail = policies.detail(question, "add-to-set")
+    assert detail is not None
+    call = {"tenant": TENANT, "item": "ITEM-22", "state": "waiting", "detail": detail}
+    assert planner.wait(call) is None
+    opened = {gap.need: gap for gap in gaps.all()}
+    assert set(opened) == {first, second}
+    gaps.close(opened[first].id)
+    # The lane file now declares the first need (its secret), which the probe finds.
+    secrets = (*LANE.secrets, first.removeprefix("secret:"))
+    declared = dataclasses.replace(LANE, secrets=secrets)
+    world.findings[first] = OK
+
+    def lookup(tenant: str, item: str) -> TaskNeeds:
+        return TaskNeeds(declared, world.tasks[item])
+
+    planner = Planner(
+        prerequisites=world.prerequisites,
+        lookup=lookup,
+        probes=dict.fromkeys(KINDS, world.probe),
+        gaps=gaps,
+    )
+    planned = asyncio.run(_planned(planner, "ITEM-22", 4))
+    assert planned["outcome"] == "gap", planned
+    assert planned["detail"]["needs"] == [second]
+    assert planned["detail"]["gaps"] == [opened[second].id]
+    assert first in world.probed and second not in world.probed
+    waited = {"tenant": TENANT, "item": "ITEM-22", "state": "waiting", "detail": planned["detail"]}
+    assert planner.wait(waited) is None  # its gap item is open
+    gaps.close(opened[second].id)
+    assert planner.wait(waited) == {
+        "outcome": "closed",
+        "detail": {"closed_gaps": [opened[second].id]},
+    }
+
+
+def test_add_to_set_joining_a_gap_item_a_build_opened_tells_the_resolver_of_the_lane_file_change() -> (  # noqa: E501
+    None
+):
+    """A build found a need missing and opened its gap item; a person then answers add-to-set
+    for it. The item joins the open gap item, and the gap item's output now carries the request
+    to change the lane file, after what the build reported."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    need = UNKNOWN[1]
+    world.tasks["ITEM-23"] = ()
+    built = {"tenant": TENANT, "item": "ITEM-23", "state": "waiting",
+             "detail": {"need": need, "output": "connection refused"}}  # fmt: skip
+    assert planner.wait(built) is None
+    (gap,) = gaps.all()
+    assert gap.output == "connection refused"
+    question = {
+        "cause": "request",
+        "request": {"id": "r8", "answer": "add-to-set", "via": policies.CHECKED},
+        "detail": {"need": NEED, "question": {"outcome": UNKNOWN_NEED, "detail": {
+            "lane": LANE.name, "need": need, "needs": [need]}}},
+    }  # fmt: skip
+    detail = policies.detail(question, "add-to-set")
+    assert detail is not None
+    call = {"tenant": TENANT, "item": "ITEM-23", "state": "waiting", "detail": detail}
+    assert planner.wait(call) is None
+    assert planner.wait(call) is None  # again: told once
+    (joined,) = gaps.all()
+    assert joined.id == gap.id and joined.open
+    assert joined.output.startswith("connection refused\n")
+    assert joined.output.count("(request r8)") == 1 and "lane capability file" in joined.output

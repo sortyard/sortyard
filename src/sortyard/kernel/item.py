@@ -70,6 +70,7 @@ from sortyard.kernel.states import (
     ASKED,
     FIX,
     ORIGIN,
+    PLANNER_OWNER,
     RULES_IN_TABLE,
     Default,
     State,
@@ -366,6 +367,8 @@ JOB_ENDED = "job_ended"
 FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `then`
 # A need the lane file does not declare (G3): the planning stage's outcome that asks a person.
 UNKNOWN_NEED = "unknown-need"
+# The answers to it by which the item goes on without the need: the planning stage is told so.
+SETTLING = ("proceed", "re-scope")
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -476,6 +479,18 @@ def _asked_outcome(question: Payload) -> Any:
     detail = question.get("detail")
     asked = detail.get("question") if isinstance(detail, Mapping) else None
     return (asked if isinstance(asked, Mapping) else question).get("outcome")
+
+
+def _asked_needs(question: Payload) -> list[str]:
+    """The needs the question a decision answers named (an unknown-need question's `needs`)."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    held = (asked if isinstance(asked, Mapping) else question).get("detail")
+    if not isinstance(held, Mapping):
+        return []
+    listed = held.get("needs")
+    needs = listed if isinstance(listed, list) else [held.get("need")]
+    return [need for need in needs if isinstance(need, str)]
 
 
 def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool) -> str:
@@ -610,6 +625,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
+    # The needs the lane file does not declare that a person answered proceed or re-scope for
+    # (G3): the planning stage is told them, so planning again (after a later wait) does not ask
+    # again. Only a table with a planning stage asks, so an older item's calls are unchanged.
+    settled: list[str] = []
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -738,6 +757,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # or data-loss one not settled comes back to a person. Only a table with a
                     # planning stage asks this, so an item on an older table replays unchanged.
                     detail["findings"] = list(handed)
+            if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
+                settled += [n for n in _asked_needs(question) if n not in settled]
             worked.clear()  # any decision, a person's too, is a new start for the same work
             unchanged.clear()
             if not requested:
@@ -816,6 +837,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "cause": move["cause"],
             "action": move.get("action"),
             "detail": sent,
+            # The planning stage is told the needs a person settled (G3); none: no key.
+            **({"settled": list(settled)} if settled and state.owner == PLANNER_OWNER else {}),
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.

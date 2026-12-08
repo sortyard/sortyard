@@ -345,6 +345,16 @@ class PgGapRegistry:
                 raise KeyError(gap_id)
             return self._gap(conn, row)
 
+    def note(self, gap_id: str, text: str) -> GapItem:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.capability_gap SET output = CASE WHEN output = '' THEN %s"
+                " ELSE output || E'\\n' || %s END"
+                " WHERE id = %s AND open AND strpos(output, %s) = 0",
+                (text, text, gap_id, text),
+            )
+        return self.get(gap_id)
+
     def close(self, gap_id: str) -> GapItem:
         with self._connect() as conn:
             conn.execute(

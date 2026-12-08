@@ -199,7 +199,7 @@ def test_a_need_the_lane_file_does_not_declare_asks_one_decision_and_each_answer
                 await drive(
                     w,
                     service,
-                    lambda: all(w.states().get(item) not in EARLY for item in answers),
+                    lambda: all(w.states().get(item) == "escalated" for item in answers),
                     "the three planned",
                 )
                 await passes(w, service)
