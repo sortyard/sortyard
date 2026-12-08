@@ -70,9 +70,20 @@ def _admit(w: World, *items: str) -> None:
         assert admitted.status == 201, admitted.body
 
 
-async def _until(w: World, service: Service, done: Callable[[], bool], what: str) -> None:
+# How long a filing may take once its item has ended: the filing loop passes every INTERVAL, so
+# a few seconds; bounded short so that on a base without filing the file ends well inside the
+# new-tests guard's time (I123) instead of waiting out the harness's whole deadline per test.
+FILED = 30.0
+
+
+async def _until(
+    w: World, service: Service, done: Callable[[], bool], what: str, deadline: float | None = None
+) -> None:
     """Drive the running service until `done`."""
-    await drive(w, service, done, what)
+    if deadline is None:
+        await drive(w, service, done, what)
+    else:
+        await drive(w, service, done, what, deadline)
 
 
 async def _passes(w: World, service: Service, seconds: float = 1.5) -> None:
@@ -102,7 +113,7 @@ async def _filed_from_reraise(w: World) -> dict[str, Any]:
         await _until(w, service, _merged(w, "ITEM-1", "ITEM-CLEAN"), "both ended")
         assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
         assert w.states()["ITEM-CLEAN"] == "merged", w.path("ITEM-CLEAN")
-        await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed")
+        await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
         await _passes(w, service)
     finally:
         await service.kill()
@@ -237,7 +248,7 @@ def test_case_5_re_runs_file_nothing_twice(tmp_path: pathlib.Path) -> None:
             service = Service(w)
             try:
                 await _until(w, service, _merged(w, "ITEM-2"), "ITEM-2 ended")
-                await _until(w, service, lambda: len(_of(w, "ITEM-2")) == 1, "ITEM-2 filed")
+                await _until(w, service, lambda: len(_of(w, "ITEM-2")) == 1, "ITEM-2 filed", FILED)
                 await _passes(w, service)
             finally:
                 await service.kill()
@@ -263,7 +274,7 @@ def test_case_4_findings_noticed_outside_the_scope_are_each_one_entry(
             try:
                 await _until(w, service, _merged(w, "ITEM-1"), "ended")
                 assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
-                await _until(w, service, lambda: len(_entries(w)) >= 2, "filed")
+                await _until(w, service, lambda: len(_entries(w)) >= 2, "filed", FILED)
                 await _passes(w, service)
             finally:
                 await service.kill()
@@ -315,7 +326,9 @@ def test_case_5_a_failed_filing_is_made_by_a_later_pass_and_the_merge_is_unaffec
                 assert _entries(w) == []
                 with w.connect() as conn:
                     conn.execute("DROP TRIGGER refuse_backlog ON sortyard.backlog_entry")
-                await _until(w, service, lambda: len(_entries(w)) >= 1, "filed after the failure")
+                await _until(
+                    w, service, lambda: len(_entries(w)) >= 1, "filed after the failure", FILED
+                )
                 await _passes(w, service)
             finally:
                 await service.kill()
