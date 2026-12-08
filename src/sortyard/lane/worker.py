@@ -402,6 +402,12 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     ),
     (frozenset({"byos/codex", "byok/openai"}), frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})),
 )
+# The Secret the documented lane mapping reads model keys from (`MODEL_API_KEY`: models/api-key),
+# and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
+MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
+# Every name that is a model credential's: the model variables, and the lane's MODEL_API_KEY
+# (by default read from the `model-api-key` Secret).
+MODEL_NAMES = frozenset({"MODEL_API_KEY", *(v for _, names in MODEL_CREDENTIALS for v in names)})
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -434,6 +440,11 @@ class Work:
 WorkLookup = Callable[[str, str], Work]
 
 
+TEMPLATE_KEYS = frozenset(
+    {"argv", "secrets", "effort-flag", "credentials", "credential-paths", "env-from"}
+)
+
+
 @dataclass(frozen=True)
 class Provider:
     """A provider's agent command template: `{model}`, `{effort}` and `{stage}` (build, fix or
@@ -447,12 +458,20 @@ class Provider:
     # kind whose file is not an environment variable name is mounted (kind -> file path).
     credentials: Sequence[str] = ()
     paths: Mapping[str, str] = field(default_factory=dict)
+    # Secrets imported whole into the agent's environment (envFrom), by name.
+    env_from: Sequence[str] = ()
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> Provider:
-        """The template of a configured provider; `ValueError` when argv, secrets or
-        credentials are no lists, or credential-paths no table of absolute paths."""
+        """The template of a configured provider; `ValueError` when argv, secrets, env-from
+        or credentials are no lists, credential-paths no table of absolute paths, or a key is
+        not one of these (a template's entry is never dropped unread)."""
+        if unknown := set(raw) - TEMPLATE_KEYS:
+            raise ValueError(f"a provider template has unknown keys {sorted(unknown)}")
         argv, secrets = raw["argv"], raw.get("secrets", [])
+        imports = raw.get("env-from", [])
+        if not isinstance(imports, list) or not all(isinstance(x, str) and x for x in imports):
+            raise ValueError("a provider's env-from is a list of Secret names")
         kinds, paths = raw.get("credentials", []), raw.get("credential-paths", {})
         if not (isinstance(argv, list) and argv and isinstance(secrets, list)):
             raise ValueError("a provider's argv (not empty) and secrets are lists")
@@ -466,6 +485,7 @@ class Provider:
             str(raw.get("effort-flag", "")),
             [str(k) for k in kinds],
             {str(k): str(v) for k, v in paths.items()},
+            [str(x) for x in imports],
         )
 
     def __call__(
@@ -526,6 +546,41 @@ class CredentialPool(Protocol):
         (`marker`): a rotation or a removal ends the mark."""
 
 
+class ResolvingPool(CredentialPool, Protocol):
+    """A pool that also offers one named credential: what a Job runs on when its stage run
+    resolved to it (`sortyard.services.credential_pool.StoreCredentialPool`)."""
+
+    def credential(
+        self, slot: str, workspace: str | None = None, run: Mapping[str, Any] | None = None
+    ) -> tuple[Mapping[str, str] | None, str | None]:
+        """The one credential at `slot` for a Job of `workspace` (a stage run's resolved
+        credential, `run` the run's record: its scope and principal), as `usable` offers one;
+        (None, when it is back) when it is out of capacity, (None, None) when it cannot be run
+        on, or is no longer what the run resolved to."""
+
+
+class Unresolved(LookupError):
+    """A stay's stage run resolved to no credential (none found, or a pin it may not use): its
+    Job is not made. `record` is what the run recorded: the stage, the step and the reason."""
+
+    def __init__(self, stage: str, run: Mapping[str, Any]) -> None:
+        # Under keys no redaction takes for a secret's (`sortyard.redaction`): shown as they are.
+        self.record = {
+            "stage": stage,
+            "step": run.get("credential_step"),
+            "why": run.get("credential_reason"),
+        }
+        super().__init__(
+            f"no {stage} Job: the {stage} stage run resolved to no credential (step"
+            f" {self.record['step']}, reason {self.record['why']})"
+        )
+
+
+#: What the record of a stage run says it resolved to (`sortyard.credential_precedence`):
+#: `credential_id`, `credential_step`, `credential_reason`; None when the stay has no run.
+ResolvedRun = Callable[[str, str, str, int], "Mapping[str, Any] | None"]
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
@@ -550,6 +605,10 @@ class WorkerConfig:
     deadline: int = 7200
     ttl: int = 86400
     token_age: int = 1800
+    # The sources the deployment declares hold no model credential: a Secret's name (every key
+    # of it) or `<secret>/<key>`. Of the lane's and the template's entries, only those reading
+    # one of them reach the agent of a Job given a model credential (`may_pass`).
+    plain: frozenset[str] = frozenset()
     # Standing rules every build, fix and review is told (the runner doctrine, R1..Rn: the lead,
     # 12-08 3:05 PM ET); a review names the rule a finding breaks. Empty: none is told.
     doctrine: str = ""
@@ -570,6 +629,88 @@ def model_variables(kinds: Sequence[str]) -> frozenset[str]:
         if family & set(kinds):
             found |= variables
     return frozenset(found)
+
+
+def model_sources(config: WorkerConfig) -> frozenset[tuple[str, str]]:
+    """Every Secret and key this deployment reads a model credential from, by its own mappings:
+    the one any model credential name (`MODEL_NAMES`) is read from here, mapped or by default
+    (`model-api-key/MODEL_API_KEY`...), and the one every configured mapping (`secrets`: a lane's
+    or a template's name, under any alias) reads when the name or the key it reads is a model
+    credential's (an alias `LLM_KEY` of `deployment-shared/OPENAI_API_KEY`)."""
+    found = {config.secret_ref(n) for n in MODEL_NAMES}
+    found |= {
+        (secret, key)
+        for name, (secret, key) in config.secrets.items()
+        if name in MODEL_NAMES or key in MODEL_NAMES
+    }
+    return frozenset(found)
+
+
+def known_model_source(config: WorkerConfig, secret: str, key: str | None = None) -> bool:
+    """Whether `secret`'s `key` (no key: any key of it, an envFrom import) is one of the places
+    this deployment is known to keep a model credential, whatever a declaration says: a Secret
+    of the credential store (`CREDENTIAL_SECRET_PREFIX`: every byok/* and byos/* kind), the
+    `models` Secret (the documented `MODEL_API_KEY: {secret: models, key: api-key}` mapping),
+    a key that is a model credential name, or a Secret and key the deployment's own mappings
+    read a model credential from (`model_sources`). A whole Secret is one when any key of it is:
+    an import takes every key, so one known model credential in it makes the import one."""
+    if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret == MODELS_SECRET:
+        return True
+    if key in MODEL_NAMES:
+        return True
+    sources = model_sources(config)
+    if key is None:
+        return any(secret == s for s, _ in sources)
+    return (secret, key) in sources
+
+
+def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
+    """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
+    model credential: the one rule, an allowlist on what the entry reads, never on what it is
+    called. It passes only when it reads a source the deployment declares holds no model
+    credential (`WorkerConfig.plain`: a whole Secret, or one Secret's key) that is no known
+    model credential source (`known_model_source`), under a name no model credential has. A
+    whole Secret declared plain that is known to hold a model credential under some key (a
+    mapping reads one from it) is declared for none of its keys: only a `<secret>/<key>`
+    declaration passes one of them, and an import of it never passes. Every other entry (an
+    alias of an API key under a Secret and key of any naming, an import of a Secret not
+    declared whole, a ConfigMap import, a plain value under a model credential's name) is left
+    off: what an undeclared Secret holds is not known here, so it may be one."""
+
+    def whole(secret: str) -> bool:
+        return secret in config.plain and not known_model_source(config, secret)
+
+    if "secretRef" in entry or "configMapRef" in entry:
+        # An import (envFrom) passes every key the Secret holds when the pod starts, keys
+        # nobody here can see (a whole-Secret declaration does not name them; one may be an
+        # API key): never as a whole. Its keys declared one by one pass as `env` entries
+        # (`imported`), each by this rule.
+        return False
+    if str(entry.get("name", "")) in MODEL_NAMES:
+        return False
+    ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+    if ref is None:
+        return "valueFrom" not in entry  # a plain value; any other source is not known
+    secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
+    declared = whole(secret) or f"{secret}/{key}" in config.plain
+    return declared and not known_model_source(config, secret, key)
+
+
+def imported(config: WorkerConfig, secret: str) -> list[dict[str, Any]]:
+    """What an import (envFrom) of `secret` gives the agent of a Job given a model credential:
+    each key of it declared to hold none (`<secret>/<key>` in `WorkerConfig.plain`), as the
+    `env` entry an import would make of it, kept only when `may_pass` passes it."""
+    entries = [
+        {"name": key, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for declared in sorted(config.plain)
+        for name, _, key in [declared.partition("/")]
+        if name == secret and key and ENV_NAME.fullmatch(key)
+    ]
+    return [e for e in entries if may_pass(config, e)]
+
+
+#: A key an import makes a variable of (the API server skips the others).
+ENV_NAME = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -922,15 +1063,37 @@ def manifest(
     )
     for mount in mounted:
         mount["readOnly"] = True
-    # A stored credential replaces each lane or template secret of its variable and of its kinds.
+    # One rule, at the one place the agent's environment is assembled: with a model credential
+    # chosen (the stage run's resolved one, or the pool's: every stored kind is one), a lane or
+    # template entry (env or envFrom) reaches the agent only when it reads a source declared to
+    # hold no model credential (`may_pass`), whatever it is called, and an import only by its
+    # keys declared one by one (`imported`): never whole; the chosen one is added
+    # after. Without one, every entry is given as declared, but the variable a stored
+    # credential of no model kind is given as.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
-    replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
-    lane_secrets = [
-        {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
-        if declared not in replaced
-        for secret, key in [config.secret_ref(declared)]
-    ] + stored
+    model = bool(credential) and (
+        bool((chosen or {}).get("resolved")) or bool(model_variables(kinds))
+    )
+    declared = [
+        {"name": variable, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for variable in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
+        if not (credential and variable == credential.get("file"))
+        for secret, key in [config.secret_ref(variable)]
+    ]
+    imports = [
+        {"secretRef": {"name": str(secret)}}
+        for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
+    ]
+    lane_secrets = [e for e in declared if not model or may_pass(config, e)]
+    if model:  # an import passes only its keys declared one by one (`imported`)
+        given = {e["name"] for e in lane_secrets}
+        for entry in imports:
+            for key in imported(config, entry["secretRef"]["name"]):
+                if key["name"] not in given:  # `env` wins over an import, as in a pod
+                    lane_secrets.append(key)
+                    given.add(key["name"])
+    lane_secrets += stored
+    env_from = [e for e in imports if not model or may_pass(config, e)]
     credential_volume = [
         {
             "name": "credential",
@@ -956,6 +1119,8 @@ def manifest(
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
     clone = container(CLONE, holds_token, trusted)
     agent = container(AGENT, [*lane_secrets, limit_env], mounted)
+    if env_from:  # listed before `env`, which wins on a name both give (the stored credential)
+        agent["envFrom"] = env_from
     push = container(RESULT_CONTAINER, holds_token, trusted)
     pod = {
         "restartPolicy": "Never",
@@ -1308,9 +1473,14 @@ class Launcher:
         holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        resolved: ResolvedRun | None = None,
         full_log: FullLog | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
+        # that credential and no other, or is not made (SY-DEC-028 (3)). None: no run is bound,
+        # and a Job runs on the pool's choice.
+        self._resolved = resolved
         # The lines of a dispatch's Job log, read to the end of the Job named (the kept log,
         # brought up to date first): where a review's whole result is read from. None: none
         # can be read, so a result that names a whole one is unreadable.
@@ -1378,20 +1548,23 @@ class Launcher:
         self._pinned[name] = made
         return made
 
-    def choice(self, tenant: str, mode: str) -> dict[str, Any]:
+    def choice(self, tenant: str, mode: str, pool: bool = True) -> dict[str, Any]:
         """What a Job of `mode` would run if made now (provider, model, argv, secrets and
-        stored credential), pinned for no Job; `LookupError` (or `Exhausted`) as `chosen`."""
+        stored credential), pinned for no Job; `LookupError` (or `Exhausted`) as `chosen`.
+        Without `pool`, no stored credential is chosen (a resolved run's Job names its own)."""
         provider, model, effort = self._choose(tenant, mode)
         if template := self._config.providers.get(provider):
             argv, secrets = template(model, effort, mode)
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+            if template.env_from:
+                made["env_from"] = list(template.env_from)
             if effort:  # shown on the Job's span (I123, traces), never relied on
                 made["effort"] = str(effort)
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
-                if credential := self._credential(provider, made["kinds"], tenant):
+                if pool and (credential := self._credential(provider, made["kinds"], tenant)):
                     made["credential"] = credential
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
@@ -1464,11 +1637,18 @@ class Launcher:
             self._jobs.revoke_secret(job, self._revoke)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
-            chosen = self.chosen(tenant, state, name)
+            chosen = self._on_run(tenant, item, state, dispatch, name)
         except Exhausted as every:
             # Every credential of the stage is out of capacity: the model-capacity wait, until
             # the earliest is back (SY-DEC-017, per credential since SY-DEC-031).
             return {"outcome": CAPACITY, "detail": stored_wait(every.until, every.kinds)}
+        except Unresolved as stopped:
+            # The stage run resolved to no credential it may run on: no Job, and the item says
+            # why, in the words the run recorded (shown with the item's runs, unlike a finding).
+            return {
+                "outcome": UNRUNNABLE,
+                "detail": {"finding": str(stopped), "unresolved": stopped.record},
+            }
         except LookupError as error:
             # Answered at once, to a decision (table version 6); an item on an older table has
             # no such outcome and waits out the stay's limit, whose default ends in one too.
@@ -1481,6 +1661,72 @@ class Launcher:
         self._start(call, name, chosen, work, mint)
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
+
+    def _on_run(
+        self, tenant: str, item: str, state: str, dispatch: int, name: str
+    ) -> dict[str, Any]:
+        """What the Job `name` runs (`chosen`), on the credential its stage run resolved to and
+        no other (SY-DEC-028 (3)): a run resolved to none, or to a pin it may not use, makes
+        no Job (`Unresolved`, with the reason recorded on the run), and so does one whose
+        credential the Job cannot be given (not stored now or no longer the run's, of a kind
+        the stage's provider template does not run on, or a deployment whose Jobs cannot read
+        the credential store: no pool); one out of capacity waits for it (`Exhausted`), never
+        moving to another. The run is read before any pool choice: the pool's look at the
+        stage's other credentials (out of capacity, say) never decides a resolved run's Job.
+        A Job already made keeps its own record; a stay with no run (no principal took the
+        action) runs as before, on the pool's choice."""
+        if self._resolved is None or self._jobs.get(name):
+            return self.chosen(tenant, state, name)
+        stage = MODES[state]
+        run = self._resolved(tenant, item, stage, dispatch)
+        if run is None:
+            return self.chosen(tenant, state, name)
+        slot = run.get("credential_id")
+        if not slot:
+            raise Unresolved(stage, run)
+        if self._credentials is None:
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
+                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
+                " read): it would run on the lane's secrets instead"
+            )
+        # The provider and model as pinned for the stay (its record shows them), without the
+        # pool's credential: the run's replaces it.
+        pinned = self._pinned.get(name)
+        chosen = (
+            {k: v for k, v in pinned.items() if k != "credential"}
+            if pinned is not None
+            else self.choice(tenant, stage, pool=False)
+        )
+        slot, kind = str(slot), str(slot).rpartition("/")[0]
+        provider = str(chosen.get("provider", ""))
+        kinds = list(chosen.get("kinds") or [])
+        if kind not in kinds:
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a {kind} credential, and"
+                f" kernel.worker.providers.{provider or '?'} runs on none of that kind"
+            )
+        one = getattr(self._credentials, "credential", None)
+        if one is None:  # a pool that cannot name one credential gives the Job none of them
+            raise LookupError(f"no {stage} Job: the credential pool cannot offer one credential")
+        found, again = one(slot, tenant, run)
+        if found is None:
+            if again is not None:
+                raise Exhausted(again, [kind])
+            raise LookupError(
+                f"no {stage} Job: the credential the {stage} stage run resolved to is not stored"
+                " now, or no longer the run's (removed, rotated or reassigned since it was"
+                " resolved); retry"
+            )
+        template = self._config.providers.get(provider)
+        path = template.paths.get(kind, "") if template else ""
+        if not _ENV_NAME.fullmatch(found["file"]) and not path:
+            raise LookupError(
+                f"kernel.worker.providers.{provider}.credentialPaths names no path for {kind}"
+            )
+        # `resolved` keeps every model variable of the lane and the template off the Job
+        # (`manifest`), and a capacity failover off another credential.
+        return {**chosen, "credential": {**found, "path": path}, "resolved": slot}
 
     def _closed(self, tenant: str, item: str, dispatch: int) -> bool:
         return self._current is not None and not self._current(tenant, item, dispatch)
@@ -1771,7 +2017,12 @@ class Launcher:
         handed = 0 if name == first else int(name.rpartition("-f")[2])
         left = _left(stay.get("deadline"), self._clock())
         try:
-            nxt = self._credential(str(kept.get("provider", "")), kinds, tenant)
+            # A Job on its stage run's resolved credential runs on no other: it waits for it.
+            nxt = (
+                None
+                if kept.get("resolved")
+                else self._credential(str(kept.get("provider", "")), kinds, tenant)
+            )
         except Exhausted as every:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:

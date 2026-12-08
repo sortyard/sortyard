@@ -132,17 +132,29 @@ _CLEARED = (
 )
 
 
-def _expire_lapsed(req: Request) -> None:
-    """End the flows whose window has passed, and delete those that ended over an hour ago."""
+def _expire_lapsed(req: Request, store_: CredentialStore) -> None:
+    """End the flows whose window has passed, and delete those that ended over an hour ago,
+    but a flow whose write the store still holds (the store's revision of its slot is the
+    flow's id): that flow is the record of whose the value is (`credential_precedence.
+    recorded_writers`), and without it a value stored before the registry would be taken for
+    the workspace's with the newest audit entry. When the store does not answer, none is
+    deleted (the next sweep tries again)."""
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s"
         + _CLEARED
         + " WHERE workspace_id = %s AND state = 'pending' AND expires_at <= clock_timestamp()",
         (_EXPIRED, req.workspace_id),
     )
+    try:
+        revisions = credential_precedence.stored_revisions(store_)
+    except CredentialStoreError:
+        return
+    held = sorted((slot, rev) for slot, rev in revisions.items() if rev is not None)
     req.conn.execute(
-        "DELETE FROM sortyard.sign_in_flow WHERE ended_at < clock_timestamp() - %s::interval",
-        (ENDED_KEPT,),
+        "DELETE FROM sortyard.sign_in_flow f WHERE f.ended_at < clock_timestamp() - %s::interval"
+        " AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
+        " WHERE s.revision = f.flow_id AND s.slot = 'byos/' || f.provider || '/' || f.name)",
+        (ENDED_KEPT, [h[0] for h in held], [h[1] for h in held]),
     )
 
 
@@ -161,10 +173,10 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
-def _shared_only(req: Request, store_: CredentialStore, slot: str) -> str | None:
+def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
     """A sign-in signs the workspace in: it never writes a personal credential's slot, nor a
-    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence). Answers the
-    store's revision of the value stored there, for the reservation's own check."""
+    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence). The early
+    answer: the reservation (`reserve_shared`) decides again, under the slot's lock."""
     try:
         found = store_.describe(slot)
     except CredentialStoreError as error:
@@ -173,7 +185,6 @@ def _shared_only(req: Request, store_: CredentialStore, slot: str) -> str | None
     credential_precedence.check_shared_slot(
         req.conn, req.workspace_id, slot, stored=bool(found.get("set")), revision=revision
     )
-    return revision
 
 
 def _typed_name(body: Doc) -> str:
@@ -199,14 +210,16 @@ def _typed_name(body: Doc) -> str:
     return slug
 
 
-def _not_shared(req: Request, slot: str, revision: str | None = None) -> str | None:
+def _not_shared(req: Request, store_: CredentialStore, slot: str) -> str | None:
     """Why a sign-in may not complete at ``slot`` (a personal credential's, another
     workspace's, or a personal name's shape), under the slot's write lock until the request's
-    transaction ends; None when it may. ``revision`` is the store's of the value stored there."""
+    transaction ends; None when it may. Whose the slot is is decided by the store's revision
+    of the value there as read now, under that lock (`foreign_slot`), never one read before."""
     credential_precedence.lock_for_write(req.conn)
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:{slot}",))
     if slots.is_reserved(slot.rpartition("/")[2]):
         return f"{slot!r} has the shape reserved for personal credentials"
+    revision = credential_precedence.locked_revision(store_, slot)
     return credential_precedence.foreign_slot(req.conn, req.workspace_id, slot, revision)
 
 
@@ -225,13 +238,13 @@ def start_codex_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
-    revision = _shared_only(req, creds.store, f"byos/codex/{name}")
+    _shared_only(req, creds.store, f"byos/codex/{name}")
     # One live flow per credential name: concurrent starts queue on this lock.
     req.conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
         (f"sign_in:{req.workspace_id}:codex:{name}",),
     )
-    _expire_lapsed(req)
+    _expire_lapsed(req, creds.store)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         live = cursor.execute(
             _FLOW + " AND provider = 'codex' AND name = %s AND state = 'pending'",
@@ -276,7 +289,9 @@ def start_codex_sign_in(req: Request) -> Reply:
     # Committed with the flow, before any poll writes the store: the value a poll writes lands
     # under a committed row saying it is the workspace's, whatever becomes of that poll's own
     # transaction (SY-DEC-028 (3)).
-    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/codex/{name}", revision)
+    credential_precedence.reserve_shared(
+        req.conn, req.workspace_id, f"byos/codex/{name}", creds.store
+    )
     return Reply(201, _view(row, creds.codex.verification_url))
 
 
@@ -301,7 +316,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
     if written:
         # An earlier poll wrote this flow's credential and failed before its records were
         # committed: finish them, without asking the issuer again (the code is single-use).
-        if (taken := _not_shared(req, slot, flow)) is not None:
+        if (taken := _not_shared(req, creds.store, slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
             return Reply(200, _view(_end(req, flow, "failed", reason), url))
         return Reply(200, _view(_complete(req, row, slot, None), url))
@@ -325,7 +340,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
-    if (taken := _not_shared(req, slot)) is not None:
+    if (taken := _not_shared(req, creds.store, slot)) is not None:
         reason = f"signed in, but the credential is not the workspace's to write: {taken}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     if not credential_precedence.claimed(req.conn, req.workspace_id, slot):
@@ -394,6 +409,7 @@ def cancel_codex_sign_in(req: Request) -> Reply:
 CLAUDE_TOKEN_LIFETIME = timedelta(days=365)
 _CLAUDE_PENDING = {
     "requested": "starting the sign-in",
+    "admitting": "starting the sign-in",
     "starting": "starting the sign-in",
     "awaiting_code": "open the authorize link, sign in, and paste the code shown",
     "verifying": "verifying the code with Claude",
@@ -445,11 +461,8 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
-    revision = _shared_only(
-        req,
-        credentials.open_store(credentials.credential_access(req)),
-        f"byos/claude/{name}",
-    )
+    claude_store = credentials.open_store(credentials.credential_access(req))
+    _shared_only(req, claude_store, f"byos/claude/{name}")
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"
@@ -488,7 +501,7 @@ def start_claude_sign_in(req: Request) -> Reply:
     # The Job writes the store directly, later: the slot is the workspace's from now on, so no
     # other workspace takes it before the Job's write lands (SY-DEC-028 (3)).
     credential_precedence.reserve_shared(
-        req.conn, req.workspace_id, f"byos/claude/{name}", revision
+        req.conn, req.workspace_id, f"byos/claude/{name}", claude_store
     )
     try:
         # The channel is taken only while no Job serves it: a cancelled flow's Job holds it
@@ -501,11 +514,15 @@ def start_claude_sign_in(req: Request) -> Reply:
     return Reply(201, _claude_view(row))
 
 
+def _claude_store(req: Request) -> CredentialStore:
+    return credentials.open_store(credentials.credential_access(req))
+
+
 def _stored_at(req: Request, slot: str, flow_id: str) -> datetime | None:
     """When the Job wrote this flow's token to the store (its write names the flow), or None
     when it has not."""
     try:
-        found = credentials.open_store(credentials.credential_access(req)).describe(slot)
+        found = _claude_store(req).describe(slot)
     except CredentialStoreError as error:
         raise _store_unavailable(error) from None
     if found.get("revision") != flow_id or not found.get("updated_at"):
@@ -528,7 +545,7 @@ def poll_claude_sign_in(req: Request) -> Reply:
     # when the Job's own report was lost or the poll comes after the flow's deadline.
     stored = _stored_at(req, slot, row["flow_id"])
     if stored is not None:
-        if (taken := _not_shared(req, slot, row["flow_id"])) is not None:
+        if (taken := _not_shared(req, _claude_store(req), slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
             return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
         credential_precedence.register_shared(req.conn, req.workspace_id, slot)
@@ -561,8 +578,11 @@ def poll_claude_sign_in(req: Request) -> Reply:
     except CredentialStoreError as error:
         raise _store_unavailable(error) from None
     if notes.get("flow") != row["flow_id"]:
-        reason = "the sign-in channel serves another sign-in now"
-        return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+        # The channel no longer serves this flow (it is missing, or was recreated without
+        # it): nothing says its Job cannot still write, so the flow is not ended here; its
+        # row keeps refusing the credential's removal (`credential_precedence.unvouched`)
+        # until the store shows its write (the poll above completes it) or it lapses.
+        return Reply(200, _claude_view(row))
     state = notes.get("state", "")
     if state in _CLAUDE_PENDING or state == "complete":
         # complete with no write for this flow in the store yet: the next poll finds it.
@@ -619,7 +639,8 @@ def cancel_claude_sign_in(req: Request) -> Reply:
             raise _store_unavailable(error) from None
         if not stopped:
             raise conflict(
-                "too late to cancel: the sign-in is storing the credential; poll it to its end",
+                "too late to cancel: the sign-in may be storing the credential (or the channel"
+                " no longer serves it); poll it to its end",
                 "sign_in_storing",
             )
         who = req.actor.get("id") or "an admin or operator"
@@ -714,7 +735,6 @@ def list_subscriptions(req: Request) -> Reply:
     # registry lock, held until the request ends, keeps every credential write out from here
     # until after the store is listed, so the registry read says whose each listed value is.
     credential_precedence.lock_for_read(req.conn)
-    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     items = []
     for provider, kind in PROVIDERS.items():
         try:
@@ -722,8 +742,9 @@ def list_subscriptions(req: Request) -> Reply:
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
         stored = {f"{kind}/{found['name']}": found for found in listed}
-        # One the registry does not hold that another workspace last wrote is not this one's.
-        foreign |= credential_precedence.unregistered_foreign(req.conn, req.workspace_id, stored)
+        # One the registry does not hold that another workspace last wrote is not this one's,
+        # and the store's revision naming a sign-in flow decides over the registry's row.
+        foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, stored)
         slots_of = {
             f"{kind}/{found['name']}": found
             for found in listed
@@ -739,10 +760,12 @@ def list_subscriptions(req: Request) -> Reply:
         ]
         items.append({"provider": provider, "kind": kind, "credentials": named})
     body: Doc = {"items": items}
-    # A pending sign-in can be resumed by whoever may finish it: its user code signs the
-    # workspace in, so only a workspace-wide admin or operator sees it (SY-DEC-033).
-    if req.principal.role in SIGNS_IN and req.principal.project_id is None:
-        _expire_lapsed(req)
+    # A pending sign-in can be resumed by whoever may finish it: its user code (or authorize
+    # link) signs in the account installed as the workspace's shared credential, so only a
+    # caller who may write that credential sees it: a workspace-wide admin or operator token,
+    # and of sessions an owner or admin, never role=member or a viewer (SY-DEC-028 (2).4).
+    if may_see_codes(req):
+        _expire_lapsed(req, creds.store)
         with req.conn.cursor(row_factory=dict_row) as cursor:
             pending = cursor.execute(
                 _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
@@ -752,6 +775,20 @@ def list_subscriptions(req: Request) -> Reply:
             for r in pending
         ]
     return Reply(200, body)
+
+
+def may_see_codes(req: Request) -> bool:
+    """Whether the caller may be shown a pending sign-in's device code or authorize link:
+    whoever may take each of its steps (`SIGNS_IN`, workspace-wide, and the shared-write right
+    a session's workspace role gives: `credentials.shared_write`). Every read that answers a
+    pending flow's code asks this, or refuses first."""
+    if req.principal.role not in SIGNS_IN or req.principal.project_id is not None:
+        return False
+    try:
+        credentials.shared_write(req)
+    except ApiError:
+        return False
+    return True
 
 
 def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> Doc:

@@ -447,6 +447,10 @@ class FakeSecrets:
         self.values.pop(slot, None)
         self.revisions.pop(slot, None)
 
+    def describe(self, slot: str) -> dict[str, Any]:
+        found: dict[str, Any] = {"name": slot.rpartition("/")[2], "set": slot in self.values}
+        return found | ({"revision": self.revisions[slot]} if slot in self.revisions else {})
+
 
 class refused:
     """Expect the block to be refused with ``reason`` (the problem's reason_code)."""
@@ -1171,9 +1175,9 @@ def test_a_shared_slot_of_another_workspace_is_not_this_ones(
     olga = join(conn, "olga", "owner", OTHER_WS)
     theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="team")
     with refused("credential_slot"):
-        cp.check_shared_slot(conn, WS, theirs.id, stored=True)
-    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True)
-    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True)
+        cp.check_shared_slot(conn, WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True, revision=None)
 
 
 @requires_postgres
@@ -1344,19 +1348,19 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     usable, is kept while the flow is on record, and becomes the credential on completion."""
     owner = join(conn, "owen", "owner")
     slot = "byos/claude/signed"
-    cp.reserve_shared(conn, WS, slot)
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
     held = cp.get_credential(conn, slot)
     assert held is not None and (held.workspace_id, held.scope, held.pending) == (
         WS,
         "workspace",
         True,
     )
-    cp.reserve_shared(conn, WS, slot)  # again: kept as it is
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]  # again: kept as it is
     # Another workspace neither registers, reserves nor writes it, nor syncs it in.
     for check in (
         lambda: cp.register_shared(conn, OTHER_WS, slot),
-        lambda: cp.reserve_shared(conn, OTHER_WS, slot),
-        lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False),
+        lambda: cp.reserve_shared(conn, OTHER_WS, slot, FakeSecrets()),  # type: ignore[arg-type]
+        lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False, revision=None),
     ):
         with refused("credential_slot"):
             check()
@@ -1398,7 +1402,7 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     cp.sync_shared(conn, WS, FakeSecrets())  # type: ignore[arg-type]
     assert cp.get_credential(conn, slot) is None
     # Completed: registered, usable.
-    cp.reserve_shared(conn, WS, slot)
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
     assert cp.register_shared(conn, WS, slot).pending is False
 
 
@@ -1420,14 +1424,14 @@ def test_a_refused_slot_never_tells_whose_it_is_or_whether_a_value_is_stored(
     answers = set()
     for slot, stored in ((mine.id, True), (mine.id, False), (theirs.id, True), (empty, False)):
         try:
-            cp.check_shared_slot(conn, WS, slot, stored=stored)
+            cp.check_shared_slot(conn, WS, slot, stored=stored, revision=None)
         except ApiError as error:
             answers.add((error.reason_code, error.detail.replace(repr(slot), "<slot>")))
         else:
             raise AssertionError(f"{slot} was not refused")
     assert len(answers) == 1, answers
-    assert cp.foreign_slot(conn, WS, mine.id) == cp.NOT_SHARED.format(slot=mine.id)
-    assert cp.foreign_slot(conn, WS, theirs.id) == cp.NOT_SHARED.format(slot=theirs.id)
+    assert cp.foreign_slot(conn, WS, mine.id, None) == cp.NOT_SHARED.format(slot=mine.id)
+    assert cp.foreign_slot(conn, WS, theirs.id, None) == cp.NOT_SHARED.format(slot=theirs.id)
 
 
 # --- the fixes of the ninth review of this entry ------------------------------------------
@@ -1488,7 +1492,7 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
         with refused("credential_slot"):
             cp.check_shared_slot(conn, WS, slot, stored=True, revision=secrets.revisions.get(slot))
     with refused("credential_slot"):
-        cp.reserve_shared(conn, WS, signed, "f-legacy")
+        cp.reserve_shared(conn, WS, signed, secrets)  # type: ignore[arg-type]
     assert cp.get_credential(conn, signed) is None
     # The sync adopts what this workspace wrote (or what nothing says another did), and
     # registers the rest as the workspace's that wrote it.
@@ -1541,9 +1545,9 @@ def test_a_sign_in_flow_that_wrote_nothing_does_not_take_a_value_stored_before_t
     assert cp.foreign_slots(conn, WS, stored) == frozenset()
     assert cp.foreign_slots(conn, OTHER_WS, stored) == set(ours)
     for slot in ours:
-        cp.check_shared_slot(conn, WS, slot, stored=True)
+        cp.check_shared_slot(conn, WS, slot, stored=True, revision=stored[slot].get("revision"))
         with refused("credential_slot"):
-            cp.reserve_shared(conn, OTHER_WS, slot)
+            cp.reserve_shared(conn, OTHER_WS, slot, secrets)  # type: ignore[arg-type]
     assert cp.sync_shared(conn, WS, secrets) == ours  # type: ignore[arg-type]
     for slot in ours:
         found = cp.get_credential(conn, slot)
@@ -1658,13 +1662,18 @@ def _flow(
     *,
     until: tuple[str, ...] = ("building",),
     review: str = "review",
+    jobs_store: bool = False,
 ) -> None:
     """A world; each of ``phases`` in turn is a person flow through the API (called with the
     world, it answers the items it admitted), after which the kernel service runs until each
     item admitted so far has entered every state of ``until`` (or ended); then
     ``check(w)``. The API's credential store and the Jobs' cluster are two fakes here, so the
     kernel resolves against the credential registry (SORTYARD_CREDENTIAL_STORE: not the
-    kubernetes store)."""
+    kubernetes store), and a stage run resolved to a credential makes no Job (its Jobs could
+    not be given it). With ``jobs_store`` the kernel uses the Jobs' cluster's store instead,
+    which holds a value at each slot the registry holds (written there after each phase), and
+    each stage's provider runs the scripted agent on its stored credential: each stage's Job
+    runs, on its run's resolved credential."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
@@ -1672,7 +1681,10 @@ def _flow(
     async def run() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
         async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
+            if jobs_store:
+                _jobs_store(w, actions)
+            else:
+                w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
             items: list[str] = []
 
             def entered() -> bool:
@@ -1686,15 +1698,75 @@ def _flow(
             try:
                 for phase in phases:
                     items += phase(w)
+                    if jobs_store:
+                        _mirror(w)
                     await drive(w, service, entered, f"{items} entered {until}")
             finally:
                 await service.kill()
             check(w)
+            if jobs_store:
+                # The pool reads a byos/claude credential (kernel-side) to tell one of the
+                # retired format (tests/test_lane_worker.py `_allow_claude_reads`).
+                w.cluster.secret_data_reads = w.cluster.foreign_secret_reads = 0
 
     asyncio.run(run())
 
 
 ENDED = {"merged", "escalated", "withdrawn"}
+
+_DISPATCH = r"""
+import json, os, sys
+python, agent, seen, actions, stage = sys.argv[1:6]
+os.execv(python, [python, agent, seen + "-" + stage, json.loads(actions)[stage]])
+"""
+
+
+def _jobs_store(w: Any, actions: dict[str, str]) -> None:
+    """The kernel on the Jobs' cluster's credential store (the chart's Secrets), the
+    credential workspace this one, and each provider a template running the scripted agent
+    (``actions`` by stage) on its stored credentials."""
+    import json
+    import sys
+
+    from tests.fake_jobs import add_credential_secrets
+    from tests.worker_harness import agent_command
+
+    add_credential_secrets(w.cluster)
+    w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+    root = w.root
+    agent = agent_command(root, "review")  # writes the scripted agent
+    (root / "dispatch.py").write_text(_DISPATCH)
+    argv = [sys.executable, str(root / "dispatch.py"), sys.executable, agent[1], agent[2]]
+    argv += [json.dumps(actions), "{stage}"]
+    templates = "".join(
+        f"[providers.{provider}]\nargv = {json.dumps(argv)}\ncredentials = {json.dumps(kinds)}\n"
+        f'[providers.{provider}.credential-paths]\n"byos/codex" = "/home/agent/.codex/auth.json"\n'
+        for provider, kinds in (
+            ("claude", ["byos/claude", "byok/anthropic"]),
+            ("codex", ["byos/codex", "byok/openai"]),
+        )
+    )
+    (root / "worker.toml").write_text(
+        f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
+        f'[services]\ncluster-api = "{w.cluster.url}/healthz"\n[agents]\n' + templates
+    )
+
+
+def _mirror(w: Any) -> None:
+    """A value in the Jobs' store at each slot the registry holds a written credential at."""
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+    from tests.test_claude_signin import client
+
+    store_ = KubernetesCredentialStore(client(w.cluster))
+    with psycopg.connect(w.api.conninfo) as conn:
+        slots = [
+            r[0] for r in conn.execute("SELECT id FROM sortyard.model_credential WHERE NOT pending")
+        ]
+    answered = w.cluster.secret_data_answers  # the test's own writes, not the kernel's reads
+    for slot in slots:
+        (key,) = keys_of(slot.rpartition("/")[0])
+        store_.put(slot, {key: f"value-of-{slot}".encode()})
+    w.cluster.secret_data_answers = answered
 
 
 def _admit(w: Any, token: str, item: str) -> str:
@@ -2036,7 +2108,7 @@ def test_case_6_review_resolves_independently_of_build(tmp_path: Any) -> None:
         assert _resolved(build) == ("byos/claude/team", "workspace", "workspace")
         assert _resolved(review) == (folk["review-pin"][0], "workspace", "stage_pin")
 
-    _flow(tmp_path, [flow, pinned], check, until=("building", "reviewing"))
+    _flow(tmp_path, [flow, pinned], check, until=("building", "reviewing"), jobs_store=True)
 
 
 @requires_postgres
@@ -2163,5 +2235,10 @@ def test_case_8_the_binding_is_stored_at_creation_and_inherited(tmp_path: Any) -
 
     # The review finds something each time: the item gets its one fix round.
     _flow(
-        tmp_path, [flow], check, until=("building", "reviewing", "fixing"), review="review-nitpick"
+        tmp_path,
+        [flow],
+        check,
+        until=("building", "reviewing", "fixing"),
+        review="review-nitpick",
+        jobs_store=True,
     )

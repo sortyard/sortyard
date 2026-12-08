@@ -65,6 +65,12 @@ def launcher(cluster: FakeCluster) -> SignInLauncher:
     return SignInLauncher(client(cluster), IMAGE, "sy-sortyard-sign-in")
 
 
+def job_over(cluster: FakeCluster, flow: str, exit_code: int = 1) -> None:
+    """The sign-in Job's pod of `flow` ends with `exit_code`, and the kernel service sees it."""
+    cluster.finish(job_name(flow), "", exit_code, container="sign-in")
+    launcher(cluster).pass_once()
+
+
 def run_job(
     cluster: FakeCluster, flow: str, name: str, **env: str
 ) -> tuple[threading.Thread, list[Any]]:
@@ -198,7 +204,9 @@ def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_st
     assert "default.CLAUDE_CODE_OAUTH_TOKEN" not in (
         cluster.get("secret", CLAUDE_SECRET).get("data") or {}
     )
-    # A new one can start; cancelled, the kernel service deletes its Job.
+    # The failed one's Job never claimed the write (the code was refused), and its write is
+    # fenced anyway: a new one can start; cancelled, the kernel service deletes its Job.
+    job_over(cluster, flow)
     fresh = api.ws("POST", START, "admin", {"name": "spare"})
     assert fresh.status == 201, fresh.body
     launcher(cluster).pass_once()
@@ -371,6 +379,8 @@ def test_the_url_and_the_token_are_read_whole_when_they_arrive_in_pieces() -> No
         cluster.add_secret(CHANNEL, {})
         api_side = ApiChannel(client(cluster))
         assert api_side.request("claude-split", "default")
+        # The kernel service admits the flow to write its slot as it starts the Job.
+        KubernetesCredentialStore(client(cluster)).admit("byos/claude/default", "claude-split")
         thread, ended = run_job(cluster, "claude-split", "default", FAKE_CLAUDE_SPLIT="1")
         notes = until(
             lambda: (n := api_side.notes()).get("state") == "awaiting_code" and n, seconds=30

@@ -165,6 +165,12 @@ ttl = {{ int . }}
 {{- with $w.tokenAgeSeconds }}
 token-age = {{ int . }}
 {{- end }}
+{{- with $w.noModelCredential }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "kernel.worker.noModelCredential must be a list of Secret names or <secret>/<key>" }}
+{{- end }}
+no-model-credential = {{ toJson . }}
+{{- end }}
 {{- with $w.doctrine }}
 {{- /* toJson leaves DEL (U+007F) as it is: escaped, so the rendered ConfigMap parses */}}
 doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
@@ -197,6 +203,12 @@ effort-flag = {{ toJson . }}
 {{- fail (printf "kernel.worker.providers.%s.credentials must be a list of credential kinds" $name) }}
 {{- end }}
 credentials = {{ toJson . }}
+{{- end }}
+{{- with $p.envFrom }}
+{{- if not (kindIs "slice" .) }}
+{{- fail (printf "kernel.worker.providers.%s.envFrom must be a list of Secret names" $name) }}
+{{- end }}
+env-from = {{ toJson . }}
 {{- end }}
 {{- with $p.credentialPaths }}
 credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not $first }},{{ end }} {{ toJson $kind }} = {{ toJson $path }}{{ $first = false }}{{ end }} }

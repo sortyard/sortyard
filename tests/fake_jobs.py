@@ -250,9 +250,16 @@ class FakeCluster:
             if headers.get("Content-Type", "").split(";")[0].strip() not in accepted:
                 self.violations.append(f"{what}: Content-Type {headers.get('Content-Type')!r}")
                 return self._status(415, "UnsupportedMediaType", "unsupported media type")
+        json_patch = headers.get("Content-Type", "").split(";")[0].strip() == JSON_PATCH
         if request is not None or method == "POST":
             errors = (
-                self.contract.errors(body_schema, request) if body_schema else ["a body was sent"]
+                # A JSON patch is a list of operations (RFC 6902), which the API server takes
+                # though the document's Patch is typed an object.
+                _json_patch_errors(request)
+                if json_patch and body_schema
+                else self.contract.errors(body_schema, request)
+                if body_schema
+                else ["a body was sent"]
             )
             if errors:
                 self.violations.append(f"{what}: request body: {errors}")
@@ -289,6 +296,48 @@ class FakeCluster:
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
+        if method == "PATCH" and json_patch:
+            # A JSON patch (RFC 6902) of a Secret's labels, annotations and data, as the API
+            # server applies it: every operation or none; a failed `test` (or a removal of what
+            # is not there) refuses the patch, 422.
+            merged = copy.deepcopy(current)
+            for op in request:
+                part, _, key = op["path"].lstrip("/").rpartition("/")
+                key = key.replace("~1", "/").replace("~0", "~")
+                owner: dict[str, Any] = merged if part == "data" else merged["metadata"]
+                field = "data" if part == "data" else part.removeprefix("metadata/")
+                if part not in ("data", "metadata/labels", "metadata/annotations"):
+                    self.violations.append(f"{what}: the patch is not one the fake applies")
+                    return self._status(422, "Invalid", "patch refused")
+                values: dict[str, Any] | None = owner.get(field)
+                if op["op"] == "test":
+                    if (values or {}).get(key) != op.get("value"):
+                        return self._status(422, "Invalid", f"test failed at {op['path']}")
+                elif op["op"] in ("add", "replace"):
+                    if values is None or (op["op"] == "replace" and key not in values):
+                        return self._status(422, "Invalid", f"no such path {op['path']}")
+                    values[key] = op["value"]
+                elif op["op"] == "remove":
+                    if values is None or key not in values:
+                        return self._status(422, "Invalid", f"no such path {op['path']}")
+                    del values[key]
+                else:
+                    self.violations.append(f"{what}: the patch is not one the fake applies")
+                    return self._status(422, "Invalid", "patch refused")
+            if self.contract.errors("io.k8s.api.core.v1.Secret", merged):
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            self._serial += 1
+            merged["metadata"]["resourceVersion"] = str(self._serial)
+            self.objects[(resource, name)] = merged
+            if headers.get("Accept") == METADATA_ONLY:
+                return 200, {
+                    "kind": PARTIAL,
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": copy.deepcopy(merged["metadata"]),
+                }
+            self.secret_data_answers += 1
+            return 200, copy.deepcopy(merged)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
             # removes a key. Anything else in a patch is refused.
@@ -610,6 +659,24 @@ def rfc3339(at: float) -> str:
     whole = datetime.fromtimestamp(at, UTC)
     fraction = f"{whole.microsecond:06d}000".rstrip("0")
     return whole.strftime("%Y-%m-%dT%H:%M:%S") + (f".{fraction}" if fraction else "") + "Z"
+
+
+JSON_PATCH = "application/json-patch+json"
+
+
+def _json_patch_errors(request: Any) -> list[str]:
+    """How ``request`` is not an RFC 6902 patch of the operations the fake applies."""
+    if not isinstance(request, list) or not request:
+        return ["a JSON patch is a non-empty list of operations"]
+    errors = []
+    for i, op in enumerate(request):
+        if not isinstance(op, dict) or op.get("op") not in ("test", "add", "replace", "remove"):
+            errors.append(f"operation {i}: not a test, add, replace or remove")
+        elif not isinstance(op.get("path"), str) or not op["path"].startswith("/"):
+            errors.append(f"operation {i}: no JSON pointer")
+        elif op["op"] != "remove" and "value" not in op:
+            errors.append(f"operation {i}: no value")
+    return errors
 
 
 def _merge(target: dict[str, Any] | None, patch: dict[str, Any]) -> dict[str, Any]:
