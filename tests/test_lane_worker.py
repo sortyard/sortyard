@@ -44,13 +44,14 @@ from sortyard.lane.worker import (
     ANSWER_RULE,
     BRIEF_DIR,
     BRIEF_ENV,
+    BUILD_STEPS,
     CHOSEN,
+    FIX_STEPS,
     LIMIT_ENV,
     MIN_RUN,
     PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
-    TESTS_RULE,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
     USER_FLOW_REVIEW,
@@ -2127,7 +2128,23 @@ def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_
     # A state that takes unproven (an older table) asks for nothing more: the evidence is CI.
     for made in (proven, plain):
         assert "proof" not in made and "proof_run" not in made
-        assert TESTS_RULE in made["text"] and "never a deployed environment" in made["text"]
+        assert BUILD_STEPS in made["text"] and FIX_STEPS not in made["text"]
+    # The four steps of I123, in order: build, test here, a user-flow test CI runs, commit.
+    steps = proven["text"]
+    order = [
+        "1. Build",
+        "2. Test",
+        "never a deployed environment",
+        "3. Write the item's acceptance test",
+        "user flow",
+        "fail on the base branch",
+        "4. Commit",
+    ]
+    assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)
+    for made in (answering, old):
+        assert FIX_STEPS in made["text"] and BUILD_STEPS not in made["text"]
+        assert "1. Fix" in made["text"] and "user flow" in made["text"]
+        assert "when it is missing or falls short, add or change it" in made["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
