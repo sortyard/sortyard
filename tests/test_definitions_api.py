@@ -623,3 +623,88 @@ def test_a_question_an_item_holds_at_a_person_state_is_the_one_asked_there(api: 
         refused_naming(r, state)
         assert f"cause {cause}" in str(r.body)
     assert rows(api) == held
+
+
+@requires_postgres
+def test_a_restart_a_request_brings_back_leaves_no_question_whatever_else_answers_restart(
+    api: Api,
+) -> None:
+    """A checked restart back to @origin leaves escalated with no question even when another
+    rule answers restart by itself to a question no request put: the table is refused, naming
+    escalated and the request cause, and nothing is stored."""
+    proj = with_project(api, "proj-ask-12")
+    rules = asked_by("admin", state="escalated") + (
+        '\n[[rules]]\nstate = "checking"\ncause = "limit"\nanswer = "restart"\n'
+        'reverse = "Build again."\n'
+    )
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": rules, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": RESTART_ORIGIN, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause request" in str(r.body)
+    assert rows(api) == held
+
+
+#: A level-8 table with a second decision state, decide, declared after the first: as stored
+#: (Postgres keeps a jsonb object's shorter keys first) it is the first, and the workflow puts a
+#: request to it. Only the declared first, decision, implements withdraw.
+V8_DECIDE = V8.replace(
+    'default = { to = "decision" }\nreason = "waiting-on-need"',
+    'default = { to = "decide" }\nreason = "waiting-on-need"',
+    1,
+).replace(
+    "[states.escalated]",
+    '[states.decide]\ndecision = true\nowner = "decision-service"\nlimit = "same-pass"\n'
+    'default = { answer = "resume", reverse = "Resume.", on-repeat = "escalate" }\n'
+    'reason = "decision-required"\nnext = { resume = "@origin", escalate = "escalated" }\n\n'
+    "[states.escalated]",
+    1,
+)
+
+
+@requires_postgres
+def test_a_request_goes_to_the_decision_state_first_as_the_table_is_stored(api: Api) -> None:
+    """The workflow reads a table as it is stored: a request goes to the decision state first
+    there, not first in the text. A withdraw grant answers nobody when that state has no
+    withdraw: the table is refused, naming escalated, and nothing is stored."""
+    proj = with_project(api, "proj-ask-13")
+    assert V8_DECIDE.index("[states.decision]") < V8_DECIDE.index("[states.decide]")
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": V8, "project_id": proj})
+    assert r.status == 201, r.body
+    withdraw = granting('request = "withdraw"\nanswer = "withdraw"\n')
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": withdraw, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": V8_DECIDE, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert rows(api) == held
+
+
+#: The shipped table whose decision offers waive alone, to every cause: no decision's answer
+#: leads to a decision again, so only an unresolved question carries findings to close.
+WAIVE_ALL = (
+    TABLE.split("[states.decision.answers]")[0]
+    + '[states.decision.answers]\nunresolved = ["waive"]\nlimit = ["waive"]\nrequest = ["waive"]'
+    + "\n\n[states.escalated]"
+    + TABLE.split("[states.escalated]", 1)[1]
+)
+
+
+@requires_postgres
+def test_a_grave_finding_is_closed_only_where_an_unresolved_question_carries_one(api: Api) -> None:
+    """A waive of a security finding answers only a question that carries a fix's unresolved
+    findings: with waive the only answer, a limit's question at escalated (which closes findings
+    of kind other alone) has nobody to answer it, and the table is refused naming escalated."""
+    proj = with_project(api, "proj-ask-14")
+    rules = asked_by("admin", state="escalated") + (
+        '\n[[rules]]\nstate = "escalated"\ncause = "request"\nrequest = "waive"\n'
+        'kind = "security"\nanswer = "waive"\nreverse = "Reopen the finding."\n'
+    )
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": rules, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": WAIVE_ALL, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause limit" in str(r.body) and "cause unresolved" not in str(r.body)
+    assert rows(api) == held

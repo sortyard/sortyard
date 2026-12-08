@@ -576,10 +576,12 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         # table does not name takes the limit's, and none when the table lists no limit.
         causes = [*sorted(_causes(table, rules)), "request"]
         by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in causes}
+        graves = _unresolved_causes(table, set(causes))
     else:
         # The workflow puts a request to the table's first decision state (`item.run`).
         first = next((s for s in table.states.values() if s.decision), None)
         by_cause = {"": tuple(sorted(first.next)) if first is not None else ()}
+        graves = set()
     found: list[str] = []
     for name, state in table.states.items():
         if state.owner != item.PERSON_OWNER:
@@ -589,7 +591,7 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         for cause, answers in by_cause.items():
             if occurs is not None and not occurs(cause):
                 continue
-            if offered and any(_granted(rules, asked, a, cause) for a in answers):
+            if offered and any(_granted(rules, asked, a, cause in graves) for a in answers):
                 continue
             if not offered and _decided(rules, asked, answers):
                 continue
@@ -635,6 +637,25 @@ def _causes(table: states.StateTable, rules: policy.Policy) -> set[str]:
     return found
 
 
+def _unresolved_causes(table: states.StateTable, causes: set[str]) -> set[str]:
+    """The causes of a question that can carry a fix's unresolved findings (their places,
+    `detail.unresolved`, which requestItemChange reads the kinds of an answer's closed findings
+    from): an unresolved outcome's, and a limit's when a decision's answer can bring that
+    question straight to a decision again with the detail it had. Any other question closes
+    findings of kind other alone."""
+    if "unresolved" not in causes:
+        return set()
+    deciding = {s.name for s in table.states.values() if s.decision}
+    fixes, _ = _fix_targets(table)
+    again = any(
+        target in deciding or (target == states.FIX and bool(fixes & deciding))
+        for s in table.states.values()
+        if s.decision
+        for target in s.next.values()
+    )
+    return {"unresolved", *(("limit",) if again else ())}
+
+
 def _fix_targets(table: states.StateTable) -> tuple[set[str], bool]:
     """The states `@fix` can send an item to (`item.fix_state`): a review's fix and the build;
     and whether, with no build, it can also go to a question's state as `@asked` does."""
@@ -663,6 +684,12 @@ def _keeps(
     return any(r.get("answer") == answer and not set(unasked) & set(r) for r in rules.rules)
 
 
+def _brings(answer: str) -> bool:
+    """Whether `answer`, given to a checked request, brings detail of its own (`policy.detail`)
+    and so leaves the item no question."""
+    return answer in (policy.RESTART, *policy.CLOSING, *policy.DIRECTING)
+
+
 def _occurring(
     table: states.StateTable, rules: policy.Policy, name: str
 ) -> Callable[[str], bool] | None:
@@ -672,11 +699,11 @@ def _occurring(
     table, whose policy answers record none); a decision's other answers record none or keep
     the question the item held when it was asked (an answer that brings no detail of its own
     keeps the item's), so any cause; a back answer (@asked, @fix) that can resolve to `name`
-    likewise (`@origin` returns a stay as it was and adds none, unless the answer brings its
-    own detail, which leaves request); a stay's limit whose default leads there carries the
-    detail the item held, a question or none, so any cause; any other way in (the initial
-    state, a work state's move) records none, so request alone. None: the table has no way in,
-    and every cause is checked."""
+    likewise (`@origin` returns a stay as it was and adds none, unless a request's answer
+    brings its own detail, which leaves request); a stay's limit whose default leads there
+    carries the detail the item held, a question or none, so any cause; any other way in (the
+    initial state, a work state's move) records none, so request alone. None: the table has no
+    way in, and every cause is checked."""
     asked, plain = False, name == table.initial
     # A back answer can return the item to `name`: @asked to the state of the question an
     # escalation recorded, which the item then holds open (any work state can be one); @fix to
@@ -700,9 +727,10 @@ def _occurring(
                     plain = True
                 elif work and (target == states.ASKED or (target == states.FIX and fix_asks)):
                     asked = asked or _keeps(table, rules, state, answer)
-                elif target == states.ORIGIN and not _keeps(table, rules, state, answer):
+                elif target == states.ORIGIN and _brings(answer):
                     # A request at `name` returned to it by an answer that brings detail of its
-                    # own (a checked restart) leaves it holding no question.
+                    # own (a checked restart) leaves it holding no question, whatever another
+                    # rule answers the same word to a question no request put (`_brings`).
                     plain = True
         elif default is not None and default.to == name:
             # A limit's default moves the item on with the detail it held: an open question
@@ -715,16 +743,17 @@ def _occurring(
     return lambda cause: plain if cause == "request" else asked
 
 
-def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, cause: str) -> bool:
-    """Whether a role of the route can send `answer` to a question of `cause` at `asked`, as
+def _granted(rules: policy.Policy, asked: Mapping[str, Any], answer: str, grave: bool) -> bool:
+    """Whether a role of the route can send `answer` to a question at `asked`, as
     requestItemChange checks and marks it, and have the policy apply it. An answer that closes
-    findings carries their gravest kind: other with no open question (cause request), which
-    closes none, and a security or data-loss one only from an admin (the API's floor)."""
+    findings carries their gravest kind: other, unless the question carries unresolved findings
+    (`grave`, `_unresolved_causes`), and a security or data-loss one only from an admin (the
+    API's floor)."""
     for role in ROUTE:
         kinds: tuple[str | None, ...] = (None,)
         if answer in policy.CLOSING:
-            grave = policy.GRAVE if role == "admin" and cause != "request" else ()
-            kinds = (policy.OTHER, *grave)
+            grave_kinds = policy.GRAVE if role == "admin" and grave else ()
+            kinds = (policy.OTHER, *grave_kinds)
         for kind in kinds:
             request = {"answer": answer, **({"kind": kind} if kind else {})}
             if policy.grants(rules, {**asked, "request": request}, answer, role):
@@ -763,6 +792,13 @@ def _unanswered(
                 (workspace,),
             ).fetchall()
         scopes += [p for (p,) in ids if latest(conn, workspace, kind, p) is None]
+    if kind == STATE_TABLE:
+        # The workflow reads the table as it is stored: its states in the order Postgres keeps
+        # a jsonb object's keys, not the text's, and puts a request to the first decision state.
+        with conn.cursor() as cursor:
+            stored = cursor.execute("SELECT %s::jsonb", (Jsonb(dict(record)),)).fetchone()
+        assert stored is not None
+        record = stored[0]
     found: list[str] = []
     for scope in scopes:
         paired = resolve(conn, workspace, other, scope)
