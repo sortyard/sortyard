@@ -165,9 +165,9 @@ def _run_held_job(cluster: Any, held: _HeldWrite, flow: str, name: str) -> Any:
     return thread, ended
 
 
-def _later(cluster: Any) -> Any:
-    """The kernel service's launcher once nothing a Job whose pod it saw end sent can land."""
-    later = time.time() + signin.LANDS_SECONDS + 1
+def _much_later(cluster: Any) -> Any:
+    """The kernel service's launcher a day on: no time stands for a write being settled."""
+    later = time.time() + 86400
     return SignInLauncher(client(cluster), IMAGE, "sy-sortyard-sign-in", clock=lambda: later)
 
 
@@ -176,18 +176,25 @@ def _refused(api: Api, path: str) -> None:
     assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
 
 
+def _lands_refused(held: _HeldWrite) -> None:
+    """The held write reaches the cluster, however late: the store refuses it (its fence)."""
+    from sortyard.lane.jobs import JobsError
+
+    with pytest.raises(JobsError, match="422"):
+        held.land()
+
+
 @requires_postgres
 def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write_lands_nowhere(
     api: Api,
 ) -> None:
-    """A rotation by a second sign-in whose real Job's credential write (a patch with no
-    precondition, as every image's Job makes it) is held in flight: the removal is refused
-    while the Job holds `storing`; still refused once its client timed out and it reported the
-    flow failed (its row still pending: nobody polled), since its patch may still land; still
-    refused once its pod ended, until nothing it sent can land; and no new sign-in takes the
-    channel meanwhile (that would hide the Job). The held patch lands in that window: it is
-    the sign-in's write, not lost under a removal. Then the removal goes through, the slot is
-    gone, and the Job never touched the credential Secret but by patching it."""
+    """A rotation by a second sign-in whose real Job's credential write is held in flight:
+    the removal is refused while the Job holds `storing`. Its client times out and it reports
+    the flow failed (its row still pending: nobody polled); its write is fenced on the slot, so
+    the removal goes through, and when the held write lands, however late, the store refuses
+    it: the slot is not recreated. Signed in again (a later flow), and set again by a pasted
+    value, the same late write is refused each time: it overwrites neither. The Job only ever
+    patched the credential Secret."""
     cluster = cluster_of(api)
     jobs = client(cluster)
     name, path = "rotating", "/credentials/byos/claude/rotating"
@@ -208,7 +215,7 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     assert notes_of(cluster.get("secret", CHANNEL))["state"] == "storing"
     _refused(api, path)
     # The Job's client gives up on the write (a timeout: its outcome unknown) and reports the
-    # flow failed; the flow's row is still pending. Its patch may still land: refused.
+    # flow failed; the flow's row is still pending. Its write tests the slot's fence.
     held.go.set()
     thread.join(timeout=30)
     assert ended == [1]
@@ -218,33 +225,38 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
             "SELECT state FROM sortyard.sign_in_flow WHERE flow_id = %s", (flow,)
         ).fetchone()
     assert row == ("pending",)
-    _refused(api, path)
     launcher(cluster).pass_once()  # its pod still runs
-    _refused(api, path)
-    # Its pod ends; the kernel service sees it. A request it sent may still land for a while.
-    cluster.finish(job_name(flow), "", 1, container="sign-in")
-    launcher(cluster).pass_once()
-    _refused(api, path)
-    # No other sign-in takes the channel meanwhile, of this name or another.
-    for other in (name, "elsewhere"):
-        busy = api.ws("POST", START, "admin", {"name": other})
-        assert busy.status == 409 and busy.body["reason_code"] == "sign_in_pending", busy.body
-    # The held patch lands in that window: the rotation's token, under no removal.
-    assert held.land() is not None
-    assert _stored(api, name) is not None
-    assert KubernetesCredentialStore(jobs).describe(slot).get("revision") == flow
-    _refused(api, path)
-    # Nothing it sent can land any more: the removal goes through, and the slot is gone.
-    _later(cluster).pass_once()
-    assert notes_of(cluster.get("secret", CHANNEL)).get("ended") == flow
     assert api.ws("DELETE", path, "admin").status == 204
     assert _stored(api, name) is None and _registered(api, slot) == []
+    # The held write lands late: refused by the store, the slot is not recreated.
+    _lands_refused(held)
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    assert not KubernetesCredentialStore(jobs).describe(slot)["set"]
     listed = api.ws("GET", "/subscriptions", "admin").body
     (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
     assert name not in [c["name"] for c in claude["credentials"]]
+    # Signed in again by a later flow: the late write still lands nowhere, and the later
+    # flow's value stays.
+    cluster.finish(job_name(flow), "", 1, container="sign-in")
+    launcher(cluster).pass_once()
+    assert poll(api, flow)["state"] == "failed"
+    _signed_in(api, name)
+    replaced = _stored(api, name)
+    revision = KubernetesCredentialStore(jobs).describe(slot).get("revision")
+    assert replaced is not None and revision not in (None, flow)
+    _lands_refused(held)
+    assert _stored(api, name) == replaced
+    assert KubernetesCredentialStore(jobs).describe(slot).get("revision") == revision
+    # Set again by a pasted value: the same.
+    pasted = {"files": {KEY: "sk-ant-oat01-pasted"}}
+    assert api.ws("PUT", path, "admin", pasted).status == 200
+    _lands_refused(held)
+    assert _stored(api, name) == b"sk-ant-oat01-pasted"
+    assert api.ws("DELETE", path, "admin").status == 204
+    _lands_refused(held)
+    assert _stored(api, name) is None
     # The Job's account may patch the credential Secret, nothing else (the chart's Role).
     assert held.calls and set(held.calls) == {"PATCH"}, held.calls
-    assert poll(api, flow)["state"] in ("failed", "expired")
 
     # Again, with a real Job that has not claimed `storing` yet when its flow is marked expired:
     # the removal stops it, and it never writes.
@@ -270,37 +282,61 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     launcher(cluster).pass_once()
 
 
-@requires_postgres
-def test_case_1_a_job_ended_unreported_holds_the_slot_until_its_write_cannot_land(
-    api: Api,
-) -> None:
-    """A sign-in Job that ended without reporting while it stored (its deadline: the kernel
-    service marks the flow failed), as one of an earlier image would: its patch may still be in
-    flight, so the removal is refused until nothing it sent can land, then goes through."""
+def _earlier_image_storing(api: Api, name: str) -> str:
+    """A sign-in of ``name`` whose Job runs an earlier image: it claimed the write (`storing`)
+    without saying its write is fenced, so its write is a patch the store cannot refuse."""
     cluster = cluster_of(api)
-    jobs = client(cluster)
-    name, path = "deadline", "/credentials/byos/claude/deadline"
-    slot = f"byos/claude/{name}"
-    _signed_in(api, name)
     started = api.ws("POST", START, "admin", {"name": name})
     assert started.status == 201, started.body
     flow = started.body["flow_id"]
     launcher(cluster).pass_once()
-    # The Job claimed the write and sent its patch; then its pod was ended at its deadline.
+    jobs = client(cluster)
     assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "storing"})[0]
-    cluster.fail(job_name(flow))
-    launcher(cluster).pass_once()
-    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "failed"
-    _refused(api, path)
-    launcher(cluster).pass_once()
-    _refused(api, path)
-    # Its patch lands late, inside the window: the sign-in's write, under no removal.
-    KubernetesCredentialStore(jobs).put(slot, {KEY: b"sk-ant-oat01-late"}, revision=flow)
-    _refused(api, path)
-    _later(cluster).pass_once()
-    assert api.ws("DELETE", path, "admin").status == 204
-    assert _stored(api, name) is None and _registered(api, slot) == []
-    assert poll(api, flow)["state"] == "failed"
+    return str(flow)
+
+
+@requires_postgres
+def test_case_1_an_earlier_image_jobs_unfenced_write_holds_the_slot_until_it_is_settled(
+    api: Api,
+) -> None:
+    """A sign-in Job of an earlier image writes by a patch with no fence, which the store cannot
+    refuse. One that ended without reporting while it stored (its deadline: the kernel service
+    marks the flow failed), and one that reported failed after its write timed out: each
+    refuses the removal, and the next sign-in, for as long as the write may be in flight (a day
+    later still: no time stands for settled), until the kernel service sees the write in the
+    store; then the removal goes through."""
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    for name, ends in (("deadline", "pod ended"), ("timedout", "reported")):
+        path, slot = f"/credentials/byos/claude/{name}", f"byos/claude/{name}"
+        _signed_in(api, name)
+        flow = _earlier_image_storing(api, name)
+        if ends == "pod ended":
+            cluster.fail(job_name(flow))
+            launcher(cluster).pass_once()
+        else:
+            assert swap(
+                jobs,
+                lambda n, f=flow: n.get("flow") == f,  # type: ignore[misc]
+                {"state": "failed", "reason": signin.STORE_REFUSED},
+            )[0]
+            cluster.finish(job_name(flow), "", 1, container="sign-in")
+        assert notes_of(cluster.get("secret", CHANNEL))["state"] == "failed"
+        _refused(api, path)
+        launcher(cluster).pass_once()
+        _much_later(cluster).pass_once()
+        _refused(api, path)
+        busy = api.ws("POST", START, "admin", {"name": "elsewhere"})
+        assert busy.status == 409 and busy.body["reason_code"] == "sign_in_pending", busy.body
+        # Its patch lands, a day late: the sign-in's write, under no removal.
+        KubernetesCredentialStore(jobs).put(slot, {KEY: b"sk-ant-oat01-late"}, revision=flow)
+        _refused(api, path)
+        # The kernel service sees it in the store: settled; the removal goes through.
+        launcher(cluster).pass_once()
+        assert notes_of(cluster.get("secret", CHANNEL)).get("landed") == flow
+        assert api.ws("DELETE", path, "admin").status == 204
+        assert _stored(api, name) is None and _registered(api, slot) == []
+        assert poll(api, flow)["state"] == "failed"
 
 
 @requires_postgres
@@ -591,7 +627,14 @@ Alias = tuple[
     str, dict[str, tuple[str, str] | None], tuple[str, ...], tuple[str, ...], tuple[str, ...]
 ]
 #: What the deployment declares holds no model credential (`no-model-credential`).
-DECLARED_PLAIN = ["deploy-token", "model-trace-settings/level", "trace-bundle"]
+#: A whole Secret's declaration does not pass an import of it (its keys are not seen): only
+#: its keys declared one by one do.
+DECLARED_PLAIN = [
+    "deploy-token",
+    "model-trace-settings/level",
+    "trace-bundle",
+    "trace-bundle/TRACE_SAMPLE",
+]
 
 DISPATCH = r"""
 import json, os, sys
@@ -1039,6 +1082,17 @@ ALIASES: dict[str, Alias] = {
         ("deployment-shared", "trace-bundle"),
         ("deployment-shared",),
     ),
+    # CASE 4c: the deployment declares a whole Secret to hold no model credential and nothing
+    # maps a variable to it, yet it holds an OpenAI key (deployment-shared/OPENAI_API_KEY) that
+    # the Claude template's import of it would expose; a key of it declared one by one under a
+    # model credential's name is no less one. Only the declared keys that hold none pass.
+    "plain-declared-import-exposing-an-unmapped-model-key": (
+        "",
+        {},
+        (),
+        ("deployment-shared", "trace-bundle"),
+        ("deployment-shared", "deployment-shared/OPENAI_API_KEY"),
+    ),
 }
 
 
@@ -1102,7 +1156,9 @@ def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
     held = received[("held", "C4-ALIAS", "build")]
     assert (held["DEPLOY_TOKEN"], held["TRACE_LEVEL"]) == ("not-a-model-credential", "debug")
     if ALIASES[alias][3]:
-        assert received[("envFrom", "C4-ALIAS", "build")] == ["trace-bundle"]
+        # An import passes no Secret whole: its key declared to hold none, as a variable.
+        assert received[("envFrom", "C4-ALIAS", "build")] == []
+        assert env["TRACE_SAMPLE"] == {"name": "trace-bundle", "key": "TRACE_SAMPLE"}, env
         assert held["TRACE_SAMPLE"] == "0.25"
 
 

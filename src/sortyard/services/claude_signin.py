@@ -23,14 +23,23 @@ A Job whose flow was cancelled, or that outlived it, writes nothing more; it cla
 before it writes the token, and after that the API no longer cancels. A new flow takes the
 channel only once the last one's Job can no longer write the store (`may_write`).
 
-The write fence (`may_write`): a Job's write of the credential Secret is a single patch with no
-precondition (the Job's account may only patch that Secret, and Jobs of earlier images make the
-same patch), so what the Job itself reports (`failed` after its patch timed out) does not say
-the patch will not land. A flow's Job may write until it has `complete`d (its one write was
-answered), was cancelled before it could claim the write (`cancelled`, `stopped`), or the
-kernel service saw its pod end and then `LANDS_SECONDS` pass, the longest a request the Job
-sent can take to land (`ended` names the flow). Removing a credential (`check_no_sign_in`) and
-starting the next sign-in (`ApiChannel.request`) both wait on it.
+The write fence (R3): the kernel service admits a flow to write its slot (the credential's
+fence label, `KubernetesCredentialStore.admit`) before it starts the flow's Job, and the Job's
+write is one JSON patch whose first operation tests that the label still names its flow: the
+API server checks it as it applies the patch, whenever the request lands. Every other write of
+the slot (a removal, a rotation, a pasted value) clears the label, and the next flow's admission
+replaces it, so a write of an older Job, or of a flow admitted for another workspace, is refused
+by the store itself, however late it lands. The Job says it writes so (`fenced`, its flow, with
+its first report).
+
+A Job of an earlier image writes by a patch with no precondition, which the store cannot
+refuse, and its client's timeout does not say the patch will not land. So `may_write` holds
+for such a Job's flow until its write is settled: it completed (its write was answered), was
+cancelled before it could claim the write, failed before it claimed it (`from`, as the kernel
+service records it, or the Job's own reason), or its write is seen in the store (`landed`: the
+slot's revision names the flow, its one write). No time stands for settled. Removing a
+credential (`check_no_sign_in`) and starting the next sign-in (`ApiChannel.request`) both wait
+on `may_write`.
 
 The Job's service account may get and patch the channel Secret and patch the credential Secret
 of its kind, nothing else. Legacy reference: k3s-harness control-plane/auth.py claude_start,
@@ -83,25 +92,46 @@ ACTIVE = ("requested", "starting", "awaiting_code", "verifying", "storing", "can
 #: The channel is free for a new flow in these (or with no flow at all).
 IDLE = ("complete", "failed", "stopped")
 _TRIES = 5
-#: How long after a sign-in Job's pod ended a request it sent may still land: the API server
-#: ends a request it has not answered within a minute (its default request timeout); a margin
-#: on top.
-LANDS_SECONDS = 90
+#: The Job's one reason for a failure after it claimed `storing` (its write was sent and its
+#: outcome is not known to it): every earlier image reports it so too.
+STORE_REFUSED = "the credential store refused the token"
+#: The kernel service's reason for a Job that ended without reporting how.
+JOB_ENDED = "the sign-in Job ended without finishing"
 
 
 def may_write(notes: Mapping[str, str]) -> bool:
     """Whether the Job of the flow the channel serves (``notes``, as `notes_of`) may still
-    write the credential store: the one fence of a Claude sign-in's write, whatever image the
-    Job runs. Not once it has completed (its write was answered), nor once it was cancelled
-    before it claimed the write (a cancel is conditional on the flow not `storing`), nor once
-    the kernel service confirmed its pod ended `LANDS_SECONDS` ago (`ended` names the flow).
-    Otherwise it may: `failed` as the Job reported it says nothing of a patch that timed out."""
+    write the credential store unrefused: the one answer `check_no_sign_in` and
+    `ApiChannel.request` wait on. Not once it has completed (its write was answered), nor once
+    it was cancelled before it claimed the write (a cancel is conditional on the flow not
+    `storing`). A `failed` Job that writes fenced (`fenced` names the flow) may not: its write
+    is refused by the store once anything else is written there or another flow is admitted.
+    A `failed` Job of an earlier image (no `fenced`) may, until its write is settled: unless it
+    failed before it claimed the write, or its write is seen in the store (`landed`)."""
     flow = notes.get("flow")
     if not flow:
         return False
-    if notes.get("state") in ("complete", "cancelled", "stopped"):
+    state = notes.get("state")
+    if state in ("complete", "cancelled", "stopped"):
         return False
-    return notes.get("ended") != flow
+    if state != "failed":
+        return True
+    if notes.get("fenced") == flow or notes.get("landed") == flow:
+        return False
+    return unsettled(notes)
+
+
+def unsettled(notes: Mapping[str, str]) -> bool:
+    """Whether a `failed` flow's Job may have sent a write it did not see answered: it failed
+    while it held `storing` (its own reason says so, or the kernel service recorded the state
+    it failed from), or the kernel service marked it without recording that state (an earlier
+    version did), so it may have."""
+    reason, was = notes.get("reason"), notes.get("from")
+    if reason == STORE_REFUSED:
+        return True
+    if reason == JOB_ENDED:
+        return was is None or was == "storing"
+    return False
 
 
 def notes_of(found: dict[str, Any] | None) -> dict[str, str]:
@@ -212,6 +242,9 @@ class ApiChannel:
             "state": "requested",
             "authorize-url": None,
             "reason": None,
+            "fenced": None,
+            "from": None,
+            "landed": None,
             "job-ended": None,
             "ended": None,
         }
@@ -378,7 +411,11 @@ def sign_in(
         if url is None:
             raise SignInError("could not read the authorize URL from claude setup-token")
         channel.report(
-            "awaiting_code", after=("requested", "starting"), authorize_url=url, reason=""
+            "awaiting_code",
+            after=("requested", "starting"),
+            authorize_url=url,
+            reason="",
+            fenced=channel.flow,  # its write tests the slot's fence (`may_write`)
         )
         end = time.monotonic() + code_seconds
         code = None
@@ -409,11 +446,17 @@ def sign_in(
         (key,) = keys_of(KIND)
         try:
             # The write names the flow, so the status the API records is bound to it. A patch
-            # only (the account may not read the Secret); a removal waits until it can no
-            # longer land (`may_write`), however this Job ends.
-            store.put(f"{KIND}/{name}", {key: token.group(1).encode()}, revision=channel.flow)
+            # only (the account may not read the Secret), fenced: the API server applies it
+            # only while the slot's fence names this flow, so a removal or a later write of
+            # the slot, or another flow's admission, refuses it however late it lands.
+            store.put(
+                f"{KIND}/{name}",
+                {key: token.group(1).encode()},
+                revision=channel.flow,
+                fence=channel.flow,
+            )
         except (CredentialStoreError, ValueError):
-            raise SignInError("the credential store refused the token") from None
+            raise SignInError(STORE_REFUSED) from None
         return "signed in: the token is stored"
     finally:
         terminal.close()

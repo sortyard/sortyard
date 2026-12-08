@@ -12,11 +12,14 @@ worker namespace, reads the channel's metadata every pass and:
 - for a `cancelled` flow, deletes its Job and marks it `stopped`;
 - for a flow whose Job ended without saying how (its deadline, an eviction), marks it
   `failed`;
-- for a `failed` flow (as the Job or this loop reported it), records when its Job's pod was
-  seen ended (`job-ended`), and `LANDS_SECONDS` after, that its Job can no longer write the
-  store (`ended`: claude_signin.may_write), the fence a removal of the credential and the next
-  sign-in wait on: a Job that reported failed after its write timed out (whatever its image)
-  may have that write still in flight while its pod runs, and for a while after.
+- for a `failed` flow whose Job may still have a write in flight that the store cannot refuse
+  (one of an earlier image, which writes without the fence: claude_signin.may_write), records
+  `landed` once the store shows that write (the slot's revision names the flow): its one write
+  is settled, and a removal of the credential or the next sign-in may go on.
+
+Before it starts a flow's Job it admits the flow to write the slot (the slot's fence,
+`KubernetesCredentialStore.admit`): the Job's write tests it, so a write of an older flow's
+Job is refused by the store from then on (R3).
 
 Every write to the channel is conditional (claude_signin.swap), as the API's and the Job's are.
 
@@ -34,10 +37,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sortyard.lane.jobs import METADATA_ONLY, JobsError, KubeJobs
+from sortyard.secrets import CredentialStoreError
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services.claude_signin import (
     ACTIVE,
     CHANNEL,
-    LANDS_SECONDS,
+    JOB_ENDED,
+    KIND,
     may_write,
     notes_of,
     swap,
@@ -100,14 +106,6 @@ def sign_in_job(flow: str, name: str, image: str, account: str, namespace: str) 
     }
 
 
-def _job_ended(job: dict[str, Any] | None) -> bool:
-    """Whether the Job is gone or its pod has ended (succeeded or failed, none active)."""
-    if not job:
-        return True
-    status = job.get("status") or {}
-    return not status.get("active") and bool(status.get("succeeded") or status.get("failed"))
-
-
 class SignInLauncher:
     def __init__(
         self,
@@ -155,7 +153,14 @@ class SignInLauncher:
         if not flow:
             return
         path = f"{self._client._batch}/jobs/{job_name(flow)}"
+        slot = f"{KIND}/{notes.get('name') or 'default'}"
         if state == "requested":
+            # The flow is admitted to write its slot before its Job exists: from here on a
+            # write of any earlier flow's Job is refused by the store.
+            try:
+                KubernetesCredentialStore(self._client).admit(slot, flow)
+            except CredentialStoreError as error:
+                raise JobsError(f"sign-in {flow}: {error}") from None
             job = sign_in_job(
                 flow,
                 notes.get("name") or "default",
@@ -178,29 +183,21 @@ class SignInLauncher:
             if job and status.get("succeeded"):
                 self._mark(flow, state, "complete")
             elif not job or status.get("failed"):
-                self._mark(
-                    flow,
-                    state,
-                    "failed",
-                    "the sign-in Job ended without finishing",
-                    job_ended=f"{flow} {self._clock():.0f}",
-                )
+                # The state it failed from says whether it may have sent its write.
+                self._mark(flow, state, "failed", JOB_ENDED, **{"from": state})
                 log.info("sign-in %s: its Job ended without finishing", flow)
         elif state == "failed" and may_write(notes):
-            self._fence(flow, notes, path)
+            self._settle(flow, slot)
 
-    def _fence(self, flow: str, notes: dict[str, str], path: str) -> None:
-        """A failed flow's Job may still write until its pod has ended and `LANDS_SECONDS`
-        have passed (claude_signin.may_write): record when it was seen ended, then that it
-        can no longer write."""
-        seen, _, at = (notes.get("job-ended") or "").partition(" ")
-        if seen != flow or not at.isdigit():
-            if _job_ended(self._client._call("GET", path, absent=404)):
-                self._mark(flow, "failed", "failed", job_ended=f"{flow} {self._clock():.0f}")
-            return
-        if self._clock() >= float(at or 0) + LANDS_SECONDS:
-            self._mark(flow, "failed", "failed", ended=flow)
-            log.info("sign-in %s: its Job can no longer write", flow)
+    def _settle(self, flow: str, slot: str) -> None:
+        """A failed flow whose Job may still have an unfenced write in flight: once the store
+        shows that write (the slot's revision names the flow, its one write), it is settled."""
+        try:
+            found = KubernetesCredentialStore(self._client).describe(slot)
+        except CredentialStoreError as error:
+            raise JobsError(str(error)) from None
+        if found.get("revision") == flow and self._mark(flow, "failed", "failed", landed=flow):
+            log.info("sign-in %s: its Job's write is settled", flow)
 
     async def run(self, interval: float, sleep: Callable[[float], Awaitable[Any]]) -> None:
         while True:

@@ -650,9 +650,11 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     def whole(secret: str) -> bool:
         return secret in config.plain and not known_model_source(config, secret)
 
-    if "secretRef" in entry:  # envFrom: every key of the Secret, under any prefix
-        return whole(str((entry.get("secretRef") or {}).get("name", "")))
-    if "configMapRef" in entry:
+    if "secretRef" in entry or "configMapRef" in entry:
+        # An import (envFrom) passes every key the Secret holds when the pod starts, keys
+        # nobody here can see (a whole-Secret declaration does not name them; one may be an
+        # API key): never as a whole. Its keys declared one by one pass as `env` entries
+        # (`imported`), each by this rule.
         return False
     if str(entry.get("name", "")) in MODEL_NAMES:
         return False
@@ -662,6 +664,23 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
     declared = whole(secret) or f"{secret}/{key}" in config.plain
     return declared and not known_model_source(config, secret, key)
+
+
+def imported(config: WorkerConfig, secret: str) -> list[dict[str, Any]]:
+    """What an import (envFrom) of `secret` gives the agent of a Job given a model credential:
+    each key of it declared to hold none (`<secret>/<key>` in `WorkerConfig.plain`), as the
+    `env` entry an import would make of it, kept only when `may_pass` passes it."""
+    entries = [
+        {"name": key, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for declared in sorted(config.plain)
+        for name, _, key in [declared.partition("/")]
+        if name == secret and key and ENV_NAME.fullmatch(key)
+    ]
+    return [e for e in entries if may_pass(config, e)]
+
+
+#: A key an import makes a variable of (the API server skips the others).
+ENV_NAME = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -992,7 +1011,8 @@ def manifest(
     # One rule, at the one place the agent's environment is assembled: with a model credential
     # chosen (the stage run's resolved one, or the pool's: every stored kind is one), a lane or
     # template entry (env or envFrom) reaches the agent only when it reads a source declared to
-    # hold no model credential (`may_pass`), whatever it is called; the chosen one is added
+    # hold no model credential (`may_pass`), whatever it is called, and an import only by its
+    # keys declared one by one (`imported`): never whole; the chosen one is added
     # after. Without one, every entry is given as declared, but the variable a stored
     # credential of no model kind is given as.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
@@ -1010,6 +1030,13 @@ def manifest(
         for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
     ]
     lane_secrets = [e for e in declared if not model or may_pass(config, e)]
+    if model:  # an import passes only its keys declared one by one (`imported`)
+        given = {e["name"] for e in lane_secrets}
+        for entry in imports:
+            for key in imported(config, entry["secretRef"]["name"]):
+                if key["name"] not in given:  # `env` wins over an import, as in a pod
+                    lane_secrets.append(key)
+                    given.add(key["name"])
     lane_secrets += stored
     env_from = [e for e in imports if not model or may_pass(config, e)]
     credential_volume = [

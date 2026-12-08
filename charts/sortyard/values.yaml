@@ -269,7 +269,10 @@ kernel:
     # The Secrets (a name: every key of it) and keys (`<secret>/<key>`) that hold no model
     # credential: what a Job given a stored credential still gets of the lane's and the
     # templates' secrets, e.g. ["trace-settings", "deploy-token/token"]. Any other is left off
-    # such a Job, whatever its name: an undeclared Secret may hold an API key.
+    # such a Job, whatever its name: an undeclared Secret may hold an API key. A template's
+    # `envFrom` import reaches such a Job only by its keys declared one by one
+    # (`<secret>/<key>`, each given as a variable of its name), never whole: the keys a Secret
+    # holds are not seen here, and one may be an API key.
     noModelCredential: []
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git
