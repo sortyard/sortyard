@@ -163,6 +163,20 @@ from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
+# Where `clone` hands the sealing key to `agent` (R10: memory-backed storage the Job mounts in
+# those two containers only); a Job from before it names none, and the workspace is used.
+SEAL_DIR_ENV = "SORTYARD_SEAL_DIR"
+# Where `clone` leaves push its own copy of the key (memory-backed, clone and push only); a Job
+# from before keeps it in the state record, as it did.
+VERIFY_DIR_ENV = "SORTYARD_VERIFY_DIR"
+
+
+def _key_path(work: pathlib.Path) -> pathlib.Path:
+    """Where the key that seals the agent's result passes from `clone` to `agent`."""
+    sealed = os.environ.get(SEAL_DIR_ENV)
+    return pathlib.Path(sealed) / KEY if sealed else work / KEY
+
+
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 # The time the agent command is stopped, in UTC (the lead, 12-08 2:20 PM ET): an agent that
@@ -709,10 +723,14 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     # The Job attempt's start key, when the launcher minted one: the credential-use record is
     # sealed with it, so the launcher can check it.
     key = os.environ.get(START_KEY_ENV) or secrets.token_hex(32)
-    record = {"before": before, "seen": seen, "key": key, "continued": continued}
+    record: dict[str, Any] = {"before": before, "seen": seen, "continued": continued}
     record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
+    if verify := os.environ.get(VERIFY_DIR_ENV):  # R10: the key on no disk at all
+        _put(pathlib.Path(verify) / KEY, key)
+    else:
+        record["key"] = key
     (state / RECORD).write_text(json.dumps(record))
-    _put(work / KEY, key)
+    _put(_key_path(work), key)
     return {"outcome": "cloned", "head": before}
 
 
@@ -1302,8 +1320,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
     _check_seal()
-    key = (work / KEY).read_text()
-    (work / KEY).unlink()
+    key = _key_path(work).read_text()
+    _key_path(work).unlink()
     limit, grace = _budget(brief, work)
     changes = ""
     with contextlib.suppress(FileNotFoundError):  # a fix's earlier rounds, which `clone` read
@@ -1589,7 +1607,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
     agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
-    status, answer, stats = _sealed(brief, work, str(record["key"]))
+    verify = os.environ.get(VERIFY_DIR_ENV)
+    key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
+    status, answer, stats = _sealed(brief, work, key)
     try:
         result = _report(brief, work, state, record, status, answer)
     except WorkerError as error:
