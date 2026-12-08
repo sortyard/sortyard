@@ -513,5 +513,5 @@ def build(
         )
     )
     exporter = None if tracer is None else TraceExporter(tracer, connect)
-    closer = PullCloser(github, connect)
+    closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

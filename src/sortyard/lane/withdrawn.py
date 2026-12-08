@@ -23,7 +23,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sortyard.lane.github import GitHub, GitHubError, branch_of
-from sortyard.redaction import masked
 
 log = logging.getLogger(__name__)
 
@@ -62,13 +61,16 @@ _DONE = (
 )
 
 Connect = Callable[[], Any]
+#: The one redaction (sortyard.redaction.masked), handed in by the service: text with every
+#: credential-shaped string replaced. Without one, no reason text is published.
+Mask = Callable[[Any], Any]
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def reason_of(decision: Any) -> str:
+def reason_of(decision: Any, mask: Mask | None = None) -> str:
     """Why the item was withdrawn, from its withdrawing decision, masked by the one redaction:
     the person's reason when a request asked for it, else the question the decision answered
     (where the item was and what happened there)."""
@@ -76,14 +78,20 @@ def reason_of(decision: Any) -> str:
     question = _mapping(decision.get("question"))
     said = _mapping(question.get("request")).get("reason")
     if isinstance(said, str) and said.strip():
-        return str(masked(said.strip()))[:REASON_LIMIT]
+        return _shown(said.strip(), mask)
     asked = _mapping(_mapping(question.get("detail")).get("question")) or question
     what = asked.get("outcome") or asked.get("action") or asked.get("cause") or "a decision"
     where = asked.get("state") or question.get("state") or "its last state"
     source = decision.get("source") or "the decision service"
     if asked.get("action") == "unanswered" or question.get("action") == "unanswered":
         return "Nobody answered its escalation by its limit."
-    return str(masked(f"Withdrawn by {source} after {where}: {what}."))[:REASON_LIMIT]
+    return _shown(f"Withdrawn by {source} after {where}: {what}.", mask)
+
+
+def _shown(text: str, mask: Mask | None) -> str:
+    if mask is None:
+        return "(withheld: this kernel has no redaction to publish it through)"
+    return str(mask(text))[:REASON_LIMIT]
 
 
 def comment_of(item: str, branch: str, reason: str) -> str:
@@ -97,8 +105,8 @@ def comment_of(item: str, branch: str, reason: str) -> str:
 class PullCloser:
     """Closes the open pull request each withdrawn item left, with a comment giving why."""
 
-    def __init__(self, github: GitHub, connect: Connect) -> None:
-        self._github, self._connect = github, connect
+    def __init__(self, github: GitHub, connect: Connect, mask: Mask | None = None) -> None:
+        self._github, self._connect, self._mask = github, connect, mask
 
     def run_pass(self) -> int:
         """One pass; how many items were done (closed, or found closed already)."""
@@ -137,7 +145,7 @@ class PullCloser:
         found = self._github.pull(token, repository, number)  # the one the item left
         if found.open:
             if not commented:
-                body = comment_of(item, branch, reason_of(decision))
+                body = comment_of(item, branch, reason_of(decision, self._mask))
                 self._github.comment(token, repository, number, body)
                 with self._connect() as conn:
                     conn.execute(_COMMENTED, (tenant, item))

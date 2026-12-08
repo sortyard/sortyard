@@ -96,9 +96,11 @@ def test_withdrawing_an_item_closes_its_pull_request_with_the_reason(
 
 def test_an_automatic_withdrawal_says_where_the_item_was_and_what_happened() -> None:
     from sortyard.lane.withdrawn import reason_of
+    from sortyard.redaction import masked
 
     question = {"state": "checking", "cause": "outcome", "outcome": "red", "request": None}
-    said = reason_of({"answer": "withdraw", "source": "policy", "question": question})
+    said = reason_of({"answer": "withdraw", "source": "policy", "question": question}, masked)
     assert said == "Withdrawn by policy after checking: red."
     unanswered = {"state": "escalated", "cause": "limit", "action": "unanswered"}
-    assert "Nobody answered" in reason_of({"source": "policy", "question": unanswered})
+    assert "Nobody answered" in reason_of({"source": "policy", "question": unanswered}, masked)
+    assert "withheld" in reason_of({"source": "policy", "question": question})  # no redaction
