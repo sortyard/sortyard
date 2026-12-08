@@ -904,7 +904,7 @@ def replace_jobs_free(settings: kernel.Settings) -> kernel.Settings:
 
 
 # The runner doctrine as a deployment gives it: markdown with quotes, brackets and newlines.
-DOCTRINE_TEXT = '# Doctrine\n\n- **R1. One "credential".** <one> place & no other.\n'
+DOCTRINE_TEXT = '# Doctrine\n\n- **R1. One "credential".** <one> place & no other.\x7f\n'
 
 
 def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_values_mounted_as_files(  # noqa: E501

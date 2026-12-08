@@ -238,6 +238,13 @@ FIX_STEPS = (
 # out of one-off answers to held reviews. Every build, fix and review is given them; the spec's
 # "Holds:" line names those the item must hold; a review names the rule a finding breaks, so
 # its findings meet a fixed target and converge.
+# How the doctrine stands to the rest of the brief: the criteria the code under change is
+# judged by, never an instruction that overrides this round's (a restart from the base, say).
+DOCTRINE_PLACE = (
+    " The rules are criteria for the code this item changes. Where one seems to conflict with "
+    "the spec, the scope or this brief's instructions for this round, follow the brief and the "
+    "spec, and say in your answer which rule and why."
+)
 DOCTRINE_SAID = {
     BUILD: "The runner doctrine follows: standing rules for this pipeline. The change must "
     'hold the rules the spec\'s "Holds:" line names, and break none of the others.',
@@ -652,7 +659,7 @@ def brief(
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     if config.doctrine.strip() and mode in (BUILD, FIX, REVIEW):
-        lines += [DOCTRINE_SAID[mode], config.doctrine.strip()]
+        lines += [DOCTRINE_SAID[mode] + DOCTRINE_PLACE, config.doctrine.strip()]
     own = named_checks(work.spec)  # the spec's own user-flow check (lead decision 12-08)
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
         steps = BUILD_STEPS if mode == BUILD else FIX_STEPS

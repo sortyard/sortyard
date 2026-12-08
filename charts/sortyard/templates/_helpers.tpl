@@ -166,7 +166,8 @@ ttl = {{ int . }}
 token-age = {{ int . }}
 {{- end }}
 {{- with $w.doctrine }}
-doctrine = {{ toJson . }}
+{{- /* toJson leaves DEL (U+007F) as it is: escaped, so the rendered ConfigMap parses */}}
+doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}
 
 [agents]

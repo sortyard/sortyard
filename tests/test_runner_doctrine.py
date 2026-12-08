@@ -40,12 +40,17 @@ def test_every_brief_carries_the_doctrine_and_a_finding_keeps_the_rule_it_breaks
                 await drive(w, service, lambda: _state(w) in {"merged", "escalated"}, "ended")
             finally:
                 await service.kill()
+            assert _state(w) == "merged", w.path("ITEM-1")
             modes = [b["mode"] for b in w.ran]
             assert {"build", "review", "fix"} <= set(modes), modes
             for made in w.ran:  # build, review, fix, the review of the fix's diff
                 assert "R5. Work is never discarded." in made["text"], made["mode"]
-            (review, *_) = [b for b in w.ran if b["mode"] == "review"]
+            review, diff_review = [b for b in w.ran if b["mode"] == "review"]
             assert '"rule": "R<n>"' in review["text"]
+            # The review of the fix's diff ran, and carried the doctrine too.
+            assert "fix-diff-review" in diff_review["text"]
+            assert "R5. Work is never discarded." in diff_review["text"]
+            assert "follow the brief and the spec" in review["text"]
             # The fix gets the finding with the rule it breaks, and is told to make it hold;
             # a "rule" that names no rule is not kept.
             (fix,) = [b for b in w.ran if b["mode"] == "fix"]
