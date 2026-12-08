@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import tomllib
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -1513,6 +1514,47 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
     leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
     result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
+
+
+def test_the_agent_is_given_its_real_deadline_in_its_environment_and_after_the_brief(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lead, 12-08 2:20 PM ET: a fix ended itself at 37% of its time saying time ran out.
+    The agent now gets the time it is stopped, in UTC: in SORTYARD_DEADLINE and as the last
+    line of what it reads, told to check it with `date -u` and never to estimate it. It is the
+    time the worker stops it: within the seconds it has left once it starts."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    start = datetime.now(UTC)
+    made = brief(
+        bare,
+        "build",
+        agent_command(tmp_path, "commit:new.txt"),
+        limit_seconds=3600,
+        agent_seconds=3300,
+    )
+    status, text = run_worker(tmp_path / "job", made)
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "built", result
+    agent = seen(tmp_path)
+    given = agent["env"]["SORTYARD_DEADLINE"]
+    deadline = datetime.strptime(given, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    # Before the worker's stop (now + the seconds left) by the estate agent's minute, never later.
+    assert start + timedelta(seconds=3140) < deadline <= datetime.now(UTC) + timedelta(seconds=3240)
+    last = agent["stdin"].rstrip().splitlines()[-1]
+    assert last.startswith(f"Your deadline: {given} (UTC; also in SORTYARD_DEADLINE)"), last
+    assert "`date -u`" in last and "never estimate" in last and "work committed" in last
+    # A review is told to end with its answer, never to commit; no limit: no deadline at all,
+    # nor one inherited from the worker's own environment.
+    review = brief(bare, "review", agent_command(tmp_path, "say:x"), agent_seconds=600)
+    run_worker(tmp_path / "job-r", review)
+    told = seen(tmp_path)["stdin"].rstrip().splitlines()[-1]
+    assert told.startswith("Your deadline: ") and "committed" not in told, told
+    os.environ["SORTYARD_DEADLINE"] = "2000-01-01T00:00:00Z"
+    try:
+        assert "SORTYARD_DEADLINE" not in entry._agent_env({"mode": "build"})
+    finally:
+        del os.environ["SORTYARD_DEADLINE"]
 
 
 def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
