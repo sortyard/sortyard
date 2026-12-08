@@ -402,6 +402,18 @@ def build(
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
+    def collecting(look: Look) -> Look:
+        """After the item's last worker observation (its CI, its merge) collection goes on: each
+        look first audits every Job still there from its containers' own results
+        (`Launcher.collect_only`: an earlier Job kept while its push ran can push or report
+        during CI), deleting none; the item's end deletes them once final."""
+
+        def looked(stay: Payload) -> Payload | None:
+            launcher.collect_only(str(stay["tenant"]), str(stay["item"]))
+            return look(stay)
+
+        return looked
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
@@ -409,10 +421,10 @@ def build(
         # item's table does not take for the state then ends the stay as a failure.
         EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
         REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
-        CI_OWNER: lambda stay: (
-            ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+        CI_OWNER: collecting(
+            lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),
-        MERGE_OWNER: lambda stay: reopened(merge, stay),
+        MERGE_OWNER: collecting(lambda stay: reopened(merge, stay)),
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
@@ -491,6 +503,18 @@ def build(
                 got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
                 named = {k: got[k] for k in ("provider", "model") if k in got}
                 transition = {**transition, "detail": {**transition["detail"], **named}}
+        if transition["state_kind"] == "terminal" and transition.get("lifecycle") == "merged":
+            # Merged: the item's end all the same, so every Job of it is collected and deleted
+            # once final (`Launcher.sweep`) before the end is recorded; one kept (still
+            # running, or not read) retries the step until it is collected.
+            try:
+                kept = launcher.collect_all(tenant, item)
+            except DeleteRefused as error:  # every result collected: only the deletes are left
+                label = worker.item_label(tenant, item)
+                ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+                kept = []
+            if kept:
+                raise JobsError(f"Jobs kept until their containers' results are collected: {kept}")
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition, acted_on(tenant, item, transition))
             person = transition["owner"] == PERSON_OWNER

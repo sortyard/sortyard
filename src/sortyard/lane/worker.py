@@ -75,7 +75,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -1863,6 +1863,16 @@ class Launcher:
         if refused and not kept:  # every result collected: only the deletes are left
             raise DeleteRefused("; ".join(refused))
         return kept
+
+    def collect_only(self, tenant: str, item: str) -> None:
+        """A look after the item's last worker observation (its CI, its merge): every Job of the
+        item still there (one a later dispatch kept, its push still running, say) is audited
+        from its containers' own results as they stand (`_collect`, each audit once), and none
+        deleted: the item's end (`collect_all`) deletes them once final. One not read now is
+        read on the next look."""
+        for job in self._jobs.earlier(item_label(tenant, item), 2**31):
+            with suppress(JobsError):
+                self._collect(tenant, item, job)
 
     def collect_all(self, tenant: str, item: str) -> list[str]:
         """The item's end: every Job of the item swept (`sweep`); the names kept, which the
