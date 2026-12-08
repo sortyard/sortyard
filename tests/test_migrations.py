@@ -41,7 +41,8 @@ FIRST = ["installation", "workspace"]
 # read (migration 0016), and principals, their memberships, acting identities, invites and
 # sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018),
 # and a queued item's amended input
-# versions (migration 0022), and what each item's trace is built from (migration 0027).
+# versions (migration 0022), what each item's trace is built from (migration 0027), and the
+# pull request a withdrawn item left open, closed with the reason (migration 0028).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -75,6 +76,7 @@ INFRASTRUCTURE = {
     "job_log_cursor",
     "trace_job",
     "trace_sent",
+    "withdrawn_pull",
 }
 
 

@@ -3,12 +3,16 @@
 Seen in the I123 trial: withdrawing an item left its pull request open, so the repository kept
 a dozen open pull requests of work that had ended (#256, #252, #242, ...), each looking like
 work in flight. Now a loop beside the observer finds each withdrawn item whose record left its
-pull request open (`left_open.pull_state` "open", as the record step stores it), comments on the
-pull request with why the item was withdrawn, closes it (the branch is kept: a re-admission may
-start from it), and appends one Event, transition `pull-closed`, to the item's timeline. That
-Event is what marks the item done, so items withdrawn before this existed are closed by the same
-pass, once. A pull request found closed or merged already is only recorded. A GitHub error
-leaves the item for the next pass.
+pull request open (`left_open.pull_state` "open" and its `pull_number`, as the record step
+stores them) and acts on that pull request, by its number: it comments with why the item was
+withdrawn, then closes it (the branch is kept: a re-admission may start from it). A pull request
+found closed or merged by then is left as it is.
+
+What was done is kept in `sortyard.withdrawn_pull` (migration 0028), one row per item: the
+comment's delivery, so a retried close never posts it twice, and the end. Items withdrawn before
+this existed are closed by the same pass, once. A GitHub error leaves the item for a later pass,
+behind the items not tried as recently. Nothing is added to the item's timeline: its last Event
+stays the one that ended it.
 """
 
 from __future__ import annotations
@@ -16,54 +20,70 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
 from typing import Any
 
-from psycopg.types.json import Jsonb
-
-from sortyard.kernel.ledger import ACTOR, _digest
 from sortyard.lane.github import GitHub, GitHubError, branch_of
+from sortyard.redaction import masked
 
 log = logging.getLogger(__name__)
 
-PULL_CLOSED = "pull-closed"
 #: The most items one pass looks at; the rest wait for the next.
 PASS_ITEMS = 20
 #: The longest reason a comment quotes.
 REASON_LIMIT = 2000
 
-# The withdrawn items whose record left an open pull request and that have no pull-closed Event.
+# The withdrawn items whose record left an open pull request and that are not done, the ones
+# never tried first, then the least recently tried.
 _OPEN_LEFT = (
-    "SELECT r.workspace_id, r.item_id, r.detail->'left_open', e.doc->'facts'->'decision'"
+    "SELECT r.workspace_id, r.item_id, r.detail->'left_open', e.doc->'facts'->'decision',"
+    "       w.commented_at IS NOT NULL"
     " FROM sortyard.item AS i"
     " JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id) = (i.workspace_id, i.id) AND r.state = i.state"
     " LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
+    " LEFT JOIN sortyard.withdrawn_pull AS w"
+    "   ON (w.workspace_id, w.item_id) = (i.workspace_id, i.id)"
     " WHERE i.state = 'withdrawn' AND r.detail->'left_open'->>'pull_state' = 'open'"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.event AS x"
-    "     WHERE x.object_kind = 'item' AND x.object_id = i.id"
-    "       AND x.workspace_id = i.workspace_id AND x.transition = %s)"
-    " ORDER BY r.entered_at LIMIT %s"
+    "   AND jsonb_typeof(r.detail->'left_open'->'pull_number') = 'number'"
+    "   AND w.done_at IS NULL"
+    " ORDER BY w.attempted_at NULLS FIRST, r.entered_at LIMIT %s"
 )
-_APPEND_ONCE = "INSERT INTO sortyard.event (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING"
+_TRIED = (
+    "INSERT INTO sortyard.withdrawn_pull (workspace_id, item_id, pull_number)"
+    " VALUES (%s, %s, %s) ON CONFLICT (workspace_id, item_id) DO UPDATE SET attempted_at = now()"
+)
+_COMMENTED = (
+    "UPDATE sortyard.withdrawn_pull SET commented_at = now()"
+    " WHERE (workspace_id, item_id) = (%s, %s)"
+)
+_DONE = (
+    "UPDATE sortyard.withdrawn_pull SET done_at = now(), closed = %s"
+    " WHERE (workspace_id, item_id) = (%s, %s)"
+)
 
 Connect = Callable[[], Any]
 
 
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
 def reason_of(decision: Any) -> str:
-    """Why the item was withdrawn, from its withdrawing decision: the person's reason when a
-    request asked for it, else what the decision service decided on."""
-    decision = decision if isinstance(decision, Mapping) else {}
-    question = decision.get("question")
-    question = question if isinstance(question, Mapping) else {}
-    request = question.get("request")
-    said = request.get("reason") if isinstance(request, Mapping) else None
+    """Why the item was withdrawn, from its withdrawing decision, masked by the one redaction:
+    the person's reason when a request asked for it, else the question the decision answered
+    (where the item was and what happened there)."""
+    decision = _mapping(decision)
+    question = _mapping(decision.get("question"))
+    said = _mapping(question.get("request")).get("reason")
     if isinstance(said, str) and said.strip():
-        return said.strip()[:REASON_LIMIT]
-    if question.get("action") == "unanswered":
+        return str(masked(said.strip()))[:REASON_LIMIT]
+    asked = _mapping(_mapping(question.get("detail")).get("question")) or question
+    what = asked.get("outcome") or asked.get("action") or asked.get("cause") or "a decision"
+    where = asked.get("state") or question.get("state") or "its last state"
+    source = decision.get("source") or "the decision service"
+    if asked.get("action") == "unanswered" or question.get("action") == "unanswered":
         return "Nobody answered its escalation by its limit."
-    source = decision.get("source")
-    return f"The decision service withdrew it ({source or 'no reason recorded'})."
+    return str(masked(f"Withdrawn by {source} after {where}: {what}."))[:REASON_LIMIT]
 
 
 def comment_of(item: str, branch: str, reason: str) -> str:
@@ -84,14 +104,14 @@ class PullCloser:
         """One pass; how many items were done (closed, or found closed already)."""
         try:
             with self._connect() as conn:
-                rows = conn.execute(_OPEN_LEFT, (PULL_CLOSED, PASS_ITEMS)).fetchall()
-        except Exception as error:
+                rows = conn.execute(_OPEN_LEFT, (PASS_ITEMS,)).fetchall()
+        except Exception as error:  # before migration 0028, or the database is away
             log.warning("withdrawn pull pass failed: %s", type(error).__name__)
             return 0
         done = 0
-        for tenant, item, left, decision in rows:
+        for tenant, item, left, decision, commented in rows:
             try:
-                done += self.close(str(tenant), str(item), left, decision)
+                done += self.close(str(tenant), str(item), left, decision, bool(commented))
             except GitHubError as error:
                 log.warning("the pull request of %s not closed: %s", item, error)
             except Exception as error:
@@ -105,39 +125,23 @@ class PullCloser:
             await asyncio.to_thread(self.run_pass)
             await sleep(interval)
 
-    def close(self, tenant: str, item: str, left: Any, decision: Any) -> int:
-        left = left if isinstance(left, Mapping) else {}
-        repository = str(left.get("repository") or "")
-        branch = str(left.get("branch") or branch_of(item))
-        if "/" not in repository:
+    def close(self, tenant: str, item: str, left: Any, decision: Any, commented: bool) -> int:
+        left = _mapping(left)
+        repository, number = str(left.get("repository") or ""), left.get("pull_number")
+        if "/" not in repository or not isinstance(number, int):
             return 0
+        branch = str(left.get("branch") or branch_of(item))
+        with self._connect() as conn:  # tried now: a failure puts it behind the others
+            conn.execute(_TRIED, (tenant, item, number))
         token = self._github.token(repository, {"pull_requests": "write"})
-        found = self._github.find_pull(token, repository, branch)
-        reason = reason_of(decision)
-        closed = found is not None and found.open
-        if found is not None and found.open:
-            self._github.comment(token, repository, found.number, comment_of(item, branch, reason))
-            self._github.close_pull(token, repository, found.number)
-        facts = {
-            "repository": repository,
-            "branch": branch,
-            "pull_number": found.number if found is not None else None,
-            "closed": closed,  # false: it was closed or merged already, or there was none
-            "reason": reason,
-        }
+        found = self._github.pull(token, repository, number)  # the one the item left
+        if found.open:
+            if not commented:
+                body = comment_of(item, branch, reason_of(decision))
+                self._github.comment(token, repository, number, body)
+                with self._connect() as conn:
+                    conn.execute(_COMMENTED, (tenant, item))
+            self._github.close_pull(token, repository, number)
         with self._connect() as conn:
-            conn.execute(_APPEND_ONCE, [Jsonb(_event(tenant, item, facts))])
+            conn.execute(_DONE, (found.open, tenant, item))
         return 1
-
-
-def _event(tenant: str, item: str, facts: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "id": f"item-{_digest(tenant, item)}-{PULL_CLOSED}",
-        "workspace_id": tenant,
-        "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "actor": dict(ACTOR),
-        "object": {"kind": "item", "id": item},
-        "transition": {"name": PULL_CLOSED, "from": "withdrawn", "to": "withdrawn"},
-        "facts": dict(facts),
-        "refs": [],
-    }

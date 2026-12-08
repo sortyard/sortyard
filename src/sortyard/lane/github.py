@@ -229,6 +229,9 @@ class GitHub(Protocol):
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
+    def pull(self, token: Token, repository: str, number: int) -> Pull:
+        """The pull request of that number."""
+
     def comment(self, token: Token, repository: str, number: int, body: str) -> None:
         """Add a comment to the pull request (an issue comment)."""
 
@@ -454,6 +457,9 @@ class HttpGitHub:
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
+
+    def pull(self, token: Token, repository: str, number: int) -> Pull:
+        return self._read(_pull, "GET", f"/repos/{repository}/pulls/{number}", token)
 
     def comment(self, token: Token, repository: str, number: int, body: str) -> None:
         self._call(

@@ -339,6 +339,8 @@ class FakeGitHub:
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
         self.revoked: set[str] = set()  # installation tokens revoked (refused from then on)
         self.revoke_refused: int | None = None  # a status every revocation is answered with
+        # Operations whose next call is refused with a status, once (`refuse_once`).
+        self._refuse_next: dict[str, int] = {}
         self.pushes: list[tuple[str, str]] = []  # (token, branch) of each push GitHub took
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
@@ -637,10 +639,18 @@ class FakeGitHub:
             (permission, level), error = ALSO_NEEDS[operation.id]
             if LEVELS.get(permissions.get(permission, ""), 0) < LEVELS[level]:
                 raise Refused(422, "Validation Failed", (error,))
+        if operation.id in self._refuse_next:  # refused once, as a passing GitHub error is
+            raise Refused(self._refuse_next.pop(operation.id), "Refused once by the test")
         handler: Callable[..., tuple[int, Any]] = getattr(
             self, "_" + re.sub(r"\W", "_", operation.id)
         )
         return handler(repo, params, query, body)
+
+    def refuse_once(self, operation: str, status: int) -> Callable[[], bool]:
+        """Refuse the next call of `operation` (its operationId) with `status`; the callable
+        says whether that refusal has been answered."""
+        self._refuse_next[operation] = status
+        return lambda: operation not in self._refuse_next
 
     def _live(self, token: str) -> tuple[set[str], dict[str, str]]:
         """The repositories and permissions of a live installation token; 401 for one that is

@@ -481,11 +481,7 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             assert read["A"]["detail"]["left_open"]["pull_state"] == "none"
             # Neither is recorded as merged: no transition of theirs has that lifecycle kind.
             for item in "AB":
-                kinds = [
-                    event["facts"]["lifecycle"]["kind"]
-                    for event in w.timeline(item)
-                    if event["transition"]["name"] != "pull-closed"  # not a transition's
-                ]
+                kinds = [event["facts"]["lifecycle"]["kind"] for event in w.timeline(item)]
                 assert "merged" not in kinds and kinds[-1] is None
                 assert w.path(item)[-2:] == ["decision", "withdrawn"]
             # No stay of theirs is open for the observer; D, blocked by A, is still queued,
@@ -525,8 +521,7 @@ def left_open(w: World, item: str) -> dict[str, Any]:
     """What getItem says the withdrawn item left, after checking that the ledger Event of the
     withdrawal says the same."""
     read = w.api.ws("GET", f"/items/{item}", "viewer").body
-    # The withdrawal's Event; a pull-closed Event (the withdrawn-pull loop's) may come after it.
-    ended = [e for e in w.timeline(item) if e["transition"]["name"] != "pull-closed"][-1]
+    ended = w.timeline(item)[-1]
     assert (read["state"], ended["transition"]["to"]) == ("withdrawn", "withdrawn")
     left: dict[str, Any] = read["detail"]["left_open"]
     assert ended["facts"]["left_open"] == left
@@ -609,7 +604,9 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 "merge_sha": None,
             }
             assert left_in_cluster(w, "R") == left_in_cluster(w, "M") == GONE
-            assert kept.open and not kept.merged and merged.merges == kept.merges == 0
+            # Not merged by the kernel; closing R's is the withdrawn-pull loop's, recorded above
+            # as open when R ended (tests/test_withdraw_closes_pull.py).
+            assert not kept.merged and merged.merges == kept.merges == 0
 
     asyncio.run(scenario())
 
