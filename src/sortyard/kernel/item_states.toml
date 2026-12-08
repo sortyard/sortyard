@@ -63,8 +63,10 @@
 #                       that commit only (rule fix-diff-review, I112/I117: it converges): it
 #                       checks only that the fix answers the findings sent to it, and raises
 #                       nothing new. Approved: merging; what it notices is recorded and holds
-#                       nothing. An earlier finding left unanswered, or a security or data-loss
-#                       problem the fix introduced: unanswered-after-fix, a person decides. Never
+#                       nothing; which earlier findings it answered and which it left
+#                       unanswered is recorded (fix_diff), and holds nothing either (I118, the
+#                       lead's 06:16 decision). A security or data-loss problem the fix
+#                       introduced: unanswered-after-fix, a person decides. Never
 #                       a second fix round, never a verify round. conflict: fixing;
 #                       moved (an older table's: the branch was brought up to date): CI after the
 #                       fix again, then merging.

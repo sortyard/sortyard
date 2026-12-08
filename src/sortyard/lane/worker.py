@@ -278,21 +278,23 @@ USER_FLOW_SINCE = (
 )
 
 
-# Rule fix-diff-review (I112/I117, coordinator 2026-12-08): after the item's one fix round, a
-# review of a later diff (trust T2: the fix's own commits) checks only that the fix answers the
-# findings the last review sent to it. It raises nothing new: what it notices is recorded on the
-# item and never starts another fix round. An earlier finding the fix leaves unanswered, or a
-# blocking-kind (security, data-loss) problem the fix introduced, goes to a person
-# (UNANSWERED_AFTER_FIX); anything else is approved, and the item merges.
+# Rule fix-diff-review (I112/I117, coordinator 2026-12-08; amended by the lead's decision of
+# 06:16 AM ET, I118: the queue works the way the lead works): after the item's one fix round, a
+# review of a later diff (trust T2: the fix's own commits) records which of the findings the
+# last review sent to the fix it answered and which it left unanswered (`fix_diff`, on the
+# item's stay and its ledger Event: the stop and the exit report show it). Neither holds the
+# merge: the item merges on green CI, as a hand PR does after its one review and fix. Only a
+# security or data-loss problem the fix itself introduced goes to a person (UNANSWERED_AFTER_FIX).
 FIX_DIFF_RULE = policies.FIX_DIFF_RULE
 FIX_DIFF_REVERSE = "A person decides: answer direct (words for one more fix), waive, or withdraw."
 FIX_DIFF_REVIEW = (
     " This is the review of a fix's diff, after the item's one fix round (rule fix-diff-review): "
     "check only whether the fix answers each finding the last review sent to it (below). Give "
     "the verdict approve when it does. Otherwise give findings, each with the key of an earlier "
-    "finding the fix leaves unanswered; raise nothing new, except a security or data-loss problem "
-    'the fix itself introduced ("kind" "security" or "data-loss"). Anything else you notice goes '
-    "in your answer's text, not in findings: it is recorded, and does not hold the merge. The "
+    "finding the fix leaves unanswered (recorded on the item; it does not hold the merge); raise "
+    'nothing new, except a security or data-loss problem the fix itself introduced ("kind" '
+    '"security" or "data-loss": that goes to a person). Anything else you notice goes in your '
+    "answer's text, not in findings: it is recorded, and does not hold the merge. The "
     "findings sent to the fix:\n"
 )
 
@@ -887,23 +889,41 @@ def fix_diff_bounded(
     reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object
 ) -> Payload | None:
     """Rule fix-diff-review on the reply of a review of a fix's diff: it can only approve, or
-    put the item to a person. A finding that is not one of the `earlier` findings sent to the
-    fix (by key), and not of a blocking kind, is recorded as `noticed` and holds nothing: with
-    none left the review is approved. An earlier finding still unanswered, or a security or
-    data-loss problem, is `unanswered-after-fix` (a decision; `unrunnable` on a table whose
-    reviewing state does not name it, its only route to a decision), never another fix round."""
-    if reply is None or reply.get("outcome") != "findings":
+    put the item to a person. Which of the `earlier` findings sent to the fix it re-raised (by
+    key: unanswered) and which it did not (answered) is recorded as `fix_diff`, by their places
+    in `earlier`; neither holds the merge. Any other finding not of a blocking kind is `noticed`.
+    Only a security or data-loss finding the fix introduced (not one of the earlier keys), or a
+    report cut to fit (one may have been left out), is `unanswered-after-fix` (a decision;
+    `unrunnable` on a table whose reviewing state does not name it), never another fix round."""
+    if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
-    keys = {str(f.get("key")) for f in earlier}
-    held = [f for f in findings if str(f.get("key")) in keys or f.get("kind") in BLOCKING]
-    noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
-    # Findings the worker left out to fit its report may be earlier ones: unknown, so held.
+    # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
+    # same; with a report cut to fit, a finding not seen may have been left out: unknown.
+    seen = [*findings, *(f for f in detail.get("noticed") or [] if isinstance(f, Mapping))]
+    raised = {str(f.get("key")) for f in seen}
+    keys = [str(f.get("key")) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
+    rest = [i for i, key in enumerate(keys) if key not in raised]
+    record = {
+        "rule": FIX_DIFF_RULE,
+        "earlier": len(keys),
+        "answered": [] if cut else rest,
+        "unanswered": [i for i, key in enumerate(keys) if key in raised],
+        **({"unknown": rest} if cut else {}),
+    }
+    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
+    if reply.get("outcome") == "approved" and not cut:
+        return {**reply, "detail": {**detail, "fix_diff": record}}
+    held = [f for f in findings if str(f.get("key")) not in keys and f.get("kind") in BLOCKING]
+    noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
+    # A report cut to fit may have left out a security or data-loss problem: unknown, so held.
     if not held and not cut:
-        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
-        return {"outcome": "approved", "detail": {**approved, "noticed": noticed}}
+        return {
+            "outcome": "approved",
+            "detail": {**said, "noticed": noticed, "fix_diff": record},
+        }
     outcome = (
         UNANSWERED_AFTER_FIX
         if isinstance(takes, list) and UNANSWERED_AFTER_FIX in takes
@@ -911,12 +931,10 @@ def fix_diff_bounded(
     )
     why = (
         f"rule {FIX_DIFF_RULE}: after the item's one fix round, the review of the fix's diff "
-        f"holds {len(held)} finding(s) (an earlier finding the fix leaves unanswered, or a "
-        "security or data-loss problem it introduced)"
-        + (", and its report was cut, so an earlier finding's answer is unknown" if cut else "")
+        f"found {len(held)} security or data-loss problem(s) the fix introduced"
+        + (", and its report was cut, so one may have been left out" if cut else "")
         + ": a person decides; no further fix round"
     )
-    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
     return {
         "outcome": outcome,
         "detail": {
@@ -925,6 +943,7 @@ def fix_diff_bounded(
             "cause": UNANSWERED_AFTER_FIX,
             "findings": held,
             "noticed": noticed,
+            "fix_diff": record,
             "reason": why,
         },
     }

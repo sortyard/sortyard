@@ -2182,6 +2182,17 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
             "decided_by": _word(decision.get("source")),
             "need": _word(detail.get("need")),
         }
+        # A held review of a fix's diff: what it recorded of the findings sent to the fix.
+        held = _doc(_doc(asked.get("detail")).get("fix_diff")) or _doc(facts.get("fix_diff"))
+        if held:
+            fired["fix_diff"] = {
+                "earlier": held.get("earlier") if type(held.get("earlier")) is int else None,
+                **{
+                    k: [n for n in held.get(k) or [] if type(n) is int]
+                    for k in ("answered", "unanswered", "unknown")
+                    if k != "unknown" or k in held
+                },
+            }
     elif (
         kind == "need"
         and detail.get("need") == CAPACITY_NEED

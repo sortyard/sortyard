@@ -94,6 +94,9 @@ def _transition(event: Mapping[str, Any]) -> dict[str, Any]:
         "lifecycle": (facts.get("lifecycle") or {}).get("kind"),
         "requested": _requested(facts),
         "operator": actor.get("kind") != "system",
+        # A review of a fix's diff: the places of the findings sent to the fix it found
+        # answered and unanswered (rule fix-diff-review; recorded, neither holds the merge).
+        "fix_diff": facts.get("fix_diff") if isinstance(facts.get("fix_diff"), Mapping) else None,
     }
 
 
@@ -158,6 +161,9 @@ def report(
                 "hands_off": merged and not requested and not operator,
                 "transitions": transitions,
                 "operator_acts": hands[item],
+                "fix_diff": next(
+                    (move["fix_diff"] for move in reversed(transitions) if move["fix_diff"]), None
+                ),
                 "_order": (ended_at, last_seq),
             }
         )
@@ -214,6 +220,12 @@ def render(found: Mapping[str, Any]) -> str:
                 f"    {move['ts']}  {move['from'] or '-'} -> {move['to']}"
                 f"  {move['owner'] or '-'}  {move['cause']}"
                 + (f"  [{', '.join(notes)}]" if notes else "")
+            )
+        if fixed := entry.get("fix_diff"):
+            lines.append(
+                f"  fix-diff review: {len(fixed.get('answered') or [])} of"
+                f" {fixed.get('earlier')} findings sent to the fix answered; unanswered (by"
+                f" place): {fixed.get('unanswered') or 'none'}"
             )
         for act in entry["operator_acts"]:
             lines.append(f"  operator act: {act['ts']} {act['action']} by {act['by']}")

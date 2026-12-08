@@ -13,11 +13,15 @@ from __future__ import annotations
 import asyncio
 import pathlib
 from collections.abc import Callable
+from datetime import UTC, datetime
 
+from sortyard.report import exit_report
+from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
 ENDED = {"merged", "escalated", "withdrawn"}
+EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
 def _state(w: World) -> str | None:
@@ -66,37 +70,59 @@ def test_a_reviewer_that_is_never_done_gets_one_fix_round_then_the_item_merges(
 
 
 @requires_postgres
-def test_an_earlier_finding_the_fix_leaves_unanswered_goes_to_a_person_not_a_second_round(
+def test_an_earlier_finding_the_fix_leaves_unanswered_is_recorded_and_the_item_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lead's decision of 12-08 06:16 (I118: the queue works the way the lead works): after
+    the one answered fix round the item merges on green CI. The review of the fix's diff
+    re-raises the finding it was sent: recorded as unanswered (on the Event, in the exit
+    report), and it holds nothing; no person is asked."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        assert path.count("fixing") == 1 and "decision" not in path, path
+        (moved,) = [e for e in w.timeline("ITEM-1") if e["facts"].get("fix_diff")]
+        assert moved["transition"]["to"] == "merging", moved
+        assert moved["facts"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+        # The exit report shows it on the item.
+        with w.connect() as conn:
+            found = exit_report.report(conn, WS, "proj-a", EPOCH, datetime.now(UTC))
+        (entry,) = found["items"]
+        assert entry["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+        assert "fix-diff review: 0 of 1 findings sent to the fix answered" in (
+            exit_report.render(found)
+        )
+
+    asyncio.run(_run(tmp_path, "review-reraise", check))
+
+
+@requires_postgres
+def test_a_security_problem_the_fix_introduced_goes_to_a_person_with_the_record_in_its_stop(
     tmp_path: pathlib.Path,
 ) -> None:
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "escalated", path
         assert path.count("fixing") == 1, path
         stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["phase"] == "reviewing", stop
         assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-        assert stop["fired"]["decision"] == "escalate", stop
-        # The held review is a round of the item's findings, with its finding open.
-        found = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
-        assert found["open"] == 1 and found["rounds"][-1]["kind"] == "review", found
+        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [0], "unanswered": []}
 
-    asyncio.run(_run(tmp_path, "review-reraise", check))
+    asyncio.run(_run(tmp_path, "review-introduce-security", check))
 
 
 def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() -> None:
     """An item admitted before the rule (its table's reviewing row names no
-    unanswered-after-fix, as table 9's) is bounded too: its one route to a decision from
-    reviewing, unrunnable, carries the rule and the open keys; a review of the fix's diff that
-    raises only new things is approved."""
+    unanswered-after-fix, as table 9's) is bounded too: a security problem the fix introduced
+    takes the row's unrunnable, which carries the rule; an earlier finding re-raised, or anything
+    new of another kind, is recorded and approved."""
     from sortyard.lane.worker import fix_diff_bounded
 
-    earlier = [{"key": "keep-me", "text": "t"}]
+    earlier = [{"key": "keep-me", "text": "t"}, {"key": "done", "text": "t"}]
     found = {"head": "a" * 40, "findings": [{"key": "keep-me", "text": "again"}]}
-    held = fix_diff_bounded({"outcome": "findings", "detail": found}, earlier, None)
-    assert held is not None and held["outcome"] == "unrunnable"
-    assert held["detail"]["rule"] == "fix-diff-review"
-    assert held["detail"]["findings"] == [{"key": "keep-me", "text": "again"}]
-    assert "keep-me" not in held["detail"]["reason"]  # finding keys are withheld from reads
+    kept = fix_diff_bounded({"outcome": "findings", "detail": found}, earlier, None)
+    assert kept is not None and kept["outcome"] == "approved"
+    assert kept["detail"]["fix_diff"]["answered"] == [1]
+    assert kept["detail"]["fix_diff"]["unanswered"] == [0]
     new = {"head": "a" * 40, "findings": [{"key": "nit", "text": "new"}]}
     approved = fix_diff_bounded({"outcome": "findings", "detail": new}, earlier, None)
     assert approved is not None and approved["outcome"] == "approved"
@@ -104,7 +130,31 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     risky = {"head": "a" * 40, "findings": [{"key": "leak", "text": "t", "kind": "security"}]}
     escalated = fix_diff_bounded({"outcome": "findings", "detail": risky}, earlier, ["x"])
     assert escalated is not None and escalated["outcome"] == "unrunnable"
-    # A report cut to fit may have left an earlier finding out: unknown, so a person decides.
+    assert escalated["detail"]["rule"] == "fix-diff-review"
+    assert "leak" not in escalated["detail"]["reason"]  # finding keys are withheld from reads
+    # An earlier finding of a blocking kind, re-raised, is recorded unanswered, not held: its fix
+    # round already sent an unsettled security answer to a person (the answer rule).
+    old = {"head": "a" * 40, "findings": [{"key": "keep-me", "text": "t", "kind": "security"}]}
+    assert fix_diff_bounded({"outcome": "findings", "detail": old}, earlier, None) == {
+        "outcome": "approved",
+        "detail": {
+            "head": "a" * 40,
+            "noticed": [{"key": "keep-me", "text": "t", "kind": "security"}],
+            "fix_diff": {"rule": "fix-diff-review", "earlier": 2, "answered": [1],
+                         "unanswered": [0]},
+        },
+    }  # fmt: skip
+    # A re-raised finding the scope moved to `noticed` is unanswered all the same.
+    moved = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
+    out = fix_diff_bounded({"outcome": "approved", "detail": moved}, earlier, None)
+    assert out is not None and out["detail"]["fix_diff"]["unanswered"] == [0]
+    # An approval whose report was cut is held, and what it did not show is unknown.
+    short = {"head": "a" * 40, "dropped": 2}
+    held = fix_diff_bounded({"outcome": "approved", "detail": short}, earlier, ["x"])
+    assert held is not None and held["outcome"] == "unrunnable"
+    assert held["detail"]["fix_diff"]["answered"] == []
+    assert held["detail"]["fix_diff"]["unknown"] == [0, 1]
+    # A report cut to fit may have left out a security problem: unknown, so a person decides.
     cut = {"head": "a" * 40, "findings": [{"key": "nit", "text": "new"}], "dropped": 3}
     unknown = fix_diff_bounded(
         {"outcome": "findings", "detail": cut}, earlier, ["unanswered-after-fix"]
@@ -118,8 +168,9 @@ def test_an_item_on_the_table_before_the_rule_is_bounded_and_goes_to_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
     """Items running on the table before the rule (table 9: its reviewing row names no
-    unanswered-after-fix) take the row's unrunnable to the decision, whose default would resume
-    the review: the decision service answers escalate for the rule, so a person decides."""
+    unanswered-after-fix) take the row's unrunnable to the decision when the fix introduced a
+    security problem, whose default would resume the review: the decision service answers
+    escalate for the rule, so a person decides."""
     from sortyard.kernel.states import shipped_text
 
     before = shipped_text().replace(', unanswered-after-fix = "decision"', "")
@@ -136,4 +187,4 @@ def test_an_item_on_the_table_before_the_rule_is_bounded_and_goes_to_a_person(
         assert stop["fired"]["outcome"] == "unrunnable", stop
         assert stop["fired"]["decision"] == "escalate", stop
 
-    asyncio.run(_run(tmp_path, "review-reraise", check, adopted=before))
+    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=before))
