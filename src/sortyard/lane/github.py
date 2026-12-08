@@ -727,6 +727,20 @@ class CiAdapter(_Adapter):
         offered = stay.get("outcomes") if isinstance(stay, Mapping) else None
         takes = isinstance(offered, list) and OUTPUT_UNAVAILABLE in offered
         red: dict[str, Any] | None = None
+        if (
+            state != "red"
+            and pull.mergeable is False
+            and not self._port.checks(token, target.repository, pull.head)
+        ):
+            # GitHub runs no check for a pull request in conflict with its base: no run will
+            # come (and a lane that names no check would read green), so it is red now, not
+            # output-unavailable at the limit, and the fix merges the base (seen on the
+            # sortyard lane 12-08: main moved under a fix).
+            why = (
+                f"the pull request conflicts with its base {target.base}: GitHub starts no "
+                "check for it until the base is merged into the branch"
+            )
+            return Observation("red", {**seen, "finding": CONFLICTED + pull.head, "reason": why})
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -773,19 +787,6 @@ class CiAdapter(_Adapter):
                 # it. Any other stay is answered as before, even one with an outcome of the name.
                 said = {"waiting": "check run in progress", "running": running}
                 return Observation(RUNNING, {**seen, **named, **said})
-            if pull.mergeable is False and not self._port.checks(
-                token, target.repository, pull.head
-            ):
-                # GitHub runs no check for a pull request in conflict with its base: no run
-                # will come, so it is red now, not output-unavailable at the limit, and the
-                # fix merges the base (seen on the sortyard lane 12-08: main moved under a fix).
-                why = (
-                    f"the pull request conflicts with its base {target.base}: GitHub starts no "
-                    "check for it until the base is merged into the branch"
-                )
-                return Observation(
-                    "red", {**seen, "finding": CONFLICTED + pull.head, "reason": why}
-                )
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
                 if takes:  # no check run, so no output to read: no fix is sent without one
                     return self._runless(call, pull, seen)

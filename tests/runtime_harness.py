@@ -189,7 +189,8 @@ class World:
         if self.ci_held:
             return
         for pull in self.repo.pulls:
-            if pull.open and not self.repo.runs.get(pull.head):
+            # GitHub starts no pull_request workflow for a pull request in conflict with its base.
+            if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
                 item = pull.branch.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
