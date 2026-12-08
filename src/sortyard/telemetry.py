@@ -10,7 +10,9 @@ it in its log, from its brief.
 
 Spans go out over OTLP/HTTP in its JSON encoding, on the standard library alone, to
 `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full
-URL; `OTEL_EXPORTER_OTLP_HEADERS` adds headers, `k=v,k=v`). Unset, no span is built at all. A
+URL; `OTEL_EXPORTER_OTLP_HEADERS` adds headers, `k=v,k=v`; `SORTYARD_OTLP_PROXY` names an HTTP
+proxy the exports alone go through, such as the install's tailnet node, when the collector is
+reached only over the tailnet). Unset, no span is built at all. A
 queued span waits in a bounded outbox (`OUTBOX`; full, the oldest is dropped and counted) and one
 daemon thread sends it in batches: nothing the kernel does waits on the collector, a failed
 export is logged by its kind and its endpoint's host only (a header or a URL may carry a
@@ -116,6 +118,30 @@ def endpoint_of(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def proxy_of(env: Mapping[str, str]) -> str | None:
+    """The HTTP proxy the exports go through (`SORTYARD_OTLP_PROXY`), or None: sent directly."""
+    return env.get("SORTYARD_OTLP_PROXY", "").strip() or None
+
+
+def _opener(proxy: str | None) -> urllib.request.OpenerDirector:
+    """The exports' opener: no redirect followed. With a proxy, the process's own proxy
+    settings (HTTP(S)_PROXY, NO_PROXY) are not read: each request is pointed at the proxy
+    itself (`_through`), so none can go around it."""
+    if proxy is None:
+        return _OPENER
+    return urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+
+
+def proxy_host(proxy: str | None) -> str | None:
+    """The host:port of an http:// proxy URL; ValueError for any other."""
+    if proxy is None:
+        return None
+    parts = urllib.parse.urlsplit(proxy)
+    if parts.scheme != "http" or not parts.hostname or parts.username or parts.password:
+        raise ValueError("SORTYARD_OTLP_PROXY is an http://host:port proxy, with no credential")
+    return f"{parts.hostname}:{parts.port or 80}"
+
+
 def headers_of(env: Mapping[str, str]) -> dict[str, str]:
     pairs = env.get("OTEL_EXPORTER_OTLP_HEADERS", "").split(",")
     return {
@@ -135,8 +161,10 @@ class Tracer:
         headers: Mapping[str, str] | None = None,
         interval: float = INTERVAL,
         outbox: int = OUTBOX,
+        proxy: str | None = None,
     ) -> None:
         self.service, self.endpoint = service, endpoint
+        self._opener, self._proxy = _opener(proxy), proxy_host(proxy)
         self._shown, self._headers = _shown(endpoint), dict(headers or {})
         self._outbox: collections.deque[dict[str, Any]] = collections.deque(maxlen=outbox)
         self._lock, self._sending = threading.Lock(), threading.Lock()
@@ -148,7 +176,9 @@ class Tracer:
     def from_env(cls, service: str, env: Mapping[str, str]) -> Tracer | None:
         """The service's tracer when the environment names a collector, else None."""
         endpoint = endpoint_of(env)
-        return None if endpoint is None else cls(service, endpoint, headers=headers_of(env))
+        if endpoint is None:
+            return None
+        return cls(service, endpoint, headers=headers_of(env), proxy=proxy_of(env))
 
     def span(
         self,
@@ -220,7 +250,9 @@ class Tracer:
                 method="POST",
                 headers={"Content-Type": "application/json", **self._headers},
             )
-            with _OPENER.open(request, timeout=TIMEOUT) as reply:
+            if self._proxy is not None:  # through the proxy: CONNECT for https, else via it
+                request.set_proxy(self._proxy, "http")
+            with self._opener.open(request, timeout=TIMEOUT) as reply:
                 body = reply.read(REPLY_BYTES)
         except Exception as failure:  # refused, unreachable, a redirect, a bad endpoint
             log.warning(
