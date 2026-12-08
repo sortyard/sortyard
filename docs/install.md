@@ -18,7 +18,7 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Postgres | StatefulSet with one PersistentVolumeClaim, and a generated password Secret | `postgres.*` (or an existing server: `postgres.enabled=false`) |
 | Migrations | A Job after every install and upgrade | `migrations.*` |
 | Workflow engine | Temporal server Deployment + Service, and its schema Job, on the same Postgres | `engine.*` |
-| Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs | `kernel.*` |
+| Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs (and their pods' logs, which it keeps masked) | `kernel.*` |
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
 
@@ -247,6 +247,25 @@ Then make the workspace, a project per lane and the first operator (README, "Fir
 ```sh
 kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap - < bootstrap.toml
 ```
+
+### A worker Job's log
+
+While a build, fix or review Job runs, the kernel's log collector reads what its containers print
+every 15 s and keeps it in Postgres, masked (`***` in place of credential-shaped text), up to
+2 MiB per dispatch; it is read the same after the pod is gone. A log whose Job or pod was gone
+before its last lines were read is marked incomplete, and `--follow` then exits 3. Read it with the API
+(`getItemLog`) or the `sortyard` command line, which ships in the image and installs with the
+package (`pip install` of this repository):
+
+```sh
+export SORTYARD_URL=http://127.0.0.1:8080 SORTYARD_WORKSPACE=<workspace> SORTYARD_TOKEN=<token>
+sortyard logs <item>             # the item's latest dispatch, as kept so far
+sortyard logs <item> --follow    # and on, live, until its Job has ended
+sortyard logs <item> --dispatch 3
+```
+
+An item that stopped (getItem's `stop`) links to the log of the dispatch it stopped from
+(`stop.log`).
 
 ## Smoke test
 

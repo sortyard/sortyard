@@ -384,3 +384,251 @@ class PgGapRegistry:
     def all(self) -> tuple[GapItem, ...]:
         """Every gap item, open and closed, in the order they were opened."""
         return self._many(" ORDER BY g.opened_at, length(g.id), g.id")
+
+
+# A worker Job's log (migration 0026; owner intent I123, the job-log addendum): what each
+# container of a dispatch's Jobs printed, masked once as it is written (sortyard.redaction).
+
+#: The most a dispatch's log keeps, in bytes of text; past it one marker line ends the log.
+LOG_CAP = 2 * 1024 * 1024
+LOG_TRUNCATED = f"[log truncated: the dispatch printed more than {LOG_CAP // 1024 // 1024} MiB]"
+#: The container a line Sortyard itself wrote is filed under (the truncation marker).
+LOG_SELF = "sortyard"
+#: The most lines one read of a log (getItemLog) answers.
+LOG_PAGE = 1000
+#: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer).
+WORKER_OWNERS = ("executor", "reviewer")
+
+_LOGS_READY = False
+
+#: Where a Job's container log was kept to: the time of its last kept printed line, and how
+#: many kept printed lines have that time.
+Cursor = tuple[Any, int]
+
+
+def logs_ready(conn: Conn) -> bool:
+    """Whether the database keeps Job logs (migration 0026); once seen, kept."""
+    global _LOGS_READY
+    if not _LOGS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.job_log_line') IS NOT NULL").fetchone()
+        _LOGS_READY = bool(row and row[0])
+    return _LOGS_READY
+
+
+@dataclass(frozen=True)
+class LogState:
+    """Where a dispatch's log stands: `done` once nothing more is kept (ended, or cut at the
+    cap), and the Jobs read to the end after they ended (`drained`)."""
+
+    done: bool
+    drained: tuple[str, ...] = ()
+
+
+_KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
+
+
+class JobLogs:
+    """The kernel's writer of Job logs. Every call opens its own connection, and before
+    migration 0026 does nothing: no log is kept and none is unfinished."""
+
+    def __init__(self, connect: Connect, cap: int = LOG_CAP) -> None:
+        self._connect, self._cap = connect, cap
+
+    def open(self, tenant: str, item: str, dispatch: int) -> None:
+        """The dispatch runs worker Jobs: its log exists, empty until a line is kept."""
+        with self._connect() as conn:
+            if logs_ready(conn):
+                conn.execute(
+                    "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+                    " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                    (tenant, item, dispatch),
+                )
+
+    def unfinished(self) -> list[tuple[str, str, int]]:
+        """Every dispatch whose log has not ended, oldest item first."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return []
+            rows = conn.execute(
+                "SELECT workspace_id, item_id, dispatch FROM sortyard.job_log"
+                " WHERE complete_at IS NULL ORDER BY workspace_id, item_id, dispatch"
+            ).fetchall()
+        return [(str(t), str(i), int(d)) for t, i, d in rows]
+
+    def state(self, tenant: str, item: str, dispatch: int) -> LogState:
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return LogState(True)
+            row = conn.execute(
+                "SELECT truncated OR complete_at IS NOT NULL, drained FROM sortyard.job_log"
+                f" WHERE {_KEY}",
+                (tenant, item, dispatch),
+            ).fetchone()
+        return LogState(True) if row is None else LogState(bool(row[0]), tuple(row[1]))
+
+    def cursors(self, tenant: str, item: str, dispatch: int, job: str) -> dict[str, Cursor]:
+        """By container of the Job: where its log was kept to."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT container, at, seen FROM sortyard.job_log_cursor"
+                f" WHERE {_KEY} AND job = %s",
+                (tenant, item, dispatch, job),
+            ).fetchall()
+        return {str(name): (at, int(seen)) for name, at, seen in rows}
+
+    def keep(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        container: str,
+        was: Cursor | None,
+        lines: Sequence[tuple[Any, str]],
+        now: Cursor,
+    ) -> int:
+        """Keep `lines` (time, text already masked) the container of the Job printed after
+        `was`, and move its cursor to `now`, in one transaction; nothing when the cursor is no
+        longer `was` (another collector kept them) or the log is done. Past the cap one marker
+        line is kept and the log is done. How many lines were kept."""
+        key = (tenant, item, dispatch)
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return 0
+            conn.execute(
+                "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+                " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                key,
+            )
+            row = conn.execute(
+                "SELECT lines, bytes, truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
+                f" WHERE {_KEY} FOR UPDATE",
+                key,
+            ).fetchone()
+            assert row is not None
+            count, size, done = row
+            held = conn.execute(
+                f"SELECT at, seen FROM sortyard.job_log_cursor WHERE {_KEY} AND job = %s"
+                " AND container = %s",
+                (*key, job, container),
+            ).fetchone()
+            if done or (None if held is None else (held[0], int(held[1]))) != was:
+                return 0
+            kept: list[tuple[int, str, Any, str]] = []
+            truncated = False
+            for at, text in lines:
+                if size + len(text.encode()) > self._cap:
+                    kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED))
+                    truncated = True
+                    break
+                size += len(text.encode())
+                kept.append((count + len(kept) + 1, container, at, text))
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO sortyard.job_log_line"
+                    " (workspace_id, item_id, dispatch, seq, container, at, text)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    [(*key, *line) for line in kept],
+                )
+            conn.execute(
+                "INSERT INTO sortyard.job_log_cursor"
+                " (workspace_id, item_id, dispatch, job, container, at, seen)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
+                " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
+                (*key, job, container, *now),
+            )
+            conn.execute(
+                f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
+                (count + len(kept), size, truncated, *key),
+            )
+            return len(kept)
+
+    def drained(self, tenant: str, item: str, dispatch: int, job: str) -> None:
+        """The Job had ended and its log was read to its end."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.job_log SET drained = array_append(drained, %s)"
+                f" WHERE {_KEY} AND NOT %s = ANY(drained)",
+                (job, tenant, item, dispatch, job),
+            )
+
+    def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
+        """The dispatch's log ends: whole, or `incomplete` when its source was gone first."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.job_log SET complete_at = now(), incomplete = %s"
+                f" WHERE {_KEY} AND complete_at IS NULL",
+                (incomplete, tenant, item, dispatch),
+            )
+
+
+def log_dispatch(conn: Conn, tenant: str, item: str) -> int | None:
+    """The dispatch whose log a read of the item names by default: its open worker stay's (a
+    Job's log from before its first line), else its latest dispatch that has a log; None when
+    there is neither (or before 0026)."""
+    if not logs_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT CASE WHEN r.owner = ANY(%s) AND r.left_at IS NULL THEN r.dispatch END,"
+        "       (SELECT max(dispatch) FROM sortyard.job_log AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id))"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s",
+        (list(WORKER_OWNERS), tenant, item),
+    ).fetchone()
+    if row is None:
+        return None
+    found = row[0] if row[0] is not None else row[1]
+    return None if found is None else int(found)
+
+
+def stay_log(conn: Conn, tenant: str, item: str, state: str) -> int | None:
+    """The dispatch of the item's latest stay in `state` before its current one, when that
+    dispatch has a log; else None: what a stop that came from `state` links to."""
+    if not logs_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT r.dispatch FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id) = (i.workspace_id, i.id) AND r.sequence < i.sequence"
+        " JOIN sortyard.job_log AS l"
+        "   ON (l.workspace_id, l.item_id, l.dispatch) = (r.workspace_id, r.item_id, r.dispatch)"
+        " WHERE i.workspace_id = %s AND i.id = %s AND r.state = %s"
+        " ORDER BY r.sequence DESC LIMIT 1",
+        (tenant, item, state),
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+@dataclass(frozen=True)
+class LogRead:
+    """One read of a dispatch's log: its lines after a line, and whether that reaches its end
+    once it ended (`complete`), or once it ended with its source gone first (`incomplete`)."""
+
+    lines: list[dict[str, Any]]
+    complete: bool
+    incomplete: bool
+
+
+def read_log(
+    conn: Conn, tenant: str, item: str, dispatch: int, after: int = 0, limit: int = LOG_PAGE
+) -> LogRead:
+    """The dispatch's lines after the line `after`, at most `limit`, each `{seq, container, at,
+    text}`. Nothing before 0026."""
+    if not logs_ready(conn):
+        return LogRead([], False, False)
+    with conn.cursor(row_factory=dict_row) as cursor:
+        lines = cursor.execute(
+            "SELECT seq, container, at, text FROM sortyard.job_log_line"
+            f" WHERE {_KEY} AND seq > %s ORDER BY seq LIMIT %s",
+            (tenant, item, dispatch, after, limit),
+        ).fetchall()
+    row = conn.execute(
+        f"SELECT lines, complete_at IS NOT NULL, incomplete FROM sortyard.job_log WHERE {_KEY}",
+        (tenant, item, dispatch),
+    ).fetchone()
+    if row is None:
+        return LogRead(lines, False, False)
+    reached = row[1] and (lines[-1]["seq"] if lines else after) >= row[0]
+    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]))

@@ -809,7 +809,9 @@ class AttestedOutput:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
             ]
             if self._echo is not None:
+                # At once: the container's log is read while it runs (I123, the job-log addendum).
                 self._echo.write(data)
+                self._echo.flush()
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
             left -= len(data) if left > 0 else 0
