@@ -251,11 +251,16 @@ def test_findings_outside_the_scope_never_crowd_out_one_inside() -> None:
     verdict = _verdict(answer, HEAD, None, BLOCKING, scope, APP)
     keys = [f["key"] for f in verdict["findings"]]
     # Every ordinary finding outside is packed after the ones inside (security anywhere is
-    # inside, audit S3), so none of them is kept while one inside is left out.
-    assert not any(
-        k.startswith("far-") and f.get("kind") != "security"
-        for k, f in zip(keys, verdict["findings"], strict=True)
-    )
+    # inside, audit S3), so none of them is kept while one inside is left out: the one inside
+    # is kept, and every ordinary one outside comes after every finding inside.
+    assert "off-by-one" in keys
+    outside = [
+        n
+        for n, f in enumerate(verdict["findings"])
+        if f["key"].startswith("far-") and f.get("kind") != "security"
+    ]
+    inside = [n for n, f in enumerate(verdict["findings"]) if n not in outside]
+    assert not outside or max(inside) < min(outside)
     reply = scoped({"outcome": "findings", "detail": verdict}, Work(LANE, APP, SPEC))
     assert reply is not None and reply["outcome"] == "findings"
     # The security findings anchored elsewhere are never outside (audit S3): they are handed
