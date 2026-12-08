@@ -225,6 +225,7 @@ def build(
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
+    filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -239,7 +240,9 @@ def build(
     `exporter` sends it once the item has ended; without it nothing is kept or sent.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
-    records of it, or None when the run has no binding; none: no run is bound."""
+    records of it, or None when the run has no binding; none: no run is bound. `filed` reads
+    the review finding an item admitted from a filed backlog entry came from, by (tenant, item),
+    for its brief (sy-review-findings-filed); none: no item is briefed with one."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -252,7 +255,8 @@ def build(
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
-        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None)
+        found = None if filed is None else filed(tenant, item)
+        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
