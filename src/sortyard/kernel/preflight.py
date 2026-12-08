@@ -444,9 +444,10 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
 PLANNING_STATE = "planning"
 # What a person may answer a need the lane file does not declare (D3, P9): add it to the lane
 # file (the item waits on a gap item naming that lane-file change, for the lane's resolver;
-# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, or let it
-# proceed without the need. The shipped table lists them for the cause `unknown-need`.
-UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed")
+# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, let it
+# proceed without the need, or withdraw it (the work should not run; the item ends `withdrawn`
+# with the reason). The shipped table lists them for the cause `unknown-need`.
+UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed", "withdraw")
 
 # From (tenant, item) to the items it must follow that have not merged (its prerequisites).
 PrerequisitesLookup = Callable[[str, str], tuple[str, ...]]
@@ -477,7 +478,7 @@ class Planner(Preflight):
     prerequisites (the items it is blocked by that have not merged), and answers:
 
     - `unknown-need`, when the lane file does not declare a need: one decision naming every
-      such need, with the options add-to-set, re-scope and proceed; nothing is probed;
+      such need, with the options add-to-set, re-scope, proceed and withdraw; nothing is probed;
     - `gap`, when a probe failed: a gap item for the lane's resolver, as the preflight opens one,
       and the item waits on that named need;
     - `prerequisite`, when every probe passed and some item it must follow has not merged: it
