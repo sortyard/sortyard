@@ -144,6 +144,16 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
                          "unanswered": [0]},
         },
     }  # fmt: skip
+    # A re-raised finding the scope moved to `noticed` is unanswered all the same.
+    moved = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
+    out = fix_diff_bounded({"outcome": "approved", "detail": moved}, earlier, None)
+    assert out is not None and out["detail"]["fix_diff"]["unanswered"] == [0]
+    # An approval whose report was cut is held, and what it did not show is unknown.
+    short = {"head": "a" * 40, "dropped": 2}
+    held = fix_diff_bounded({"outcome": "approved", "detail": short}, earlier, ["x"])
+    assert held is not None and held["outcome"] == "unrunnable"
+    assert held["detail"]["fix_diff"]["answered"] == []
+    assert held["detail"]["fix_diff"]["unknown"] == [0, 1]
     # A report cut to fit may have left out a security problem: unknown, so a person decides.
     cut = {"head": "a" * 40, "findings": [{"key": "nit", "text": "new"}], "dropped": 3}
     unknown = fix_diff_bounded(

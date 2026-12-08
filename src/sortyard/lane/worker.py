@@ -899,21 +899,26 @@ def fix_diff_bounded(
         return reply
     detail = dict(reply.get("detail") or {})
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
-    raised = {str(f.get("key")) for f in findings}
+    # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
+    # same; with a report cut to fit, a finding not seen may have been left out: unknown.
+    seen = [*findings, *(f for f in detail.get("noticed") or [] if isinstance(f, Mapping))]
+    raised = {str(f.get("key")) for f in seen}
     keys = [str(f.get("key")) for f in earlier]
+    cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
+    rest = [i for i, key in enumerate(keys) if key not in raised]
     record = {
         "rule": FIX_DIFF_RULE,
         "earlier": len(keys),
-        "answered": [i for i, key in enumerate(keys) if key not in raised],
+        "answered": [] if cut else rest,
         "unanswered": [i for i, key in enumerate(keys) if key in raised],
+        **({"unknown": rest} if cut else {}),
     }
-    if reply.get("outcome") == "approved":
+    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
+    if reply.get("outcome") == "approved" and not cut:
         return {**reply, "detail": {**detail, "fix_diff": record}}
     held = [f for f in findings if str(f.get("key")) not in keys and f.get("kind") in BLOCKING]
     noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
     # A report cut to fit may have left out a security or data-loss problem: unknown, so held.
-    cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
-    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
     if not held and not cut:
         return {
             "outcome": "approved",

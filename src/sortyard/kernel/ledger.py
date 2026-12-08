@@ -97,7 +97,9 @@ def _fix_diff(detail: Any) -> dict[str, Any]:
     if not isinstance(record, Mapping):
         return {}
     places = {
-        k: [n for n in record.get(k) or [] if type(n) is int] for k in ("answered", "unanswered")
+        k: [n for n in record.get(k) or [] if type(n) is int]
+        for k in ("answered", "unanswered", "unknown")
+        if k != "unknown" or k in record
     }
     earlier = record.get("earlier")
     return {"fix_diff": {"earlier": earlier if type(earlier) is int else None, **places}}
@@ -121,7 +123,13 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
         **{key: transition[key] for key in ("left_open",) if key in transition},
         # What a review of a fix's diff recorded of the findings sent to the fix (rule
         # fix-diff-review): the places of those answered and unanswered, numbers only.
-        **_fix_diff(transition.get("detail")),
+        # Only on the transition out of the review that made it (a retry of the next stay
+        # carries the same detail, and records nothing again).
+        **(
+            _fix_diff(transition.get("detail"))
+            if transition.get("from_state") == "reviewing"
+            else {}
+        ),
         "lifecycle": {"record_type": LIFECYCLE_RECORD_TYPE, "kind": lifecycle_kind(transition)},
     }
     return {
