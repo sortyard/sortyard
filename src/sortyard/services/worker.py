@@ -323,7 +323,7 @@ def _verdict(
     left -= sum(_blocks(f, blocking) for f in kept if f in inside)
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
         count = left + _blocks(kept[-1], blocking)
-        more = f"{count} more {' or '.join(blocking)} findings did not fit"
+        more = f"{count} more {' or '.join(dict.fromkeys(blocking))[:200]} findings did not fit"
         kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
@@ -453,7 +453,8 @@ def _verified(
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
     if left:
         result["dropped"] = left
-        named = " or ".join(blocking_kinds)  # the item's own blocking kinds, not always security
+        # the item's own blocking kinds, not always security; a table may repeat one
+        named = " or ".join(dict.fromkeys(blocking_kinds))[:200]
         more = f"{left} more {named} findings did not fit"
         placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
     result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
@@ -1539,6 +1540,59 @@ def _size(result: Mapping[str, Any]) -> int:
     return len(json.dumps(result, separators=(",", ":")).encode())
 
 
+# What `_fit` may cut of a result: text written for people, never an outcome, a head, an exit
+# status, a digest, a kind, a key or a count.
+PROSE = frozenset({"output", "command", "reason", "text"})
+
+
+def _prose(value: Any) -> list[tuple[Any, Any]]:
+    """Every (container, key) under `value` that holds text `_fit` may cut: the PROSE keys, and
+    the values of a fix's `reasons`."""
+    found: list[tuple[Any, Any]] = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if isinstance(inner, str) and key in PROSE:
+                found.append((value, key))
+            elif key == "reasons" and isinstance(inner, dict):
+                found += [(inner, k) for k, v in inner.items() if isinstance(v, str)]
+            else:
+                found += _prose(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            found += _prose(inner)
+    return found
+
+
+def _fit(result: dict[str, Any]) -> str:
+    """`result` as the termination message: compact JSON within `RESULT_BUDGET` bytes, so the
+    kubelet never cuts it into what does not parse. Each shape is packed to fit already; this is
+    the last guard, for what a shape's packing did not count (a long command, escaped
+    characters, a failure's reason). The longest text is cut first (an output keeps its end,
+    where a failure says what failed; any other text its start) until it fits. What still does
+    not fit (a result whose structure alone is over the budget) is reported as failed, with its
+    size: the observer gives no outcome for it, the same as for a message cut short, but it is
+    said."""
+    result = json.loads(json.dumps(result))  # a copy of plain JSON, cut in place below
+    while _size(result) > RESULT_BUDGET:
+        places = [(holder, key) for holder, key in _prose(result) if holder[key]]
+        if not places:
+            break
+        holder, key = max(places, key=lambda place: len(place[0][place[1]].encode()))
+        text = holder[key]
+        keep = len(text) // 2
+        holder[key] = text[len(text) - keep :] if key == "output" and keep else text[:keep]
+    if _size(result) <= RESULT_BUDGET:
+        return json.dumps(result, separators=(",", ":"))
+    size = _size(result)
+    return json.dumps(
+        {
+            "outcome": FAILED,
+            "reason": f"the result does not fit the termination message ({size} bytes)",
+        },
+        separators=(",", ":"),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -1578,10 +1632,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait
                 _put(pathlib.Path(os.environ[WORK_ENV]) / SENTINEL, "no agent")
         result = {"outcome": FAILED, "reason": reason}
-    text = json.dumps(result, separators=(",", ":"))
+    text = _fit(result)
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
-    return 1 if result["outcome"] == FAILED and step not in (["agent"], ["proof"]) else 0
+    failed = json.loads(text)["outcome"] == FAILED
+    return 1 if failed and step not in (["agent"], ["proof"]) else 0
 
 
 if __name__ == "__main__":
