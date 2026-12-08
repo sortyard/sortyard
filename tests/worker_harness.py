@@ -187,6 +187,14 @@ elif action in ("review-nitpick", "review-reraise"):
     key = "keep-me" if action == "review-reraise" else f"nit-{head}"
     print(json.dumps({"verdict": "findings", "findings": [
         {"key": key, "text": f"Something more to change at {head}.", "kind": "other"}]}))
+elif action in ("review-reraise-security", "review-reraise-security-as-other"):
+    # The first review finds a security problem; the review of the fix's diff raises it again
+    # (the fix left it unanswered), with its kind, or (-as-other) under kind "other".
+    handed = brief()
+    again = "fix-diff-review" in handed.get("text", "")
+    kind = "other" if again and action.endswith("-as-other") else "security"
+    print(json.dumps({"verdict": "findings", "findings": [
+        {"key": "token-in-log", "text": "The change logs a token.", "kind": kind}]}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).
