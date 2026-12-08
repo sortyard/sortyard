@@ -283,7 +283,7 @@ def test_a_log_whose_pod_is_gone_ends_incomplete_and_a_follower_says_so(
         keeper = collector(api, cluster, [STAY])
         keeper.run_pass()
         cluster.write(job, "agent", "two, never read\n")
-        cluster.fail(job)  # the Job failed, and its pod is gone
+        cluster.fail(job, gone=True)  # the Job failed, and its pod is gone
         keeper = collector(api, cluster, [])  # the stay has closed
         keeper.run_pass()
         read = api.ws("GET", f"/items/{SEEDED}/log?dispatch=1", "viewer")

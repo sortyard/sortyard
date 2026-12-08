@@ -649,14 +649,15 @@ class FakeCluster:
                 else:
                     kept.append((now, part))
 
-    def fail(self, job: str, reason: str = "DeadlineExceeded") -> None:
+    def fail(self, job: str, reason: str = "DeadlineExceeded", *, gone: bool = False) -> None:
         """The Job failed without its worker reporting (its deadline, say): the Job controller
         deletes its pod. A pod held until collected stays, marked for deletion, its containers
-        ended (killed, those still running) and what each had written kept; any other is gone."""
+        ended (killed, those still running) and what each had written kept; any other is gone,
+        and so is a held one with `gone` (let go since: its results were collected)."""
         with self._lock:
             uid = self.objects[("job", job)]["metadata"]["uid"]
             pod = self._pod_of(job)
-            if pod["metadata"].get("finalizers"):
+            if pod["metadata"].get("finalizers") and not gone:
                 status = pod.setdefault("status", {})
                 for kind in ("initContainerStatuses", "containerStatuses"):
                     for made in status.get(kind) or ():
