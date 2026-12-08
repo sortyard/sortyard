@@ -139,6 +139,12 @@ class Apps(Generic[C]):
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
 
+    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
+        self.of(repository).comment(token, repository, number, body)
+
+    def close_pull(self, token: Token, repository: str, number: int) -> None:
+        self.of(repository).close_pull(token, repository, number)
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         return self.of(repository).merge(token, repository, number, head, method)
 
