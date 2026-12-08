@@ -1,0 +1,189 @@
+"""One writer per stay (plan item X2, P11), enforced on GitHub's side.
+
+When the kernel launches a later dispatch of an item (the executor or reviewer owner's call), it
+first revokes at GitHub every installation token the item's earlier Jobs were given, so a worker
+pod left over from an earlier stay is refused by GitHub when it pushes, whatever its mounted
+Secret still says; and a token is never minted again for a Job whose stay is closed.
+
+The launcher, the jobs client and the GitHub client are real. Kubernetes is the strict fake API
+server (`tests/fake_jobs.py`) and GitHub the strict fake (`tests/fake_github.py`), which models
+revocation: a revoked token is refused on every call, a push included (`push_with`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+import pytest
+
+from sortyard.lane.github import GitHubError, HttpGitHub, Token
+from sortyard.lane.jobs import TOKEN_KEY, KubeJobs
+from sortyard.lane.worker import Launcher, job_name
+from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, Refused, serving
+from tests.test_lane_worker import TENANT, World, call, result, world
+
+REPO = "walwarden/app"
+BRANCH = "sortyard/ITEM-1"
+
+
+@dataclass
+class Stays:
+    """The item's open stay, as the kernel's records say: its dispatch (None: none open)."""
+
+    open: dict[str, int | None] = field(default_factory=dict)
+
+    def __call__(self, tenant: str, item: str, dispatch: int) -> bool:
+        return self.open.get(item) == dispatch
+
+
+@dataclass
+class Yard:
+    w: World
+    fake: FakeGitHub
+    repo: FakeRepo
+    port: HttpGitHub
+    stays: Stays
+
+    def launcher(self) -> Launcher:
+        """The launcher as the lane runtime builds it: tokens minted and revoked at GitHub."""
+        w = self.w
+        return Launcher(
+            jobs=KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token),
+            lookup=w.lookup,
+            tokens=lambda repository, permissions: self.port.token(repository, permissions).value,
+            config=w.config,
+            clock=lambda: w.now,
+            choose=w.choose,
+            revoke=self.port.revoke,
+            current=self.stays,
+        )
+
+    def dispatch(self, launcher: Launcher, state: str, number: int, **over: object) -> None:
+        """The kernel opens the item's stay of `number` and calls its owner."""
+        self.stays.open["ITEM-1"] = number
+        assert launcher.launch(call("ITEM-1", state, number, **over)) is None
+
+    def token_of(self, number: int) -> str:
+        """The token a Job's pod reads from its mounted per-job secret."""
+        return self.w.cluster.secret_value(job_name(TENANT, "ITEM-1", number), TOKEN_KEY)
+
+
+@contextmanager
+def yard() -> Iterator[Yard]:
+    fake = FakeGitHub(APP_ID, KEY.public_key())
+    repo = fake.repo(REPO)
+    with world() as w, serving(fake) as url:
+        yield Yard(w, fake, repo, HttpGitHub(APP_ID, PEM, base_url=url), Stays())
+    fake.verify()
+
+
+def refused(token: str, y: Yard) -> int:
+    """The status GitHub answers a push of the item's branch with this token (0: it took it)."""
+    try:
+        y.fake.push_with(token, y.repo, BRANCH)
+    except Refused as no:
+        return no.status
+    return 0
+
+
+def test_an_earlier_stays_token_is_refused_by_github_once_a_later_dispatch_is_launched() -> None:
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched, and the later Job is created only after that
+    revocation"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        first = y.token_of(3)
+        assert refused(first, y) == 0  # the fix's own stay: its push is taken
+        # The fix runs long: its token is replaced, and the replaced one is still live at GitHub.
+        y.w.now += y.w.config.token_age
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        second = y.token_of(3)
+        assert second != first and refused(first, y) == 0
+        # The review is dispatched while the fix's pod still runs. At each revocation the
+        # review's Job is not made yet.
+        review = job_name(TENANT, "ITEM-1", 4)
+        jobs_at_revoke: list[list[str]] = []
+        y.fake.arriving = lambda seen: (
+            jobs_at_revoke.append(y.w.cluster.names("job"))
+            if seen.operation == "apps/revoke-installation-access-token"
+            else None
+        )
+        y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        assert len(jobs_at_revoke) == 2 and all(review not in names for names in jobs_at_revoke)
+        assert review in y.w.cluster.names("job")
+        # Every token the fix's pod was given is refused: on a push and on an API call.
+        assert refused(first, y) == 401 and refused(second, y) == 401
+        with pytest.raises(GitHubError) as no:
+            y.port.find_pull(Token(second, "", {}), REPO, BRANCH)
+        assert no.value.status == 401
+        # The review's own token works.
+        assert y.port.find_pull(Token(y.token_of(4), "", {}), REPO, BRANCH) is None
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_a_revocation_github_answers_401_or_404_counts_as_done(status: int) -> None:
+    """a revocation that GitHub answers 401 or 404 counts as done; any other revocation failure
+    fails the launch and nothing is created (401 and 404: the launch goes on)"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        y.fake.revoke_refused = status  # expired, or revoked already
+        y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        assert y.w.cluster.names("job") == [job_name(TENANT, "ITEM-1", 4)]
+
+
+def test_any_other_revocation_failure_fails_the_launch_and_nothing_is_created() -> None:
+    """a revocation that GitHub answers 401 or 404 counts as done; any other revocation failure
+    fails the launch and nothing is created"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        fix, review = job_name(TENANT, "ITEM-1", 3), job_name(TENANT, "ITEM-1", 4)
+        y.fake.revoke_refused = 403
+        with pytest.raises(GitHubError):
+            y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        # Nothing is made, and the earlier Job and its secret are left for the retry.
+        assert y.w.cluster.names("job") == [fix] and fix in y.w.job_secrets()
+        assert review not in y.w.cluster.names("secret")
+        # The engine retries the launch: once GitHub revokes, the review is made.
+        y.fake.revoke_refused = None
+        y.dispatch(launcher, "reviewing", 4, limit_seconds=1800.0)
+        assert y.w.cluster.names("job") == [review]
+        assert refused(y.fake.minted()[0], y) == 401
+
+
+def test_a_review_completes_on_its_head_when_an_earlier_stays_pod_pushes_after_it_began() -> None:
+    """a review in progress completes on the reviewed head when a pod of an earlier stay tries
+    to push after the review started"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        late = y.token_of(3)  # what the fix's pod has mounted, and keeps after its Job is gone
+        reviewed = y.fake.push_with(late, y.repo, BRANCH)
+        review = call("ITEM-1", "reviewing", 4, limit_seconds=1800.0, detail={"head": reviewed})
+        y.stays.open["ITEM-1"] = 4
+        assert launcher.launch(review) is None
+        # The fix's pod, outliving its Job, pushes after the review started: GitHub refuses it.
+        assert refused(late, y) == 401
+        assert y.repo.refs[f"refs/heads/{BRANCH}"] == reviewed
+        y.w.cluster.finish(job_name(TENANT, "ITEM-1", 4), result("approved", head=reviewed))
+        assert launcher.observe(review) == {"outcome": "approved", "detail": {"head": reviewed}}
+
+
+def test_refreshing_the_token_of_a_job_of_a_closed_stay_mints_nothing() -> None:
+    """refreshing the token of a Job of a closed stay mints nothing"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        minted, held = len(y.fake.minted()), y.token_of(3)
+        y.stays.open["ITEM-1"] = None  # the fix's stay closed; its Job still runs
+        y.w.now += 10 * y.w.config.token_age
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        assert len(y.fake.minted()) == minted and y.token_of(3) == held
+        # While the stay is open, the same poll replaces the token.
+        y.stays.open["ITEM-1"] = 3
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        assert len(y.fake.minted()) == minted + 1 and y.token_of(3) != held

@@ -120,6 +120,9 @@ class FakeCluster:
     secret_data_reads: int = 0
     # Answers to a Secret patch that carried its data (the patch did not ask for metadata only).
     secret_data_answers: int = 0
+    # Of those reads, the ones of a Secret that is not a Job's own per-job secret (a lane's
+    # secret, a stored credential): the launcher reads a per-job secret's tokens to revoke them.
+    foreign_secret_reads: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
@@ -327,6 +330,9 @@ class FakeCluster:
                     "metadata": copy.deepcopy(current["metadata"]),
                 }
             self.secret_data_reads += 1
+            owners = current["metadata"].get("ownerReferences") or ()
+            if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                self.foreign_secret_reads += 1  # not a Job's own per-job secret
         return 200, copy.deepcopy(current)
 
     def _log(self, pod_name: str, query: dict[str, str]) -> tuple[int, Any]:

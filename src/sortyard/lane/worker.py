@@ -25,13 +25,21 @@ What a Job gets:
   the Job runs once it is older than `WorkerConfig.token_age`, and deletes the secret when the
   Job ends.
 
-A launch first deletes the Jobs of the item's earlier dispatches with what they created, so a
-Job whose stay closed before it ended (its limit passed) leaves nothing behind once the item
-is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call, in the
-brief too). The agent is given less (`agent_seconds`: the brief's `agent_seconds` and the
-agent's `SORTYARD_LIMIT_SECONDS`), `PUSH_MARGIN` before the deadline, and is stopped there by
-the entry point: what it committed is then pushed before the Job's deadline ends the pod, and
-the next build of the item continues from it (SY-DEC-037).
+A launch first revokes at GitHub every token the per-job secrets of the item's earlier
+dispatches hold (`revoke`: DELETE /installation/token with that token), then deletes those Jobs
+with what they created, so a Job whose stay closed before it ended (its limit passed) leaves
+nothing behind once the item is dispatched again, and a pod of an earlier stay that outlives its
+Job, whatever its mounted secret still says, is refused by GitHub when it pushes (one writer per
+stay: SY-DEC-040 P11, plan item X2). A revocation that fails fails the launch before anything is
+deleted or made, and the engine retries it, so no later Job runs while an earlier token is live.
+A Job that has ended has its tokens revoked as its secret is deleted, and a token is never
+minted again for a Job whose stay is closed (`current`).
+
+The Job's deadline is the stay's limit (`limit_seconds` of the call, in the brief too). The agent is
+given less (`agent_seconds`: the brief's `agent_seconds` and the agent's `SORTYARD_LIMIT_SECONDS`),
+`PUSH_MARGIN` before the deadline, and is stopped there by the entry point: what it committed is
+then pushed before the Job's deadline ends the pod, and the next build of the item continues from it
+(SY-DEC-037).
 
 A stage runs its provider's template (`providers`), else `agents`; with neither it ends at once.
 
@@ -932,8 +940,16 @@ class Launcher:
         credentials: CredentialPool | None = None,
         reviewed: Callable[[str, str, str], str | None] | None = None,
         reviewed_commit: Callable[[str, str], str | None] | None = None,
+        revoke: Callable[[str], None] | None = None,
+        current: Callable[[str, str, int], bool] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Revokes an installation token at GitHub; one already expired or revoked is done, any
+        # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
+        self._revoke = revoke
+        # Whether the stay of (tenant, item, dispatch) is still the item's open one. None: every
+        # stay observed is taken as open.
+        self._current = current
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
@@ -1035,6 +1051,9 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        for job in earlier:  # every one first: nothing is deleted after a failed revocation
+            self._revoke_tokens(job)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
             chosen = self.chosen(tenant, state, name)
@@ -1054,6 +1073,17 @@ class Launcher:
         self._start(call, name, chosen, work, mint)
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
+
+    def _revoke_tokens(self, name: str) -> None:
+        """Revoke at GitHub every token the Job's own per-job secret holds (a GitHub failure
+        other than 401 or 404 raises: the caller's step fails and is retried)."""
+        if self._revoke is None:
+            return
+        for token in self._jobs.secret_tokens(name):
+            self._revoke(token)
+
+    def _closed(self, tenant: str, item: str, dispatch: int) -> bool:
+        return self._current is not None and not self._current(tenant, item, dispatch)
 
     def _start(
         self,
@@ -1106,15 +1136,26 @@ class Launcher:
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
         # Not running: it may have handed the dispatch on to another credential's Job.
-        if (status is None or status.phase != RUNNING) and (on := self._current(name)) != name:
+        dispatch = int(stay["dispatch"])
+        if (status is None or status.phase != RUNNING) and (on := self._handed(name)) != name:
             status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
-            if minted is not None and not (
-                minted.isdigit() and now - int(minted) < self._config.token_age
+            if (
+                minted is not None
+                and not (minted.isdigit() and now - int(minted) < self._config.token_age)
+                and not self._closed(tenant, item, dispatch)  # a closed stay's Job: none
             ):
-                self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
+                token = self._mint(tenant, item, state)[1]()
+                self._jobs.refresh_secret(name, token, str(now))
+                if self._closed(tenant, item, dispatch) and self._revoke is not None:
+                    # Closed meanwhile: the later stay's launch may have revoked this Job's
+                    # tokens before this one was written; it is revoked here instead.
+                    self._revoke(token)
             return None
+        # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
+        # pushes with none), then the secret is deleted.
+        self._revoke_tokens(name)
         self._jobs.delete_secret(name)
         if status is None:
             return None
@@ -1143,7 +1184,7 @@ class Launcher:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
 
-    def _current(self, first: str) -> str:
+    def _handed(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""
         name = first
         for number in range(1, FAILOVERS + 1):

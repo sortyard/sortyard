@@ -215,6 +215,19 @@ class Items:
                 (list(OPEN_KINDS),),
             ).fetchall()
 
+    def stay_open(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Whether the item's current stay is open and is the one of `dispatch`: a worker Job of
+        any other dispatch belongs to a closed stay (SY-DEC-040 P11, plan item X2)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+                "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+                " WHERE i.workspace_id = %s AND i.id = %s AND i.state_kind = ANY(%s)"
+                "   AND r.dispatch = %s",
+                (tenant, item, list(OPEN_KINDS), dispatch),
+            ).fetchone()
+        return row is not None
+
     def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
         """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,
         when it finished) of `repository`'s `head` on `base` took (migration 0024)."""

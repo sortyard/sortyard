@@ -214,6 +214,8 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        revoke=github.revoke,
+        current=items.stay_open,
     )
     preflight = Preflight(
         lookup=needs,

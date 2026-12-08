@@ -107,9 +107,10 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)
-        # The fake itself found nothing out of contract, and no Secret's data was read.
+        # The fake itself found nothing out of contract, and no Secret's data was read but a
+        # Job's own per-job secret (its tokens).
         assert cluster.violations == []
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0
 
     # Checked again from outside the fake, against the vendored document read afresh.
     document = json.loads(CONTRACT.read_text())
@@ -157,7 +158,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
     assert {("POST", 201), ("POST", 409), ("GET", 200), ("GET", 404)} <= seen
-    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200), ("PATCH", 404)} <= seen
+    # A refresh of a secret that is gone reads it first (404) and patches nothing.
+    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200)} <= seen
 
 
 def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> None:
@@ -243,7 +245,7 @@ def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothi
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100") is False
         assert "sy-one-1" not in cluster.names("secret") and len(minted) == 2
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0
 
 
 def test_a_running_jobs_token_is_replaced_in_place_and_an_absent_secret_is_not_made() -> None:
@@ -259,12 +261,14 @@ def test_a_running_jobs_token_is_replaced_in_place_and_an_absent_secret_is_not_m
         after = cluster.get("secret", "sy-one-1")
         assert cluster.secret_value("sy-one-1", TOKEN_KEY) == f"{TOKEN}-new"
         assert jobs.secret_minted("sy-one-1") == "1900"
+        # The token it replaced is kept: it lives on at GitHub until a later stay revokes it.
+        assert jobs.secret_tokens("sy-one-1") == [f"{TOKEN}-new", TOKEN]
         for kept in ("uid", "ownerReferences", "labels", "name"):
             assert after["metadata"][kept] == before["metadata"][kept]
         jobs.delete_secret("sy-one-1")
         jobs.refresh_secret("sy-one-1", f"{TOKEN}-late", "2000")
         assert "sy-one-1" not in cluster.names("secret")
-        assert cluster.violations == [] and cluster.secret_data_reads == 0
+        assert cluster.violations == [] and cluster.foreign_secret_reads == 0
 
 
 def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_created() -> None:

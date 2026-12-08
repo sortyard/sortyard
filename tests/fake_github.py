@@ -15,7 +15,8 @@ GitHub's published API description, vendored as `tests/contracts/github/fragment
 `verify()` fails on any violation; the tests call it when they are done. It also refuses what
 GitHub refuses: a JSON web token it cannot verify with the App's public key or that lives longer
 than ten minutes, a token used on a repository it was not minted for or for a permission it
-does not carry (the permission each endpoint needs is the one GitHub's REST reference names,
+does not carry, or that was revoked (`revoked`: refused on every call and on a push,
+`push_with`) (the permission each endpoint needs is the one GitHub's REST reference names,
 and `ALSO_NEEDS` adds what GitHub asks beyond it in practice),
 a merge whose `sha` is not the head, a merge of a merged pull request. More Apps can be
 installed (`install`): an App's web token finds and mints only its own installations, and
@@ -107,6 +108,7 @@ ALSO_NEEDS = {
         {"resource": "PullRequest", "code": "custom", "message": "not all refs are readable"},
     ),
 }
+REVOKE = "apps/revoke-installation-access-token"
 APP_OPERATIONS = ("apps/get-repo-installation", "apps/create-installation-access-token")
 
 
@@ -331,6 +333,9 @@ class FakeGitHub:
         self.repos: dict[str, FakeRepo] = {}
         self.granted: dict[str, dict[str, str]] = {}  # by owner: the installation's grant
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
+        self.revoked: set[str] = set()  # installation tokens revoked (refused from then on)
+        self.revoke_refused: int | None = None  # a status every revocation is answered with
+        self.pushes: list[tuple[str, str]] = []  # (token, branch) of each push GitHub took
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
@@ -388,6 +393,19 @@ class FakeGitHub:
             if pull.open and pull.branch == branch:
                 pull.head = sha
         return sha
+
+    def push_with(self, token: str, repo: FakeRepo, branch: str) -> str:
+        """A push of a new commit to a branch over git, authenticated with an installation
+        token: GitHub refuses it (`Refused`) as it refuses an API call with that token (unknown,
+        expired or revoked: 401; another repository: 404; no contents write: 403)."""
+        with self._lock:
+            repos, permissions = self._live(token)
+            if repo.full_name not in repos:
+                raise Refused(404, "Repository not found")
+            if LEVELS.get(permissions.get("contents", ""), 0) < LEVELS["write"]:
+                raise Refused(403, "Permission to push denied")
+            self.pushes.append((token, branch))
+            return self.push(repo, branch)
 
     def close(self, repo: FakeRepo, pull: FakePull, *, delete_branch: bool = False) -> None:
         """A person closes the pull request without merging it, and may delete its branch (the
@@ -585,6 +603,14 @@ class FakeGitHub:
         scheme, _, credential = headers.get("authorization", "").partition(" ")
         if scheme not in ("Bearer", "token") or not credential:
             raise Refused(401, "Requires authentication")
+        if operation.id == REVOKE:
+            # Authenticated with the installation token itself; once revoked it is refused on
+            # every call, this one too (401), as GitHub refuses it.
+            if self.revoke_refused is not None:
+                raise Refused(self.revoke_refused, "Revocation refused")
+            self._live(credential)
+            self.revoked.add(credential)
+            return 204, None
         if operation.id in APP_OPERATIONS:
             app = self._app(credential)
             if operation.id == "apps/get-repo-installation":
@@ -594,9 +620,7 @@ class FakeGitHub:
                 return 200, self._installation(params["owner"])
             return self._mint(app, int(params["installation_id"]), body)
         repo = self._repo(params)
-        repos, permissions, expires = self.tokens.get(credential, (set(), {}, 0.0))
-        if expires <= self._clock():
-            raise Refused(401, "Bad credentials")
+        repos, permissions = self._live(credential)
         if repo.full_name not in repos:
             raise Refused(404, "Not Found")
         permission, level = NEEDS[operation.id]
@@ -613,6 +637,14 @@ class FakeGitHub:
             self, "_" + re.sub(r"\W", "_", operation.id)
         )
         return handler(repo, params, query, body)
+
+    def _live(self, token: str) -> tuple[set[str], dict[str, str]]:
+        """The repositories and permissions of a live installation token; 401 for one that is
+        unknown, expired or revoked."""
+        repos, permissions, expires = self.tokens.get(token, (set(), {}, 0.0))
+        if expires <= self._clock() or token in self.revoked:
+            raise Refused(401, "Bad credentials")
+        return repos, permissions
 
     def _app(self, token: str) -> str:
         """The App of a JSON web token; refuse one GitHub would refuse."""

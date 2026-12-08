@@ -111,6 +111,10 @@ class Apps(Generic[C]):
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         return self.of(repository).token(repository, permissions)
 
+    def revoke(self, token: str) -> None:
+        # Authenticated with the token itself, not an App's: any client of the host revokes it.
+        self.default.revoke(token)
+
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
         return self.of(repository).find_pull(token, repository, branch)
 
