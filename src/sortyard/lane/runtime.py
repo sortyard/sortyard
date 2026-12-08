@@ -31,7 +31,9 @@ Three things happen here that no single adapter owns:
   `UNREAD_FIRST_AFTER`: then "not read" is recorded first, and the item ends and frees its slot.
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
-  and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+  and the step stops: its Jobs, already collected, are left to whoever answers it
+  (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet is never left: the
+  step is retried until it is (escalated once past the limit too).
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -535,18 +537,24 @@ def build(
         if (read or waited >= UNREAD_FIRST_AFTER) and not done:  # ends while cleanup is retried
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
+        # What each Job's worker did (a running build that pushed, say) is audited from its
+        # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
+        # the one rule every deletion takes): one whose results are not collected yet (still
+        # running, or not read) is kept, its token revoked, and the step is retried until it is
+        # collected, past the limit too (escalated once then). Only a delete the cluster refuses
+        # of a Job already collected is escalated once and no longer retried: nothing is lost.
+        label = worker.item_label(tenant, item)
         try:
-            # What each Job's worker did (a running build that pushed, say) is audited from its
-            # containers' own results, and a Job deleted only once they are final or its pod
-            # never starts (`Launcher.sweep`, the one rule every deletion takes): one still
-            # running is kept, its token revoked, and the step looks again until it is final.
-            label = worker.item_label(tenant, item)
-            if kept := launcher.collect_all(tenant, item):
-                raise JobsError(f"Jobs kept until their containers' results are final: {kept}")
+            kept = launcher.collect_all(tenant, item)
         except JobsError as error:  # past the limit: escalated once, then no longer retried
             if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
                 raise
             return ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+        if kept:
+            pending = f"Jobs kept until their containers' results are collected: {kept}"
+            if waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+                ledger.escalate(transition, {"job_collection_pending": pending, "jobs": label})
+            raise JobsError(pending)
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 

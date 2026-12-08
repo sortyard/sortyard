@@ -1397,8 +1397,10 @@ def record_worker_acts(
 ) -> list[str]:
     """What a worker Job attempt's own result shows it did on its stay's run (SY-DEC-028
     (4).1): its push, when the result names the head it pushed (a failed result's too: a build
-    stopped at its limit pushes, then fails), and its report of the outcome. Each is an AuditLog
-    entry (action ``push`` or ``report``) and its Event, by the worker's service account on
+    stopped at its limit pushes, then fails), its report of the outcome, and the deletion of a
+    Job whose pod was known never to start (``delete``: the one Job deleted with no result
+    collected, SY-DEC-028 (4).1). Each is an AuditLog entry (action ``push``, ``report`` or
+    ``delete``) and its Event, by the worker's service account on
     behalf of the principal the run is bound to, with its acting identity and the run, from the
     run's stored binding; recorded once per attempt. Nothing for a stay whose run has no
     binding; answers the actions recorded."""
@@ -1412,6 +1414,8 @@ def record_worker_acts(
     for action, after in (
         ("push", {"head": pushed} if isinstance(pushed, str) and pushed else None),
         ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
+        # The one Job deleted with no result collected: its pod was known never to start.
+        ("delete", {"reason": "its pod never started"} if acts.get("unstarted") else None),
     ):
         if after is None:
             continue

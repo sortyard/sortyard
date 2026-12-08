@@ -516,7 +516,8 @@ class WorkerConfig:
     Kubernetes Secret and key holding it; a name not listed is read from the Secret named
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
-    call names no limit, `ttl` is how long a finished Job is kept, and `token_age` is how old
+    call names no limit, `ttl` is how long a finished probe Job is kept (a worker Job has none:
+    it is deleted only once its results are collected, `Launcher.sweep`), and `token_age` is how old
     a running Job's token may get before `observe` replaces it.
     """
 
@@ -929,7 +930,6 @@ def manifest(
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
-            "ttlSecondsAfterFinished": config.ttl,
             "template": {"metadata": {"labels": labels}, "spec": pod},
         },
     }
@@ -1289,9 +1289,10 @@ def use_record(
     messages: Mapping[str, str], job: Mapping[str, Any] | None, name: str
 ) -> dict[str, Any] | None:
     """The credential-use record of the Job attempt `name`, as its containers' termination
-    messages carry it (`used`: push's, which carries what the agent's entry point sealed in the
-    workspace, or the agent container's own), written at the single point its agent process
-    started on the Job's stored credential. Only a record sealed under the attempt's start key
+    messages carry it (`used`: push's only, which the agent cannot write; push carries what the
+    agent's entry point sealed and handed it before the agent process started on the Job's
+    stored credential, and takes it back only on the entry point's keyed mark that the agent's
+    command could not be launched). Only a record sealed under the attempt's start key
     (which the launcher keeps on the Job, and the agent command cannot read), naming this Job
     attempt and the credential it was made with (`job`'s own choice: id and the scope captured
     at selection) is one; None otherwise: no Job, no stored credential, no key, an agent that
@@ -1307,7 +1308,7 @@ def use_record(
         "credential_scope": held.get("scope"),
         "job": name,
     }
-    for container in (RESULT_CONTAINER, AGENT):
+    for container in (RESULT_CONTAINER,):  # never the agent container's: the agent writes it
         said = _loaded(messages.get(container) or "")
         used = said.get("used") if isinstance(said, Mapping) else None
         if not isinstance(used, Mapping) or not isinstance(used.get("seal"), str):
@@ -1794,6 +1795,10 @@ class Launcher:
             stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
             if stage in set(MODES.values()) and number.isdigit():
                 self._audit(tenant, item, str(stage), int(number), name, status)
+                if status.unstarted and self._acted is not None:  # the one exception, recorded
+                    attempt = attempt_of(name, job_name(tenant, item, int(number)))
+                    unstarted = {"report": None, "pushed": None, "unstarted": True}
+                    self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
         return bool(status.final)
 
     def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
@@ -1809,7 +1814,11 @@ class Launcher:
             self._jobs.revoke_secret(job, self._revoke)
         kept = []
         for job in earlier:
-            if self._collect(tenant, item, job):
+            try:
+                final = self._collect(tenant, item, job)
+            except JobsError:  # not read: not collected, so kept and read again
+                final = False
+            if final:
                 self._jobs.delete(job)
             else:
                 kept.append(job)
@@ -2100,6 +2109,7 @@ def probe_manifest(
     cluster does not hold is optional here, so that the pod starts and reports it unread rather
     than never starting. It mounts no per-job secret: a probe holds no token."""
     job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen)
+    job["spec"]["ttlSecondsAfterFinished"] = config.ttl  # a probe runs no worker action
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []

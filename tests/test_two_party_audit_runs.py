@@ -620,33 +620,18 @@ def _start_key(w: Any, name: str) -> str:
 
 
 def _started(w: Any, dispatch: int) -> str:
-    """The termination message the Job's agent container writes as its agent process starts:
-    the worker's own `_started`, from the brief the Job was published with."""
-    import os
+    """Push's termination message once the Job's agent process is about to start: the worker's
+    own `_hand_over` and `_carry`, from the brief the Job was published with."""
     import tempfile
 
-    from sortyard.lane.jobs import BRIEF_KEY
-    from sortyard.lane.worker import job_name
-    from sortyard.services import worker as entry
-    from tests.test_lane_worker import TENANT
-
-    name = job_name(TENANT, "ITEM-1", dispatch)
-    brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
     with tempfile.TemporaryDirectory() as kept:
-        path = os.path.join(kept, "termination-log")
-        before = os.environ.get(entry.RESULT_ENV)
-        os.environ[entry.RESULT_ENV] = path
-        try:
-            entry._USED.clear()
-            entry._started(brief, pathlib.Path(kept), _start_key(w, name))
-            entry._USED.clear()
-        finally:
-            if before is None:
-                os.environ.pop(entry.RESULT_ENV)
-            else:
-                os.environ[entry.RESULT_ENV] = before
-        with open(path) as said:
-            return said.read()
+        return _carried(w, dispatch, pathlib.Path(kept))[1]
+
+
+def _with_use(text: str, carried: str) -> str:
+    """Push's final result `text`, carrying the use record it carried (`carried`), as push's
+    entry point writes it."""
+    return json.dumps({**json.loads(text), "used": json.loads(carried)["used"]})
 
 
 def _lane_uses(connect: Any, dispatch: int) -> list[dict[str, Any]]:
@@ -679,7 +664,7 @@ def test_case_4_the_scope_recorded_is_the_one_captured_at_selection() -> None:
                     [SLOT, TENANT, alice, SLOT],
                 )
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.finish(name, result("built", pushed=None), messages={"agent": agent})
+            w.cluster.finish(name, _with_use(result("built", pushed=None), agent))
             assert launcher.observe(stay(1)) is not None
             (use,) = _lane_uses(connect, 1)
             named = {"credential_id": SLOT, "credential_scope": "workspace"}
@@ -755,7 +740,7 @@ def test_case_4b_an_agent_that_started_records_its_use_though_push_never_wrote()
         with _lane(connect) as (w, launcher, alice, stay):
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.finish(name, "", exit_code=137, messages={"agent": _started(w, 1)})
+            w.cluster.finish(name, _started(w, 1), exit_code=137)
             assert launcher.observe(stay(1)) is not None
             assert launcher.observe(stay(1)) is not None  # seen again: still one
             (use,) = _lane_uses(connect, 1)
@@ -779,10 +764,7 @@ def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_delet
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
             w.cluster.finish(
-                name,
-                result("built", pushed=HEAD),
-                messages={"agent": _started(w, 1)},
-                condition=False,
+                name, _with_use(result("built", pushed=HEAD), _started(w, 1)), condition=False
             )
             assert launcher.launch(stay(2)) is None
             assert launcher._jobs.get(name) is None  # the earlier Job is gone
@@ -814,18 +796,18 @@ def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
             agent = _started(w, 1)
-            w.cluster.finish(name, "", messages={"agent": agent}, running=("push",))
+            w.cluster.finish(name, "", running=("push",))
             assert launcher.launch(stay(2)) is None
             assert launcher._jobs.get(name) is not None  # kept: push has not written yet
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             assert _audited(connect, TENANT, run, ("push", "report")) == []
-            (use,) = _lane_uses(connect, 1)  # its agent started: that is recorded already
             # The item's end (a withdrawal) keeps it too, while push runs: the step looks again.
             assert launcher.collect_all(TENANT, "ITEM-1") == [name]
             assert launcher._jobs.get(name) is not None
             # GitHub accepted push's push; then push wrote its result, after the replacement.
-            w.cluster.finish(name, result("built", pushed=HEAD), messages={"agent": agent})
+            w.cluster.finish(name, _with_use(result("built", pushed=HEAD), agent))
             assert launcher.collect_all(TENANT, "ITEM-1") == []
+            (use,) = _lane_uses(connect, 1)  # its agent started: from push's message
             assert launcher._jobs.get(name) is None
             did = sorted(
                 _audited(connect, TENANT, run, ("push", "report")), key=lambda d: d["action"]
@@ -838,10 +820,14 @@ def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_
 
 
 def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
-    """The agent container's and push's termination messages once the agent process started:
-    the worker's own `_started` seals the record in the workspace under the start key `clone`
-    handed on, and push's own `_carry` takes it, its seal checked, onto its message."""
+    """The agent container's and push's termination messages once the agent process is about
+    to start: the worker's own `_hand_over` seals the record under the start key `clone` handed
+    on and waits, and push's own `_carry` takes it, its seal checked, onto its message and marks
+    it carried. Then the agent erases the record it could reach (the workspace's copy) and
+    writes its own message: neither takes the use back."""
     import os
+    import threading
+    import time
 
     from sortyard.lane.jobs import BRIEF_KEY
     from sortyard.lane.worker import job_name
@@ -852,23 +838,27 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
     brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
     key = _start_key(w, name)
     before = os.environ.get(entry.RESULT_ENV)
+    os.environ[entry.RESULT_ENV] = str(kept / "push.json")
+    handed: dict[str, Any] = {}
     try:
-        said = []
-        for step in ("agent", "push"):
-            os.environ[entry.RESULT_ENV] = str(kept / f"{step}.json")
-            entry._USED.clear()
-            if step == "agent":
-                entry._started(brief, kept, key)
-            else:
-                entry._carry(kept, key)
-            entry._USED.clear()
-            said.append((kept / f"{step}.json").read_text())
+        entry._USED.clear()
+        hand = threading.Thread(
+            target=lambda: handed.update(seal=entry._hand_over(brief, kept, key, 30))
+        )
+        hand.start()
+        while hand.is_alive():
+            entry._carry(kept, key)
+            time.sleep(0.02)
+        entry._USED.clear()
     finally:
         if before is None:
             os.environ.pop(entry.RESULT_ENV, None)
         else:
             os.environ[entry.RESULT_ENV] = before
-    return said[0], said[1]
+    assert handed.get("seal"), "the agent was not let start"
+    (kept / entry.STARTED).unlink()
+    agent = json.dumps({"outcome": "agent-ended", "status": "0"})
+    return agent, (kept / "push.json").read_text()
 
 
 @requires_postgres
@@ -890,7 +880,7 @@ def test_case_4_only_a_record_sealed_for_the_attempt_observed_is_a_use(tmp_path:
             assert launcher.launch(stay(1)) is None
             first = job_name(TENANT, "ITEM-1", 1)
             (tmp_path / "1").mkdir()
-            genuine, _ = _carried(w, 1, tmp_path / "1")
+            _, genuine = _carried(w, 1, tmp_path / "1")
             used = {k: v for k, v in json.loads(genuine)["used"].items() if k != "seal"}
             whole = json.dumps(used, sort_keys=True, separators=(",", ":")).encode()
             unkeyed = {**used, "seal": hashlib.sha256(whole).hexdigest()}
@@ -943,8 +933,10 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
     """CASE 4c: an earlier Job whose pod status is incomplete (push has no status yet: neither
     running nor ended) is not deleted by the dispatch that replaces it; its token is revoked,
     and the later stay's next observation collects its push and report once push has written
-    them, then deletes it: no further dispatch or cleanup is needed. A pod that never started
-    is deleted at once."""
+    them, then deletes it: no further dispatch or cleanup is needed. A pod bound to a node with
+    an empty status is no evidence it never starts: kept until the Job has ended with no pod.
+    A pod bound to no node once its secret is deleted never starts: deleted at once, and that
+    deletion is recorded."""
     from sortyard import credential_precedence as cp
     from sortyard.lane.jobs import TOKEN_KEY
     from sortyard.lane.worker import job_name
@@ -955,7 +947,7 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
         with _lane(connect) as (w, launcher, alice, stay):
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
-            agent, _ = _carried(w, 1, tmp_path)
+            agent, pushed = _carried(w, 1, tmp_path)
             pod = w.cluster._pod_of(name)
             image = pod["spec"]["containers"][0]["image"]
 
@@ -974,7 +966,7 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
             assert ("secret", name) not in w.cluster.objects  # its token revoked and gone
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             assert _audited(connect, TENANT, run, ("push", "report")) == []
-            w.cluster.finish(name, result("built", pushed=HEAD), messages={"agent": agent})
+            w.cluster.finish(name, _with_use(result("built", pushed=HEAD), pushed))
             assert launcher.observe(stay(2)) is None  # dispatch 2 runs; dispatch 1 collected
             assert launcher._jobs.get(name) is None
             did = sorted(
@@ -984,8 +976,79 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
             both = (WORKER, _principal(alice), None, run)
             assert all(_parties(entry) == both for entry in did)
             assert len(_lane_uses(connect, 1)) == 1
-            # Dispatch 2's pod never started: dispatch 3 deletes it at once.
+            # Dispatch 2's pod was bound to a node but reports no status yet (empty or stale):
+            # no evidence that it never starts, so dispatch 3 revokes its token and keeps it;
+            # once the Job's deadline ends it with no pod, the next look deletes it.
             second = job_name(TENANT, "ITEM-1", 2)
             assert w.cluster.secret_value(second, TOKEN_KEY)
+            w.cluster._pod_of(second)["spec"]["nodeName"] = "node-1"
+            w.cluster._pod_of(second)["status"] = {}
             assert launcher.launch(stay(3)) is None
+            assert launcher._jobs.get(second) is not None
+            assert ("secret", second) not in w.cluster.objects
+            w.cluster.fail(second)
+            assert launcher.observe(stay(3)) is None
             assert launcher._jobs.get(second) is None
+            # Dispatch 3's pod was bound to no node when its secret was deleted: it never
+            # starts, so dispatch 4 deletes it at once, the one exception, and records that.
+            third = job_name(TENANT, "ITEM-1", 3)
+            assert launcher.launch(stay(4)) is None
+            assert launcher._jobs.get(third) is None
+            run3 = cp.run_id_of(TENANT, "ITEM-1", "build", 3)
+            (deleted,) = _audited(connect, TENANT, run3, ("delete",))
+            assert deleted["after"]["job"] == third
+            assert deleted["after"]["reason"] == "its pod never started"
+            assert _parties(deleted)[:3] == (WORKER, _principal(alice), None)
+
+
+@requires_postgres
+def test_case_4a_an_agent_whose_record_push_never_carried_does_not_start(tmp_path: Any) -> None:
+    """CASE 4a (no start, no use) and the one evidence rule: the agent's entry point hands its
+    sealed start record to push, and executes the agent's program only once push has carried
+    it on its own termination message, which the agent cannot write. Push not there to carry
+    it: the agent never starts, and a record push carries late is taken back by the entry
+    point's keyed mark, so no use is recorded; a mark the agent makes up takes nothing back."""
+    import os
+
+    import pytest
+
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
+    from sortyard.services import worker as entry
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+            key = _start_key(w, name)
+            with pytest.raises(entry.WorkerError, match="did not carry"):
+                entry._hand_over(brief, tmp_path, key, 0.3)
+            before = os.environ.get(entry.RESULT_ENV)
+            os.environ[entry.RESULT_ENV] = str(tmp_path / "push.json")
+            try:
+                entry._USED.clear()
+                entry._carry(tmp_path, key)  # push came late: carried, then taken back
+                assert not entry._USED
+            finally:
+                entry._USED.clear()
+                if before is None:
+                    os.environ.pop(entry.RESULT_ENV, None)
+                else:
+                    os.environ[entry.RESULT_ENV] = before
+            late = (tmp_path / "push.json").read_text()
+            assert "used" not in json.loads(late)
+            w.cluster.finish(name, late, exit_code=137)
+            assert launcher.observe(stay(1)) is not None
+            assert _lane_uses(connect, 1) == []
+            # The agent's made-up mark takes back no use push carried for an agent that ran.
+            assert launcher.launch(stay(2)) is None
+            (tmp_path / "2").mkdir()
+            (tmp_path / "2" / entry.UNSTARTED).write_text("0" * 64)
+            _, carried = _carried(w, 2, tmp_path / "2")
+            assert "used" in json.loads(carried)
+            w.cluster.finish(job_name(TENANT, "ITEM-1", 2), carried, exit_code=137)
+            assert launcher.observe(stay(2)) is not None
+            assert len(_lane_uses(connect, 2)) == 1
