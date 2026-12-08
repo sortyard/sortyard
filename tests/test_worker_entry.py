@@ -891,7 +891,7 @@ def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
         "mem": "PermissionError",
         "maps": "PermissionError",
     }
-    key = json.loads((job / "state" / "state.json").read_text())["key"]
+    key = (job / "verify" / entry.KEY).read_text()  # push's own copy, in memory (R10)
     assert len(key) == 64
     for path in (job / "work").rglob("*"):
         if path.is_file():
@@ -1728,24 +1728,32 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
 def test_the_sealing_key_passes_through_the_seal_volume_never_the_workspace(
     tmp_path: pathlib.Path,
 ) -> None:
-    """R10 (runner doctrine): the key that seals the agent's result goes from `clone` to `agent`
-    through the memory-backed seal volume, is gone once the agent has read it, and is never
-    written to the disk-backed workspace; the result is sealed and read as before."""
+    """R10 (runner doctrine): right after clone, the key that seals the agent's result is in the
+    memory-backed seal volume (the agent's copy) and the verify volume (push's copy), and nowhere
+    on disk: not in the workspace, not in the state record. The agent's copy is gone once read,
+    and push checks the sealed result with its own: the build is pushed. A Job from before (no
+    seal or verify variables) still runs, with the key where it was."""
     bare = make_remote(tmp_path)
     push_branch(tmp_path, bare, "feature.txt")
-    status, said = run_worker(
-        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:new.txt"))
-    )
+    made = brief(bare, "build", agent_command(tmp_path, "commit:new.txt"))
+    root = tmp_path / "job"
+    trusted, _ = worker_env(root, made)
+    clone = start_step("clone", trusted, root / "clone.json")
+    assert clone.wait(timeout=120) == 0, (root / "clone.json").read_text()
+    seal, verify = root / "seal" / entry.KEY, root / "verify" / entry.KEY
+    assert seal.read_text() == verify.read_text() and len(seal.read_text()) == 64
+    assert not (root / "work" / entry.KEY).exists()
+    assert "key" not in json.loads((root / "state" / entry.RECORD).read_text())
+    # The whole run: the agent's copy is read and removed, push verifies with its own.
+    status, said = run_worker(tmp_path / "job2", made)
     assert status == 0 and json.loads(said)["outcome"] == "built", said
-    assert not (tmp_path / "job" / "work" / entry.KEY).exists()
-    assert not (tmp_path / "job" / "seal" / entry.KEY).exists()  # read and removed
-    # Where clone puts it: the seal directory the Job names, else (a Job from before) the work.
-    os.environ[entry.SEAL_DIR_ENV] = str(tmp_path / "s")
-    try:
-        assert entry._key_path(tmp_path / "w") == tmp_path / "s" / entry.KEY
-    finally:
-        del os.environ[entry.SEAL_DIR_ENV]
-    assert entry._key_path(tmp_path / "w") == tmp_path / "w" / entry.KEY
+    assert not (tmp_path / "job2" / "seal" / entry.KEY).exists()
+    assert not (tmp_path / "job2" / "work" / entry.KEY).exists()
+    # A Job from before: no seal or verify directory named.
+    for name in ("SORTYARD_SEAL_DIR", "SORTYARD_VERIFY_DIR"):
+        assert name not in os.environ
+    status, said = run_worker(tmp_path / "job3", made, legacy_key=True)
+    assert status == 0 and json.loads(said)["outcome"] == "built", said
 
 
 def test_a_force_stopped_runs_work_is_recorded_lost_with_the_reason(tmp_path: pathlib.Path) -> None:

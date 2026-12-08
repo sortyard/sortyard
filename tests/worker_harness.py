@@ -397,6 +397,7 @@ def run_worker(
     block_sigterm: bool = False,
     forward: Callable[[str, str], None] | None = None,
     stats: bool = False,
+    legacy_key: bool = False,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -416,6 +417,10 @@ def run_worker(
     keep them.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
+    if legacy_key:  # a Job from before R10: no memory-backed key volumes
+        for env in (trusted, untrusted):
+            env.pop("SORTYARD_SEAL_DIR", None)
+            env.pop("SORTYARD_VERIFY_DIR", None)
     status, text = 0, ""
     for step in ("clone", "agent", "push"):
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
@@ -479,7 +484,7 @@ def worker_env(
     """Lay out a Job's directories under `root` and give the environment of the containers
     that hold the token (`clone`, `push`) and of the one that does not (`agent`)."""
     root.mkdir(parents=True, exist_ok=True)
-    for directory in ("work", "state", "seal"):
+    for directory in ("work", "state", "seal", "verify"):
         (root / directory).mkdir(exist_ok=True)
     (root / "brief.json").write_text(json.dumps(brief))
     shared = {
@@ -492,7 +497,11 @@ def worker_env(
         # The memory-backed volume `clone` hands the sealing key to `agent` through (R10).
         "SORTYARD_SEAL_DIR": str(root / "seal"),
     }
-    trusted = {**shared, "SORTYARD_STATE": str(root / "state")}
+    trusted = {
+        **shared,
+        "SORTYARD_STATE": str(root / "state"),
+        "SORTYARD_VERIFY_DIR": str(root / "verify"),
+    }
     # A lane secret the agent is meant to have: only the GitHub token is withheld.
     untrusted = {**shared, "MODEL_API_KEY": "model-key-for-the-agent"}
     if token_in == "file":

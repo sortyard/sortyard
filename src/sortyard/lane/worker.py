@@ -163,6 +163,9 @@ WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 # in memory-backed storage only (never the disk-backed workspace), and the agent container runs
 # as a non-root user on a read-only root filesystem, with its scratch on volumes of its own.
 SEAL_DIR, SEAL_DIR_ENV = "/var/run/sortyard/seal", "SORTYARD_SEAL_DIR"
+# push's own copy of the key, which it checks the agent's sealed result with: memory-backed too,
+# mounted in clone and push only (the agent's copy is removed once read).
+VERIFY_DIR, VERIFY_DIR_ENV = "/var/run/sortyard/verify", "SORTYARD_VERIFY_DIR"
 SCRATCH = (("tmp", "/tmp"), ("var-tmp", "/var/tmp"))
 AGENT_SECURITY = {
     "runAsNonRoot": True,
@@ -904,6 +907,7 @@ def manifest(
         {"name": "state", "mountPath": STATE_DIR},
     ]
     seal = {"name": "seal", "mountPath": SEAL_DIR}
+    verify = {"name": "verify", "mountPath": VERIFY_DIR}
     scratch = [{"name": n, "mountPath": path} for n, path in SCRATCH]
 
     def envs(values: dict[str, str]) -> list[dict[str, str]]:
@@ -967,10 +971,11 @@ def manifest(
 
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
     seal_env = {"name": SEAL_DIR_ENV, "value": SEAL_DIR}
-    clone = container(CLONE, [*holds_token, seal_env], [*trusted, seal])
+    verify_env = {"name": VERIFY_DIR_ENV, "value": VERIFY_DIR}
+    clone = container(CLONE, [*holds_token, seal_env, verify_env], [*trusted, seal, verify])
     agent = container(AGENT, [*lane_secrets, limit_env, seal_env], [*mounted, seal, *scratch])
     agent["securityContext"] = dict(AGENT_SECURITY)
-    push = container(RESULT_CONTAINER, holds_token, trusted)
+    push = container(RESULT_CONTAINER, [*holds_token, verify_env], [*trusted, verify])
     pod = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
@@ -980,7 +985,10 @@ def manifest(
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
             *({"name": n, "emptyDir": {}} for n in ("work", "state")),
-            {"name": "seal", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+            *(
+                {"name": n, "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}
+                for n in ("seal", "verify")
+            ),
             *({"name": n, "emptyDir": {}} for n, _ in SCRATCH),
             *credential_volume,
         ],
@@ -1988,7 +1996,9 @@ def probe_manifest(
             variable = {"name": variable["name"], "valueFrom": {"secretKeyRef": {**ref}}}
             variable["valueFrom"]["secretKeyRef"]["optional"] = True
         env.append(variable)
-    mounts = [m for m in agent["volumeMounts"] if m["name"] in ("brief", "credential")]
+    # The brief, a stored credential, and the agent's scratch on its read-only root (R10).
+    kept = ("brief", "credential", *(n for n, _ in SCRATCH))
+    mounts = [m for m in agent["volumeMounts"] if m["name"] in kept]
     del pod["initContainers"]
     pod["containers"] = [
         {
@@ -1999,7 +2009,7 @@ def probe_manifest(
             "volumeMounts": mounts,
         }
     ]
-    pod["volumes"] = [v for v in pod["volumes"] if v["name"] in ("brief", "credential")]
+    pod["volumes"] = [v for v in pod["volumes"] if v["name"] in kept]
     for volume in pod["volumes"]:
         if "secret" in volume:  # a stored credential the cluster no longer holds: read as absent
             volume["secret"] = {**volume["secret"], "optional": True}

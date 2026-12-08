@@ -260,8 +260,9 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
                 "work": mounts(agent)["work"],
                 "github": TOKEN_DIR,
                 "state": STATE_DIR,
-                # clone alone hands the sealing key to the agent, in memory (R10).
+                # clone hands the sealing key to the agent and to push, in memory (R10).
                 **({"seal": mounts(agent)["seal"]} if trusted is clone else {}),
+                "verify": "/var/run/sortyard/verify",
             }
             assert env(trusted)[TOKEN_FILE_ENV]["value"] == f"{TOKEN_DIR}/{TOKEN_KEY}"
             assert env(trusted)[STATE_ENV]["value"] == STATE_DIR
@@ -2411,7 +2412,18 @@ def test_the_agent_runs_non_root_on_a_read_only_root_with_the_key_in_memory() ->
     )
     assert SEAL_DIR in {m["mountPath"] for m in clone["volumeMounts"]}
     assert SEAL_DIR not in {m["mountPath"] for m in push["volumeMounts"]}
+    # push's own copy of the key, in memory too, never mounted in the agent container.
+    assert "verify" in {m["name"] for m in push["volumeMounts"]}
+    assert "verify" not in {m["name"] for m in agent["volumeMounts"]}
     volumes = {v["name"]: v for v in pod["volumes"]}
     assert volumes["seal"]["emptyDir"]["medium"] == "Memory"
+    assert volumes["verify"]["emptyDir"]["medium"] == "Memory"
+    # The probe Job runs on the same read-only root with the same scratch.
+    from sortyard.lane.worker import probe_manifest
+
+    probe = probe_manifest("p", LANE, WorkerConfig(agents=AGENTS), {})
+    (probed,) = probe["spec"]["template"]["spec"]["containers"]
+    assert probed["securityContext"]["readOnlyRootFilesystem"] is True
+    assert {"/tmp", "/var/tmp"} <= {m["mountPath"] for m in probed["volumeMounts"]}
     for made_env in (agent, clone):
         assert {"name": "SORTYARD_SEAL_DIR", "value": SEAL_DIR} in made_env["env"]
