@@ -35,7 +35,14 @@ from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
-from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
+from sortyard.kernel.item import (
+    INPUT_SIGNAL,
+    ITEM_WORKFLOW,
+    NEED,
+    NO_PROGRESS,
+    PERSON_OWNER,
+    workflow_id,
+)
 from sortyard.kernel.states import (
     StateTable,
     merged_states,
@@ -1994,6 +2001,9 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
+    stop = stop_of(found, pinned)
+    for helper in ("run_from", "run_cause"):
+        found.pop(helper, None)
     # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
     # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
     # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
@@ -2007,8 +2017,38 @@ def get_item(req: Request) -> Reply:
             "entered_at": entered.isoformat() if entered else None,
             "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
+            "stop": stop,
         },
     )
+
+
+def stop_of(found: Mapping[str, Any], pinned: Any) -> Doc | None:
+    """Why the item stopped, in plain fields (owner, I112 addendum), or None while it is not
+    stopped. A stop is a stay a decision or a person owns (a decision, an escalation): the
+    phase it stopped from, the workflow and the table version it runs on, and what fired (the
+    cause, and the outcome, limit action or request), read from the stay's own record."""
+    run_from, run_cause = found.get("run_from"), found.get("run_cause")
+    if found.get("state_kind") != "decision" and found.get("owner") != PERSON_OWNER:
+        return None
+    raw = found.get("detail")
+    detail: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    question = detail.get("question")
+    asked: dict[str, Any] = question if isinstance(question, dict) else {}
+    request = asked.get("request")
+    ref = (found.get("definitions") or {}).get("state-table")
+    version = pinned.get("version") if isinstance(pinned, dict) else None
+    fired = {
+        "cause": asked.get("cause") or run_cause,
+        "outcome": asked.get("outcome"),
+        "action": asked.get("action"),
+        "request": request.get("answer") if isinstance(request, dict) else None,
+        "need": detail.get("need"),
+    }
+    return {
+        "phase": asked.get("state") or run_from,
+        "workflow": {"name": ITEM_WORKFLOW, "table": ref, "table_version": version},
+        "fired": {key: value for key, value in fired.items() if value is not None},
+    }
 
 
 #: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,

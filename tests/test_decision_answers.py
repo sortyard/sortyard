@@ -648,3 +648,20 @@ def test_an_item_whose_table_lists_no_answers_still_keeps_closing_a_grave_findin
     assert reply.status == 403, reply.body
     assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
     assert ran["path"][-1] == "escalated"
+
+
+@requires_postgres
+def test_every_stop_reads_its_phase_workflow_and_what_fired_off_the_item(api: Api) -> None:
+    """Owner, I112 addendum: a stop (an escalation, a decision) records the phase, the workflow
+    name and table version, and the rule or outcome that fired, in plain fields on the item; an
+    item in work has none."""
+    held(api, "s-unproven", "escalated", escalated_with("outcome", "unproven"))
+    held(api, "s-limit", "escalated", escalated_with("limit", action="unanswered"))
+    held(api, "s-work", "building", {})
+    got = api.ws("GET", "/items/s-unproven", "viewer").body["stop"]
+    assert got["phase"] == "fixing"
+    assert got["workflow"]["name"] == "sortyard.item"
+    assert got["fired"] == {"cause": "outcome", "outcome": "unproven", "need": "a-different-answer"}
+    limit = api.ws("GET", "/items/s-limit", "viewer").body["stop"]
+    assert limit["fired"]["cause"] == "limit" and limit["fired"]["action"] == "unanswered"
+    assert api.ws("GET", "/items/s-work", "viewer").body["stop"] is None

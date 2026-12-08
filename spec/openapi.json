@@ -16880,6 +16880,74 @@
                           }
                         }
                       }
+                    },
+                    "stop": {
+                      "description": "Why the item stopped, in plain fields (owner, I112 addendum), or null while it is not stopped. A stop is a stay a decision or a person owns (a decision, an escalation, whatever the outcome: unproven, unresolved, stuck, a limit). `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`) and that table's version. `fired`: what fired, from the stay's own record: the cause, and the outcome, limit action, request answer or need when there is one.",
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": false,
+                      "required": [
+                        "phase",
+                        "workflow",
+                        "fired"
+                      ],
+                      "properties": {
+                        "phase": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "workflow": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "name",
+                            "table",
+                            "table_version"
+                          ],
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "table": {
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "table_version": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            }
+                          }
+                        },
+                        "fired": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "cause": {
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "type": "string"
+                            },
+                            "action": {
+                              "type": "string"
+                            },
+                            "request": {
+                              "type": "string"
+                            },
+                            "need": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
