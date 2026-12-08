@@ -244,6 +244,11 @@ class Settings:
             raise SettingsError("SORTYARD_LANES_DIR holds no lane capability file (*.toml)")
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
+        proxy = telemetry.proxy_of(env)
+        try:
+            telemetry.proxy_host(proxy)
+        except ValueError as error:
+            raise SettingsError(str(error)) from None
         return cls(
             engine_target=env["SORTYARD_ENGINE_TARGET"],
             engine_namespace=env.get("SORTYARD_ENGINE_NAMESPACE", "default"),
@@ -269,7 +274,7 @@ class Settings:
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
             otlp_endpoint=telemetry.endpoint_of(env),
             otlp_headers=telemetry.headers_of(env),
-            otlp_proxy=telemetry.proxy_of(env),
+            otlp_proxy=proxy,
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:

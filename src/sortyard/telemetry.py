@@ -124,13 +124,22 @@ def proxy_of(env: Mapping[str, str]) -> str | None:
 
 
 def _opener(proxy: str | None) -> urllib.request.OpenerDirector:
-    """The exports' opener: no redirect followed, and through `proxy` when one is named (for
-    every scheme, whatever the process's own proxy settings say)."""
+    """The exports' opener: no redirect followed. With a proxy, the process's own proxy
+    settings (HTTP(S)_PROXY, NO_PROXY) are not read: each request is pointed at the proxy
+    itself (`_through`), so none can go around it."""
     if proxy is None:
         return _OPENER
-    return urllib.request.build_opener(
-        _NoRedirect, urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
+    return urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+
+
+def proxy_host(proxy: str | None) -> str | None:
+    """The host:port of an http:// proxy URL; ValueError for any other."""
+    if proxy is None:
+        return None
+    parts = urllib.parse.urlsplit(proxy)
+    if parts.scheme != "http" or not parts.hostname or parts.username or parts.password:
+        raise ValueError("SORTYARD_OTLP_PROXY is an http://host:port proxy, with no credential")
+    return f"{parts.hostname}:{parts.port or 80}"
 
 
 def headers_of(env: Mapping[str, str]) -> dict[str, str]:
@@ -155,7 +164,7 @@ class Tracer:
         proxy: str | None = None,
     ) -> None:
         self.service, self.endpoint = service, endpoint
-        self._opener = _opener(proxy)
+        self._opener, self._proxy = _opener(proxy), proxy_host(proxy)
         self._shown, self._headers = _shown(endpoint), dict(headers or {})
         self._outbox: collections.deque[dict[str, Any]] = collections.deque(maxlen=outbox)
         self._lock, self._sending = threading.Lock(), threading.Lock()
@@ -241,6 +250,8 @@ class Tracer:
                 method="POST",
                 headers={"Content-Type": "application/json", **self._headers},
             )
+            if self._proxy is not None:  # through the proxy: CONNECT for https, else via it
+                request.set_proxy(self._proxy, "http")
             with self._opener.open(request, timeout=TIMEOUT) as reply:
                 body = reply.read(REPLY_BYTES)
         except Exception as failure:  # refused, unreachable, a redirect, a bad endpoint
