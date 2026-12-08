@@ -26,6 +26,7 @@ STATS = (
     "cache_read_tokens",
     "cache_write_tokens",
     "duration_ms",
+    "agent_seconds",
     "max_turns",
     "max_tool_calls",
 )

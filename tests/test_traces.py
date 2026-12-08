@@ -7,11 +7,13 @@ GitHub and Kubernetes fakes. The collector is the strict fake OTLP/HTTP collecto
 (tests/fake_otlp.py), held to the opentelemetry-proto definitions vendored in
 tests/contracts/otlp/.
 
-One item goes admitted to merged; its scripted agents report their stats where the worker says
-(and junk beside them, a credential included). The collector then holds one trace for the item:
-its root span is the workflow; each stay is a span under it (preflight, the build, CI, the
-review, the merge); each Job dispatch is a span under its stay, with its class, its harness, the
-agent's stats and its outcome. getItem shows the same trace id, and each Job's log carries it.
+One item goes admitted to merged; its scripted build agent reports its stats where the worker
+says (and junk beside them, a credential included), and its review agent writes none: the
+worker's own numbers (the measured duration, the seconds it was given) are on both. The
+collector then holds one trace for the item: its root span is the workflow; each stay is a span
+under it (preflight, the build, CI, the review, the merge); each Job attempt is a span under its
+stay, with its class, its harness, the stats and its outcome. getItem shows the same trace id,
+and each Job's log carries it.
 No attribute, and nothing else sent, holds a credential or any of the text the item carries.
 """
 
@@ -28,11 +30,14 @@ from typing import Any
 import pytest
 
 from sortyard import telemetry
+from sortyard.lane import traces
+from sortyard.lane import worker as lane_worker
+from sortyard.lane.jobs import FAILED, SUCCEEDED, JobStatus
 from sortyard.services import worker
 from tests.api_harness import WS
 from tests.fake_otlp import PROTO_ROOT, PROTOS, FakeCollector, Span, collecting
 from tests.pg import requires_postgres
-from tests.runtime_harness import DEADLINE, Service, World, spec, world
+from tests.runtime_harness import DEADLINE, Service, World, drive, spec, world
 from tests.worker_harness import TOKEN, agent_command, make_remote, run_worker
 
 ITEM = "TRACE-1"
@@ -45,11 +50,9 @@ BUILD_STATS = {
     "input_tokens": 120000,
     "output_tokens": 8000,
     "cache_read_tokens": 40000,
-    "duration_ms": 61000,
     "max_turns": 40,
     "max_tool_calls": 200,
 }
-REVIEW_STATS = {"turns": 3, "tool_calls": 5, "input_tokens": 30000, "output_tokens": 900}
 # What a stats file may hold beside its numbers, none of which may leave the Job.
 JUNK = {"note": SECRET, "cost_usd": 1.5, "cache_write_tokens": -1, "turns_left": 4}
 STAYS = ["preflight", "building", "checking", "reviewing", "merging"]  # admitted is a queue
@@ -59,9 +62,9 @@ HAPPY = ["admitted", *STAYS, "merged"]
 def providers(w: World) -> None:
     """The deployment runs each stage on a provider template (its defaults: build on claude
     opus, review on codex gpt-6.2-sol at high effort), each the scripted agent: the build
-    reports its stats beside junk, the review its own."""
+    reports its stats beside junk, the review writes none."""
     build = agent_command(w.root, f"stats:{json.dumps({**BUILD_STATS, **JUNK})}|commit:fix.txt")
-    review = agent_command(w.root, f"stats:{json.dumps(REVIEW_STATS)}|review", "review")
+    review = agent_command(w.root, "review", "review")  # no stats writer
     (w.root / "worker.toml").write_text(
         f'git-url = "{w.root.as_uri()}/{{repository}}.git"\n'
         f'[services]\ncluster-api = "{w.cluster.url}/healthz"\n'
@@ -185,21 +188,26 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
         review["sortyard.harness.model"],
         review["sortyard.harness.effort"],
     ) == ("codex", "gpt-6.2-sol", "high")
-    # What happened, as each agent reported it; what it did not report is left out.
-    assert {k: v for k, v in build.items() if k.startswith("sortyard.agent.")} == {
+    # What happened, as each agent reported it, and the worker's own measure of its run; what
+    # an agent did not report is left out.
+    reported = {k: v for k, v in build.items() if k.startswith("sortyard.agent.")}
+    assert reported.pop("sortyard.agent.duration_ms") >= 0
+    assert reported == {
         f"sortyard.agent.{k}": v for k, v in BUILD_STATS.items() if not k.startswith("max_")
     }
     assert (build["sortyard.harness.max_turns"], build["sortyard.harness.max_tool_calls"]) == (
         40,
         200,
     )
-    assert {k: v for k, v in review.items() if k.startswith("sortyard.agent.")} == {
-        f"sortyard.agent.{k}": v for k, v in REVIEW_STATS.items()
-    }
+    # With no writer, the worker's own numbers are there all the same.
+    assert [k for k in review if k.startswith("sortyard.agent.")] == ["sortyard.agent.duration_ms"]
+    assert 0 < review["sortyard.harness.agent_seconds"] <= worker_seconds(review)
     assert "sortyard.harness.max_turns" not in review
     # How each ended.
     assert build["sortyard.job.outcome"] == "built" and review["sortyard.job.outcome"] == "approved"
     assert "sortyard.job.findings_raised" not in review  # an approval raises none
+    assert build["sortyard.job.attempt"] == review["sortyard.job.attempt"] == 0
+    assert build["sortyard.item.merged"] is review["sortyard.item.merged"] is True
 
     # getItem shows the trace; each Job's log carries it.
     item = w.api.ws("GET", f"/items/{ITEM}", "viewer")
@@ -210,6 +218,7 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
         assert read.status == 200, read.body
         said = [line["text"] for line in read.body["lines"] if line["container"] == "clone"]
         assert f"sortyard-worker: trace_id={trace} span_id={span.id}" in said
+        assert read.body["trace_id"] == trace  # kept on the log itself
 
     # Names, numbers and flags only: no credential, and none of the item's text, was sent.
     sent = otlp.sent()
@@ -219,6 +228,76 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
     for span in ours:
         for value in span.attributes.values():
             assert not isinstance(value, str) or telemetry.is_name(value), value
+
+
+def worker_seconds(attributes: dict[str, Any]) -> int:
+    """The seconds the launcher gave the agent: `agent_seconds` of the Job's deadline."""
+    return lane_worker.agent_seconds(int(attributes["sortyard.harness.limit_seconds"]))
+
+
+@requires_postgres
+def test_a_job_withdrawn_mid_build_is_still_a_span_of_the_trace(tmp_path: pathlib.Path) -> None:
+    """A build Job still running when its item is withdrawn is deleted with the item; its span
+    is sent all the same, ended where the stay was, outcome withdrawn, and nothing merged."""
+
+    async def scenario() -> None:
+        with collecting() as otlp:
+            async with world(tmp_path, adopted=None) as w:
+                w.env["OTEL_EXPORTER_OTLP_ENDPOINT"] = otlp.url
+                w.held.add(ITEM)  # the pod does not run its worker
+                assert w.admit(ITEM).status == 201
+                service = Service(w)
+                try:
+                    await drive(w, service, lambda: bool(w.cluster.names("job")), "the build")
+                    body = {"answer": "withdraw", "reason": "the lane moves back"}
+                    asked = w.api.ws("POST", f"/items/{ITEM}/requests", "operator", body)
+                    assert asked.status in (200, 201, 202), asked.body
+                    await drive(w, service, lambda: w.states()[ITEM] == "withdrawn", "withdrawn")
+                finally:
+                    await service.kill()
+                assert otlp.violations == []
+                (root,) = [span for span in otlp.spans if span.parent is None]
+                assert root.attributes["sortyard.item.merged"] is False
+                assert root.raw["status"] == {"code": telemetry.STATUS_ERROR}
+                (job,) = [span for span in otlp.spans if span.name.startswith("job ")]
+                building = next(s for s in otlp.spans if s.name == "stay building")
+                assert (job.name, job.parent) == ("job build", building.id)
+                assert job.attributes["sortyard.job.outcome"] == "withdrawn"
+                assert job.attributes["sortyard.item.merged"] is False
+                assert int(job.raw["endTimeUnixNano"]) == int(building.raw["endTimeUnixNano"])
+
+    asyncio.run(scenario())
+
+
+def test_a_job_attempt_ends_typed_from_its_own_result() -> None:
+    """What a Job attempt ended with is read off the worker's result before any policy: a
+    timeout the worker or Kubernetes typed, the findings a review or a verify round raised (a
+    verify round's new ones only) and those a fix answered, and its stats' numbers."""
+    head = "a" * 40
+
+    def end(result: Any, phase: str = SUCCEEDED, reason: str = "") -> tuple[str, Any]:
+        return traces.job_end(JobStatus(phase, json.dumps(result), {}, reason))
+
+    assert end({"outcome": "failed", "reason": "stopped", "timeout": True})[0] == "timed-out"
+    assert end({"outcome": "failed", "reason": "exited 3"})[0] == "failed"
+    assert end({}, FAILED, "DeadlineExceeded")[0] == "timed-out"
+    assert end({}, FAILED, "BackoffLimitExceeded")[0] == "failed"
+    findings = [{"key": "a", "text": "x"}, {"key": "b", "text": "y", "repository": "o/other"}]
+    raised = {"outcome": "findings", "head": head, "findings": findings, "dropped": 1}
+    assert end(raised) == ("findings", {"findings_raised": 3, "stats": {}})
+    verify = {"outcome": "findings", "head": head, "fixed": {"a": False}, "new": [{"key": "c"}]}
+    assert end(verify)[1]["findings_raised"] == 1  # the recorded one is not raised again
+    fixed = {"outcome": "fixed", "head": head, "answers": {"codes": "f,-,d"}, "stats": {"turns": 4}}
+    assert end(fixed) == ("fixed", {"findings_answered": 2, "stats": {"turns": 4}})
+    assert end({"outcome": "Free text!"})[0] == "failed"
+    # Each attempt of a dispatch is its own span: the first Job, then each failover.
+    first = lane_worker.job_name(WS, ITEM, 3)
+    assert [lane_worker.attempt_of(n, first) for n in (first, f"{first}-f1", f"{first}-f2")] == [
+        0,
+        1,
+        2,
+    ]
+    assert telemetry.span_id(WS, ITEM, "job", 3, 0) != telemetry.span_id(WS, ITEM, "job", 3, 1)
 
 
 def test_the_fake_collector_is_held_to_the_otlp_definitions() -> None:
@@ -339,10 +418,13 @@ def test_the_worker_reports_the_agents_stats_and_its_logs_name_the_trace(
         tmp_path / "job-1",
         brief(f"stats:{json.dumps(stats)}|commit:fix.txt"),
         forward=lambda step, line: printed.append((step, line)),
+        stats=True,
     )
     result = json.loads(text)
     assert status == 0 and result["outcome"] == "built"
+    own = {k: result["stats"].pop(k) for k in ("duration_ms", "agent_seconds")}
     assert result["stats"] == BUILD_STATS  # the junk is gone
+    assert own["duration_ms"] >= 0 and 0 < own["agent_seconds"] <= 300  # the worker's own
     first = next(line for step, line in printed if step == "clone")
     assert first.strip() == f"sortyard-worker: trace_id={'ab' * 16} span_id={'cd' * 8}"
     seen = json.loads((tmp_path / "seen.json").read_text())
@@ -350,13 +432,30 @@ def test_the_worker_reports_the_agents_stats_and_its_logs_name_the_trace(
     assert seen["env"]["SORTYARD_STATS_FILE"].endswith(worker.STATS_FILE)
 
     # Stopped short of a commit, the result fails, and still carries what the agent reported.
-    status, text = run_worker(tmp_path / "job-2", brief('stats:{"turns": 2}|fail'))
+    status, text = run_worker(tmp_path / "job-2", brief('stats:{"turns": 2}|fail'), stats=True)
     result = json.loads(text)
-    assert status == 1 and result["outcome"] == "failed" and result["stats"] == {"turns": 2}
+    assert status == 1 and result["outcome"] == "failed" and result["stats"]["turns"] == 2
+    assert "timeout" not in result  # it failed; it was not stopped
 
-    # A stats file that is no JSON object of numbers gives no stats; the result stands.
-    status, text = run_worker(tmp_path / "job-3", brief("stats:[1, 2]|commit:fix.txt"))
-    assert status == 0 and "stats" not in json.loads(text)
+    # No writer, or a stats file that is no JSON object of numbers: the worker's own numbers,
+    # and the limits the brief sets.
+    limited = {**brief("stats:[1, 2]|commit:fix.txt"), "max_turns": 30, "max_tool_calls": 90}
+    status, text = run_worker(tmp_path / "job-3", limited, stats=True)
+    stats = json.loads(text)["stats"]
+    assert status == 0 and set(stats) == {
+        "duration_ms",
+        "agent_seconds",
+        "max_turns",
+        "max_tool_calls",
+    }
+    assert (stats["max_turns"], stats["max_tool_calls"]) == (30, 90)
+
+    # An agent the worker stops at its limit: the failed result says it timed out.
+    stopped = {**brief("hang:late.txt"), "limit_seconds": 10, "agent_seconds": 1}
+    status, text = run_worker(tmp_path / "job-4", stopped, block_sigterm=True, stats=True)
+    result = json.loads(text)
+    assert status == 1 and result["outcome"] == "failed" and result["timeout"] is True
+    assert "stopped at its limit" in result["reason"] and result["stats"]["agent_seconds"] <= 1
 
 
 def test_stats_fit_the_termination_message() -> None:

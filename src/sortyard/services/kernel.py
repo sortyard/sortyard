@@ -394,6 +394,8 @@ async def serve(
             runtime.observer(engine).run(settings.interval, sleep), name="observer"
         ),
     ]
+    if runtime.exporter is not None:  # each item's trace, once it has ended (I123, traces)
+        tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
     if runtime.collector is not None:
         tasks.append(
             asyncio.create_task(
@@ -416,7 +418,8 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
-        if tracer is not None:  # the spans queued so far, sent before the process stops
+        if runtime.exporter is not None and tracer is not None:  # sent before it stops
+            await asyncio.to_thread(runtime.exporter.run_pass)
             await asyncio.to_thread(tracer.close)
 
 

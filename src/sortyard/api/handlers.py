@@ -1418,6 +1418,10 @@ def get_item_log(req: Request) -> Reply:
             "next": lines[-1]["seq"] if lines else after,
             "complete": bool(read and read.complete),
             "incomplete": bool(read and read.incomplete),
+            # The item's trace (I123, traces): kept on the dispatch's log row, so a log whose
+            # pod was gone before its first line still names it; else derived as getItem's.
+            "trace_id": (read.trace_id if read and read.trace_id else None)
+            or item_trace_id(req.workspace_id, item_id),
         },
     )
 

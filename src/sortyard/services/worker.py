@@ -106,15 +106,18 @@ finding's text is cut further until the result is under `RESULT_BUDGET` (2900) b
 verify result is under it by construction (`_verified`).
 
 The agent command may report its own run in the file `SORTYARD_STATS_FILE` names (in the
-workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of
-whole numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions,
-peak context tokens, input, output and cache tokens, its duration in milliseconds, and the
-turn and tool-call limits it ran with). `agent` reads it once the command and what it left
-are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers alone, and
-seals them with the exit status and the answer; `push` puts them on the result as `stats`,
-a failed result's too, when they fit its budget. Nothing else of the file is kept. The brief's
-`trace` (the item's trace id and this Job's span id) is printed by `clone` as the Job's first
-log line and given to the agent as `TRACEPARENT`.
+workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
+numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions, peak
+context tokens, input, output and cache tokens, its duration in milliseconds, and the turn and
+tool-call limits it ran with). Without it the worker still records what it knows itself: the
+agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns` and
+`max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
+agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
+what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
+alone, and seals them with the exit status and the answer; `push` puts them on the result as
+`stats`, a failed result's too, when they fit its budget. Nothing else of the file is kept. The
+brief's `trace` (the item's trace id and this Job's span id) is printed by `clone` as the Job's
+first log line and given to the agent as `TRACEPARENT`.
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -288,6 +291,16 @@ def _stats(work: pathlib.Path) -> dict[str, int]:
     with contextlib.suppress(OSError):
         path.unlink()
     return found
+
+
+def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dict[str, int]:
+    """What the worker records of the agent's run without the agent: how long it ran, the
+    seconds it was given, and the turn and tool-call limits when the brief sets them."""
+    given = {key: brief.get(key) for key in ("max_turns", "max_tool_calls")}
+    own = {**given, "duration_ms": int(ran * 1000)}
+    if limit is not None:
+        own["agent_seconds"] = int(limit)
+    return telemetry.clean_stats(own)
 
 
 def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
@@ -966,6 +979,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     status, answer = "127", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
+    began = time.monotonic()
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
@@ -976,7 +990,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        stats = _stats(work)  # read once the command and all it left are gone
+        # Read once the command and all it left are gone; with what the worker knows itself.
+        stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
         sealed = {
             "status": status,
             "answer": answer,
@@ -1152,11 +1167,12 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
 
 
 class Reported(WorkerError):
-    """A failed result that carries the agent's stats all the same."""
+    """A failed result that carries the agent's stats all the same, and says when the agent
+    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces)."""
 
-    def __init__(self, error: WorkerError, stats: Mapping[str, int]) -> None:
+    def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
-        self.stats = dict(stats)
+        self.stats, self.timeout = dict(stats), timeout
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -1166,7 +1182,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     try:
         result = _report(brief, work, state, record, status, answer)
     except WorkerError as error:
-        raise Reported(error, stats) from error
+        timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
+        raise Reported(error, stats, timeout) from error
     return _with_stats(result, stats)
 
 
@@ -1393,7 +1410,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             # for it and reports a failed result.
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait
                 _put(pathlib.Path(os.environ[WORK_ENV]) / SENTINEL, "no agent")
-        result = _with_stats({"outcome": FAILED, "reason": reason}, getattr(error, "stats", None))
+        result = {"outcome": FAILED, "reason": reason}
+        if getattr(error, "timeout", False):
+            result["timeout"] = True
+        result = _with_stats(result, getattr(error, "stats", None))
     text = _fit(result)
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)

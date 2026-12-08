@@ -17795,7 +17795,8 @@
                     "lines",
                     "next",
                     "complete",
-                    "incomplete"
+                    "incomplete",
+                    "trace_id"
                   ],
                   "properties": {
                     "item_id": {
@@ -17854,6 +17855,11 @@
                     "incomplete": {
                       "description": "The log ended with a Job or its pod gone before its last lines were read, and this answer reaches its last kept line.",
                       "type": "boolean"
+                    },
+                    "trace_id": {
+                      "description": "The item's trace id (owner intent I123, the traces addendum), as getItem's `trace_id`: kept on the dispatch's log when it is opened, so a log that ended incomplete still names it.",
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{32}$"
                     }
                   }
                 }

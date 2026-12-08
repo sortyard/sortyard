@@ -30,10 +30,9 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
-- **Each item's trace** (I123, the traces addendum). With a tracer, the record step makes the
-  spans each transition ends as it records it for the first time (`sortyard.lane.traces`): the
-  stay it leaves, that stay's worker Job, and at the end the workflow. Nothing about a trace is
-  kept in memory, and a span that cannot be made never fails the step.
+- **Each item's trace** (I123, the traces addendum). With a tracer, the launcher keeps each Job
+  attempt (`sortyard.lane.traces.JobTraces`), and `Runtime.exporter`, a loop beside the
+  observer, sends an item's trace once it has ended. The record step does nothing for it.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -91,7 +90,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import LogCollector, Mask
 from sortyard.lane.jobs import Jobs, JobsError
-from sortyard.lane.traces import ItemTraces, Spans
+from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.worker import (
     BUILD,
     EXECUTOR_OWNER,
@@ -150,6 +149,8 @@ class Runtime:
     table: StateTable | None = None
     #: Keeps each dispatch's Job log (I123), a loop beside the observer; None: none is kept.
     collector: LogCollector | None = None
+    #: Sends each item's trace once it has ended (I123, traces); None: tracing is off.
+    exporter: TraceExporter | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -187,8 +188,8 @@ def build(
     has a log collector that keeps each dispatch's Job log masked in the same database (I123),
     reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
     `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
-    `sortyard.lane.traces`), made by the record step as each transition is first recorded;
-    without it no span is made."""
+    `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
+    `exporter` sends it once the item has ended; without it nothing is kept or sent."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -222,6 +223,7 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        traced=None if tracer is None else JobTraces(connect),
     )
     preflight = Preflight(
         lookup=needs,
@@ -397,23 +399,6 @@ def build(
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
-    recorder: Record = record
-    if tracer is not None:
-        traces = ItemTraces(tracer, connect, jobs, launcher.current)
-
-        def traced(transition: Payload) -> None:  # the same step, its spans made as it ends
-            before = traces.before(transition)  # None: recorded before, its spans made then
-            try:
-                record(transition)
-            except BaseException:
-                if before is not None and traces.recorded(transition):  # recorded, then failed
-                    traces.emit(transition, before)
-                raise
-            if before is not None:
-                traces.emit(transition, before)
-
-        recorder = traced
-
     def current(look: Look) -> Look:
         def guarded(stay: Payload) -> Payload | None:
             with connect() as conn:
@@ -467,4 +452,5 @@ def build(
             jobs=log_jobs or jobs, logs=JobLogs(connect), stays=items.open_stays, mask=mask
         )
     )
-    return Runtime(owners, looks, decide, recorder, items, gaps, table, collector)
+    exporter = None if tracer is None else TraceExporter(tracer, connect)
+    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter)

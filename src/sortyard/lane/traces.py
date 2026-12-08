@@ -1,49 +1,58 @@
-"""An item's trace, built from what the record step sees (owner intent I123, the traces addendum).
+"""An item's trace, built once the item has ended (owner intent I123, the traces addendum).
 
-The item workflow stays free of I/O (it is replayed), so its spans are made on the recording
-side: the runtime's record step (`sortyard.lane.runtime`) sees every transition, and a
-transition is the end of the stay before it. When transition N is recorded for the first time,
+Nothing here runs in the item workflow or its record step: tracing never holds a transition.
+What a trace is built from is recorded as the kernel works, and sent by a loop of its own:
 
-- the stay N-1 it ends is one span (`stay <state>`): from when that stay was entered (its run
-  row) to this transition, with its state, owner, dispatch, how it ended (cause, outcome) and
-  where the item went;
-- when that stay was a worker's (a build, a fix or a review), its Job dispatch is a span inside
-  it (`job <mode>`): the Job's class (workflow name and table version, item kind, risk tier,
-  lane), the harness it ran with (provider, model and effort from the Job's own record, its
-  limit and agent seconds from its deadline), what the agent reported of its run (the worker
-  result's `stats`, numbers only, each left out when not given) and how it ended (built, fixed,
-  stuck, timed-out, failed..., findings raised and answered);
-- when N enters a terminal state, the whole workflow is the trace's root span
-  (`sortyard.item`), from the first transition to this one, merged or not.
+- the **stays** are the item's run rows and their Events, which the ledger writes anyway;
+- each **worker Job attempt** (a dispatch's first Job and each credential failover `-fN`) is a
+  row of `sortyard.trace_job` (migration 0027): `JobTraces.started` when the launcher creates
+  it (its mode and the harness it runs with), `JobTraces.ended` once when the observer first
+  sees it ended, before a failover or a cleanup can delete it. What it ended with is read off
+  the worker's own result (`job_end`), before the workflow's policy reshapes it: the outcome
+  (a typed `timed-out` for an agent the worker stopped at its limit, and for a Job Kubernetes
+  ended at its deadline), the findings a review raised (a verify round's new ones only) and a
+  fix answered, and the numbers of the result's `stats`;
+- `TraceExporter`, a loop of the kernel service beside the observer (and a last pass as the
+  service stops), sends each item that has ended, once (`sortyard.trace_sent`, written before its
+  spans are queued): the root span `sortyard.item` (the workflow, merged or not), a span per
+  stay under it, and a span per Job attempt under the stay of its dispatch. A Job never seen to
+  end is ended where its stay was last left: `timed-out` at the stay's limit, else `withdrawn`
+  when the item did not merge, else `interrupted` (a request took its stay, and it was not
+  observed again). Since the item has ended, every span carries whether it
+  merged. The cost: an item's trace reaches the collector when the item ends, not before.
 
-Every id is derived (`sortyard.kernel.trace_ids`): the trace from the workspace and the item,
-a stay's span from its sequence, a Job's from its dispatch (the brief names it to the Job), the
-root's from the item; so the root can be the parent of spans sent long before it, and nothing is
-kept in memory. A transition the step records again (a retried step) makes no span twice: whether
-it was recorded before is read first. Every read here is best effort: one that fails, or a Job
-already gone, leaves the span out, or the Job's facts out of it, and the record step goes on.
+Every id is derived (`sortyard.kernel.trace_ids`): the trace from the workspace and the item, a
+stay's span from its sequence, a Job's from its dispatch and attempt (its brief names it to
+the Job), the root's from the item. Every write and read here is best effort: one that fails is
+logged, and the kernel goes on.
 """
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import json
 import logging
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import re
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, Protocol
 
+from psycopg.types.json import Jsonb
+
 from sortyard.kernel import trace_ids as ids
 from sortyard.kernel.item import ITEM_WORKFLOW
-from sortyard.kernel.store import WORKER_OWNERS, Connect, pins_ready
-from sortyard.lane.jobs import Jobs
-from sortyard.lane.worker import MODES, agent_seconds, job_name, made_with
+from sortyard.kernel.states import shipped
+from sortyard.kernel.store import Connect, pins_ready, traces_ready
+from sortyard.lane.jobs import FAILED, JobStatus
 
 log = logging.getLogger("sortyard.lane.traces")
 
-# A stay that ended without an outcome its owner gave: its Job's outcome, by the cause.
-_ENDED_BY = {"limit": "timed-out", "owner-failed": "failed"}
-_FAILED = frozenset({"timed-out", "failed"})
+DEADLINE_REASON = "DeadlineExceeded"  # a Job Kubernetes ended at its activeDeadlineSeconds
+RECENT = "1 day"  # items that ended before this (or before tracing) are not sent
+PASS_ITEMS = 50
+_OUTCOME = re.compile(r"[a-z][a-z-]{0,39}")
+_FAILED = frozenset({"timed-out", "failed", "withdrawn"})
 
 
 class Spans(Protocol):
@@ -64,231 +73,254 @@ class Spans(Protocol):
     ) -> None: ...
 
 
-@dataclass(frozen=True)
-class Before:
-    """What the record step reads before it records transition N for the first time."""
+def job_end(status: JobStatus) -> tuple[str, dict[str, Any]]:
+    """What an ended Job attempt ended with, read off its worker's own result: its outcome and
+    its finding counts and stats (numbers only)."""
+    try:
+        said = json.loads(status.message) if status.message else {}
+    except ValueError:
+        said = {}
+    result: Mapping[str, Any] = said if isinstance(said, dict) else {}
+    outcome = result.get("outcome")
+    if (status.phase == FAILED and status.reason == DEADLINE_REASON) or (
+        outcome == "failed" and result.get("timeout") is True
+    ):
+        outcome = "timed-out"
+    elif not isinstance(outcome, str) or not _OUTCOME.fullmatch(outcome):
+        outcome = "failed"
+    counts: dict[str, Any] = {}
+    dropped = result.get("dropped")
+    more = dropped if type(dropped) is int and dropped > 0 else 0
+    if isinstance(result.get("new"), list):  # a verify round: what it raised anew
+        counts["findings_raised"] = len(result["new"])
+    elif outcome == "findings" and isinstance(result.get("findings"), list):
+        counts["findings_raised"] = len(result["findings"]) + more
+    answers = result.get("answers")
+    codes = answers.get("codes") if isinstance(answers, Mapping) else None
+    if isinstance(codes, str):
+        counts["findings_answered"] = sum(1 for c in codes.split(",") if c and c != "-")
+    return outcome, {**counts, "stats": ids.clean_stats(result.get("stats"))}
 
-    facts: dict[str, Any]  # the item's class: workflow, kind, risk tier, lane
-    left: dict[str, Any] | None  # the run row of the stay N-1 it ends, if any
-    began: datetime | None  # when the item's first transition was entered (for the root)
 
+class JobTraces:
+    """Records each worker Job attempt for its item's trace (`sortyard.trace_job`)."""
 
-class ItemTraces:
-    """Spans of items, on `tracer`; `current` gives a dispatch's last Job (its failover)."""
+    def __init__(self, connect: Connect) -> None:
+        self._connect = connect
 
-    def __init__(
+    def started(
         self,
-        tracer: Spans,
-        connect: Connect,
-        jobs: Jobs,
-        current: Callable[[str], str],
+        tenant: str,
+        item: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        facts: Mapping[str, Any],
     ) -> None:
-        self._tracer, self._connect, self._jobs, self._current = tracer, connect, jobs, current
-
-    def before(self, transition: Mapping[str, Any]) -> Before | None:
-        """None when the transition was recorded already, or the item cannot be read."""
-        tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
-        try:
-            with self._connect() as conn:
-                pinned = "s.definitions" if pins_ready(conn) else "NULL::jsonb"
-                row = conn.execute(
-                    f"SELECT i.sequence, i.risk_tier, s.lane, s.spec ? 'incident', {pinned}"
-                    " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
-                    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-                    " WHERE i.workspace_id = %s AND i.id = %s",
-                    (tenant, item),
-                ).fetchone()
-                if row is None or (row[0] is not None and row[0] >= sequence):
-                    return None
-                runs = conn.execute(
-                    "SELECT sequence, state, state_kind, owner, dispatch, entered_at"
-                    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
-                    " AND sequence IN (1, %s)",
-                    (tenant, item, sequence - 1),
-                ).fetchall()
-        except Exception as error:
-            log.warning("no spans for %s: %s", item, type(error).__name__)
-            return None
-        by = {run[0]: run for run in runs}
-        table = (row[4] or {}).get("state-table") if isinstance(row[4], dict) else None
-        facts = {
-            "sortyard.workspace": tenant,
-            "sortyard.item": item,
-            "sortyard.item.kind": "triage" if row[3] else "change",
-            "sortyard.item.risk_tier": row[1],
-            "sortyard.lane": row[2],
-            "sortyard.workflow.name": ITEM_WORKFLOW,
-            "sortyard.workflow.table_version": transition.get("table_version"),
-            **(
-                {
-                    "sortyard.workflow.definition_scope": table.get("scope"),
-                    "sortyard.workflow.definition_version": table.get("version"),
-                }
-                if isinstance(table, dict)
-                else {"sortyard.workflow.definition_scope": "default"}
-            ),
-        }
-        left = None
-        if (run := by.get(sequence - 1)) is not None:
-            keys = ("sequence", "state", "state_kind", "owner", "dispatch", "entered_at")
-            left = dict(zip(keys, run, strict=True))
-        began = by[1][5] if 1 in by else None
-        return Before(facts, left, began)
-
-    def recorded(self, transition: Mapping[str, Any]) -> bool:
-        """Whether the transition is recorded (after a record step that failed part way)."""
-        try:
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT sequence FROM sortyard.item WHERE workspace_id = %s AND id = %s",
-                    (transition["tenant"], transition["item"]),
-                ).fetchone()
-        except Exception:
-            return False
-        return row is not None and row[0] is not None and row[0] >= transition["sequence"]
-
-    def emit(self, transition: Mapping[str, Any], before: Before) -> None:
-        """Queue the spans transition N ends: never raises."""
-        try:
-            self._emit(transition, before)
-        except Exception as error:
-            log.warning("spans of %s not made: %s", transition.get("item"), type(error).__name__)
-
-    def _emit(self, transition: Mapping[str, Any], before: Before) -> None:
-        tenant, item = str(transition["tenant"]), str(transition["item"])
-        trace, root = ids.trace_id(tenant, item), ids.span_id(tenant, item, "workflow")
-        now = datetime.fromisoformat(str(transition["entered_at"]))
-        facts, left = before.facts, before.left
-        cause = str(transition.get("cause") or "")
-        outcome = transition.get("outcome") if cause == "outcome" else None
-        if left is not None:
-            stay = ids.span_id(tenant, item, "stay", left["sequence"])
-            self._tracer.span(
-                f"stay {left['state']}",
-                trace=trace,
-                span=stay,
-                parent=root,
-                start=left["entered_at"],
-                end=now,
-                attributes={
-                    "sortyard.workspace": tenant,
-                    "sortyard.item": item,
-                    "sortyard.stay.state": left["state"],
-                    "sortyard.stay.kind": left["state_kind"],
-                    "sortyard.stay.owner": left["owner"],
-                    "sortyard.stay.sequence": left["sequence"],
-                    "sortyard.stay.dispatch": left["dispatch"],
-                    "sortyard.stay.cause": cause,
-                    "sortyard.stay.outcome": outcome,
-                    "sortyard.stay.next": transition.get("state"),
-                    "sortyard.item.merged": transition.get("lifecycle") == "merged",
-                },
-                error=cause in _ENDED_BY,
-            )
-            # A stay a request interrupted is resumed: its Job runs on, and ends with it later.
-            if left["owner"] in WORKER_OWNERS and cause != "request":
-                self._job(transition, before, stay, now)
-        if transition.get("state_kind") == "terminal":
-            merged = transition.get("lifecycle") == "merged"
-            self._tracer.span(
-                ITEM_WORKFLOW,
-                trace=trace,
-                span=root,
-                start=before.began or now,
-                end=now,
-                attributes={
-                    **facts,
-                    "sortyard.item.state": transition.get("state"),
-                    "sortyard.item.merged": merged,
-                    "sortyard.item.transitions": transition.get("sequence"),
-                },
-                error=not merged,
-            )
-
-    def _job(self, transition: Mapping[str, Any], before: Before, stay: str, now: datetime) -> None:
-        left = before.left
-        assert left is not None
-        tenant, item = str(transition["tenant"]), str(transition["item"])
-        dispatch = left["dispatch"]
-        cause = str(transition.get("cause") or "")
-        if cause == "outcome":
-            outcome = transition.get("outcome")
-        elif cause == "limit" and transition.get("ended"):  # the Job ended with no result
-            outcome = "failed"
-        else:
-            outcome = _ENDED_BY.get(cause, cause)
-        detail = transition.get("detail") if cause == "outcome" else None
-        detail = detail if isinstance(detail, Mapping) else {}
-        attributes: dict[str, Any] = {
-            **before.facts,
-            "sortyard.job.mode": MODES.get(str(left["state"]), str(left["owner"])),
-            "sortyard.job.dispatch": dispatch,
-            "sortyard.job.outcome": outcome,
-            "sortyard.job.findings_raised": _raised(detail, outcome),
-            "sortyard.job.findings_answered": _answered(detail),
-        }
-        start, end = left["entered_at"], now
-        try:
-            name = self._current(job_name(tenant, item, int(dispatch)))
-            job = self._jobs.get(name)
-            status = self._jobs.status(name) if job is not None else None
-        except Exception as error:  # the Job's facts are left out; the span is still made
-            log.warning("the Job of %s (dispatch %s): %s", item, dispatch, type(error).__name__)
-            job = status = None
-        if job is not None:
-            made = made_with(job)
-            attributes |= {
-                "sortyard.harness.provider": made.get("provider"),
-                "sortyard.harness.model": made.get("model"),
-                "sortyard.harness.effort": made.get("effort"),
-            }
-            deadline = (job.get("spec") or {}).get("activeDeadlineSeconds")
-            if type(deadline) is int:
-                attributes["sortyard.harness.limit_seconds"] = deadline
-                attributes["sortyard.harness.agent_seconds"] = agent_seconds(deadline)
-            ran = job.get("status") or {}
-            start = _when(ran.get("startTime")) or start
-            end = _when(ran.get("completionTime")) or end
-        if status is not None and status.message:
-            try:
-                said = json.loads(status.message)
-            except ValueError:
-                said = None
-            stats = ids.clean_stats(said.get("stats") if isinstance(said, dict) else None)
-            for key, value in stats.items():
-                place = "harness" if key.startswith("max_") else "agent"
-                attributes[f"sortyard.{place}.{key}"] = value
-        self._tracer.span(
-            f"job {attributes['sortyard.job.mode']}",
-            trace=ids.trace_id(tenant, item),
-            span=ids.span_id(tenant, item, "job", int(dispatch)),
-            parent=stay,
-            start=start,
-            end=max(start, end),
-            attributes=attributes,
-            error=outcome in _FAILED,
+        self._write(
+            "INSERT INTO sortyard.trace_job"
+            " (workspace_id, item_id, dispatch, attempt, job, facts)"
+            " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, dispatch, attempt, job, Jsonb(dict(facts))),
         )
 
+    def ended(self, tenant: str, item: str, dispatch: int, attempt: int, status: JobStatus) -> None:
+        """The first end seen is kept; a later look changes nothing."""
+        outcome, result = job_end(status)
+        self._write(
+            "UPDATE sortyard.trace_job SET ended_at = now(), outcome = %s, result = %s"
+            " WHERE (workspace_id, item_id, dispatch, attempt) = (%s, %s, %s, %s)"
+            " AND ended_at IS NULL",
+            (outcome, Jsonb(result), tenant, item, dispatch, attempt),
+        )
 
-def _raised(detail: Mapping[str, Any], outcome: Any) -> int | None:
-    """The findings a review raised: those it carried, and those it dropped for room."""
-    if outcome != "findings" or not isinstance(detail.get("findings"), list):
-        return None
-    dropped = detail.get("dropped")
-    return len(detail["findings"]) + (dropped if type(dropped) is int and dropped > 0 else 0)
+    def _write(self, query: str, args: tuple[Any, ...]) -> None:
+        try:
+            with self._connect() as conn:
+                if traces_ready(conn):
+                    conn.execute(query, args)
+        except Exception as error:  # the trace loses a Job; the Job goes on
+            log.warning("a Job of %s not kept for its trace: %s", args[1], type(error).__name__)
 
 
-def _answered(detail: Mapping[str, Any]) -> int | None:
-    """The findings a fix answered (SY-DEC-043): its answer codes that are not "-"."""
-    answers = detail.get("answers")
-    codes = answers.get("codes") if isinstance(answers, Mapping) else None
-    if not isinstance(codes, str):
-        return None
-    return sum(1 for code in codes.split(",") if code and code != "-")
+_ENDED = (
+    "SELECT i.workspace_id, i.id FROM sortyard.item AS i"
+    " WHERE i.state_kind = 'terminal' AND i.entered_at > now() - %s::interval"
+    " AND NOT EXISTS (SELECT 1 FROM sortyard.trace_sent AS t"
+    "   WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
+    " ORDER BY i.entered_at LIMIT %s"
+)
+_RUNS = (
+    "SELECT r.sequence, r.state, r.state_kind, r.owner, r.dispatch, r.entered_at, r.cause,"
+    "       e.doc -> 'facts' ->> 'outcome', e.doc -> 'facts' -> 'lifecycle' ->> 'kind'"
+    " FROM sortyard.item_run AS r LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
+    " WHERE r.workspace_id = %s AND r.item_id = %s ORDER BY r.sequence"
+)
+_JOBS = (
+    "SELECT dispatch, attempt, started_at, facts, ended_at, outcome, result"
+    " FROM sortyard.trace_job WHERE workspace_id = %s AND item_id = %s"
+    " ORDER BY dispatch, attempt"
+)
 
 
-def _when(value: Any) -> datetime | None:
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
-    except ValueError:
-        return None
+class TraceExporter:
+    """Sends the trace of each item that has ended, once, to `tracer`."""
+
+    def __init__(self, tracer: Spans, connect: Connect) -> None:
+        self._tracer, self._connect = tracer, connect
+
+    def run_pass(self) -> int:
+        """One pass; how many items' traces were sent."""
+        sent = 0
+        try:
+            with self._connect() as conn:
+                if not traces_ready(conn):
+                    return 0
+                ended = conn.execute(_ENDED, (RECENT, PASS_ITEMS)).fetchall()
+        except Exception as error:
+            log.warning("trace pass failed: %s", type(error).__name__)
+            return 0
+        for tenant, item in ended:
+            try:
+                sent += self.send(str(tenant), str(item))
+            except Exception as error:
+                log.warning("the trace of %s not sent: %s", item, type(error).__name__)
+        return sent
+
+    async def run(
+        self, interval: float, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
+    ) -> None:
+        while True:
+            await asyncio.to_thread(self.run_pass)
+            await sleep(interval)
+
+    def send(self, tenant: str, item: str) -> int:
+        """Build the item's spans, mark the trace sent, then queue them (at most once)."""
+        with self._connect() as conn:
+            pinned = "s.definitions" if pins_ready(conn) else "NULL::jsonb"
+            version = "p.table_record -> 'version'" if pins_ready(conn) else "NULL::jsonb"
+            pin = (
+                " LEFT JOIN sortyard.item_pin AS p"
+                "   ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+                if pins_ready(conn)
+                else ""
+            )
+            facts = conn.execute(
+                f"SELECT i.risk_tier, s.lane, s.spec ? 'incident', {pinned}, {version}"
+                " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+                "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+                f"{pin} WHERE i.workspace_id = %s AND i.id = %s",
+                (tenant, item),
+            ).fetchone()
+            runs = conn.execute(_RUNS, (tenant, item)).fetchall()
+            jobs = conn.execute(_JOBS, (tenant, item)).fetchall()
+            marked = conn.execute(
+                "INSERT INTO sortyard.trace_sent (workspace_id, item_id) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
+                (tenant, item),
+            ).rowcount
+        if not marked or facts is None or not runs:
+            return 0
+        self._spans(tenant, item, facts, runs, jobs)
+        return 1
+
+    def _spans(self, tenant: str, item: str, facts: Any, runs: list[Any], jobs: list[Any]) -> None:
+        trace, root = ids.trace_id(tenant, item), ids.span_id(tenant, item, "workflow")
+        merged = runs[-1][8] == "merged"
+        table = (facts[3] or {}).get("state-table") if isinstance(facts[3], dict) else None
+        common: dict[str, Any] = {
+            "sortyard.workspace": tenant,
+            "sortyard.item": item,
+            "sortyard.item.merged": merged,
+        }
+        klass: dict[str, Any] = {
+            **common,
+            "sortyard.item.kind": "triage" if facts[2] else "change",
+            "sortyard.item.risk_tier": facts[0],
+            "sortyard.lane": facts[1],
+            "sortyard.workflow.name": ITEM_WORKFLOW,
+            # The table it pinned at admission; unpinned (admitted before pins), the image's.
+            "sortyard.workflow.table_version": facts[4] if type(facts[4]) is int else _SHIPPED,
+            "sortyard.workflow.definition_scope": (
+                table.get("scope") if isinstance(table, dict) else "default"
+            ),
+            "sortyard.workflow.definition_version": (
+                table.get("version") if isinstance(table, dict) else None
+            ),
+        }
+        self._tracer.span(
+            ITEM_WORKFLOW,
+            trace=trace,
+            span=root,
+            start=runs[0][5],
+            end=runs[-1][5],
+            attributes={
+                **klass,
+                "sortyard.item.state": runs[-1][1],
+                "sortyard.item.transitions": runs[-1][0],
+            },
+            error=not merged,
+        )
+        stays: dict[int, str] = {}  # sequence -> span id
+        left: dict[int, tuple[datetime, str]] = {}  # dispatch -> where and how its stay last ended
+        for run, after in itertools.pairwise(runs):
+            sequence, state, kind, owner, dispatch, entered, *_ = run
+            stays[sequence] = ids.span_id(tenant, item, "stay", sequence)
+            cause, outcome = after[6], after[7] if after[6] == "outcome" else None
+            if dispatch is not None:
+                left[dispatch] = (after[5], cause)
+            self._tracer.span(
+                f"stay {state}",
+                trace=trace,
+                span=stays[sequence],
+                parent=root,
+                start=entered,
+                end=after[5],
+                attributes={
+                    **common,
+                    "sortyard.stay.state": state,
+                    "sortyard.stay.kind": kind,
+                    "sortyard.stay.owner": owner,
+                    "sortyard.stay.sequence": sequence,
+                    "sortyard.stay.dispatch": dispatch,
+                    "sortyard.stay.cause": cause,
+                    "sortyard.stay.outcome": outcome,
+                    "sortyard.stay.next": after[1],
+                },
+                error=cause in ("limit", "owner-failed"),
+            )
+        for dispatch, attempt, started, job, ended, outcome, result in jobs:
+            stop, cause = left.get(dispatch, (runs[-1][5], ""))
+            if outcome is None:  # never seen to end: ended where its stay was left
+                timed = cause == "limit"
+                outcome = "timed-out" if timed else "interrupted" if merged else "withdrawn"
+            job, result = job or {}, result or {}
+            attributes = {
+                **klass,
+                "sortyard.job.mode": job.get("mode"),
+                "sortyard.job.dispatch": dispatch,
+                "sortyard.job.attempt": attempt,
+                "sortyard.job.outcome": outcome,
+                "sortyard.job.findings_raised": result.get("findings_raised"),
+                "sortyard.job.findings_answered": result.get("findings_answered"),
+                **{f"sortyard.harness.{k}": job.get(k) for k in _HARNESS},
+            }
+            for key, value in ids.clean_stats(result.get("stats")).items():
+                place = "harness" if key in _HARNESS_STATS else "agent"
+                attributes[f"sortyard.{place}.{key}"] = value
+            end = ended or stop
+            self._tracer.span(
+                f"job {job.get('mode') or 'work'}",
+                trace=trace,
+                span=ids.span_id(tenant, item, "job", dispatch, attempt),
+                parent=stays.get(dispatch, root),
+                start=started,
+                end=max(started, end),
+                attributes=attributes,
+                error=outcome in _FAILED,
+            )
+
+
+_SHIPPED = shipped().version
+_HARNESS = ("provider", "model", "effort", "limit_seconds", "agent_seconds")
+_HARNESS_STATS = frozenset({"max_turns", "max_tool_calls", "agent_seconds"})
