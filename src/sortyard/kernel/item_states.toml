@@ -132,8 +132,10 @@
 # enters it. Only a state that means a merged change says "merged". withdrawn does not: it is
 # the terminal state of an item the kernel stopped driving (so a lane can move back to another
 # system and its open items be filed there), reached only as an answer of the decision state.
-# Its Jobs and per-job secrets are deleted when it is recorded, its pull request is left open
-# (and recorded with its state: open, merged, closed or none), its lane slot is free again,
+# Its Jobs and per-job secrets are deleted when it is recorded, its pull request is recorded
+# with its state (open, merged, closed or none) and, when open, then closed with a comment giving
+# why (sortyard.lane.withdrawn; the branch is kept, so the system its work is filed in next can
+# open a pull request from it again), its lane slot is free again,
 # and what it blocks stays queued (and is reported as such).
 #
 # Where the numbers come from. checking 10m, reviewing 30m and merging 30m are the limits of
@@ -294,7 +296,7 @@ waiting-on-need = "The item waits on a named need that has its own owner and lim
 person-must-answer = "Escalated: a person must answer, with a decision request. Nothing is dispatched meanwhile and the lane slot is given back; unanswered by the limit, the item is withdrawn for its filer to admit again."
 decision-required = "A limit passed or an owner could not proceed; the decision service answers."
 done = "The change is merged. Terminal for the item; the release workflow owns what follows."
-withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is left open."
+withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is closed with a comment giving why, and its branch is kept."
 
 # The planning stage (G3, I116, plan P9): before the item takes a slot. It replaces preflight.
 [states.planning]

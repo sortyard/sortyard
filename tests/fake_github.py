@@ -83,6 +83,9 @@ NEEDS = {
     "pulls/create": ("pull_requests", "write"),
     "pulls/update-branch": ("pull_requests", "write"),
     "pulls/merge": ("contents", "write"),
+    "pulls/update": ("pull_requests", "write"),
+    # A comment on a pull request takes Issues or Pull requests write; the App asks the latter.
+    "issues/create-comment": ("pull_requests", "write"),
     "repos/get-branch": ("contents", "read"),
     "checks/list-for-ref": ("checks", "read"),
     "git/list-matching-refs": ("contents", "read"),
@@ -283,6 +286,7 @@ class FakePull:
     pending: bool = False  # an update of the branch was accepted and has not landed yet
     merges: int = 0  # merge calls GitHub carried out
     updates: int = 0  # update-branch calls GitHub carried out
+    comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
 
 
 @dataclass
@@ -335,6 +339,8 @@ class FakeGitHub:
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
         self.revoked: set[str] = set()  # installation tokens revoked (refused from then on)
         self.revoke_refused: int | None = None  # a status every revocation is answered with
+        # Operations whose next call is refused with a status, once (`refuse_once`).
+        self._refuse_next: dict[str, int] = {}
         self.pushes: list[tuple[str, str]] = []  # (token, branch) of each push GitHub took
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
@@ -633,10 +639,18 @@ class FakeGitHub:
             (permission, level), error = ALSO_NEEDS[operation.id]
             if LEVELS.get(permissions.get(permission, ""), 0) < LEVELS[level]:
                 raise Refused(422, "Validation Failed", (error,))
+        if operation.id in self._refuse_next:  # refused once, as a passing GitHub error is
+            raise Refused(self._refuse_next.pop(operation.id), "Refused once by the test")
         handler: Callable[..., tuple[int, Any]] = getattr(
             self, "_" + re.sub(r"\W", "_", operation.id)
         )
         return handler(repo, params, query, body)
+
+    def refuse_once(self, operation: str, status: int) -> Callable[[], bool]:
+        """Refuse the next call of `operation` (its operationId) with `status`; the callable
+        says whether that refusal has been answered."""
+        self._refuse_next[operation] = status
+        return lambda: operation not in self._refuse_next
 
     def _live(self, token: str) -> tuple[set[str], dict[str, str]]:
         """The repositories and permissions of a live installation token; 401 for one that is
@@ -735,6 +749,43 @@ class FakeGitHub:
         )
         repo.pulls.append(pull)
         return 201, self._pull(repo, pull, full=True)
+
+    def _pulls_update(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
+    ) -> Any:
+        """Only a state change is modelled: closing a merged pull request is refused, as
+        GitHub refuses it; reopening one whose branch is gone is refused too."""
+        pull = self._find(repo, params)
+        if set(body) - {"state"}:
+            raise Refused(422, "only state is modelled by this fake")
+        if body.get("state") == "closed":
+            if pull.merged:
+                raise Refused(422, "Validation Failed")
+            pull.open = False
+        elif body.get("state") == "open" and not pull.merged:
+            pull.open = True
+        return 200, self._pull(repo, pull, full=True)
+
+    def _issues_create_comment(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
+    ) -> Any:
+        """A comment on a pull request (an issue number that is one); 404 for any other."""
+        pull = self._find(repo, {**params, "pull_number": params["issue_number"]})
+        pull.comments.append(str(body["body"]))
+        n = sum(len(p.comments) for p in repo.pulls)
+        url = f"{self.url}/repos/{repo.full_name}/issues"
+        return 201, {
+            "id": n,
+            "node_id": f"IC_{n}",
+            "url": f"{url}/comments/{n}",
+            "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}#issuecomment-{n}",
+            "issue_url": f"{url}/{pull.number}",
+            "body": body["body"],
+            "user": self._user("sortyard[bot]"),
+            "created_at": "2026-12-08T00:00:00Z",
+            "updated_at": "2026-12-08T00:00:00Z",
+            "author_association": "NONE",
+        }
 
     def _pulls_update_branch(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]

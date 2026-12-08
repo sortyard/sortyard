@@ -32,6 +32,9 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+- **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
+  observer, comments on it with why the item was withdrawn and closes it, once
+  (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
 - **Each item's trace** (I123, the traces addendum). With a tracer, the launcher keeps each Job
   attempt (`sortyard.lane.traces.JobTraces`), and `Runtime.exporter`, a loop beside the
   observer, sends an item's trace once it has ended. The record step does nothing for it.
@@ -108,6 +111,7 @@ from sortyard.lane.github import (
 from sortyard.lane.joblog import LogCollector, Mask
 from sortyard.lane.jobs import Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Spans, TraceExporter
+from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
     BUILD,
     EXECUTOR_OWNER,
@@ -170,6 +174,8 @@ class Runtime:
     collector: LogCollector | None = None
     #: Sends each item's trace once it has ended (I123, traces); None: tracing is off.
     exporter: TraceExporter | None = None
+    #: Closes the open pull request a withdrawn item left, with the reason (12-08 trial).
+    closer: PullCloser | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -507,4 +513,5 @@ def build(
         )
     )
     exporter = None if tracer is None else TraceExporter(tracer, connect)
-    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter)
+    closer = PullCloser(github, connect, mask)  # the reason published through the redaction
+    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

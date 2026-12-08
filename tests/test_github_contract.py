@@ -107,6 +107,17 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     assert refused(lambda: port.create_ref(token, REPO, "refs/heads/scratch/one", main.sha)) == 422
     port.delete_ref(token, REPO, "refs/heads/scratch/one")
     assert refused(lambda: port.delete_ref(token, REPO, "refs/heads/scratch/one")) == 422
+    # A withdrawn item's pull request: a comment with why, then closed (its branch is kept).
+    fake.push(repo, "sortyard/ITEM-2")
+    second = port.open_pull(token, REPO, branch="sortyard/ITEM-2", base="main", title="ITEM-2")
+    port.comment(token, REPO, second.number, "withdrawn: the reason")
+    port.close_pull(token, REPO, second.number)
+    closed = port.find_pull(token, REPO, "sortyard/ITEM-2")
+    assert closed is not None and not closed.open and not closed.merged
+    assert repo.pull_of("sortyard/ITEM-2").comments == ["withdrawn: the reason"]
+    assert repo.refs.get("refs/heads/sortyard/ITEM-2")
+    assert refused(lambda: port.close_pull(token, REPO, opened.number)) == 422  # merged
+    assert refused(lambda: port.comment(token, REPO, 999, "x")) == 404
     return repo, token
 
 
@@ -208,7 +219,7 @@ def test_the_fake_refuses_what_the_published_description_does_not_document() -> 
 
     cases: list[tuple[str, str, Any, str]] = [
         ("GET", f"/repos/{REPO}/issues", None, "undocumented call"),
-        ("PATCH", f"/repos/{REPO}/pulls/1", {"state": "closed"}, "undocumented call"),
+        ("DELETE", f"/repos/{REPO}/pulls/1", None, "undocumented call"),
         ("GET", f"/repos/{REPO}/pulls?branch=x", None, "undocumented query parameter branch"),
         ("GET", f"/repos/{REPO}/pulls?state=merged", None, "query state"),
         ("POST", f"/repos/{REPO}/git/refs", {"ref": "refs/heads/x"}, "body"),

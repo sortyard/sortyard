@@ -410,6 +410,8 @@ async def serve(
     ]
     if runtime.exporter is not None:  # each item's trace, once it has ended (I123, traces)
         tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
+    if runtime.closer is not None:  # a withdrawn item's open pull request, closed with why
+        tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
     if runtime.collector is not None:
         tasks.append(
             asyncio.create_task(

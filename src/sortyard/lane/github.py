@@ -229,6 +229,15 @@ class GitHub(Protocol):
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
+    def pull(self, token: Token, repository: str, number: int) -> Pull:
+        """The pull request of that number."""
+
+    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
+        """Add a comment to the pull request (an issue comment)."""
+
+    def close_pull(self, token: Token, repository: str, number: int) -> None:
+        """Close the pull request without merging it; its branch is kept."""
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         """Merge the pull request if its head is `head`; the merge commit."""
 
@@ -448,6 +457,18 @@ class HttpGitHub:
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
+
+    def pull(self, token: Token, repository: str, number: int) -> Pull:
+        return self._read(_pull, "GET", f"/repos/{repository}/pulls/{number}", token)
+
+    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
+        self._call(
+            "POST", f"/repos/{repository}/issues/{number}/comments", token.value, {"body": body}
+        )
+
+    def close_pull(self, token: Token, repository: str, number: int) -> None:
+        path = f"/repos/{repository}/pulls/{number}"
+        self._call("PATCH", path, token.value, body={"state": "closed"})
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         def shape(reply: Any) -> str:

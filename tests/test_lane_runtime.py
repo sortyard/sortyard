@@ -327,8 +327,9 @@ GONE: dict[str, list[str]] = {"job": [], "secret": [], "configmap": []}
 def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_leaves_its_pull_request_open(  # noqa: E501
     tmp_path: pathlib.Path,
 ) -> None:
-    """Withdrawing an item mid-build deletes its Job and per-job secret and leaves its pull
-    request open. The cleanup needs no hand action and is finished by a restarted service."""
+    """Withdrawing an item mid-build deletes its Job and per-job secret and records its pull
+    request as left open. The cleanup needs no hand action and is finished by a restarted
+    service."""
 
     def ask(w: World, item: str, role: str = "operator") -> Any:
         body = {"answer": "withdraw", "reason": "the lane moves back"}
@@ -461,8 +462,10 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 "C:build",
                 "C:review",
             ]
-            # B's pull request is left open, unmerged, and the record names it. A had none.
-            assert pull.open and not pull.merged and pull.merges == 0
+            # B's pull request is not merged, and the record names it as read when B ended
+            # (open). A had none. Closing it is the withdrawn-pull loop's
+            # (tests/test_withdraw_closes_pull.py).
+            assert not pull.merged and pull.merges == 0
             assert [p.branch for p in w.repo.pulls if p.merged] == [branch_of("C")]
             read = {item: w.api.ws("GET", f"/items/{item}", "viewer").body for item in "AB"}
             assert read["B"]["state"] == read["A"]["state"] == "withdrawn"
@@ -601,7 +604,9 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 "merge_sha": None,
             }
             assert left_in_cluster(w, "R") == left_in_cluster(w, "M") == GONE
-            assert kept.open and not kept.merged and merged.merges == kept.merges == 0
+            # Not merged by the kernel; closing R's is the withdrawn-pull loop's, recorded above
+            # as open when R ended (tests/test_withdraw_closes_pull.py).
+            assert not kept.merged and merged.merges == kept.merges == 0
 
     asyncio.run(scenario())
 
