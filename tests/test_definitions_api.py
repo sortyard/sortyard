@@ -395,6 +395,24 @@ def test_the_api_decision_state_is_the_one_the_database_puts_first(
 
 
 @requires_postgres
+def test_a_decision_state_the_database_cannot_encode_is_refused_for_its_unanswered_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # LATIN1 cannot hold `雪`: asking the database for its JSONB order must not turn the
+    # refusal of the unanswered `parked` into a server error.
+    monkeypatch.setattr(api_harness, "migrated_database", _latin1_database)
+    monkeypatch.setenv("PGCLIENTENCODING", "UTF8")
+    for handle in running_api():
+        table = _two_more_deciders("aa", "雪").replace("escalated", "parked")
+        rule = _rule("admin", "withdraw", "withdraw", via="answers")
+        r = adopt(handle, "decision-policy", {"text": rule, "project_id": "proj-a"})
+        assert r.status == 201, r.body
+        r = adopt(handle, "state-table", {"text": table, "project_id": "proj-a"})
+        assert r.status == 422, r.body
+        assert "'parked'" in r.body["detail"] and "operator or admin" in r.body["detail"]
+
+
+@requires_postgres
 def test_a_retry_of_a_version_stored_before_the_rule_returns_it(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:

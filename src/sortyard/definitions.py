@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -555,10 +556,18 @@ def _first_in_jsonb(conn: Conn, table: states.StateTable) -> str | None:
     deciding = {n: None for n, s in table.states.items() if s.decision}
     if not deciding:
         return None
-    row = conn.execute(
-        "SELECT k FROM jsonb_object_keys(%s::jsonb) WITH ORDINALITY AS t(k, n) ORDER BY n LIMIT 1",
-        (json.dumps(deciding),),
-    ).fetchone()
+    try:
+        # A savepoint: a key the database's encoding cannot hold fails the cast, and that must
+        # not abort the adoption's transaction before its own checks answer (the table could
+        # not be stored there anyway, so the fallback order serves).
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT k FROM jsonb_object_keys(%s::jsonb) WITH ORDINALITY AS t(k, n) "
+                "ORDER BY n LIMIT 1",
+                (json.dumps(deciding),),
+            ).fetchone()
+    except psycopg.DataError:
+        return None
     return str(row[0]) if row is not None else None
 
 
