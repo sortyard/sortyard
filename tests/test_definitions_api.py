@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping
 
 import pytest
 
+from sortyard import definitions
 from sortyard.api import auth
 from sortyard.kernel import policy, states
 from tests.api_harness import WS, Api, Response, project, running_api
@@ -248,3 +249,110 @@ def test_the_shipped_pair_and_an_admin_only_policy_adopt_as_before(api: Api) -> 
     for kind in ("state-table", "decision-policy"):
         r = adopt(api, kind, {"follow": "default", "project_id": "proj-e"})
         assert r.status == 201, r.body
+
+
+def _rule(role: str, request: str, answer: str, **match: str) -> str:
+    keys = "".join(f'{k} = "{v}"\n' for k, v in match.items())
+    return (
+        f'version = 1\n[[rules]]\nstate = "escalated"\ncause = "request"\nrole = "{role}"\n'
+        f'request = "{request}"\n{keys}answer = "{answer}"\nreverse = "Ask again."\n'
+    )
+
+
+#: The shipped table without the answers its decision state offers: requests go unchecked.
+_A, _B = TABLE.index("[states.decision.answers]"), TABLE.index("[states.escalated]")
+UNCHECKED = TABLE[:_A] + TABLE[_B:]
+
+
+@requires_postgres
+def test_only_a_request_the_api_sends_and_the_workflow_applies_counts(api: Api) -> None:
+    api.insert("project", project("proj-f"))
+    held = rows(api)
+    refused = (
+        # resume is not an answer any question of the shipped table offers (422 when sent).
+        _rule("admin", "resume", "resume", via="answers"),
+        # withdraw closes no finding: the request carries no kind, so this rule never matches.
+        _rule("admin", "withdraw", "withdraw", via="answers", kind="security"),
+        # an operator never closes a security finding: the grave floor refuses it first.
+        _rule("operator", "waive", "waive", via="answers", kind="security"),
+        # the policy answers something other than what was asked: a checked request is refused.
+        _rule("admin", "withdraw", "wait", via="answers"),
+    )
+    for text in refused:
+        r = adopt(api, "decision-policy", {"text": text, "project_id": "proj-f"})
+        assert r.status == 422 and "'escalated'" in r.body["detail"], (text, r.body)
+    assert rows(api) == held
+    for text in (
+        _rule("admin", "waive", "waive", via="answers", kind="security"),
+        _rule("operator", "waive", "waive", via="answers", kind="other"),
+    ):
+        r = adopt(api, "decision-policy", {"text": text, "project_id": "proj-f"})
+        assert r.status == 201, (text, r.body)
+
+
+@requires_postgres
+def test_an_unchecked_table_counts_the_answer_the_policy_gives(api: Api) -> None:
+    api.insert("project", project("proj-g"))
+    assert api.ws("POST", f"{BASE}/check", "operator", {"text": UNCHECKED}).body["ok"] is True
+    assert adopt(api, "state-table", {"text": UNCHECKED, "project_id": "proj-g"}).status == 201
+    # An unchecked request names any word; the decision state applies the policy's answer.
+    alias = _rule("admin", "try-again", "rebuild")
+    r = adopt(api, "decision-policy", {"text": alias, "project_id": "proj-g"})
+    assert r.status == 201, r.body
+    # A rule that matches only a checked request never matches one here.
+    checked = _rule("admin", "withdraw", "withdraw", via="answers")
+    r = adopt(api, "decision-policy", {"text": checked, "project_id": "proj-g"})
+    assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
+
+
+@requires_postgres
+def test_a_retry_of_a_version_stored_before_the_rule_returns_it(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api.insert("project", project("proj-h"))
+    body = {"text": NOBODY, "project_id": "proj-h", "reason": "before P4"}
+    with monkeypatch.context() as patch:  # stored as it would have been before this rule
+        patch.setattr(definitions, "unanswered", lambda *_: [])
+        first = adopt(api, "decision-policy", body)
+    assert first.status == 201, first.body
+    held = rows(api)
+    again = adopt(api, "decision-policy", body)
+    assert again.status == 200 and again.body["version"] == first.body["version"], again.body
+    assert rows(api) == held
+    # Any other adoption of it is a new version, and checked.
+    assert adopt(api, "decision-policy", {**body, "reason": "again"}).status == 422
+
+
+@requires_postgres
+def test_a_table_and_a_policy_adopted_at_once_are_checked_against_each_other(api: Api) -> None:
+    import threading
+
+    api.insert("project", project("proj-i"))
+    actor = {"kind": "operator", "id": "op-test"}
+    outcome: list[object] = []
+    with api.db() as table_conn, api.db() as policy_conn:
+        with table_conn.transaction():  # the table passes against the policy stored now
+            definitions.adopt(table_conn, WS, "state-table", PARKED, actor=actor, project="proj-i")
+
+            def other() -> None:
+                try:
+                    with policy_conn.transaction():
+                        definitions.adopt(
+                            policy_conn,
+                            WS,
+                            "decision-policy",
+                            AT_ESCALATED,
+                            actor=actor,
+                            project="proj-i",
+                        )
+                    outcome.append("adopted")
+                except definitions.Refused as refused:
+                    outcome.append(refused)
+
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(0.5)
+            assert outcome == []  # it waits for the table's adoption to end
+        thread.join(10)
+    assert len(outcome) == 1 and isinstance(outcome[0], definitions.Refused), outcome
+    assert "'parked'" in str(outcome[0])

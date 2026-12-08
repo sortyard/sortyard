@@ -476,10 +476,6 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
-        if kind in KINDS:
-            errors = unanswered(conn, workspace, kind, record, project)
-            if errors:
-                raise Refused(errors)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
@@ -491,24 +487,49 @@ def adopt(
 def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     """Every person-owned state of `table` (owner "person", such as escalated) where `rules` let
     no role an ask goes to (`sortyard.kernel.asks.ROUTE`) answer a request (P4, plan item D2):
-    an item there would wait on a person nobody can move it with. A rule counts when the
-    decision step would apply it to a request from such a role at that state, with any answer
-    the policy gives, checked or not, whatever kind of finding it closes."""
-    answers = sorted({rule["answer"] for rule in rules.rules})
-    kinds = (None, policy.OTHER, *policy.GRAVE)
-    found: list[str] = []
-    for name, state in table.states.items():
-        if state.owner != item.PERSON_OWNER:
-            continue
-        if not any(
-            policy.decide_request(rules, name, answer, role, via, kind) == answer
-            for role in asks.ROUTE
-            for answer in answers
-            for via in (None, policy.CHECKED)
-            for kind in kinds
-        ):
-            found.append(name)
-    return found
+    an item there would wait on a person nobody can move it with.
+
+    A request counts only as requestItemChange sends it and the workflow applies it. On a table
+    whose decision state lists the answers a person may give (D3), the request is checked: its
+    answer is one the table offers for some cause, it carries `via` = answers and, for an answer
+    that closes findings, the gravest kind of those (security and data-loss only from an admin,
+    whom the grave floor alone lets close one), and the policy must give that very answer. On a
+    table that lists none (one before D3) the request is unchecked, carrying neither: it names
+    any answer, and the policy's answer counts when the decision state can apply it."""
+    decision = next((s for s in table.states.values() if s.decision), None)
+    if decision is None:
+        return [n for n, s in table.states.items() if s.owner == item.PERSON_OWNER]
+    if decision.answers:
+        offered = sorted(
+            {a for words in decision.answers.values() for a in words} & set(decision.next)
+        )
+
+        def answered(at: str, role: str) -> bool:
+            for answer in offered:
+                grave = policy.GRAVE if role == "admin" else ()
+                kinds = (policy.OTHER, *grave) if answer in policy.CLOSING else (None,)
+                for kind in kinds:
+                    given = policy.decide_request(rules, at, answer, role, policy.CHECKED, kind)
+                    if given == answer:
+                        return True
+            return False
+
+    else:
+        # Unchecked: any word may be sent as the answer, so try each a rule names and one none
+        # does (which only a rule without `request` matches).
+        sent = [*sorted({r["request"] for r in rules.rules if "request" in r}), ""]
+
+        def answered(at: str, role: str) -> bool:
+            return any(
+                policy.decide_request(rules, at, word, role, None, None) in decision.next
+                for word in sent
+            )
+
+    return [
+        name
+        for name, state in table.states.items()
+        if state.owner == item.PERSON_OWNER and not any(answered(name, role) for role in asks.ROUTE)
+    ]
 
 
 def _nobody(names: list[str], where: str) -> list[str]:
@@ -562,6 +583,11 @@ def _adopt(
     follow: str | None = None,
 ) -> tuple[Definition, bool]:
     ident = definition_id(kind, workspace, project)
+    if kind in KINDS:
+        # A table and a policy are checked as a pair, a workspace's against its projects too:
+        # one lock for the workspace's tables and policies, so two adoptions that each pass
+        # against the other's old version cannot both be stored.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions:{workspace}",))
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
     current = latest(conn, workspace, kind, project)
     if (
@@ -571,7 +597,11 @@ def _adopt(
         and current.adopted_by == dict(actor)
         and current.reason == reason
     ):
-        return current, False  # the same request again: one adoption
+        return current, False  # the same request again: one adoption, checked when it was made
+    if kind in KINDS and follow is None:
+        errors = unanswered(conn, workspace, kind, record, project)
+        if errors:
+            raise Refused(errors)
     number = (current.version or 0) + 1 if current is not None else 1
     doc: Doc = {
         "id": ident,
