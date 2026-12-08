@@ -45,6 +45,7 @@ from sortyard.api.subscription_ports import (
     Grant,
 )
 from sortyard.secrets import CredentialStore, CredentialStoreError, slots
+from sortyard.secrets import revision as slot_revision
 from sortyard.secrets.capacity import marked
 
 FLOW_MINUTES = 15
@@ -59,7 +60,7 @@ SIGNS_IN = permissions.OPERATIONS["startCodexSignIn"].roles
 
 _FLOW = (
     "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
-    " authorization_code, code_verifier, interval_seconds, expires_at,"
+    " authorization_code, code_verifier, interval_seconds, expires_at, revision,"
     " expires_at <= clock_timestamp() AS lapsed"
     " FROM sortyard.sign_in_flow WHERE workspace_id = %s"
 )
@@ -267,12 +268,15 @@ def start_codex_sign_in(req: Request) -> Reply:
     except CodexError as error:
         raise ApiError(503, "Service Unavailable", str(error), "provider") from None
     flow_id = "codex-" + secrets.token_hex(12)
+    # The flow's revision of its slot, given once, here (R3): its store is a compare-and-set
+    # against it, refused once anything else wrote or removed the slot since.
+    given = _issue(req, f"byos/codex/{name}")
     with req.conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
-            " device_auth_id, user_code, interval_seconds, expires_at, created_by)"
+            " device_auth_id, user_code, interval_seconds, expires_at, created_by, revision)"
             " VALUES (%s, %s, 'codex', %s, 'pending', %s, %s, %s,"
-            " clock_timestamp() + make_interval(mins => %s), %s)",
+            " clock_timestamp() + make_interval(mins => %s), %s, %s)",
             (
                 req.workspace_id,
                 flow_id,
@@ -282,6 +286,7 @@ def start_codex_sign_in(req: Request) -> Reply:
                 code.interval_seconds,
                 FLOW_MINUTES,
                 Jsonb(req.actor),
+                given,
             ),
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
@@ -349,12 +354,33 @@ def poll_codex_sign_in(req: Request) -> Reply:
         reason = "signed in, but the credential's slot was released meanwhile: start again"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
-        # The write names the flow, so a retry can tell that it happened.
-        creds.store.put(slot, {"auth.json": document}, revision=flow)
+        # The write names the flow, so a retry can tell that it happened. A compare-and-set on
+        # the revision the flow was given at its start (R3), in a savepoint of this request's
+        # transaction: refused, or failed in the store, it moves nothing.
+        with req.conn.transaction():
+            slot_revision.write(
+                req.conn,
+                slot,
+                req.workspace_id,
+                row["revision"] or 0,  # a flow given none holds no revision: refused
+                lambda: creds.store.put(slot, {"auth.json": document}, revision=flow),
+            )
+    except slot_revision.Refused as refused:
+        reason = f"signed in, but the credential was not written: {refused}"
+        return Reply(200, _view(_end(req, flow, "failed", reason), url))
     except (CredentialStoreError, ValueError) as error:
         reason = f"signed in, but the credential store refused the write: {error}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     return Reply(200, _view(_complete(req, row, slot, claims), url))
+
+
+def _issue(req: Request, slot: str) -> int:
+    """A new sign-in's revision of ``slot`` (`sortyard.secrets.revision.issue`): 409 when
+    another workspace holds the slot."""
+    try:
+        return slot_revision.issue(req.conn, slot, req.workspace_id)
+    except slot_revision.Refused as refused:
+        raise conflict(str(refused), refused.code) from None
 
 
 def _complete(req: Request, row: Doc, slot: str, claims: Doc | None) -> Doc:
@@ -579,9 +605,8 @@ def poll_claude_sign_in(req: Request) -> Reply:
         raise _store_unavailable(error) from None
     if notes.get("flow") != row["flow_id"]:
         # The channel no longer serves this flow (it is missing, or was recreated without
-        # it): nothing says its Job cannot still write, so the flow is not ended here; its
-        # row keeps refusing the credential's removal (`credential_precedence.unvouched`)
-        # until the store shows its write (the poll above completes it) or it lapses.
+        # it): the flow is not ended here; its token, if its Job stages one, is stored only
+        # while the revision it was given is the slot's (R3), and the poll above completes it.
         return Reply(200, _claude_view(row))
     state = notes.get("state", "")
     if state in _CLAUDE_PENDING or state == "complete":

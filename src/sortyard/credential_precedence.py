@@ -86,7 +86,7 @@ import hashlib
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 import psycopg
 import psycopg.pq
@@ -525,8 +525,14 @@ def set_credential(
             before=None if added or before is None else before.body(),
             after=made.body(),
         )
-        # Last, under the row's lock: a failed store write rolls this transaction back.
-        secrets.put(slot, {k: v.encode() for k, v in files.items()})
+        # Last, under the row's lock, as a compare-and-set on the slot's revision (R3): a failed
+        # store write rolls this transaction back.
+        _fenced_write(
+            conn,
+            actor.workspace_id,
+            slot,
+            lambda: secrets.put(slot, {k: v.encode() for k, v in files.items()}),
+        )
     return made, added
 
 
@@ -639,116 +645,25 @@ def remove_credential(
         before=found.body(),
         after=None,
     )
-    # Last, inside the transaction: the row (locked) is gone only once the value is.
-    secrets.remove(credential_id)
-    return found
-
-
-#: The one refusal of a removal while a sign-in may still write the slot.
-SIGNING_IN = (
-    "{slot!r} is being signed in: a sign-in that may still write it is running; cancel it or"
-    " poll it to its end, then remove the credential"
-)
-
-
-class SignInChannel(Protocol):
-    """What `check_no_sign_in` asks of the Claude sign-in channel
-    (`sortyard.api.subscription_ports.ClaudeChannel`)."""
-
-    def notes(self) -> dict[str, str]: ...
-
-    def cancel(self, flow: str) -> bool: ...
-
-
-#: Of the channel states in which a Claude sign-in Job may still write (`may_write`), the ones
-#: a removal cancels (`ClaudeChannel.cancel`): before an approval code was accepted. A Job
-#: `verifying` holds the person's accepted code and is about to claim the write (`storing`): it
-#: refuses the removal, as a storing one does, until it can no longer write.
-JOB_CANCELLABLE = ("requested", "admitting", "starting", "awaiting_code")
-
-
-def check_no_sign_in(
-    conn: Conn, slot: str, channel: SignInChannel | None = None, revision: str | None = None
-) -> None:
-    """Refuse removing the credential at ``slot`` while a sign-in for it may still write there
-    (409 `sign_in_pending`), whatever the flow's row says, by asking what can write.
-
-    A Codex sign-in writes from the API's own poll: its flow, while pending, refuses. A Claude
-    sign-in's Job writes the store directly, in no transaction of the API's, by a patch with no
-    precondition (as Jobs of earlier images do): the Claude sign-in ``channel`` says whether
-    it still may, by the one fence of its writes (`claude_signin.may_write`): until it has
-    completed, was cancelled before claiming the write, or the kernel service confirmed its pod
-    ended long enough ago that nothing it sent can still land. So a Job that reported `failed`
-    (its write timed out, maybe still in flight) refuses until then, whatever its row says;
-    and a new sign-in takes the channel only once the last one's Job is past that fence, so a
-    Job of this slot that may still write is always the one the channel serves. A Job whose
-    flow has ended (its row no longer pending) and that has not accepted a code is cancelled
-    here, a conditional write on the channel after which it never writes; one that won that
-    race, or that has accepted a code (`verifying`) or holds `storing`, refuses the removal.
-    Without a channel (not the kubernetes store) a pending Claude flow refuses as a Codex one.
-    The channel answers only for the flow it serves: a flow of this slot the database records
-    as possibly writing (`unvouched`) that the channel does not serve (it is missing, or was
-    recreated without it) refuses too, unless the store's ``revision`` of the slot names it
-    (its Job's one write has landed). Under the slot's lock. One answer whoever's flow it is."""
-    from sortyard.services.claude_signin import may_write
-
-    store_kind, _, name = slot.rpartition("/")
-    claude = store_kind == STORE_KIND[("claude", SUBSCRIPTION)]
-    pending = {
-        r[0]
-        for r in conn.execute(
-            "SELECT flow_id FROM sortyard.sign_in_flow WHERE state = 'pending'"
-            " AND 'byos/' || provider || '/' || name = %s",
-            [f"{store_kind}/{name}"],
-        ).fetchall()
-    }
-    if pending and (channel is None or not claude):
-        raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
-    if channel is None or not claude:
-        return
-    try:
-        notes = channel.notes()
-        flow, state = notes.get("flow") or "", notes.get("state") or ""
-        # A flow the database still records as one whose Job may write, but that the channel
-        # does not serve (missing, or recreated without it), is not established settled by
-        # anything: its Job (of an earlier image, writing with no fence) may have its write
-        # in flight. It refuses until the store shows that one write (``revision``).
-        if any(f != flow and f != revision for f in unvouched(conn, name, pending)):
-            raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
-        if notes.get("name") != name or not may_write(notes):
-            return  # no Job of this slot may write: the last one is past the fence
-        if flow not in pending and state in JOB_CANCELLABLE and channel.cancel(flow):
-            notes = channel.notes()
-            if notes.get("flow") != flow or not may_write(notes):
-                return
-    except CredentialStoreError as error:
-        raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
-    raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
-
-
-#: The reason an earlier version ended a pending Claude flow with when the channel served
-#: another one: an end no channel vouched for.
-CHANNEL_MOVED = "the sign-in channel serves another sign-in now"
-
-
-def unvouched(conn: Conn, name: str, pending: Iterable[str] = ()) -> set[str]:
-    """The Claude flows of credential ``name`` whose Job the database alone says may still
-    write: those ``pending``, and the latest Claude flow of all (one runs at a time; a later
-    one took the channel only once this one's Job was past its fence) when it ended with no
-    one seeing its Job end: expired by a sweep, or ended because the channel no longer served
-    it (`CHANNEL_MOVED`). Only the channel serving that flow, or the store holding its one
-    write, says otherwise (`check_no_sign_in`)."""
-    found = set(pending)
-    last = conn.execute(
-        "SELECT flow_id, name, state, reason FROM sortyard.sign_in_flow"
-        " WHERE provider = 'claude' ORDER BY created_at DESC, flow_id DESC LIMIT 1"
-    ).fetchone()
-    ended_unseen = last is not None and (
-        last[2] in ("pending", "expired") or last[3] == CHANNEL_MOVED
+    # Last, inside the transaction: the row (locked) is gone only once the value is. The
+    # removal bumps the slot's revision and leaves a tombstone (R3).
+    _fenced_write(
+        conn, actor.workspace_id, credential_id, lambda: secrets.remove(credential_id), delete=True
     )
-    if last is not None and ended_unseen and last[1] == name:
-        found.add(last[0])
     return found
+
+
+def _fenced_write(
+    conn: Conn, workspace_id: str, slot: str, write: Callable[[], Any], *, delete: bool = False
+) -> None:
+    """A write of ``slot`` as a compare-and-set on its revision, in ``conn``'s transaction
+    (`sortyard.secrets.revision.write`): 409 when it is refused."""
+    from sortyard.secrets import revision
+
+    try:
+        revision.write(conn, slot, workspace_id, None, write, delete=delete)
+    except revision.Refused as refused:
+        raise store.conflict(str(refused), refused.code) from None
 
 
 def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:

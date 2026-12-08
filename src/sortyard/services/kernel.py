@@ -459,7 +459,11 @@ async def serve(
             )
         )
     jobs = settings.jobs()
-    launcher = sign_in_launcher.from_env(jobs) if isinstance(jobs, KubeJobs) else None
+    launcher = (
+        sign_in_launcher.from_env(jobs, functools.partial(psycopg.connect, settings.conninfo))
+        if isinstance(jobs, KubeJobs)
+        else None
+    )
     if launcher is not None:
         tasks.append(asyncio.create_task(launcher.run(settings.interval, sleep), name="sign-in"))
     stopping: asyncio.Task[Any] = asyncio.create_task(stop.wait())

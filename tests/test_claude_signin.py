@@ -19,6 +19,7 @@ no Job rights and never reads a Secret's data; the token goes from the Job to th
 
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 import sys
@@ -54,6 +55,7 @@ def api() -> Iterator[Api]:
 
 def cluster_of(api: Api) -> FakeCluster:
     assert api.cluster is not None
+    CONNINFO[id(api.cluster)] = api.conninfo
     return api.cluster
 
 
@@ -62,7 +64,26 @@ def client(cluster: FakeCluster) -> KubeJobs:
 
 
 def launcher(cluster: FakeCluster) -> SignInLauncher:
-    return SignInLauncher(client(cluster), IMAGE, "sy-sortyard-sign-in")
+    """The kernel service's launcher, on the database of the API that made ``cluster``."""
+    conninfo = CONNINFO[id(cluster)]
+    return SignInLauncher(
+        client(cluster), IMAGE, "sy-sortyard-sign-in", functools.partial(psycopg.connect, conninfo)
+    )
+
+
+#: The database of each API's cluster (`cluster_of`): the kernel service's launcher keeps the
+#: slots' revisions there (R3).
+CONNINFO: dict[int, str] = {}
+
+
+def given_revision(cluster: FakeCluster, flow: str) -> int:
+    """The revision the kernel service gave the flow's Job, from the Job it created (its
+    SORTYARD_SIGN_IN_REVISION, as the pod's environment has it); 0 with no Job."""
+    if job_name(flow) not in cluster.names("job"):
+        return 0
+    (container,) = cluster.get("job", job_name(flow))["spec"]["template"]["spec"]["containers"]
+    env = {e["name"]: e["value"] for e in container["env"]}
+    return int(env["SORTYARD_SIGN_IN_REVISION"])
 
 
 def job_over(cluster: FakeCluster, flow: str, exit_code: int = 1) -> None:
@@ -78,11 +99,12 @@ def run_job(
     pod would. `ended` gets its exit code."""
     ended: list[Any] = []
     jobs = client(cluster)
+    held = given_revision(cluster, flow)
 
     def job() -> None:
         ended.append(
             claude_signin.run(
-                Channel(jobs, flow),
+                Channel(jobs, flow, held),
                 KubernetesCredentialStore(jobs),
                 name,
                 [sys.executable, fake_claude_cli.__file__, "setup-token"],
@@ -92,6 +114,9 @@ def run_job(
                 poll_seconds=0.1,
             )
         )
+        # The kernel service's next pass stores what the Job staged (or refuses it).
+        if ended == [0] and id(cluster) in CONNINFO:
+            launcher(cluster).pass_once()
 
     thread = threading.Thread(target=job, daemon=True)
     thread.start()
@@ -268,13 +293,11 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
 
 
 @requires_postgres
-def test_a_credential_being_signed_in_again_is_not_removed_under_the_jobs_write(
-    api: Api,
-) -> None:
-    """A rotation by sign-in: while its flow is pending, its Job may still write the store, so
-    removing the credential is refused (409 sign_in_pending) and its registry row stays,
-    keeping the slot the workspace's through the Job's write; once the flow has ended (the
-    write found, or cancelled) the credential is removed."""
+def test_a_credential_removed_while_it_is_signed_in_again_stays_removed(api: Api) -> None:
+    """A rotation by sign-in: removing the credential while its flow is pending goes through
+    (it bumps the slot's revision and leaves a tombstone, R3), and the Job's store, which
+    carries the revision it was given before the removal, is refused: the slot stays empty
+    and the flow fails with the reason."""
     cluster = cluster_of(api)
     slot, path = "byos/claude/rotated", "/credentials/byos/claude/rotated"
 
@@ -287,33 +310,23 @@ def test_a_credential_being_signed_in_again_is_not_removed_under_the_jobs_write(
         until(lambda: poll(api, flow).get("authorize_url"))
         return flow, thread, ended
 
-    def signed_in(flow: str, thread: threading.Thread, ended: list[Any]) -> None:
-        assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
-        thread.join(timeout=30)
-        assert ended == [0]
-        assert poll(api, flow)["state"] == "complete"
-        assert _registered(api, slot) == [("workspace", False)]
-        launcher(cluster).pass_once()
-
-    signed_in(*awaiting_code())
-    for ending in ("complete", "cancel"):
-        flow, thread, ended = awaiting_code()
-        # Its Job may still write: the credential stays, and so does its registry row.
-        refused = api.ws("DELETE", path, "admin")
-        assert refused.status == 409, refused.body
-        assert refused.body["reason_code"] == "sign_in_pending", refused.body
-        assert _registered(api, slot) == [("workspace", False)]
-        if ending == "complete":
-            signed_in(flow, thread, ended)
-            continue
-        assert api.ws("DELETE", f"{START}/{flow}", "admin").status == 200
-        thread.join(timeout=30)
-        assert ended == [1]
-        launcher(cluster).pass_once()
-        # Ended: its Job writes nothing more, and the credential is removed.
-        assert api.ws("DELETE", path, "admin").status == 204
-        assert _registered(api, slot) == []
-        assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    flow, thread, ended = awaiting_code()
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0] and poll(api, flow)["state"] == "complete"
+    assert _registered(api, slot) == [("workspace", False)]
+    flow, thread, ended = awaiting_code()
+    assert api.ws("DELETE", path, "admin").status == 204
+    assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]  # the Job staged its token; the kernel service refused it
+    failed = poll(api, flow)
+    assert failed["state"] == "failed" and "refused" in failed["reason"], failed
+    assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    assert f"rotated.sortyard-staged" not in (
+        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
+    )
 
 
 @requires_postgres
@@ -379,8 +392,6 @@ def test_the_url_and_the_token_are_read_whole_when_they_arrive_in_pieces() -> No
         cluster.add_secret(CHANNEL, {})
         api_side = ApiChannel(client(cluster))
         assert api_side.request("claude-split", "default")
-        # The kernel service admits the flow to write its slot as it starts the Job.
-        KubernetesCredentialStore(client(cluster)).admit("byos/claude/default", "claude-split")
         thread, ended = run_job(cluster, "claude-split", "default", FAKE_CLAUDE_SPLIT="1")
         notes = until(
             lambda: (n := api_side.notes()).get("state") == "awaiting_code" and n, seconds=30
@@ -389,8 +400,10 @@ def test_the_url_and_the_token_are_read_whole_when_they_arrive_in_pieces() -> No
         assert api_side.send_code("claude-split", "good-code")
         thread.join(timeout=30)
         assert ended == [0]
-        stored = cluster.secret_value(CLAUDE_SECRET, f"default.{KEY}")
-        assert stored == fake_claude_cli.TOKEN
+        # Staged whole, for the kernel service to store (with no revision given: refused).
+        (staged,) = KubernetesCredentialStore(client(cluster)).staged("byos/claude")
+        assert staged.files == {KEY: fake_claude_cli.TOKEN.encode()}
+        assert (staged.flow, staged.revision) == ("claude-split", 0)
         assert api_side.notes()["state"] == "complete"
         assert not cluster.violations
 
@@ -418,12 +431,16 @@ def test_the_api_side_of_the_channel_never_reads_its_data() -> None:
 def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it() -> None:
     with FakeCluster() as cluster:
         jobs = client(cluster)
-        assert SignInLauncher.from_env(jobs, {}) is None
-        assert SignInLauncher.from_env(jobs, {"SORTYARD_SIGN_IN_IMAGE": IMAGE}) is None
+
+        def nowhere() -> Any:
+            raise AssertionError("no database is reached")
+
+        assert SignInLauncher.from_env(jobs, {}, nowhere) is None
+        assert SignInLauncher.from_env(jobs, {"SORTYARD_SIGN_IN_IMAGE": IMAGE}, nowhere) is None
         both = {"SORTYARD_SIGN_IN_IMAGE": IMAGE, "SORTYARD_SIGN_IN_SERVICE_ACCOUNT": "sa"}
-        assert SignInLauncher.from_env(jobs, both) is not None
+        assert SignInLauncher.from_env(jobs, both, nowhere) is not None
         # No channel (a chart without sign-in): a pass does nothing.
-        SignInLauncher(jobs, IMAGE, "sa").pass_once()
+        SignInLauncher(jobs, IMAGE, "sa", nowhere).pass_once()
         assert cluster.names("job") == []
 
 

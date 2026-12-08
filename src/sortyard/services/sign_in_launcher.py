@@ -12,17 +12,20 @@ worker namespace, reads the channel's metadata every pass and:
 - for a `cancelled` flow, deletes its Job and marks it `stopped`;
 - for a flow whose Job ended without saying how (its deadline, an eviction), marks it
   `failed`;
-- for a `failed` flow whose Job may still have a write in flight that the store cannot refuse
-  (one of an earlier image, which writes without the fence: claude_signin.may_write), records
-  `landed` once the store shows that write (the slot's revision names the flow): its one write
-  is settled, and a removal of the credential or the next sign-in may go on.
+- for a token a Job staged (`KubernetesCredentialStore.staged`), stores it in its slot as a
+  compare-and-set against the revision the Job was given (`sortyard.secrets.revision.write`,
+  in the transaction that bumps the slot's revision), or refuses it: when the revision is not
+  the slot's current one (anything wrote or removed the slot since), or not the one the flow
+  was given, or another workspace holds the slot. Either way the staged token is cleared, and
+  a refused flow the channel still serves is marked `failed` with the reason.
 
-Before it starts a flow's Job it admits the flow to write the slot (the slot's fence,
-`KubernetesCredentialStore.admit`): the Job's write tests it, so a write of an older flow's
-Job is refused by the store from then on (R3). A flow is admitted once: the pass that admits
-it first claims it (`requested` to `admitting`, a conditional write on the channel), so no
-other pass, retry or late request admits it again after its slot was removed or replaced; a
-flow left `admitting` gets its Job if one was created and fails otherwise.
+Before it starts a flow's Job it gives the flow its slot's revision (R3, `revision.issue`:
+the slot's revision moves up by one and is the flow's), once: the pass that gives it first
+claims the flow (`requested` to `admitting`, a conditional write on the channel), and the
+revision is recorded on the flow's row only while the row has none. The Job gets it in its
+environment (SORTYARD_SIGN_IN_REVISION) and never asks again; no pass, retry or late request
+re-reads, restores or reuses a revision: a flow left `admitting` gets its Job if one was created
+and fails otherwise.
 
 Every write to the channel is conditional (claude_signin.swap), as the API's and the Job's are.
 
@@ -33,6 +36,7 @@ itself at its deadline; a finished Job is removed by Kubernetes after ten minute
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -40,7 +44,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sortyard.lane.jobs import METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets import CredentialStoreError
+from sortyard.secrets import CredentialStoreError, revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services.claude_signin import (
     ACTIVE,
@@ -49,7 +53,6 @@ from sortyard.services.claude_signin import (
     JOB_ENDED,
     KIND,
     NOT_STARTED,
-    may_write,
     notes_of,
     swap,
 )
@@ -64,7 +67,9 @@ def job_name(flow: str) -> str:
     return (JOB_PREFIX + flow)[:63].rstrip("-")
 
 
-def sign_in_job(flow: str, name: str, image: str, account: str, namespace: str) -> dict[str, Any]:
+def sign_in_job(
+    flow: str, name: str, image: str, account: str, namespace: str, revision: int = 0
+) -> dict[str, Any]:
     labels = {"app.kubernetes.io/managed-by": "sortyard", "sortyard.io/sign-in": "claude"}
     container = {
         "name": "sign-in",
@@ -73,6 +78,8 @@ def sign_in_job(flow: str, name: str, image: str, account: str, namespace: str) 
         "env": [
             {"name": "SORTYARD_SIGN_IN_FLOW", "value": flow},
             {"name": "SORTYARD_SIGN_IN_NAME", "value": name},
+            # The slot's revision this flow was given, once, at launch (R3).
+            {"name": "SORTYARD_SIGN_IN_REVISION", "value": str(revision)},
             {"name": "SORTYARD_JOBS_NAMESPACE", "value": namespace},
             {"name": "SORTYARD_SIGN_IN_HOME", "value": "/home/sign-in"},
         ],
@@ -117,18 +124,22 @@ class SignInLauncher:
         client: KubeJobs,
         image: str,
         account: str,
+        connect: Callable[[], Any],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._client, self._image, self._account = client, image, account
+        self._connect = connect  # the kernel's database: the slots' revisions (R3)
         self._clock = clock
 
     @classmethod
-    def from_env(cls, client: KubeJobs, env: Mapping[str, str]) -> SignInLauncher | None:
+    def from_env(
+        cls, client: KubeJobs, env: Mapping[str, str], connect: Callable[[], Any]
+    ) -> SignInLauncher | None:
         image, account = (
             env.get("SORTYARD_SIGN_IN_IMAGE"),
             env.get("SORTYARD_SIGN_IN_SERVICE_ACCOUNT"),
         )
-        return cls(client, image, account) if image and account else None
+        return cls(client, image, account, connect) if image and account else None
 
     def _mark(
         self,
@@ -150,6 +161,7 @@ class SignInLauncher:
         return done
 
     def pass_once(self) -> None:
+        self._store_staged()
         found = self._client._call(
             "GET", f"{self._client._core}/secrets/{CHANNEL}", absent=404, accept=METADATA_ONLY
         )
@@ -160,37 +172,34 @@ class SignInLauncher:
         path = f"{self._client._batch}/jobs/{job_name(flow)}"
         slot = f"{KIND}/{notes.get('name') or 'default'}"
         if state == "requested":
-            # The flow is claimed for admission first, by a write conditional on the channel
-            # still saying `requested` for it (`_mark`): one pass, of all that ever read it so,
-            # admits it, once. A pass that read `requested` earlier, or a retry after a lost
-            # answer, finds its claim refused and admits nothing, so no late admission can
-            # restore a fence the slot lost since (a removal, a replacement) while this flow's
-            # Job may have a write outstanding (R3).
+            # The flow is claimed first, by a write conditional on the channel still saying
+            # `requested` for it (`_mark`): one pass, of all that ever read it so, gives it its
+            # revision, once. A pass that read `requested` earlier, or a retry after a lost
+            # answer, finds its claim refused and gives nothing.
             if not self._mark(flow, "requested", ADMITTING):
                 return
-            # Admitted to write its slot before its Job exists: from here on a write of any
-            # earlier flow's Job is refused by the store. The admission is itself fenced on
-            # the Secret's version it read (`_patch`), and no Job of this flow exists before
-            # it, so no write of this flow is outstanding whichever version that is.
             try:
-                KubernetesCredentialStore(self._client).admit(slot, flow)
-            except CredentialStoreError as error:
-                raise JobsError(f"sign-in {flow}: {error}") from None
+                given = self._issue(flow, slot)
+            except revision.Refused as refused:
+                self._mark(flow, ADMITTING, "failed", str(refused)[:300], **{"from": ADMITTING})
+                log.info("sign-in %s: not launched: %s", flow, refused.code)
+                return
             job = sign_in_job(
                 flow,
                 notes.get("name") or "default",
                 self._image,
                 self._account,
                 self._client.namespace,
+                given,
             )
             self._client._call("POST", f"{self._client._batch}/jobs", job, absent=409)
             self._mark(flow, ADMITTING, "starting")
             log.info("sign-in %s: Job started", flow)
         elif state == ADMITTING:
-            # A pass claimed the flow and did not see it through (its admission or its Job's
-            # creation failed, or their answers were lost). Never admitted again: its Job, if
-            # it was created, goes on; without one the flow fails, and a Job whose creation
-            # lands later finds it failed and writes nothing.
+            # A pass claimed the flow and did not see it through (its revision or its Job's
+            # creation failed, or their answers were lost). Never given a revision again: its
+            # Job, if it was created, goes on with the one it was given; without one the flow
+            # fails, and a Job whose creation lands later finds it failed and writes nothing.
             if self._client._call("GET", path, absent=404):
                 self._mark(flow, ADMITTING, "starting")
             elif self._mark(flow, ADMITTING, "failed", NOT_STARTED, **{"from": ADMITTING}):
@@ -207,21 +216,79 @@ class SignInLauncher:
             if job and status.get("succeeded"):
                 self._mark(flow, state, "complete")
             elif not job or status.get("failed"):
-                # The state it failed from says whether it may have sent its write.
                 self._mark(flow, state, "failed", JOB_ENDED, **{"from": state})
                 log.info("sign-in %s: its Job ended without finishing", flow)
-        elif state == "failed" and may_write(notes):
-            self._settle(flow, slot)
 
-    def _settle(self, flow: str, slot: str) -> None:
-        """A failed flow whose Job may still have an unfenced write in flight: once the store
-        shows that write (the slot's revision names the flow, its one write), it is settled."""
+    def _issue(self, flow: str, slot: str) -> int:
+        """Give ``flow`` its revision of ``slot`` (`revision.issue`), recorded on its row, in one
+        transaction; Refused when the flow is not a pending Claude sign-in, was given one
+        already, or another workspace holds the slot."""
+        with self._connect() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT workspace_id, revision FROM sortyard.sign_in_flow"
+                " WHERE flow_id = %s AND provider = 'claude' AND state = 'pending' FOR UPDATE",
+                [flow],
+            ).fetchone()
+            if row is None or row[1] is not None:
+                raise revision.Refused(
+                    "this sign-in is not pending, or was given its revision already: start the"
+                    " sign-in again",
+                    "stale_revision",
+                )
+            given = revision.issue(conn, slot, row[0])
+            conn.execute(
+                "UPDATE sortyard.sign_in_flow SET revision = %s WHERE flow_id = %s"
+                " AND revision IS NULL",
+                [given, flow],
+            )
+            return given
+
+    def _store_staged(self) -> None:
+        """Store each token a sign-in Job staged, as a compare-and-set against the revision
+        it carries, which must be the one its flow was given; or refuse it. Then clear it."""
+        store = KubernetesCredentialStore(self._client)
         try:
-            found = KubernetesCredentialStore(self._client).describe(slot)
+            staged = store.staged(KIND)
         except CredentialStoreError as error:
             raise JobsError(str(error)) from None
-        if found.get("revision") == flow and self._mark(flow, "failed", "failed", landed=flow):
-            log.info("sign-in %s: its Job's write is settled", flow)
+        for entry in staged:
+            refused: str | None = None
+            try:
+                with self._connect() as conn, conn.transaction():
+                    row = conn.execute(
+                        "SELECT workspace_id, revision FROM sortyard.sign_in_flow"
+                        " WHERE flow_id = %s AND provider = 'claude'"
+                        " AND 'byos/claude/' || name = %s",
+                        [entry.flow, entry.slot],
+                    ).fetchone()
+                    given = row[1] if row is not None else None
+                    if row is None or given is None or given != entry.revision:
+                        raise revision.Refused(
+                            "the token carries a revision its sign-in was not given: refused",
+                            "stale_revision",
+                        )
+                    revision.write(
+                        conn,
+                        entry.slot,
+                        row[0],
+                        entry.revision,
+                        functools.partial(store.put, entry.slot, entry.files, revision=entry.flow),
+                    )
+            except revision.Refused as error:
+                refused = str(error)
+            except CredentialStoreError as error:
+                raise JobsError(f"sign-in {entry.flow}: {error}") from None
+            try:
+                store.unstage(entry)
+            except CredentialStoreError as error:
+                raise JobsError(str(error)) from None
+            if refused is None:
+                log.info("sign-in %s: its token is stored", entry.flow)
+                continue
+            log.info("sign-in %s: its token is refused: %s", entry.flow, refused)
+            for was in ("storing", "complete"):
+                if self._mark(entry.flow, was, "failed", refused[:300], **{"from": was}):
+                    break
 
     async def run(self, interval: float, sleep: Callable[[float], Awaitable[Any]]) -> None:
         while True:
@@ -232,5 +299,7 @@ class SignInLauncher:
             await sleep(interval)
 
 
-def from_env(client: KubeJobs, env: Mapping[str, str] = os.environ) -> SignInLauncher | None:
-    return SignInLauncher.from_env(client, env)
+def from_env(
+    client: KubeJobs, connect: Callable[[], Any], env: Mapping[str, str] = os.environ
+) -> SignInLauncher | None:
+    return SignInLauncher.from_env(client, env, connect)

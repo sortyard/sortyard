@@ -11,10 +11,12 @@ The chart creates the four Secrets, empty, and keeps them (`helm.sh/resource-pol
 no `data` in the template, so an upgrade leaves the values written here alone); the API's Role
 may get, update and patch exactly those four names, and never create or delete a Secret. So
 this store only reads and merge-patches: a put sets one name's keys and stamp, a remove sets
-them to null, and other names in the Secret are untouched. Every write is fenced (R3): a merge
-patch carries the resourceVersion of the Secret read just before it, so a request that lands
-late, after anything else was written there, is refused rather than restoring what it carried
-(`_patch`); a sign-in Job's write tests the slot's fence (`FENCE`).
+them to null, and other names in the Secret are untouched. The fence of every write is the
+slot's revision in the database (R3, `sortyard.secrets.revision`): a write is made only inside
+its compare-and-set. Each merge patch carries the resourceVersion of the Secret read just before
+it too, so a request that lands late, after anything else was written there, is refused rather
+than restoring what it carried (`_patch`). A sign-in Job never writes a slot: it stages its
+token (`stage`), which the kernel service stores under the compare-and-set.
 
 A merge patch is not an apply and carries no annotation, so no `last-applied-configuration`
 copy of a value is ever made. Every call but `read` asks for metadata only
@@ -30,10 +32,12 @@ siblings' values alone without ever reading them.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import secrets
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from sortyard.lane.jobs import JSON_PATCH, MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
@@ -59,16 +63,26 @@ GENERATION = "generation.sortyard.io/"
 # written at that name since (rotated, or removed and written again by another credential).
 SEALED = "sealed.sortyard.io/"
 SEAL_FILE = "sortyard-seal"
-# The write fence of a credential (R3): the sign-in flow admitted to write it next, set by the
-# kernel service before it starts that flow's Job (`admit`). A sign-in Job's write is a JSON
-# patch whose first operation tests this label names its flow, so the API server refuses it
-# (422) once anything else was written there since: a removal, a rotation or a pasted value
-# (every write that is not the admitted flow's clears it), or the admission of a later flow.
-FENCE = "fence.sortyard.io/"
-# Written by `admit` in the data too (`<name>.sortyard-fence`, the flow), so the Secret has a
-# data map for the fenced patch to add keys to (a JSON patch cannot add under a missing one).
-FENCE_FILE = "sortyard-fence"
+# A sign-in Job's token, staged (R3): the Job may not write a slot itself, since its write
+# could not be a compare-and-set on the slot's revision in the database. It stages the token
+# under `<name>.sortyard-staged` (one JSON document: its flow, the revision it was given at
+# launch and the files), and the kernel service stores it (`sign_in_launcher`) only as a
+# compare-and-set against that revision (`sortyard.secrets.revision.write`), then clears it.
+# A worker mounts a credential by its keys alone, so a staged token is never mounted.
+STAGED_FILE = "sortyard-staged"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
+
+
+@dataclass(frozen=True)
+class Staged:
+    """A sign-in Job's staged token (`STAGED_FILE`): the slot, the flow, the revision the Job
+    was given (0 when the document is unreadable: never current) and the files."""
+
+    slot: str
+    flow: str
+    revision: int
+    files: dict[str, bytes]
+    raw: str
 
 
 class KubernetesCredentialStore:
@@ -100,14 +114,14 @@ class KubernetesCredentialStore:
             raise CredentialStoreError(str(error)) from None
 
     def _patch(self, kind: str, name: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-        """A fenced merge patch of credential ``name`` (R3): it carries the resourceVersion of
+        """A conditional merge patch of credential ``name``: it carries the resourceVersion of
         the Secret as read just before it, so the API server applies it only to the Secret as
         it was when the write was decided, never later: a request that times out and lands
-        after anything else was written there (a removal, a replacement, a retry of itself, a
-        flow's admission) is refused (409), whatever it would have restored. A 409 answered at
-        once (a write of a sibling name in between) is tried again only while the slot's own
-        state (`_slot_state`: its write, revision and fence) is still the one first read; once
-        it moved, the write is refused. None when the Secret does not exist."""
+        after anything else was written there (a removal, a replacement, a retry of itself)
+        is refused (409), whatever it would have restored. A 409 answered at once (a write of
+        a sibling name in between) is tried again only while the slot's own state
+        (`_slot_state`: its write and revision) is still the one first read; once it moved,
+        the write is refused. None when the Secret does not exist."""
         path = f"{self._path}/{secret_name(kind)}"
         first: tuple[str | None, ...] | None = None
         for _ in range(5):
@@ -137,17 +151,11 @@ class KubernetesCredentialStore:
         )
 
     def put(
-        self,
-        slot: str,
-        files: dict[str, bytes],
-        revision: str | None = None,
-        *,
-        fence: str | None = None,
+        self, slot: str, files: dict[str, bytes], revision: str | None = None
     ) -> dict[str, Any]:
-        """Write ``slot``'s files. With ``fence`` (a sign-in Job's write: its flow), the write
-        lands only while the slot's fence (`FENCE`) still names it, checked by the API server
-        as it applies the patch, whenever that is; otherwise a CredentialStoreError. Without,
-        the write moves the fence: no sign-in admitted before it may write after it."""
+        """Write ``slot``'s files. Kernel- or API-side only, inside the compare-and-set on the
+        slot's revision in the database (`sortyard.secrets.revision.write`), which every write
+        of a slot holds while it writes."""
         kind, name = split(slot)
         keys = keys_of(kind)
         if set(files) != set(keys):
@@ -156,8 +164,6 @@ class KubernetesCredentialStore:
         data |= {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
         generation = secrets.token_hex(8)
         data[data_key(name, SEAL_FILE)] = base64.b64encode(generation.encode()).decode()
-        if fence is None:
-            data[data_key(name, FENCE_FILE)] = None
         # A new value has no status yet: what a keeper said of the old one is cleared.
         labels = {
             STAMP + name: str(int(self._clock())),
@@ -165,13 +171,8 @@ class KubernetesCredentialStore:
             REVISION + name: revision,
             GENERATION + name: generation,
             SEALED + name: generation,
-            FENCE + name: None,
         }
-        if fence is not None:
-            labels[FENCE + name] = fence  # kept: the flow's write leaves its own fence standing
-            answer = self._fenced(kind, name, fence, labels, data)
-        else:
-            answer = self._patch(kind, name, {"metadata": {"labels": labels}, "data": data})
+        answer = self._patch(kind, name, {"metadata": {"labels": labels}, "data": data})
         if answer is None:
             raise CredentialStoreError(
                 f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
@@ -180,64 +181,75 @@ class KubernetesCredentialStore:
         # Described from the write's own answer (metadata only): no second call can fail after it.
         return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
 
+    def stage(self, slot: str, files: dict[str, bytes], flow: str, revision: int) -> None:
+        """A sign-in Job's token for ``slot`` (`STAGED_FILE`), with the flow it serves and the
+        revision it was given at launch: one merge patch of one data key (the Job may not read
+        the Secret). It is not a write of the slot: the kernel service stores it, or refuses
+        it, by the slot's revision in the database."""
+        kind, name = split(slot)
+        if set(files) != set(keys_of(kind)):
+            raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
+        document = json.dumps(
+            {
+                "flow": flow,
+                "revision": revision,
+                "files": {k: base64.b64encode(v).decode() for k, v in files.items()},
+            }
+        )
+        patch = {
+            "data": {data_key(name, STAGED_FILE): base64.b64encode(document.encode()).decode()}
+        }
+        path = f"{self._path}/{secret_name(kind)}"
+        if (
+            self._call("PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH)
+            is None
+        ):
+            raise CredentialStoreError(f"credential Secret {secret_name(kind)} does not exist")
+
+    def staged(self, kind: str) -> list[Staged]:
+        """The sign-in tokens staged in ``kind``'s Secret (kernel-side; it reads the data)."""
+        found = self._call("GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
+        suffix = "." + STAGED_FILE
+        out: list[Staged] = []
+        for key, raw in sorted((found.get("data") or {}).items()):
+            if not key.endswith(suffix) or not raw:
+                continue
+            name = key.removesuffix(suffix)
+            try:
+                doc = json.loads(base64.b64decode(raw))
+                files = {k: base64.b64decode(v) for k, v in doc["files"].items()}
+                held = int(doc["revision"])
+                flow = str(doc["flow"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                files, held, flow = {}, 0, ""
+            out.append(Staged(f"{kind}/{name}", flow, held, files, raw))
+        return out
+
+    def unstage(self, staged: Staged) -> None:
+        """Clear ``staged``, only while the Secret still holds that very document (a JSON patch
+        that tests it first): a token staged since is left for its own turn."""
+        kind, name = split(staged.slot)
+        key = "/data/" + data_key(name, STAGED_FILE).replace("~", "~0").replace("/", "~1")
+        ops = [{"op": "test", "path": key, "value": staged.raw}, {"op": "remove", "path": key}]
+        try:
+            self._client._call(
+                "PATCH",
+                f"{self._path}/{secret_name(kind)}",
+                ops,
+                absent=(404, 422),
+                accept=METADATA_ONLY,
+                content=JSON_PATCH,
+            )
+        except JobsError as error:
+            raise CredentialStoreError(str(error)) from None
+
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
-        data[data_key(name, SEAL_FILE)] = data[data_key(name, FENCE_FILE)] = None
+        data[data_key(name, SEAL_FILE)] = None
         labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
-        labels[GENERATION + name] = labels[SEALED + name] = labels[FENCE + name] = None
+        labels[GENERATION + name] = labels[SEALED + name] = None
         self._patch(kind, name, {"metadata": {"labels": labels}, "data": data})
-
-    def admit(self, slot: str, fence: str) -> None:
-        """Admit the sign-in flow ``fence`` to write ``slot`` (`FENCE`): from this patch on, a
-        fenced write of any other flow is refused. Kernel-side, before the flow's Job starts.
-        Itself a fenced write (`_patch`): a request of it that lands late, after a removal or
-        a replacement of the slot (or its own retry), is refused, so it never restores a fence
-        that would let that flow's Job write there again."""
-        kind, name = split(slot)
-        patch = {
-            "metadata": {"labels": {FENCE + name: fence}},
-            "data": {data_key(name, FENCE_FILE): base64.b64encode(fence.encode()).decode()},
-        }
-        if self._patch(kind, name, patch) is None:
-            raise CredentialStoreError(f"credential Secret {secret_name(kind)} does not exist")
-
-    def _fenced(
-        self,
-        kind: str,
-        name: str,
-        fence: str,
-        labels: Mapping[str, str | None],
-        data: Mapping[str, str | None],
-    ) -> dict[str, Any] | None:
-        """One JSON patch (RFC 6902) of ``labels`` and ``data`` (None: removed) whose first
-        operation tests that the fence label names ``fence``: the API server applies all of it
-        or none, against the Secret as it is when the request lands. A key set to None is
-        added empty then removed, so its removal never depends on its being there."""
-
-        def at(part: str, key: str) -> str:
-            return f"/{part}/" + key.replace("~", "~0").replace("/", "~1")
-
-        ops: list[dict[str, Any]] = [
-            {"op": "test", "path": at("metadata/labels", FENCE + name), "value": fence}
-        ]
-        for part, values in (("metadata/labels", labels), ("data", data)):
-            for key, value in values.items():
-                if value is None:
-                    ops += [
-                        {"op": "add", "path": at(part, key), "value": ""},
-                        {"op": "remove", "path": at(part, key)},
-                    ]
-                else:
-                    ops.append({"op": "add", "path": at(part, key), "value": value})
-        path = f"{self._path}/{secret_name(kind)}"
-        try:
-            return self._client._call(
-                "PATCH", path, ops, absent=404, accept=METADATA_ONLY, content=JSON_PATCH
-            )
-        except JobsError as error:
-            # 422: the test failed (another write moved the fence): this write is refused.
-            raise CredentialStoreError(str(error)) from None
 
     def seal(self, slot: str, generation: str | None) -> str | None:
         """Seal the write of a credential whose generation is ``generation`` (None: a write
@@ -342,9 +354,9 @@ def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any
 
 
 def _slot_state(name: str, labels: Mapping[str, str]) -> tuple[str | None, ...]:
-    """What a fenced write (`_patch`) holds still of credential ``name``: its last write (stamp,
-    generation), the revision that write named and its sign-in fence."""
-    return tuple(labels.get(p + name) for p in (STAMP, GENERATION, REVISION, FENCE))
+    """What a conditional write (`_patch`) holds still of credential ``name``: its last write
+    (stamp, generation) and the revision that write named."""
+    return tuple(labels.get(p + name) for p in (STAMP, GENERATION, REVISION))
 
 
 def _seal_of(name: str, labels: Mapping[str, str]) -> str | None:

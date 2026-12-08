@@ -50,6 +50,7 @@ from sortyard.api.handlers import (
 )
 from sortyard.api.store import ApiError, Doc, forbidden, unprocessable
 from sortyard.secrets import CredentialStore, CredentialStoreError
+from sortyard.secrets import revision as slot_revision
 from sortyard.secrets.capacity import marked
 from sortyard.secrets.slots import KINDS, keys_of, slugify, split
 
@@ -251,7 +252,12 @@ def set_credential(req: Request) -> Reply:
     # fail and roll back the audit of a write that was made.
     # The resolver's registry (sortyard.credential_precedence): a workspace-shared credential.
     credential_precedence.register_shared(req.conn, req.workspace_id, slot)
-    written = _call(lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()}))
+    # The write is a compare-and-set on the slot's revision (R3), in this transaction.
+    written, _ = fenced(
+        req,
+        slot,
+        lambda: _call(lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()})),
+    )
     found = {"name": name, **written}
     return Reply(200 if existed else 201, _entry(kind, found, {slot: req.actor}))
 
@@ -283,9 +289,8 @@ def remove_credential(req: Request) -> Reply:
         raise store.not_found("credential", slot)
     if not described["set"]:
         raise store.not_found("credential", slot)
-    # A sign-in that may still write there keeps the slot until it has ended; a Claude Job
-    # whose flow ended unseen by the channel is stopped first (it then never writes).
-    credential_precedence.check_no_sign_in(req.conn, slot, access.claude, revision)
+    # A sign-in still running for this slot does not hold the removal: the removal bumps the
+    # slot's revision (`fenced` below), so that sign-in's store is refused whenever it lands.
     store.record(
         req.conn,
         req.workspace_id,
@@ -298,5 +303,21 @@ def remove_credential(req: Request) -> Reply:
         after=None,
     )
     credential_precedence.forget_shared(req.conn, req.workspace_id, slot)
-    _call(lambda: credentials.remove(slot))
+    # The removal bumps the slot's revision and leaves a tombstone (R3): a write of any
+    # earlier revision (a sign-in's late store, a retry, a refresh) is refused from now on.
+    fenced(req, slot, lambda: _call(lambda: credentials.remove(slot)), delete=True)
     return Reply(204)
+
+
+def fenced(
+    req: Request, slot: str, store_write: Callable[[], Any], *, delete: bool = False
+) -> tuple[Any, int]:
+    """A write of ``slot`` from the API, as a compare-and-set on its revision (R3) in the
+    request's transaction (`sortyard.secrets.revision.write`): 409 when another workspace
+    holds the slot."""
+    try:
+        return slot_revision.write(
+            req.conn, slot, req.workspace_id, None, store_write, delete=delete
+        )
+    except slot_revision.Refused as refused:
+        raise store.conflict(str(refused), refused.code) from None
