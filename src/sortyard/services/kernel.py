@@ -375,6 +375,8 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
         stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # SY-DEC-028 (4).1: each Job attempt's use of the stored credential it was made with.
+        credential_use=credential_precedence.credential_uses(connect),
         connect=connect,
         lanes=settings.lanes,
         github=github,

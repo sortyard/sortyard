@@ -164,9 +164,6 @@ def test_case_1_a_worker_action_on_a_direct_run_records_service_account_principa
         _worker_did(w, "TPR1", "building", alice, None, build)
         (entered,) = _moves(w, "TPR1", entered="building")
         assert _parties(entered)[1:] == (_principal(alice), None, build["id"])
-        (use,) = _uses(w, build["id"])
-        assert _parties(use) == (WORKER, _principal(alice), None, build["id"])
-        assert _parties(use["event"]) == _parties(use)
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"))
 
@@ -198,9 +195,8 @@ def test_case_2_acting_identities_of_one_principal_are_told_apart(tmp_path: Any)
             build = _first(w, token, item)
             assert (build["principal_id"], build["acting_identity_id"]) == (alice, ids[which])
             _worker_did(w, item, "building", alice, ids[which], build)
-            (use,) = _uses(w, build["id"])
-            assert _parties(use) == (WORKER, _principal(alice), ids[which], build["id"])
-            seen.add((use["acting_identity_id"], use["run_id"]))
+            (left,) = _moves(w, item, left="building")
+            seen.add((left["acting_identity_id"], left["run_id"]))
         assert len(seen) == 2 and len({identity for identity, _ in seen}) == 2
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"))
@@ -229,8 +225,6 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
         (entered,) = _moves(w, "TPR3", entered="reviewing")
         assert _parties(entered)[1:] == (_principal(alice), None, review["id"])
         _worker_did(w, "TPR3", "reviewing", alice, None, review)
-        (use,) = _uses(w, review["id"])
-        assert _parties(use) == (WORKER, _principal(alice), None, review["id"])
         assert review["id"] != build["id"]
 
     # The review finds something: the reviewer's report leaves the review stay for a fix.
@@ -244,12 +238,12 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
 
 
 @requires_postgres
-def test_case_4_credential_use_records_credential_id_scope_and_both_parties(
+def test_case_4_a_credential_resolved_for_a_run_but_not_given_to_its_job_is_not_recorded_used(
     tmp_path: Any,
 ) -> None:
-    """CASE 4: each credential use names the credential by id and scope (never its value)
-    and both parties: Alice's personal key on the build, the workspace's shared Codex
-    subscription on the review."""
+    """CASE 4: Alice's personal key is what her build run resolves to, but the kernel's Jobs
+    here run on the lane's secrets (no stored credential reaches a Job): no use of her key, or
+    of any stored credential, is recorded for the run. What is recorded is what a Job got."""
     folk: People = {}
 
     def flow(w: Any) -> list[str]:
@@ -261,21 +255,91 @@ def test_case_4_credential_use_records_credential_id_scope_and_both_parties(
         return [_admit(w, token, "TPR4")]
 
     def check(w: Any) -> None:
-        alice, token = folk["alice"]
+        _, token = folk["alice"]
         build = _first(w, token, "TPR4")
-        review = _first(w, token, "TPR4", "reviewing")
-        for run, credential, scope in (
-            (build, folk["mine"][0], "personal"),
-            (review, "byos/codex/team", "workspace"),
-        ):
-            (use,) = _uses(w, run["id"])
-            assert _parties(use) == (WORKER, _principal(alice), None, run["id"])
-            assert use["object"] == {"kind": "credential", "id": credential}
-            assert (use["after"]["credential_id"], use["after"]["credential_scope"]) == (
-                credential,
-                scope,
-            )
-            assert "sk-flow" not in json.dumps(use)  # the value is never recorded
-            assert _parties(use["event"]) == _parties(use)
+        assert build["credential_id"] == folk["mine"][0]  # resolved, not what the Job ran on
+        assert _uses(w, build["id"]) == []
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"))
+
+
+@requires_postgres
+def test_case_4_each_job_attempt_records_the_credential_it_ran_on_with_both_parties() -> None:
+    """CASE 4: each worker Job attempt of a run records the stored credential that Job was
+    made with, by id and scope (never its value), by the worker's service account on behalf of
+    the run's principal, with its acting identity and the run: a capacity failover to another
+    credential is a second use, of that credential, on the same run (the lane's launcher on
+    the strict Kubernetes fake and the store's credentials)."""
+    from datetime import UTC, datetime
+
+    from psycopg.types.json import Jsonb
+
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.api_harness import INSTALLATION
+    from tests.test_lane_worker import TENANT, call, result, stored_world
+
+    for connect in kernel_db.database():
+        with stored_world(connect) as (w, store):
+            w.stored["build"] = ("claude", "opus", None)
+            store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"sk-USED-ONE"})
+            store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"sk-USED-TWO"})
+            run_id = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            with connect() as conn:
+                ws = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+                conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
+                alice_id = p.ensure_principal(conn, "https://idp.example", "alice")
+                owner = p._make_owner(conn, TENANT, alice_id)
+                identity = p.create_identity(conn, owner, "agent", "alice-one", owner.rights).id
+                cp.bind_run(
+                    conn,
+                    workspace_id=TENANT,
+                    item_id="ITEM-1",
+                    stage="build",
+                    principal_id=alice_id,
+                    acting_identity_id=identity,
+                    action="start",
+                    run_id=run_id,
+                )
+            launcher = w.launcher()
+            launcher._used = cp.credential_uses(connect)  # as the kernel's runtime builds it
+            deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+            stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+            first = job_name(TENANT, "ITEM-1", 1)
+            assert launcher.launch(stay) is None
+            assert launcher.launch(stay) is None  # launched again: the same attempt, once
+            reset = datetime.fromtimestamp(w.now + 7200, UTC).isoformat()
+            w.cluster.finish(first, result("capacity", reset=reset))
+            w.now += 600
+            assert launcher.observe(stay) is None  # handed on to `spare`, same stay
+
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+                    " AND action = 'use' AND doc ->> 'run_id' = %s ORDER BY recorded_at, id",
+                    [TENANT, run_id],
+                ).fetchall()
+                uses = [row[0] for row in rows]
+                found = [
+                    conn.execute(
+                        "SELECT doc FROM sortyard.event WHERE doc -> 'refs' ? %s",
+                        [f"audit-log:{use['id']}"],
+                    ).fetchone()
+                    for use in uses
+                ]
+            assert all(row is not None for row in found)
+            events = [row[0] for row in found if row is not None]
+            alice = (WORKER, _principal(alice_id), identity, run_id)
+            assert [u["object"]["id"] for u in uses] == [
+                "byok/anthropic/default",
+                "byok/anthropic/spare",
+            ]
+            for attempt, (use, event) in enumerate(zip(uses, events, strict=True)):
+                assert _parties(use) == alice and _parties(event) == alice
+                assert use["object"]["kind"] == "credential"
+                named = {"credential_id": use["object"]["id"], "credential_scope": "workspace"}
+                assert {k: use["after"][k] for k in named} == named
+                assert use["after"]["attempt"] == attempt
+                assert {k: event["facts"][k] for k in named} == named
+                assert "sk-USED" not in json.dumps([use, event])

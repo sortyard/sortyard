@@ -1178,6 +1178,11 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
     return "fixed" if committed or outcome == "fixed" else "replied"
 
 
+#: Records a Job attempt's use of its stored credential: (tenant, item, stage, dispatch,
+#: attempt, Job name, the credential the Job holds with its provider).
+CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
+
+
 class Launcher:
     """The `executor` and `reviewer` owners and their observer. `clock` gives the time in
     seconds, for the age of a token."""
@@ -1200,8 +1205,12 @@ class Launcher:
         holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        used: CredentialUse | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Records each Job attempt's use of the stored credential it was made with (SY-DEC-028
+        # (4).1): what the Job holds, not what was resolved for its run. None: none recorded.
+        self._used = used
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
         # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
@@ -1417,6 +1426,13 @@ class Launcher:
             return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
+        if self._used is not None and chosen.get("credential"):
+            # The Job is made: the credential it holds, by the attempt (a failover's its own).
+            held = self._jobs.get(name)
+            kept = (_kept(held) if held else {}) or chosen
+            if credential := kept.get("credential"):
+                used = {**credential, "provider": kept.get("provider")}
+                self._used(tenant, item, MODES[state], dispatch, attempt, name, used)
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}

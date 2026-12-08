@@ -742,7 +742,7 @@ def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> di
         " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id,"
         " (a.doc ->> 'ts')::timestamptz AS at, a.action IS DISTINCT FROM 'delete' AS wrote"
         " FROM sortyard.audit_log a WHERE a.doc -> 'object' ->> 'kind' = 'credential'"
-        " AND a.doc -> 'object' ->> 'id' = ANY(%s)"
+        " AND a.doc -> 'object' ->> 'id' = ANY(%s) AND a.action IN ('create', 'update', 'delete')"
         " UNION ALL"
         " SELECT s.slot, f.workspace_id, f.created_at, true"
         " FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
@@ -1300,9 +1300,7 @@ def record_stage_run(
                 action="start",
                 run_id=run_id,
             )
-    resolution = resolve_run(conn, run.id, secrets=secrets)
-    record_credential_use(conn, run, resolution)
-    return run, resolution
+    return run, resolve_run(conn, run.id, secrets=secrets)
 
 
 #: The service account a stage run's worker Job acts as (the `sortyard-worker` entry point):
@@ -1322,40 +1320,66 @@ def run_parties(run: Run) -> dict[str, Any]:
     }
 
 
-def record_credential_use(conn: Conn, run: Run, resolution: Resolution) -> None:
-    """The use of the credential ``run`` resolved to, recorded once per run and credential:
-    an AuditLog entry (action ``use``) and its Event naming the credential by id and scope
-    (never its value), by the worker's service account on behalf of the run's principal, with
-    its acting identity and the run. Nothing is recorded for a run that uses no credential."""
-    if resolution.credential_id is None:
-        return
+def record_credential_use(
+    conn: Conn,
+    *,
+    workspace_id: str,
+    item_id: str,
+    stage: str,
+    dispatch: int,
+    attempt: int,
+    job: str,
+    credential: Mapping[str, Any],
+) -> bool:
+    """A worker Job attempt's use of the stored credential it was made with (``credential``:
+    the launcher's choice the Job holds, its ``slot`` the credential's id), recorded once per
+    attempt: an AuditLog entry (action ``use``) and its Event naming the credential by id and
+    scope (never its value), by the worker's service account on behalf of the principal the
+    stay's run is bound to, with its acting identity and the run, from the run's stored binding.
+    What the resolver chose is not what is recorded: only what a Job was made to run on.
+    Nothing is recorded for a Job on no stored credential or a stay whose run has no binding;
+    answers whether a use was recorded."""
+    slot = str(credential.get("slot") or "")
+    if not slot or stage not in MODEL_STAGES:
+        return False
+    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    if run is None:
+        return False
     used = conn.execute(
         "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'use'"
-        " AND doc ->> 'run_id' = %s AND doc -> 'object' ->> 'id' = %s LIMIT 1",
-        [run.workspace_id, run.id, resolution.credential_id],
+        " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
+        [run.workspace_id, run.id, job],
     ).fetchone()
     if used is not None:
-        return
+        return False
+    row = conn.execute(
+        "SELECT scope FROM sortyard.model_credential WHERE id = %s", [slot]
+    ).fetchone()
+    # A slot the registry has no row for is the store's own: the credential workspace's.
+    scope = WORKSPACE if row is None else str(row[0])
+    named = {"credential_id": slot, "credential_scope": scope}
     store.record(
         conn,
         run.workspace_id,
         dict(WORKER),
         "credential",
-        resolution.credential_id,
+        slot,
         action="use",
         transition="use",
         before=None,
         after={
-            "credential_id": resolution.credential_id,
-            "credential_scope": resolution.scope,
-            "credential_step": resolution.step,
-            "provider": resolution.provider,
+            **named,
+            "provider": credential.get("provider"),
             "stage": run.stage,
             "item_id": run.item_id,
+            "attempt": attempt,
+            "job": job,
         },
+        facts={**named, "attempt": attempt},
         channel="system",
         **run_parties(run),
     )
+    return True
 
 
 def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
@@ -1400,3 +1424,33 @@ def stage_runs(
         return None if got is None else run_record(*got)
 
     return stage_run
+
+
+def credential_uses(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], bool]:
+    """The lane launcher's `used` (sortyard.lane.worker.CredentialUse): `record_credential_use`
+    of a worker Job attempt just made, in its own transaction."""
+
+    def used(
+        tenant: str,
+        item: str,
+        stage: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        credential: Mapping[str, Any],
+    ) -> bool:
+        with connect() as conn:
+            return record_credential_use(
+                conn,
+                workspace_id=tenant,
+                item_id=item,
+                stage=stage,
+                dispatch=dispatch,
+                attempt=attempt,
+                job=job,
+                credential=credential,
+            )
+
+    return used
