@@ -137,8 +137,11 @@ _WORKER_KEYS = {
     "agents",
     "secrets",
     "providers",
+    "doctrine",
 }
 _WORKER_KEYS |= {"services"}
+# The runner doctrine's text is put in every brief (a ConfigMap holds a brief: 1 MiB at most).
+DOCTRINE_LIMIT = 32_000
 
 
 class SettingsError(Exception):
@@ -161,6 +164,10 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        if "doctrine" in raw:  # the runner doctrine's text, which every brief carries
+            if not isinstance(raw["doctrine"], str) or len(raw["doctrine"]) > DOCTRINE_LIMIT:
+                raise ValueError(f"doctrine is text of at most {DOCTRINE_LIMIT} characters")
+            options["doctrine"] = raw["doctrine"]
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         for name, template in providers.items():  # kinds the store knows, file kinds placed
             for kind in template.credentials:

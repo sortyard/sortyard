@@ -165,6 +165,9 @@ ttl = {{ int . }}
 {{- with $w.tokenAgeSeconds }}
 token-age = {{ int . }}
 {{- end }}
+{{- with $w.doctrine }}
+doctrine = {{ toJson . }}
+{{- end }}
 
 [agents]
 {{- range $mode := list "build" "fix" "review" }}

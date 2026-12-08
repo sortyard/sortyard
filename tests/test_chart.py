@@ -903,6 +903,10 @@ def replace_jobs_free(settings: kernel.Settings) -> kernel.Settings:
     return replace(settings, kube_url="http://kube.invalid", kube_token_file=os.devnull)
 
 
+# The runner doctrine as a deployment gives it: markdown with quotes, brackets and newlines.
+DOCTRINE_TEXT = '# Doctrine\n\n- **R1. One "credential".** <one> place & no other.\n'
+
+
 def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_values_mounted_as_files(  # noqa: E501
     tmp_path: pathlib.Path,
 ) -> None:
@@ -919,6 +923,7 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
             "deadlineSeconds": 900,
             "ttlSeconds": 60,
             "tokenAgeSeconds": 120,
+            "doctrine": DOCTRINE_TEXT,
             "secrets": {"MODEL_API_KEY": {"secret": "models", "key": "api-key"}},
             "services": {"cluster-api": "http://cluster-api.test/healthz"},
         },
@@ -943,6 +948,7 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
         deadline=900,
         ttl=60,
         token_age=120,
+        doctrine=DOCTRINE_TEXT,
     )
     assert settings.github_api_url == "http://github.test"
     assert settings.github_app_key == PEM
