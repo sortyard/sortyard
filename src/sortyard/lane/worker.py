@@ -601,18 +601,34 @@ def model_variables(kinds: Sequence[str]) -> frozenset[str]:
     return frozenset(found)
 
 
+def model_sources(config: WorkerConfig) -> frozenset[tuple[str, str]]:
+    """Every Secret and key this deployment reads a model credential from, by its own mappings:
+    the one any model credential name (`MODEL_NAMES`) is read from here, mapped or by default
+    (`model-api-key/MODEL_API_KEY`...), and the one every configured mapping (`secrets`: a lane's
+    or a template's name, under any alias) reads when the name or the key it reads is a model
+    credential's (an alias `LLM_KEY` of `deployment-shared/OPENAI_API_KEY`)."""
+    found = {config.secret_ref(n) for n in MODEL_NAMES}
+    found |= {
+        (secret, key)
+        for name, (secret, key) in config.secrets.items()
+        if name in MODEL_NAMES or key in MODEL_NAMES
+    }
+    return frozenset(found)
+
+
 def known_model_source(config: WorkerConfig, secret: str, key: str | None = None) -> bool:
     """Whether `secret`'s `key` (no key: any key of it, an envFrom import) is one of the places
     this deployment is known to keep a model credential, whatever a declaration says: a Secret
     of the credential store (`CREDENTIAL_SECRET_PREFIX`: every byok/* and byos/* kind), the
     `models` Secret (the documented `MODEL_API_KEY: {secret: models, key: api-key}` mapping),
-    a key that is a model credential name, or the Secret and key any model credential name
-    (`MODEL_NAMES`) is read from here, mapped or by default (`model-api-key/MODEL_API_KEY`...)."""
+    a key that is a model credential name, or a Secret and key the deployment's own mappings
+    read a model credential from (`model_sources`). A whole Secret is one when any key of it is:
+    an import takes every key, so one known model credential in it makes the import one."""
     if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret == MODELS_SECRET:
         return True
     if key in MODEL_NAMES:
         return True
-    sources = [config.secret_ref(n) for n in MODEL_NAMES]
+    sources = model_sources(config)
     if key is None:
         return any(secret == s for s, _ in sources)
     return (secret, key) in sources
@@ -623,13 +639,19 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     model credential: the one rule, an allowlist on what the entry reads, never on what it is
     called. It passes only when it reads a source the deployment declares holds no model
     credential (`WorkerConfig.plain`: a whole Secret, or one Secret's key) that is no known
-    model credential source (`known_model_source`), under a name no model credential has. Every
-    other entry (an alias of an API key under a Secret and key of any naming, an import of a
-    Secret not declared whole, a ConfigMap import, a plain value under a model credential's
-    name) is left off: what an undeclared Secret holds is not known here, so it may be one."""
-    if "secretRef" in entry:  # envFrom: every key of the Secret, under any prefix
-        secret = str((entry.get("secretRef") or {}).get("name", ""))
+    model credential source (`known_model_source`), under a name no model credential has. A
+    whole Secret declared plain that is known to hold a model credential under some key (a
+    mapping reads one from it) is declared for none of its keys: only a `<secret>/<key>`
+    declaration passes one of them, and an import of it never passes. Every other entry (an
+    alias of an API key under a Secret and key of any naming, an import of a Secret not
+    declared whole, a ConfigMap import, a plain value under a model credential's name) is left
+    off: what an undeclared Secret holds is not known here, so it may be one."""
+
+    def whole(secret: str) -> bool:
         return secret in config.plain and not known_model_source(config, secret)
+
+    if "secretRef" in entry:  # envFrom: every key of the Secret, under any prefix
+        return whole(str((entry.get("secretRef") or {}).get("name", "")))
     if "configMapRef" in entry:
         return False
     if str(entry.get("name", "")) in MODEL_NAMES:
@@ -638,7 +660,7 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     if ref is None:
         return "valueFrom" not in entry  # a plain value; any other source is not known
     secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-    declared = secret in config.plain or f"{secret}/{key}" in config.plain
+    declared = whole(secret) or f"{secret}/{key}" in config.plain
     return declared and not known_model_source(config, secret, key)
 
 

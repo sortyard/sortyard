@@ -14,14 +14,23 @@ time):
   reads it, clears it, and types it into the CLI;
 - the token the CLI prints, read only as a whole line, goes straight to the credential store
   (`byos/claude/<name>`, a merge patch of `sortyard-credential-byos-claude`, its revision the
-  flow, conditional on the Secret's version read while the flow holds `storing`): never into
-  an annotation, a log line, the termination message or anything the API reads.
+  flow): never into an annotation, a log line, the termination message or anything the API
+  reads.
 
 Every write to the channel, by the API, the kernel service or the Job, is conditional (`swap`):
 on what the channel says (its flow and state) and on the version read, so writes never cross.
 A Job whose flow was cancelled, or that outlived it, writes nothing more; it claims `storing`
 before it writes the token, and after that the API no longer cancels. A new flow takes the
-channel only once the last one is `complete`, `failed` or `stopped` (its Job deleted).
+channel only once the last one's Job can no longer write the store (`may_write`).
+
+The write fence (`may_write`): a Job's write of the credential Secret is a single patch with no
+precondition (the Job's account may only patch that Secret, and Jobs of earlier images make the
+same patch), so what the Job itself reports (`failed` after its patch timed out) does not say
+the patch will not land. A flow's Job may write until it has `complete`d (its one write was
+answered), was cancelled before it could claim the write (`cancelled`, `stopped`), or the
+kernel service saw its pod end and then `LANDS_SECONDS` pass, the longest a request the Job
+sent can take to land (`ended` names the flow). Removing a credential (`check_no_sign_in`) and
+starting the next sign-in (`ApiChannel.request`) both wait on it.
 
 The Job's service account may get and patch the channel Secret and patch the credential Secret
 of its kind, nothing else. Legacy reference: k3s-harness control-plane/auth.py claude_start,
@@ -74,6 +83,25 @@ ACTIVE = ("requested", "starting", "awaiting_code", "verifying", "storing", "can
 #: The channel is free for a new flow in these (or with no flow at all).
 IDLE = ("complete", "failed", "stopped")
 _TRIES = 5
+#: How long after a sign-in Job's pod ended a request it sent may still land: the API server
+#: ends a request it has not answered within a minute (its default request timeout); a margin
+#: on top.
+LANDS_SECONDS = 90
+
+
+def may_write(notes: Mapping[str, str]) -> bool:
+    """Whether the Job of the flow the channel serves (``notes``, as `notes_of`) may still
+    write the credential store: the one fence of a Claude sign-in's write, whatever image the
+    Job runs. Not once it has completed (its write was answered), nor once it was cancelled
+    before it claimed the write (a cancel is conditional on the flow not `storing`), nor once
+    the kernel service confirmed its pod ended `LANDS_SECONDS` ago (`ended` names the flow).
+    Otherwise it may: `failed` as the Job reported it says nothing of a patch that timed out."""
+    flow = notes.get("flow")
+    if not flow:
+        return False
+    if notes.get("state") in ("complete", "cancelled", "stopped"):
+        return False
+    return notes.get("ended") != flow
 
 
 def notes_of(found: dict[str, Any] | None) -> dict[str, str]:
@@ -138,13 +166,6 @@ class Channel:
         if not done:
             raise SignInError("the sign-in was cancelled")
 
-    def holds(self, state: str) -> bool:
-        """Whether the channel still says this flow is in `state` (metadata only)."""
-        found = self._client._call(
-            "GET", f"{self._client._core}/secrets/{CHANNEL}", absent=404, accept=METADATA_ONLY
-        )
-        return self._mine((state,))(notes_of(found))
-
     def take_code(self) -> str | None:
         """The code the API wrote for this flow, cleared as it is taken; None when none yet."""
         done, found = swap(
@@ -191,8 +212,11 @@ class ApiChannel:
             "state": "requested",
             "authorize-url": None,
             "reason": None,
+            "job-ended": None,
+            "ended": None,
         }
-        free = lambda n: not n.get("flow") or n.get("state") in IDLE  # noqa: E731
+        # Free once the last flow is over and its Job can no longer write (`may_write`).
+        free = lambda n: not n.get("flow") or (n.get("state") in IDLE and not may_write(n))  # noqa: E731
         return self._swap(free, notes, {CODE_KEY: None})
 
     def notes(self) -> dict[str, str]:
@@ -384,18 +408,11 @@ def sign_in(
         channel.report("storing", after=("verifying",), reason="")
         (key,) = keys_of(KIND)
         try:
-            # The write names the flow, so the status the API records is bound to it; and it is
-            # fenced (`put_fenced`): bound to the credential Secret's version read while this
-            # flow holds `storing`, when no removal of the slot is let through. A removal or
-            # replacement made after this Job gave up (a timeout reported as failed, its patch
-            # maybe still in flight) changed that version, so the patch can no longer land.
-            store.put_fenced(
-                f"{KIND}/{name}",
-                {key: token.group(1).encode()},
-                channel.flow,
-                lambda: channel.holds("storing"),
-            )
-        except (CredentialStoreError, JobsError, ValueError):
+            # The write names the flow, so the status the API records is bound to it. A patch
+            # only (the account may not read the Secret); a removal waits until it can no
+            # longer land (`may_write`), however this Job ends.
+            store.put(f"{KIND}/{name}", {key: token.group(1).encode()}, revision=channel.flow)
+        except (CredentialStoreError, ValueError):
             raise SignInError("the credential store refused the token") from None
         return "signed in: the token is stored"
     finally:

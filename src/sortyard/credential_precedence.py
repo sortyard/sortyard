@@ -660,13 +660,10 @@ class SignInChannel(Protocol):
     def cancel(self, flow: str) -> bool: ...
 
 
-#: The channel states in which a Claude sign-in Job may still write the store: before it
-#: claims `storing` it may claim it (a conditional write on the channel), and in `storing` it
-#: writes. In any other (`cancelled`, `complete`, `failed`, `stopped`) it writes nothing more.
-JOB_MAY_WRITE = ("requested", "starting", "awaiting_code", "verifying", "storing")
-#: Of those, the ones a removal cancels (`ClaudeChannel.cancel`): before an approval code was
-#: accepted. A Job `verifying` holds the person's accepted code and is about to claim the write
-#: (`storing`): it refuses the removal, as a storing one does, until it ends.
+#: Of the channel states in which a Claude sign-in Job may still write (`may_write`), the ones
+#: a removal cancels (`ClaudeChannel.cancel`): before an approval code was accepted. A Job
+#: `verifying` holds the person's accepted code and is about to claim the write (`storing`): it
+#: refuses the removal, as a storing one does, until it can no longer write.
 JOB_CANCELLABLE = ("requested", "starting", "awaiting_code")
 
 
@@ -675,18 +672,21 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     (409 `sign_in_pending`), whatever the flow's row says, by asking what can write.
 
     A Codex sign-in writes from the API's own poll: its flow, while pending, refuses. A Claude
-    sign-in's Job writes the store directly, in no transaction of the API's: the Claude sign-in
-    ``channel`` says whether it still may (`JOB_MAY_WRITE`), so a flow whose row is still
-    pending (no client polled it to its end) but whose Job has completed, failed or been
-    stopped refuses nothing, and one whose row a listing marked expired while its Job stores
-    refuses. A Job whose flow has ended (its row no longer pending) and that has not accepted a
-    code is cancelled here, a conditional write on the channel after which it never writes;
-    one that won that race, or that has accepted a code (`verifying`) or holds `storing`,
-    refuses the removal, and so does a pending flow's Job that may still write. A Job's write
-    is fenced on the credential Secret's version (`KubernetesCredentialStore.put_fenced`): a
-    write it gave up on (failed) cannot land after the removal let through here.
+    sign-in's Job writes the store directly, in no transaction of the API's, by a patch with no
+    precondition (as Jobs of earlier images do): the Claude sign-in ``channel`` says whether
+    it still may, by the one fence of its writes (`claude_signin.may_write`): until it has
+    completed, was cancelled before claiming the write, or the kernel service confirmed its pod
+    ended long enough ago that nothing it sent can still land. So a Job that reported `failed`
+    (its write timed out, maybe still in flight) refuses until then, whatever its row says;
+    and a new sign-in takes the channel only once the last one's Job is past that fence, so a
+    Job of this slot that may still write is always the one the channel serves. A Job whose
+    flow has ended (its row no longer pending) and that has not accepted a code is cancelled
+    here, a conditional write on the channel after which it never writes; one that won that
+    race, or that has accepted a code (`verifying`) or holds `storing`, refuses the removal.
     Without a channel (not the kubernetes store) a pending Claude flow refuses as a Codex one.
     Under the slot's lock. One answer whoever's flow it is."""
+    from sortyard.services.claude_signin import may_write
+
     store_kind, _, name = slot.rpartition("/")
     claude = store_kind == STORE_KIND[("claude", SUBSCRIPTION)]
     pending = {
@@ -704,11 +704,11 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     try:
         notes = channel.notes()
         flow, state = notes.get("flow") or "", notes.get("state") or ""
-        if notes.get("name") != name or state not in JOB_MAY_WRITE:
-            return  # no Job of this slot may write: a pending row's Job has ended
+        if notes.get("name") != name or not may_write(notes):
+            return  # no Job of this slot may write: the last one is past the fence
         if flow not in pending and state in JOB_CANCELLABLE and channel.cancel(flow):
             notes = channel.notes()
-            if notes.get("flow") != flow or notes.get("state") not in JOB_MAY_WRITE:
+            if notes.get("flow") != flow or not may_write(notes):
                 return
     except CredentialStoreError as error:
         raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
@@ -858,13 +858,15 @@ def unregistered_foreign(
     )
 
 
-def foreign_slot(
-    conn: Conn, workspace_id: str, slot: str, revision: str | None = None
-) -> str | None:
+def foreign_slot(conn: Conn, workspace_id: str, slot: str, revision: str | None) -> str | None:
     """Why ``slot`` is not ``workspace_id``'s to write or remove as a shared credential: it is
     registered as a personal credential, or as another workspace's (a backing store reused
     after the credential workspace changed); None when it is not. One answer for each: which
-    of the two, and whether a value is stored there, is not the workspace's to learn."""
+    of the two, and whether a value is stored there, is not the workspace's to learn.
+
+    ``revision`` is the store's revision of the value at ``slot`` as read under the slot's
+    lock (None: nothing stored, or no revision): every caller states it, read at the point of
+    its write, since the flow it names decides over any registry row (`revision_owners`)."""
     row = conn.execute(
         "SELECT scope, workspace_id FROM sortyard.model_credential WHERE id = %s", [slot]
     ).fetchone()
@@ -888,7 +890,7 @@ NOT_SHARED = (
 
 
 def check_shared_slot(
-    conn: Conn, workspace_id: str, slot: str, *, stored: bool, revision: str | None = None
+    conn: Conn, workspace_id: str, slot: str, *, stored: bool, revision: str | None
 ) -> None:
     """Refuse a workspace operation (the credential API, a subscription sign-in) on ``slot``
     when the registry holds it as a personal credential or as another workspace's, or, for a
@@ -930,7 +932,7 @@ def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
     return _credential(row)
 
 
-def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | None = None) -> None:
+def reserve_shared(conn: Conn, workspace_id: str, slot: str, secrets: CredentialStore) -> None:
     """Reserve ``slot`` for the workspace-shared credential a sign-in will write there (a
     Claude sign-in's Job, or a Codex sign-in's poll, writes the store after the flow was
     started, in a transaction of its own): registered as the
@@ -939,14 +941,16 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | Non
     workspace changed) registers it in between and has its value written over. A slot the
     registry holds as another's is refused (`NOT_SHARED`); one already the workspace's is kept as
     it is. `sync_shared` keeps a reservation while a sign-in of its name is on record, and drops
-    it after. Under the registry lock (shared) and the slot's, until the transaction ends.
-    ``revision`` is the store's of the value stored there (`recorded_writers`)."""
+    it after. Under the registry lock (shared) and the slot's, until the transaction ends; the
+    store's revision of the value at ``slot`` (`foreign_slot`) is read from ``secrets`` under
+    them."""
     store_kind, _, name = slot.rpartition("/")
     if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name):
         raise store.unprocessable(f"{slot!r} is no workspace credential slot", "credential_slot")
     provider, kind = OF_STORE_KIND[store_kind]
     lock_for_write(conn)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
+    revision = locked_revision(secrets, slot)
     # One another workspace last wrote, unregistered (stored before the registry), is not
     # reserved over: its value would be written over.
     if foreign_slot(conn, workspace_id, slot, revision) is not None:
@@ -959,6 +963,17 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | Non
     )
     if foreign_slot(conn, workspace_id, slot, revision) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
+
+
+def locked_revision(secrets: CredentialStore, slot: str) -> str | None:
+    """The store's revision of the value at ``slot`` (None when none is stored), read by a
+    caller holding the slot's lock: what `foreign_slot` decides by. 503 when the store fails."""
+    try:
+        found = secrets.describe(slot)
+    except CredentialStoreError as error:
+        raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+    revision = found.get("revision") if found.get("set") else None
+    return revision if isinstance(revision, str) and revision else None
 
 
 def claim_shared(

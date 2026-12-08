@@ -11,7 +11,12 @@ worker namespace, reads the channel's metadata every pass and:
   byos/claude credential Secret, nothing else) and marks the flow `starting`;
 - for a `cancelled` flow, deletes its Job and marks it `stopped`;
 - for a flow whose Job ended without saying how (its deadline, an eviction), marks it
-  `failed`, so the channel is free for the next sign-in.
+  `failed`;
+- for a `failed` flow (as the Job or this loop reported it), records when its Job's pod was
+  seen ended (`job-ended`), and `LANDS_SECONDS` after, that its Job can no longer write the
+  store (`ended`: claude_signin.may_write), the fence a removal of the credential and the next
+  sign-in wait on: a Job that reported failed after its write timed out (whatever its image)
+  may have that write still in flight while its pod runs, and for a while after.
 
 Every write to the channel is conditional (claude_signin.swap), as the API's and the Job's are.
 
@@ -24,11 +29,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sortyard.lane.jobs import METADATA_ONLY, JobsError, KubeJobs
-from sortyard.services.claude_signin import ACTIVE, CHANNEL, notes_of, swap
+from sortyard.services.claude_signin import (
+    ACTIVE,
+    CHANNEL,
+    LANDS_SECONDS,
+    may_write,
+    notes_of,
+    swap,
+)
 
 log = logging.getLogger("sortyard.kernel.sign_in")
 
@@ -87,9 +100,24 @@ def sign_in_job(flow: str, name: str, image: str, account: str, namespace: str) 
     }
 
 
+def _job_ended(job: dict[str, Any] | None) -> bool:
+    """Whether the Job is gone or its pod has ended (succeeded or failed, none active)."""
+    if not job:
+        return True
+    status = job.get("status") or {}
+    return not status.get("active") and bool(status.get("succeeded") or status.get("failed"))
+
+
 class SignInLauncher:
-    def __init__(self, client: KubeJobs, image: str, account: str) -> None:
+    def __init__(
+        self,
+        client: KubeJobs,
+        image: str,
+        account: str,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._client, self._image, self._account = client, image, account
+        self._clock = clock
 
     @classmethod
     def from_env(cls, client: KubeJobs, env: Mapping[str, str]) -> SignInLauncher | None:
@@ -99,12 +127,20 @@ class SignInLauncher:
         )
         return cls(client, image, account) if image and account else None
 
-    def _mark(self, flow: str, was: str, state: str, reason: str | None = None) -> bool:
+    def _mark(
+        self,
+        flow: str,
+        was: str,
+        state: str,
+        reason: str | None = None,
+        **more: str,
+    ) -> bool:
         """Move `flow` from `was` to `state`, only if the channel still says so (a conditional
         write, like the API's and the Job's)."""
         notes: dict[str, str | None] = {"state": state}
         if reason is not None:
             notes["reason"] = reason
+        notes |= {key.replace("_", "-"): value for key, value in more.items()}
         done, _ = swap(
             self._client, lambda n: n.get("flow") == flow and n.get("state") == was, notes
         )
@@ -142,8 +178,29 @@ class SignInLauncher:
             if job and status.get("succeeded"):
                 self._mark(flow, state, "complete")
             elif not job or status.get("failed"):
-                self._mark(flow, state, "failed", "the sign-in Job ended without finishing")
+                self._mark(
+                    flow,
+                    state,
+                    "failed",
+                    "the sign-in Job ended without finishing",
+                    job_ended=f"{flow} {self._clock():.0f}",
+                )
                 log.info("sign-in %s: its Job ended without finishing", flow)
+        elif state == "failed" and may_write(notes):
+            self._fence(flow, notes, path)
+
+    def _fence(self, flow: str, notes: dict[str, str], path: str) -> None:
+        """A failed flow's Job may still write until its pod has ended and `LANDS_SECONDS`
+        have passed (claude_signin.may_write): record when it was seen ended, then that it
+        can no longer write."""
+        seen, _, at = (notes.get("job-ended") or "").partition(" ")
+        if seen != flow or not at.isdigit():
+            if _job_ended(self._client._call("GET", path, absent=404)):
+                self._mark(flow, "failed", "failed", job_ended=f"{flow} {self._clock():.0f}")
+            return
+        if self._clock() >= float(at or 0) + LANDS_SECONDS:
+            self._mark(flow, "failed", "failed", ended=flow)
+            log.info("sign-in %s: its Job can no longer write", flow)
 
     async def run(self, interval: float, sleep: Callable[[float], Awaitable[Any]]) -> None:
         while True:

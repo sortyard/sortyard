@@ -447,6 +447,10 @@ class FakeSecrets:
         self.values.pop(slot, None)
         self.revisions.pop(slot, None)
 
+    def describe(self, slot: str) -> dict[str, Any]:
+        found: dict[str, Any] = {"name": slot.rpartition("/")[2], "set": slot in self.values}
+        return found | ({"revision": self.revisions[slot]} if slot in self.revisions else {})
+
 
 class refused:
     """Expect the block to be refused with ``reason`` (the problem's reason_code)."""
@@ -1171,9 +1175,9 @@ def test_a_shared_slot_of_another_workspace_is_not_this_ones(
     olga = join(conn, "olga", "owner", OTHER_WS)
     theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="team")
     with refused("credential_slot"):
-        cp.check_shared_slot(conn, WS, theirs.id, stored=True)
-    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True)
-    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True)
+        cp.check_shared_slot(conn, WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True, revision=None)
 
 
 @requires_postgres
@@ -1344,19 +1348,19 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     usable, is kept while the flow is on record, and becomes the credential on completion."""
     owner = join(conn, "owen", "owner")
     slot = "byos/claude/signed"
-    cp.reserve_shared(conn, WS, slot)
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
     held = cp.get_credential(conn, slot)
     assert held is not None and (held.workspace_id, held.scope, held.pending) == (
         WS,
         "workspace",
         True,
     )
-    cp.reserve_shared(conn, WS, slot)  # again: kept as it is
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]  # again: kept as it is
     # Another workspace neither registers, reserves nor writes it, nor syncs it in.
     for check in (
         lambda: cp.register_shared(conn, OTHER_WS, slot),
-        lambda: cp.reserve_shared(conn, OTHER_WS, slot),
-        lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False),
+        lambda: cp.reserve_shared(conn, OTHER_WS, slot, FakeSecrets()),  # type: ignore[arg-type]
+        lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False, revision=None),
     ):
         with refused("credential_slot"):
             check()
@@ -1398,7 +1402,7 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     cp.sync_shared(conn, WS, FakeSecrets())  # type: ignore[arg-type]
     assert cp.get_credential(conn, slot) is None
     # Completed: registered, usable.
-    cp.reserve_shared(conn, WS, slot)
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
     assert cp.register_shared(conn, WS, slot).pending is False
 
 
@@ -1420,14 +1424,14 @@ def test_a_refused_slot_never_tells_whose_it_is_or_whether_a_value_is_stored(
     answers = set()
     for slot, stored in ((mine.id, True), (mine.id, False), (theirs.id, True), (empty, False)):
         try:
-            cp.check_shared_slot(conn, WS, slot, stored=stored)
+            cp.check_shared_slot(conn, WS, slot, stored=stored, revision=None)
         except ApiError as error:
             answers.add((error.reason_code, error.detail.replace(repr(slot), "<slot>")))
         else:
             raise AssertionError(f"{slot} was not refused")
     assert len(answers) == 1, answers
-    assert cp.foreign_slot(conn, WS, mine.id) == cp.NOT_SHARED.format(slot=mine.id)
-    assert cp.foreign_slot(conn, WS, theirs.id) == cp.NOT_SHARED.format(slot=theirs.id)
+    assert cp.foreign_slot(conn, WS, mine.id, None) == cp.NOT_SHARED.format(slot=mine.id)
+    assert cp.foreign_slot(conn, WS, theirs.id, None) == cp.NOT_SHARED.format(slot=theirs.id)
 
 
 # --- the fixes of the ninth review of this entry ------------------------------------------
@@ -1488,7 +1492,7 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
         with refused("credential_slot"):
             cp.check_shared_slot(conn, WS, slot, stored=True, revision=secrets.revisions.get(slot))
     with refused("credential_slot"):
-        cp.reserve_shared(conn, WS, signed, "f-legacy")
+        cp.reserve_shared(conn, WS, signed, secrets)  # type: ignore[arg-type]
     assert cp.get_credential(conn, signed) is None
     # The sync adopts what this workspace wrote (or what nothing says another did), and
     # registers the rest as the workspace's that wrote it.
@@ -1541,9 +1545,9 @@ def test_a_sign_in_flow_that_wrote_nothing_does_not_take_a_value_stored_before_t
     assert cp.foreign_slots(conn, WS, stored) == frozenset()
     assert cp.foreign_slots(conn, OTHER_WS, stored) == set(ours)
     for slot in ours:
-        cp.check_shared_slot(conn, WS, slot, stored=True)
+        cp.check_shared_slot(conn, WS, slot, stored=True, revision=stored[slot].get("revision"))
         with refused("credential_slot"):
-            cp.reserve_shared(conn, OTHER_WS, slot)
+            cp.reserve_shared(conn, OTHER_WS, slot, secrets)  # type: ignore[arg-type]
     assert cp.sync_shared(conn, WS, secrets) == ours  # type: ignore[arg-type]
     for slot in ours:
         found = cp.get_credential(conn, slot)

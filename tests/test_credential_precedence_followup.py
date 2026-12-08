@@ -23,6 +23,7 @@ import json
 import pathlib
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -33,11 +34,14 @@ from psycopg.types.json import Jsonb
 from sortyard import principals as p
 from sortyard.api.store import audit
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.services import claude_signin as signin
 from sortyard.services.claude_signin import CHANNEL, Channel, SignInError, notes_of, swap
+from sortyard.services.sign_in_launcher import SignInLauncher, job_name
 from tests.api_harness import OTHER_WS, WS, Api, running_api
 from tests.pg import requires_postgres
 from tests.test_claude_signin import (
     CLAUDE_SECRET,
+    IMAGE,
     KEY,
     START,
     _registered,
@@ -101,12 +105,14 @@ def _signed_in(api: Api, name: str) -> None:
 class _HeldWrite:
     """A sign-in Job's client whose PATCH of the Claude credential Secret is held in flight:
     the request (as sent) is kept, the Job waits until `go`, then its client times out. The
-    cluster gets the request only when `land` sends it, late, as it was sent."""
+    cluster gets the request only when `land` sends it, late, as it was sent. Every call the
+    Job makes on the credential Secret is kept (`calls`): its account may only patch it."""
 
     def __init__(self, cluster: Any) -> None:
         self.cluster = cluster
         self.arrived, self.go = threading.Event(), threading.Event()
         self.sent: list[tuple[str, Any, dict[str, Any]]] = []
+        self.calls: list[str] = []
 
     def client(self) -> Any:
         from sortyard.lane.jobs import JobsError, KubeJobs
@@ -115,6 +121,8 @@ class _HeldWrite:
 
         class Held(KubeJobs):
             def _call(self, method: str, path: str, body: Any = None, **kw: Any) -> Any:
+                if path.endswith("/secrets/sortyard-credential-byos-claude"):
+                    held.calls.append(method)
                 if method == "PATCH" and path.endswith("/secrets/sortyard-credential-byos-claude"):
                     held.sent.append((path, body, kw))
                     held.arrived.set()
@@ -157,15 +165,29 @@ def _run_held_job(cluster: Any, held: _HeldWrite, flow: str, name: str) -> Any:
     return thread, ended
 
 
+def _later(cluster: Any) -> Any:
+    """The kernel service's launcher once nothing a Job whose pod it saw end sent can land."""
+    later = time.time() + signin.LANDS_SECONDS + 1
+    return SignInLauncher(client(cluster), IMAGE, "sy-sortyard-sign-in", clock=lambda: later)
+
+
+def _refused(api: Api, path: str) -> None:
+    refused = api.ws("DELETE", path, "admin")
+    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+
+
 @requires_postgres
 def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write_lands_nowhere(
     api: Api,
 ) -> None:
-    """A rotation by a second sign-in whose real Job's credential write is held in flight: the
-    Job holds `storing` while its write is out, and the removal is refused; its client then
-    times out, it reports the flow failed (its row still pending: nobody polled), and the
-    removal goes through. The held write lands after: on the removed slot, then on the slot
-    signed in again, and it neither recreates nor overwrites it."""
+    """A rotation by a second sign-in whose real Job's credential write (a patch with no
+    precondition, as every image's Job makes it) is held in flight: the removal is refused
+    while the Job holds `storing`; still refused once its client timed out and it reported the
+    flow failed (its row still pending: nobody polled), since its patch may still land; still
+    refused once its pod ended, until nothing it sent can land; and no new sign-in takes the
+    channel meanwhile (that would hide the Job). The held patch lands in that window: it is
+    the sign-in's write, not lost under a removal. Then the removal goes through, the slot is
+    gone, and the Job never touched the credential Secret but by patching it."""
     cluster = cluster_of(api)
     jobs = client(cluster)
     name, path = "rotating", "/credentials/byos/claude/rotating"
@@ -184,10 +206,9 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     assert held.arrived.wait(30), "the Job never wrote the credential"
     # The write is out: the Job holds `storing`, and the removal is refused.
     assert notes_of(cluster.get("secret", CHANNEL))["state"] == "storing"
-    refused = api.ws("DELETE", path, "admin")
-    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+    _refused(api, path)
     # The Job's client gives up on the write (a timeout: its outcome unknown) and reports the
-    # flow failed; the flow's row is still pending, and the removal goes through.
+    # flow failed; the flow's row is still pending. Its patch may still land: refused.
     held.go.set()
     thread.join(timeout=30)
     assert ended == [1]
@@ -197,23 +218,33 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
             "SELECT state FROM sortyard.sign_in_flow WHERE flow_id = %s", (flow,)
         ).fetchone()
     assert row == ("pending",)
+    _refused(api, path)
+    launcher(cluster).pass_once()  # its pod still runs
+    _refused(api, path)
+    # Its pod ends; the kernel service sees it. A request it sent may still land for a while.
+    cluster.finish(job_name(flow), "", 1, container="sign-in")
+    launcher(cluster).pass_once()
+    _refused(api, path)
+    # No other sign-in takes the channel meanwhile, of this name or another.
+    for other in (name, "elsewhere"):
+        busy = api.ws("POST", START, "admin", {"name": other})
+        assert busy.status == 409 and busy.body["reason_code"] == "sign_in_pending", busy.body
+    # The held patch lands in that window: the rotation's token, under no removal.
+    assert held.land() is not None
+    assert _stored(api, name) is not None
+    assert KubernetesCredentialStore(jobs).describe(slot).get("revision") == flow
+    _refused(api, path)
+    # Nothing it sent can land any more: the removal goes through, and the slot is gone.
+    _later(cluster).pass_once()
+    assert notes_of(cluster.get("secret", CHANNEL)).get("ended") == flow
     assert api.ws("DELETE", path, "admin").status == 204
-    assert _stored(api, name) is None and _registered(api, slot) == []
-    # The held write lands now: it does not recreate the slot.
-    assert held.land() is None
     assert _stored(api, name) is None and _registered(api, slot) == []
     listed = api.ws("GET", "/subscriptions", "admin").body
     (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
     assert name not in [c["name"] for c in claude["credentials"]]
-    # Signed in again: the held write does not overwrite the replacement either.
+    # The Job's account may patch the credential Secret, nothing else (the chart's Role).
+    assert held.calls and set(held.calls) == {"PATCH"}, held.calls
     assert poll(api, flow)["state"] in ("failed", "expired")
-    launcher(cluster).pass_once()
-    _signed_in(api, name)
-    replacement = _stored(api, name)
-    assert replacement is not None
-    assert held.land() is None
-    assert _stored(api, name) == replacement
-    launcher(cluster).pass_once()
 
     # Again, with a real Job that has not claimed `storing` yet when its flow is marked expired:
     # the removal stops it, and it never writes.
@@ -237,6 +268,39 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
     assert name not in [c["name"] for c in claude["credentials"]]
     launcher(cluster).pass_once()
+
+
+@requires_postgres
+def test_case_1_a_job_ended_unreported_holds_the_slot_until_its_write_cannot_land(
+    api: Api,
+) -> None:
+    """A sign-in Job that ended without reporting while it stored (its deadline: the kernel
+    service marks the flow failed), as one of an earlier image would: its patch may still be in
+    flight, so the removal is refused until nothing it sent can land, then goes through."""
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    name, path = "deadline", "/credentials/byos/claude/deadline"
+    slot = f"byos/claude/{name}"
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    # The Job claimed the write and sent its patch; then its pod was ended at its deadline.
+    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "storing"})[0]
+    cluster.fail(job_name(flow))
+    launcher(cluster).pass_once()
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "failed"
+    _refused(api, path)
+    launcher(cluster).pass_once()
+    _refused(api, path)
+    # Its patch lands late, inside the window: the sign-in's write, under no removal.
+    KubernetesCredentialStore(jobs).put(slot, {KEY: b"sk-ant-oat01-late"}, revision=flow)
+    _refused(api, path)
+    _later(cluster).pass_once()
+    assert api.ws("DELETE", path, "admin").status == 204
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    assert poll(api, flow)["state"] == "failed"
 
 
 @requires_postgres
@@ -366,6 +430,47 @@ def test_case_2_a_registry_row_main_misattributed_yields_to_the_stores_revision(
 
 
 @requires_postgres
+def test_case_2_a_pending_codex_sign_in_under_a_misattributed_row_does_not_take_the_value(
+    api: Api,
+) -> None:
+    """This workspace (ws-a) holds a Codex sign-in of ``mis`` pending, admitted (its slot
+    reserved as ws-a's) before the store's value was known to be another's: the store holds
+    workspace B's (ws-b) sign-in's write there (its revision is B's flow), and no listing has
+    moved the registry row since (the startup reconciliation did not run). When the person
+    approves and ws-a's poll writes, the ownership is read from the store's revision under the
+    slot's lock at that write: the flow fails, and B's value stays as it was."""
+    cluster, codex = api.cluster, api.codex
+    assert cluster is not None and codex is not None
+    name, slot = "mis", "byos/codex/mis"
+    started = api.ws("POST", "/credentials/byos/codex/sign-in", "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    theirs = "codex-b-mis"
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " reason, expires_at, created_at, ended_at, created_by) VALUES (%s, %s, 'codex',"
+            " %s, 'complete', 'signed in', now(), now() - interval '1 hour', now(), %s)",
+            (OTHER_WS, theirs, name, Jsonb(SYSTEM)),
+        )
+        row = conn.execute(
+            "SELECT workspace_id FROM sortyard.model_credential WHERE id = %s", (slot,)
+        ).fetchone()
+    assert row == (WS,)  # the reservation: ws-a's row over B's value
+    value = json.dumps({"auth_mode": "chatgpt", "tokens": {"account_id": "workspace-b"}})
+    KubernetesCredentialStore(client(cluster)).put(
+        slot, {"auth.json": value.encode()}, revision=theirs
+    )
+    codex.approve(started.body["user_code"])
+    done = api.ws("GET", f"/credentials/byos/codex/sign-in/{flow}", "admin")
+    assert done.status == 200, done.body
+    assert done.body["state"] == "failed", done.body
+    assert "not the workspace's" in done.body["reason"], done.body
+    assert cluster.secret_value("sortyard-credential-byos-codex", f"{name}.auth.json") == value
+    assert KubernetesCredentialStore(client(cluster)).describe(slot).get("revision") == theirs
+
+
+@requires_postgres
 def test_case_2_the_flow_a_stored_revision_names_outlives_the_sweep_of_ended_flows(
     api: Api,
 ) -> None:
@@ -467,7 +572,10 @@ PLANTED = {
     # An OpenAI key a deployment keeps under a Secret and key of its own naming.
     "openai": {"api-key": "the-openai-alias-value"},
     # ... and one under names that say nothing of a model or a provider.
-    "deployment-shared": {"api-key": "the-deployment-shared-value"},
+    "deployment-shared": {
+        "api-key": "the-deployment-shared-value",
+        "OPENAI_API_KEY": "the-deployment-shared-openai-value",
+    },
 }
 #: Secrets that hold no model credential: what a Job's agent keeps whatever it runs on.
 UNPLANTED = {
@@ -477,8 +585,11 @@ UNPLANTED = {
     # A Secret a template imports whole (envFrom), holding none.
     "trace-bundle": {"TRACE_SAMPLE": "0.25"},
 }
-#: (lane variables, worker secret mapping, Claude template variables, Claude template envFrom).
-Alias = tuple[str, dict[str, tuple[str, str] | None], tuple[str, ...], tuple[str, ...]]
+#: (lane variables, worker secret mapping, Claude template variables, Claude template envFrom,
+#: Secrets the deployment also declares to hold no model credential).
+Alias = tuple[
+    str, dict[str, tuple[str, str] | None], tuple[str, ...], tuple[str, ...], tuple[str, ...]
+]
 #: What the deployment declares holds no model credential (`no-model-credential`).
 DECLARED_PLAIN = ["deploy-token", "model-trace-settings/level", "trace-bundle"]
 
@@ -499,6 +610,7 @@ def _worker_config(
     secrets: dict[str, tuple[str, str] | None] | None = None,
     claude_secrets: tuple[str, ...] = (),
     claude_env_from: tuple[str, ...] = (),
+    plain: tuple[str, ...] = (),
 ) -> None:
     """Each stage's provider runs the scripted agent through a template that runs on stored
     API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031). The lane's
@@ -523,7 +635,7 @@ def _worker_config(
     mapped = {name: ref for name, ref in given.items() if ref is not None}
     (root / "worker.toml").write_text(
         f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
-        f"no-model-credential = {json.dumps(DECLARED_PLAIN)}\n"
+        f"no-model-credential = {json.dumps([*DECLARED_PLAIN, *plain])}\n"
         f'[services]\ncluster-api = "{cluster_url}/healthz"\n'
         + "".join(
             f'[secrets.{name}]\nsecret = "{secret}"\nkey = "{key}"\n'
@@ -657,7 +769,7 @@ def _c4_world(
     tmp_path: pathlib.Path,
     folk: dict[str, Any],
     values: dict[str, str],
-    alias: Alias = ("", {}, (), ()),
+    alias: Alias = ("", {}, (), (), ()),
     claude: bool = True,
 ) -> None:
     """Olivia (owner) and Alice (role=member); review runs on Codex; the workspace's shared
@@ -679,7 +791,7 @@ def _c4_world(
     )
     for secret, data in {**PLANTED, **UNPLANTED}.items():
         w.cluster.add_secret(secret, data)
-    _worker_config(tmp_path, w.cluster.url, {**KEPT, **alias[1]}, alias[2], alias[3])
+    _worker_config(tmp_path, w.cluster.url, {**KEPT, **alias[1]}, alias[2], alias[3], alias[4])
     w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
     folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
     owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
@@ -876,9 +988,9 @@ KEPT = {
 }
 ALIASES: dict[str, Alias] = {
     # CASE 4a: the chart's default, MODEL_API_KEY unmapped: model-api-key/MODEL_API_KEY.
-    "default-model-api-key": ("", {"MODEL_API_KEY": None}, (), ()),
+    "default-model-api-key": ("", {"MODEL_API_KEY": None}, (), (), ()),
     # The documented mapping (charts/sortyard/values.yaml): MODEL_API_KEY -> models/api-key.
-    "documented-model-api-key": ("", {"MODEL_API_KEY": ("models", "api-key")}, (), ()),
+    "documented-model-api-key": ("", {"MODEL_API_KEY": ("models", "api-key")}, (), (), ()),
     # CASE 4b: a lane variable of another name reading an OpenAI key under a Secret and key
     # whose names say nothing of a model or a provider.
     "lane-alias-deployment-shared": (
@@ -886,14 +998,16 @@ ALIASES: dict[str, Alias] = {
         {"LLM_KEY": ("deployment-shared", "api-key")},
         (),
         (),
+        (),
     ),
     # CASE 4b: ... and under a Secret named for its provider.
-    "lane-alias-openai-key": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, (), ()),
+    "lane-alias-openai-key": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, (), (), ()),
     # CASE 4b: a lane variable that reads the workspace's named OpenAI credential from its
     # kind's Secret in the credential store.
     "lane-alias-named-openai": (
         "TEAM_OPENAI",
         {"TEAM_OPENAI": ("sortyard-credential-byok-openai", "team.OPENAI_API_KEY")},
+        (),
         (),
         (),
     ),
@@ -909,6 +1023,21 @@ ALIASES: dict[str, Alias] = {
         },
         ("CLAUDE_FALLBACK", "LLM_KEY", "MODEL_API_KEY"),
         ("deployment-shared", "models", "trace-bundle"),
+        (),
+    ),
+    # CASE 4b/4c: the deployment declares a whole Secret to hold no model credential, yet a
+    # lane alias reads an OpenAI key from it (deployment-shared/OPENAI_API_KEY): the Claude
+    # template's import of that Secret is no less a model credential than the alias, and so is
+    # another key of it a lane variable reads; only the declared import that holds none passes.
+    "plain-declared-secret-holding-a-model-key": (
+        "LLM_KEY SHARED_KEY",
+        {
+            "LLM_KEY": ("deployment-shared", "OPENAI_API_KEY"),
+            "SHARED_KEY": ("deployment-shared", "api-key"),
+        },
+        (),
+        ("deployment-shared", "trace-bundle"),
+        ("deployment-shared",),
     ),
 }
 

@@ -173,10 +173,10 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
-def _shared_only(req: Request, store_: CredentialStore, slot: str) -> str | None:
+def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
     """A sign-in signs the workspace in: it never writes a personal credential's slot, nor a
-    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence). Answers the
-    store's revision of the value stored there, for the reservation's own check."""
+    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence). The early
+    answer: the reservation (`reserve_shared`) decides again, under the slot's lock."""
     try:
         found = store_.describe(slot)
     except CredentialStoreError as error:
@@ -185,7 +185,6 @@ def _shared_only(req: Request, store_: CredentialStore, slot: str) -> str | None
     credential_precedence.check_shared_slot(
         req.conn, req.workspace_id, slot, stored=bool(found.get("set")), revision=revision
     )
-    return revision
 
 
 def _typed_name(body: Doc) -> str:
@@ -211,14 +210,16 @@ def _typed_name(body: Doc) -> str:
     return slug
 
 
-def _not_shared(req: Request, slot: str, revision: str | None = None) -> str | None:
+def _not_shared(req: Request, store_: CredentialStore, slot: str) -> str | None:
     """Why a sign-in may not complete at ``slot`` (a personal credential's, another
     workspace's, or a personal name's shape), under the slot's write lock until the request's
-    transaction ends; None when it may. ``revision`` is the store's of the value stored there."""
+    transaction ends; None when it may. Whose the slot is is decided by the store's revision
+    of the value there as read now, under that lock (`foreign_slot`), never one read before."""
     credential_precedence.lock_for_write(req.conn)
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:{slot}",))
     if slots.is_reserved(slot.rpartition("/")[2]):
         return f"{slot!r} has the shape reserved for personal credentials"
+    revision = credential_precedence.locked_revision(store_, slot)
     return credential_precedence.foreign_slot(req.conn, req.workspace_id, slot, revision)
 
 
@@ -237,7 +238,7 @@ def start_codex_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
-    revision = _shared_only(req, creds.store, f"byos/codex/{name}")
+    _shared_only(req, creds.store, f"byos/codex/{name}")
     # One live flow per credential name: concurrent starts queue on this lock.
     req.conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -288,7 +289,9 @@ def start_codex_sign_in(req: Request) -> Reply:
     # Committed with the flow, before any poll writes the store: the value a poll writes lands
     # under a committed row saying it is the workspace's, whatever becomes of that poll's own
     # transaction (SY-DEC-028 (3)).
-    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/codex/{name}", revision)
+    credential_precedence.reserve_shared(
+        req.conn, req.workspace_id, f"byos/codex/{name}", creds.store
+    )
     return Reply(201, _view(row, creds.codex.verification_url))
 
 
@@ -313,7 +316,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
     if written:
         # An earlier poll wrote this flow's credential and failed before its records were
         # committed: finish them, without asking the issuer again (the code is single-use).
-        if (taken := _not_shared(req, slot, flow)) is not None:
+        if (taken := _not_shared(req, creds.store, slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
             return Reply(200, _view(_end(req, flow, "failed", reason), url))
         return Reply(200, _view(_complete(req, row, slot, None), url))
@@ -337,7 +340,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
-    if (taken := _not_shared(req, slot)) is not None:
+    if (taken := _not_shared(req, creds.store, slot)) is not None:
         reason = f"signed in, but the credential is not the workspace's to write: {taken}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     if not credential_precedence.claimed(req.conn, req.workspace_id, slot):
@@ -457,11 +460,8 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
-    revision = _shared_only(
-        req,
-        credentials.open_store(credentials.credential_access(req)),
-        f"byos/claude/{name}",
-    )
+    claude_store = credentials.open_store(credentials.credential_access(req))
+    _shared_only(req, claude_store, f"byos/claude/{name}")
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"
@@ -500,7 +500,7 @@ def start_claude_sign_in(req: Request) -> Reply:
     # The Job writes the store directly, later: the slot is the workspace's from now on, so no
     # other workspace takes it before the Job's write lands (SY-DEC-028 (3)).
     credential_precedence.reserve_shared(
-        req.conn, req.workspace_id, f"byos/claude/{name}", revision
+        req.conn, req.workspace_id, f"byos/claude/{name}", claude_store
     )
     try:
         # The channel is taken only while no Job serves it: a cancelled flow's Job holds it
@@ -513,11 +513,15 @@ def start_claude_sign_in(req: Request) -> Reply:
     return Reply(201, _claude_view(row))
 
 
+def _claude_store(req: Request) -> CredentialStore:
+    return credentials.open_store(credentials.credential_access(req))
+
+
 def _stored_at(req: Request, slot: str, flow_id: str) -> datetime | None:
     """When the Job wrote this flow's token to the store (its write names the flow), or None
     when it has not."""
     try:
-        found = credentials.open_store(credentials.credential_access(req)).describe(slot)
+        found = _claude_store(req).describe(slot)
     except CredentialStoreError as error:
         raise _store_unavailable(error) from None
     if found.get("revision") != flow_id or not found.get("updated_at"):
@@ -540,7 +544,7 @@ def poll_claude_sign_in(req: Request) -> Reply:
     # when the Job's own report was lost or the poll comes after the flow's deadline.
     stored = _stored_at(req, slot, row["flow_id"])
     if stored is not None:
-        if (taken := _not_shared(req, slot, row["flow_id"])) is not None:
+        if (taken := _not_shared(req, _claude_store(req), slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
             return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
         credential_precedence.register_shared(req.conn, req.workspace_id, slot)
