@@ -361,6 +361,9 @@ def run_worker(
         status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
             assert status == 0, "the agent container always exits 0"
+            # The agent container's own termination message (its credential-use record, once
+            # its agent process started): kept beside the result, as the kubelet keeps it.
+            (root / "agent-result.json").write_text(text)
         elif status != 0:
             break
     if not stats:

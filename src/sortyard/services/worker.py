@@ -1044,9 +1044,43 @@ def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None,
     return max(0.0, seconds - (time.time() - began)), grace
 
 
+#: The credential-use record of this agent step, once its agent process started on the Job's
+#: stored credential (`_started`): kept on every message the step writes after it.
+_USED: dict[str, Any] = {}
+
+
+def _use_record(brief: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the brief says this Job attempt's credential use is (`credential_use`: the credential
+    id, the scope captured when the launcher selected it, the run and the Job attempt); None
+    for a Job on no stored credential."""
+    named = brief.get("credential_use")
+    if not isinstance(named, Mapping) or not named.get("credential_id"):
+        return None
+    keys = ("credential_id", "credential_scope", "run_id", "stage", "dispatch", "attempt", "job")
+    return {key: named.get(key) for key in keys}
+
+
+def _started(brief: Mapping[str, Any]) -> None:
+    """The agent process has started with the Job's credential (seal checked, program
+    executed): the single point a credential use is recorded (SY-DEC-028 (4).1). The record is
+    written at once as this container's termination message, so it stands whatever happens to
+    the agent or to `push` afterwards (killed, cut short); nothing else writes one."""
+    record = _use_record(brief)
+    if record is None:
+        return
+    _USED.update(record)
+    with contextlib.suppress(OSError):  # then the step's own last message carries it
+        _termination().write_text(_fit({"outcome": "agent-started", "used": record}))
+
+
+def _termination() -> pathlib.Path:
+    return pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG)
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
-    its exit status and its answer in the sentinel."""
+    its exit status and its answer in the sentinel. Once the command's program is executed,
+    the step's credential-use record is written (`_started`)."""
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
@@ -1078,9 +1112,12 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
         env = _agent_env(brief, work)
-        status, answer = _run(
-            argv, text, work / CLONE_DIR, env, limit, grace, lambda: ran.append(True)
-        )
+
+        def began_on_credential() -> None:
+            ran.append(True)
+            _started(brief)
+
+        status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace, began_on_credential)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
         unrun = error
@@ -1502,7 +1539,7 @@ def _fit(result: dict[str, Any]) -> str:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
     # The evidence of what the worker did (its push, and that its agent ran) is kept.
-    kept = {key: result[key] for key in ("pushed", "ran") if key in result}
+    kept = {key: result[key] for key in ("pushed", "ran", "used") if key in result}
     return json.dumps(
         {
             "outcome": FAILED,
@@ -1564,9 +1601,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _with_stats(result, getattr(error, "stats", None))
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
+    if step == ["agent"] and _USED:  # its agent started: the use record stays on its message
+        result = {**result, "used": dict(_USED)}
     text = _fit(result)
     print(text, flush=True)
-    pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
+    _termination().write_text(text)
     failed = json.loads(text)["outcome"] == FAILED
     return 1 if failed and step != ["agent"] else 0
 

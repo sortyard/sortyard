@@ -191,7 +191,9 @@ class World:
             if head is not None and self.repo.refs.get(f"refs/heads/{brief['branch']}") != head:
                 self.fake.push(self.repo, brief["branch"], sha=head)
             with contextlib.suppress(KeyError):  # deleted while its pod ran
-                self.cluster.finish(name, text, status)
+                said = self.root / "jobs" / name / "agent-result.json"
+                agent = {"agent": said.read_text()} if said.exists() else {}
+                self.cluster.finish(name, text, status, messages=agent)
         if self.ci_held:
             return
         for pull in self.repo.pulls:

@@ -1331,19 +1331,25 @@ def record_credential_use(
     job: str,
     credential: Mapping[str, Any],
 ) -> bool:
-    """A worker Job attempt's use of the stored credential it was made with (``credential``:
-    the launcher's choice the Job holds, its ``slot`` the credential's id), recorded once per
-    attempt: an AuditLog entry (action ``use``) and its Event naming the credential by id and
-    scope (never its value), by the worker's service account on behalf of the principal the
-    stay's run is bound to, with its acting identity and the run, from the run's stored binding.
-    What the resolver chose is not what is recorded: only what a Job was made to run on, once
-    the Job's own result says its agent ran on it (seal checked, command started).
-    Nothing is recorded for a Job on no stored credential or a stay whose run has no binding;
+    """A worker Job attempt's use of the stored credential it was made with, recorded once per
+    attempt from the one piece of evidence there is (SY-DEC-028 (4).1): the credential-use
+    record (``credential``) the worker's agent container wrote at the single point its agent
+    process started on that credential: the credential id, the scope captured when the Job's
+    credential was selected, the run and the Job attempt. The scope recorded is that record's,
+    never the slot's current one (a slot deleted and claimed again with another scope while the
+    Job ran changes nothing). An AuditLog entry (action ``use``) and its Event name the
+    credential by id and scope (never its value), by the worker's service account on behalf of
+    the principal the run is bound to, with its acting identity and the run, from the run's
+    stored binding. Nothing is recorded for a record of another run, or a run with no binding;
     answers whether a use was recorded."""
-    slot = str(credential.get("slot") or "")
-    if not slot or stage not in MODEL_STAGES:
+    slot = str(credential.get("credential_id") or "")
+    scope = credential.get("credential_scope")
+    if not slot or scope not in (WORKSPACE, PERSONAL) or stage not in MODEL_STAGES:
         return False
-    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    expected = run_id_of(workspace_id, item_id, stage, dispatch)
+    if credential.get("run_id") != expected or credential.get("job") != job:
+        return False
+    run = get_run(conn, expected)
     if run is None:
         return False
     used = conn.execute(
@@ -1353,12 +1359,7 @@ def record_credential_use(
     ).fetchone()
     if used is not None:
         return False
-    row = conn.execute(
-        "SELECT scope FROM sortyard.model_credential WHERE id = %s", [slot]
-    ).fetchone()
-    # A slot the registry has no row for is the store's own: the credential workspace's.
-    scope = WORKSPACE if row is None else str(row[0])
-    named = {"credential_id": slot, "credential_scope": scope}
+    named = {"credential_id": slot, "credential_scope": str(scope)}
     store.record(
         conn,
         run.workspace_id,
@@ -1487,7 +1488,8 @@ def credential_uses(
     connect: Callable[[], Any],
 ) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], bool]:
     """The lane launcher's `used` (sortyard.lane.worker.CredentialUse): `record_credential_use`
-    of a worker Job attempt whose result says its agent ran, in its own transaction."""
+    of the credential-use record a worker Job attempt's agent container wrote, in its own
+    transaction."""
 
     def used(
         tenant: str,

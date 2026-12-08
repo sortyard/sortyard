@@ -519,9 +519,14 @@ class FakeCluster:
         exit_code: int = 0,
         container: str = "push",
         exits: Mapping[str, int] | None = None,
+        messages: Mapping[str, str] | None = None,
+        condition: bool = True,
     ) -> None:
         """The Job's pod ran: `container` ended with this exit status and termination message,
-        the others with the status `exits` gives them (success by default) and none.
+        the others with the status `exits` gives them (success by default) and the message
+        `messages` gives them (none by default). With `condition` false the pod's containers
+        have ended but the Job controller has not yet set the Job's condition: it still reads
+        as running.
 
         As the kubelet does, the message is cut at the container's share: 4096 bytes at most,
         and 12 KiB across the pod's containers, init containers included, shared equally. A
@@ -536,12 +541,18 @@ class FakeCluster:
             count = len(pod["spec"].get("initContainers", ())) + len(names)
             cut = message.encode()[: min(4096, 12288 // count)].decode(errors="ignore")
             others = dict(exits or {})
+            said = {name: text for name, text in (messages or {}).items() if name != container}
+            assert set(said) <= set(names), f"the pod has no container of {sorted(said)}"
 
             def ended(made: dict[str, Any]) -> dict[str, Any]:
                 code = exit_code if made["name"] == container else others.get(made["name"], 0)
                 terminated = {"exitCode": code, "reason": "Completed" if code == 0 else "Error"}
                 if made["name"] == container:
                     terminated["message"] = cut
+                elif made["name"] in said:
+                    share = min(4096, 12288 // count)
+                    text = said[made["name"]].encode()[:share].decode(errors="ignore")
+                    terminated["message"] = text
                 return {
                     "name": made["name"],
                     "image": made["image"],
@@ -559,6 +570,8 @@ class FakeCluster:
                 ],
                 "containerStatuses": [ended(made) for made in pod["spec"]["containers"]],
             }
+            if not condition:
+                return
             done = {"type": "Complete", "status": "True"}
             failed = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
             self.objects[("job", job)]["status"] = (

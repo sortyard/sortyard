@@ -1232,7 +1232,9 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
 
 
 #: Records a Job attempt's use of its stored credential: (tenant, item, stage, dispatch,
-#: attempt, Job name, the credential the Job holds with its provider).
+#: attempt, Job name, the credential-use record the Job's agent container wrote when its agent
+#: process started: credential id, the scope captured at selection, run, attempt; with the
+#: Job's provider).
 CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
 #: Records what an ended Job attempt's own result shows its worker did: (tenant, item, stage,
 #: dispatch, attempt, Job name, {"report": the outcome it reported, "pushed": the head it
@@ -1241,6 +1243,14 @@ WorkerActs = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
 #: The label of a worker Job naming the stage (build, fix, review) it runs: what an earlier
 #: Job's result is audited under when a later dispatch collects it before deleting it.
 STAGE_LABEL = "sortyard.dev/stage"
+
+
+def run_id(tenant: str, item: str, stage: str, dispatch: int) -> str:
+    """The run of one stay, as `sortyard.credential_precedence.run_id_of` names it (the kernel
+    does not import it): what a Job attempt's credential-use record names as its run; the
+    recorder holds it to that name."""
+    digest = hashlib.sha256(f"{tenant}\0{item}\0{stage}\0{dispatch}".encode())
+    return f"run-{digest.hexdigest()[:40]}"
 
 
 def worker_acts(message: str) -> dict[str, Any] | None:
@@ -1257,10 +1267,31 @@ def worker_acts(message: str) -> dict[str, Any] | None:
     return {
         "report": result["outcome"][:40],
         "pushed": pushed if isinstance(pushed, str) and _HEAD.fullmatch(pushed) else None,
-        # The agent ran: its entry point passed the credential's seal check, started the
-        # command and sealed the sentinel push read (sortyard.services.worker.push).
-        "ran": result.get("ran") is True,
     }
+
+
+def use_record(message: str, job: Mapping[str, Any] | None, name: str) -> dict[str, Any] | None:
+    """The credential-use record an agent container's termination message carries (`used`,
+    written by the worker at the single point its agent process started on the Job's stored
+    credential), when it is the record of this Job attempt `name` on the credential it was made
+    with (`job`'s own choice: id and the scope captured at selection); None otherwise: no Job,
+    no stored credential, an agent that never started (no record), or a record of another."""
+    try:
+        said = json.loads(message)
+    except ValueError:
+        return None
+    used = said.get("used") if isinstance(said, Mapping) else None
+    if not isinstance(used, Mapping) or job is None:
+        return None
+    held = _kept(job).get("credential") or {}
+    expected = {
+        "credential_id": held.get("slot"),
+        "credential_scope": held.get("scope"),
+        "job": name,
+    }
+    if not held.get("slot") or any(used.get(key) != value for key, value in expected.items()):
+        return None
+    return dict(used)
 
 
 class Launcher:
@@ -1499,7 +1530,8 @@ class Launcher:
                 call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
         dispatch = int(call["dispatch"])
-        attempt = attempt_of(name, job_name(tenant, item, dispatch))
+        first = job_name(tenant, item, dispatch)
+        attempt = attempt_of(name, first)
         # The item's trace and this Job attempt's span in it (I123, traces): the Job prints
         # them in its log, and the agent may parent spans of its own on them (TRACEPARENT).
         made["trace"] = {
@@ -1520,9 +1552,23 @@ class Launcher:
             chosen,
         )
 
-        # The brief carries the argv of the Job that is there, whichever call made it.
+        # The brief carries the argv of the Job that is there, whichever call made it, and the
+        # credential-use record its agent container writes once its agent process started on
+        # that Job's stored credential: its id and the scope captured when it was selected.
         def text(held: Mapping[str, Any]) -> str:
-            return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
+            kept = _kept(held)
+            given = {**made, "agent": kept.get("agent") or made["agent"]}
+            if (credential := kept.get("credential")) and credential.get("slot"):
+                given["credential_use"] = {
+                    "credential_id": credential["slot"],
+                    "credential_scope": credential.get("scope"),
+                    "run_id": run_id(tenant, item, MODES[state], dispatch),
+                    "stage": MODES[state],
+                    "dispatch": dispatch,
+                    "attempt": attempt_of(str(held["metadata"]["name"]), first),
+                    "job": str(held["metadata"]["name"]),
+                }
+            return json.dumps(given)
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
         if self._traced is not None:
@@ -1680,31 +1726,32 @@ class Launcher:
     def _audit(
         self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus
     ) -> None:
-        """Record what the ended Job `name` of `dispatch` shows its worker did: its report,
-        its push, and its use of the stored credential it holds when its agent ran on it. Each
-        is recorded once per Job attempt, however often it is seen."""
-        if (acts := worker_acts(status.message)) is None:
-            return
+        """Record what the ended Job `name` of `dispatch` shows its worker did, each from its
+        own container's result: its report and push from push's, and its use of its stored
+        credential from the record its agent container wrote when its agent process started
+        (never from push's report, the Job's acceptance or the slot's current scope). Each is
+        recorded once per Job attempt, however often it is seen."""
         attempt = attempt_of(name, job_name(tenant, item, dispatch))
-        if self._acted is not None:
+        if self._acted is not None and (acts := worker_acts(status.message)) is not None:
             # The worker's report, and its push when its result names one: a failed Job's
             # too (a build stopped at its limit pushes, then fails), whatever follows.
             self._acted(tenant, item, stage, dispatch, attempt, name, acts)
-        used = self._used if acts["ran"] else None
-        held = self._jobs.get(name) if used is not None else None
-        if used is not None and held and (credential := _kept(held).get("credential")):
-            # The worker's evidence that its agent ran on the credential the Job holds
-            # (seal checked, command started): a Job whose pod never started, whose command
-            # could not be launched, or whose credential was refused, says no such thing and
-            # records no use.
-            given = {**credential, "provider": _kept(held).get("provider")}
-            used(tenant, item, stage, dispatch, attempt, name, given)
+        said = status.messages.get(AGENT, "")
+        if self._used is None or not said:
+            return
+        held = self._jobs.get(name)
+        if (record := use_record(said, held, name)) is not None:
+            # A Job whose pod never started, whose credential was refused, or whose command
+            # could not be launched wrote no record: no use.
+            given = {**record, "provider": _kept(held or {}).get("provider")}
+            self._used(tenant, item, stage, dispatch, attempt, name, given)
 
     def _collect(self, tenant: str, item: str, name: str) -> None:
         """Audit the earlier Job `name` before a later dispatch deletes it, when it has ended:
         its stay may have ended before its result was read (it ran past the stay's limit), and
-        once it is deleted its result is gone. A Job still running has no result to read; a
-        Job made before Jobs were labelled with their stage is not audited."""
+        once it is deleted its result is gone. Each container's own result is read, whatever the
+        Job-level condition says: an agent that started has its use recorded though push never
+        wrote. A Job made before Jobs were labelled with their stage is not audited."""
         if self._acted is None and self._used is None:
             return
         held = self._jobs.get(name)
@@ -1712,8 +1759,10 @@ class Launcher:
         stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
         if stage not in set(MODES.values()) or not number.isdigit():
             return
-        status = self._jobs.status(name)
-        if status is None or status.phase == RUNNING:
+        # What each of its containers wrote, whatever its Job-level condition says.
+        results = getattr(self._jobs, "results", None)
+        status = results(name) if results is not None else self._jobs.status(name)
+        if status is None:
             return
         self._audit(tenant, item, str(stage), int(number), name, status)
 

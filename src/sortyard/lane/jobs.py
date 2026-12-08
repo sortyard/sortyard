@@ -88,6 +88,9 @@ class JobStatus:
     message: str = ""
     exits: dict[str, int] = field(default_factory=dict)
     reason: str = ""
+    #: The termination message of each of its pod's containers that has ended, by name: the
+    #: agent container's carries the worker's credential-use record (SY-DEC-028 (4).1).
+    messages: dict[str, str] = field(default_factory=dict)
 
 
 class Jobs(Protocol):
@@ -297,11 +300,20 @@ class KubeJobs:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
 
     def status(self, name: str) -> JobStatus | None:
+        return self._status(name, containers=False)
+
+    def results(self, name: str) -> JobStatus | None:
+        """The Job's status with what each of its pod's containers that has ended wrote,
+        whatever its Job-level condition says (one still running reads them too): what a later
+        dispatch collects of an earlier Job before deleting it."""
+        return self._status(name, containers=True)
+
+    def _status(self, name: str, *, containers: bool) -> JobStatus | None:
         job = self.get(name)
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING:
+        if phase == RUNNING and not containers:
             return JobStatus(RUNNING)
         # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
         # succeeded first: the report is read from it.
@@ -316,7 +328,7 @@ class KubeJobs:
             )
         ]
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
-        message, exits = "", {}
+        message, exits, messages = "", {}, {}
         for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
@@ -324,6 +336,7 @@ class KubeJobs:
                     continue
                 if type(code := terminated.get("exitCode")) is int:
                     exits[str(container.get("name"))] = code
+                messages[str(container.get("name"))] = str(terminated.get("message") or "")
                 if container.get("name") == RESULT_CONTAINER:
                     message = str(terminated.get("message") or "")
         failed = [
@@ -331,7 +344,7 @@ class KubeJobs:
             for c in (job.get("status") or {}).get("conditions") or ()
             if c.get("type") == "Failed" and c.get("status") == "True"
         ]
-        return JobStatus(phase, message, exits, (failed or [""])[0])
+        return JobStatus(phase, message, exits, (failed or [""])[0], messages)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
