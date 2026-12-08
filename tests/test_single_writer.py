@@ -44,14 +44,17 @@ class Stays:
 
     open: dict[str, int | None] = field(default_factory=dict)
     row: threading.Lock = field(default_factory=threading.Lock)
+    # Called as a hold is asked again (`Hold.still`): a test loses the hold's connection there.
+    asking: Callable[[], None] = lambda: None
+    lost: bool = False
 
     def __call__(self, tenant: str, item: str, dispatch: int) -> bool:
         return self.open.get(item) == dispatch
 
     @contextmanager
-    def holding(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
+    def holding(self, tenant: str, item: str, dispatch: int) -> Iterator[FakeHold]:
         with self.row:
-            yield self(tenant, item, dispatch)
+            yield FakeHold(self, self(tenant, item, dispatch), (tenant, item, dispatch))
 
     def close(self, item: str, then: Callable[[], None] = lambda: None) -> threading.Thread:
         """The workflow closes the item's stay, in its own transaction (a thread), and `then`
@@ -65,6 +68,24 @@ class Stays:
         moving = threading.Thread(target=move)
         moving.start()
         return moving
+
+
+@dataclass
+class FakeHold:
+    """`Items.holding_open`'s hold: asked again on its connection, an error once it is lost."""
+
+    stays: Stays
+    open: bool
+    stay: tuple[str, str, int]
+
+    def __bool__(self) -> bool:
+        return self.open
+
+    def still(self) -> bool:
+        self.stays.asking()
+        if self.stays.lost:
+            raise psycopg.OperationalError("the connection to the server was lost")
+        return self.open and self.stays(*self.stay)
 
 
 @dataclass
@@ -266,6 +287,47 @@ def test_a_stay_closing_during_a_refresh_closes_after_it_and_nothing_is_minted_a
         assert seen["minted"] == len(y.fake.minted())
 
 
+@pytest.mark.parametrize("during", ["mint", "write"])
+def test_a_refresh_whose_hold_is_lost_has_its_token_revoked_and_a_later_launch_runs_alone(
+    during: str,
+) -> None:
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched: when PostgreSQL drops the refresh's hold on the
+    stay (a restart or failover) while its token is minted or written, and the item moves on and
+    a later dispatch is launched and sweeps the Job's secret meanwhile, the refresh's token,
+    left out of that sweep, is revoked; the earlier pod holds no live token"""
+    with yard() as y:
+        launcher, other = y.launcher(), y.launcher()  # `other`: another process's launcher
+        y.dispatch(launcher, "fixing", 3)
+        y.w.now += y.w.config.token_age
+        minted = len(y.fake.minted())
+
+        def lose() -> None:
+            # The hold's connection is gone: the item moves on, and the review is launched.
+            if not y.stays.lost:
+                y.stays.lost = True
+                y.dispatch(other, "reviewing", 4, limit_seconds=1800.0)
+
+        jobs = launcher._jobs
+        write = jobs.refresh_secret
+
+        def writing(name: str, token: str, stamp: str) -> None:
+            lose()  # the sweep reads the secret before this write lands
+            write(name, token, stamp)
+
+        if during == "mint":
+            y.stays.asking = lose  # lost as the mint returns, before the hold is asked again
+        else:
+            jobs.refresh_secret = writing  # type: ignore[method-assign]
+        with pytest.raises(psycopg.OperationalError):
+            launcher.observe(call("ITEM-1", "fixing", 3))
+        assert len(y.fake.minted()) == minted + 2  # the refresh's token and the review's
+        assert y.w.cluster.names("job") == [job_name(TENANT, "ITEM-1", 4)]
+        review = y.token_of(4)
+        assert all(refused(token, y) == 401 for token in y.fake.minted() if token != review)
+        assert y.port.find_pull(Token(review, "", {}), REPO, BRANCH) is None  # live
+
+
 def test_a_late_owner_call_of_a_closed_stay_makes_no_job_and_mints_no_token() -> None:
     """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
     later dispatch of the item is launched: an owner call of the earlier dispatch that outlived
@@ -383,3 +445,22 @@ def test_the_kernel_moves_an_item_only_once_a_refresh_holding_its_stay_open_is_d
     assert moved.is_set() and not items.stay_open(WS, "R", fixing)
     with items.holding_open(WS, "R", fixing) as open_:
         assert not open_
+
+
+@requires_postgres
+def test_a_hold_whose_connection_is_lost_says_so_when_asked_again(connect: Connect) -> None:
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched: a refresh's hold on the stay (`Items.holding_open`)
+    whose connection PostgreSQL drops, and with it the row's lock, fails when asked again, so
+    the refresh revokes its token rather than leave it live outside a later launch's sweep"""
+    admitted(connect, {LANE.name: LANE}, "R", lane=LANE.name)
+    enter(connect, "R", "admitted")
+    fixing = enter(connect, "R", "fixing")
+    items = Items(connect)
+    with pytest.raises(psycopg.OperationalError), items.holding_open(WS, "R", fixing) as hold:
+        assert hold and hold.still()
+        pid = hold._conn.info.backend_pid
+        with connect() as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        enter(connect, "R", "reviewing")  # the row's lock went with the connection
+        hold.still()

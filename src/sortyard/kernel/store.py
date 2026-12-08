@@ -183,6 +183,34 @@ class ItemSpec:
     scope: Mapping[str, Any] = field(default_factory=dict)
 
 
+class Hold:
+    """A stay held open by `Items.holding_open`: true when it was open as the hold began."""
+
+    _QUERY = (
+        "SELECT i.state_kind = ANY(%s) AND r.dispatch IS NOT DISTINCT FROM %s"
+        " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s FOR SHARE OF i"
+    )
+
+    def __init__(self, conn: Conn, args: tuple[Any, ...]) -> None:
+        self._conn, self._args = conn, args
+        self._open = self._asked()
+
+    def __bool__(self) -> bool:
+        return self._open
+
+    def still(self) -> bool:
+        """Whether the stay is open and held open now, asked on the hold's own connection and
+        transaction: an error when the connection, and with it the row's lock, was lost (a
+        PostgreSQL restart or failover), so the workflow may have closed the stay since."""
+        return self._open and self._asked()
+
+    def _asked(self) -> bool:
+        row = self._conn.execute(self._QUERY, self._args).fetchone()
+        return bool(row and row[0])
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -231,21 +259,16 @@ class Items:
         return row is not None
 
     @contextmanager
-    def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
-        """Whether the stay of `dispatch` is the item's open one (as `stay_open`), with the
-        item's row share-locked while the block runs: the workflow moves the item (an UPDATE of
-        its row) only once the block is done, so the stay cannot close inside it. A token the
-        block mints and hands to the stay's Job is handed while the stay is open, never across
-        its closing (SY-DEC-040 P11, plan item X2)."""
+    def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[Hold]:
+        """Whether the stay of `dispatch` is the item's open one (as `stay_open`: the `Hold` is
+        true), with the item's row share-locked while the block runs: the workflow moves the
+        item (an UPDATE of its row) only once the block is done, so the stay cannot close inside
+        it. A token the block mints and hands to the stay's Job is handed while the stay is
+        open, never across its closing (SY-DEC-040 P11, plan item X2). The lock goes with its
+        connection (a restart or failover of PostgreSQL): `Hold.still` says whether it held."""
         with self._connect() as conn, conn.transaction():
-            row = conn.execute(
-                "SELECT i.state_kind = ANY(%s) AND r.dispatch IS NOT DISTINCT FROM %s"
-                " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
-                "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
-                " WHERE i.workspace_id = %s AND i.id = %s FOR SHARE OF i",
-                (list(OPEN_KINDS), dispatch, tenant, item),
-            ).fetchone()
-            yield bool(row and row[0])
+            hold = Hold(conn, (list(OPEN_KINDS), dispatch, tenant, item))
+            yield hold
 
     @contextmanager
     def serial(self, tenant: str, item: str) -> Iterator[None]:

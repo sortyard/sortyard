@@ -35,9 +35,10 @@ deleted or made, and the engine retries it, so no later Job runs while an earlie
 A Job that has ended has its tokens revoked as its secret is deleted, and a token is never
 minted again for a Job whose stay is closed (`current`): a refresh holds the stay open
 (`holding`, the item's row in the kernel) until its token is written, so the workflow closes it
-only after. Launches and observations of one item
-hold the item's lock (`serial`, the kernel's advisory lock), and a dispatch whose stay has closed
-makes no Job: no token is minted or written between a later stay's sweep and its Job.
+only after; a hold lost on the way (its connection dropped) has the token revoked.
+Launches and observations of one item hold the item's lock (`serial`, the kernel's advisory
+lock), and a dispatch whose stay has closed makes no Job: no token is minted or
+written between a later stay's sweep and its Job.
 
 The Job's deadline is the stay's limit (`limit_seconds` of the call, in the brief too). The agent is
 given less (`agent_seconds`: the brief's `agent_seconds` and the agent's `SORTYARD_LIMIT_SECONDS`),
@@ -974,7 +975,7 @@ class Launcher:
         revoke: Callable[[str], None] | None = None,
         current: Callable[[str, str, int], bool] | None = None,
         serial: Callable[[str, str], AbstractContextManager[Any]] | None = None,
-        holding: Callable[[str, str, int], AbstractContextManager[bool]] | None = None,
+        holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
@@ -1267,22 +1268,40 @@ class Launcher:
         """Replace the token of the running Job `name` of an open stay. The stay is held open
         from the check until the new token is in the Job's secret: the workflow closes it (with
         or without a later launch) only after that, so no token is minted for a closed stay or
-        handed across its closing; a later launch's sweep revokes the one written."""
-        with self._held(tenant, item, dispatch) as open_:
-            if not open_:
+        handed across its closing; a later launch's sweep revokes the one written. The hold is
+        asked again after the mint and after the write, on its own connection: when it was lost
+        on the way (a PostgreSQL restart or failover drops the row's lock, and a later launch
+        may have swept the Job's secret already), the token is revoked at once and the
+        observation fails, so no token outside a later sweep is left live for the pod."""
+        with self._held(tenant, item, dispatch) as hold:
+            if not hold:
                 return  # closed: nothing is minted
             token = self._mint(tenant, item, state)[1]()
-            self._jobs.refresh_secret(name, token, stamp)
+            try:
+                if hold.still():  # held through the mint: the token goes to the pod
+                    self._jobs.refresh_secret(name, token, stamp)
+                    if hold.still():  # and through the write: a later sweep revokes it
+                        return
+            except BaseException:
+                self._discard(token)
+                raise
+            self._discard(token)
+
+    def _discard(self, token: str) -> None:
+        """Revoke a token minted for a hold that did not last (a GitHub failure other than 401
+        or 404 raises)."""
+        if self._revoke is not None:
+            self._revoke(token)
 
     @contextmanager
-    def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
-        """Whether the stay of `dispatch` is open, held open while the block runs when the
-        kernel can hold it."""
+    def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:
+        """The stay of `dispatch` held open while the block runs when the kernel can hold it:
+        true when it is open, and `still()` whether it is open and held now."""
         if self._holding is None:
-            yield not self._closed(tenant, item, dispatch)
+            yield _Unheld(lambda: not self._closed(tenant, item, dispatch))
             return
-        with self._holding(tenant, item, dispatch) as open_:
-            yield open_
+        with self._holding(tenant, item, dispatch) as hold:
+            yield hold
 
     def current(self, first: str) -> str:
         """The dispatch's Job that runs now, or ran last: `first`, or its last failover."""
@@ -1331,6 +1350,20 @@ class Launcher:
             call["history"] = kept["history"]  # the rounds the first Job's brief carried
         self._start(call, f"{first}-f{handed + 1}", {**kept, "credential": nxt}, work, mint)
         return None
+
+
+class _Unheld:
+    """A stay with no kernel to hold it open: asked again each time (`still`)."""
+
+    def __init__(self, ask: Callable[[], bool]) -> None:
+        self._ask = ask
+        self._open = ask()
+
+    def __bool__(self) -> bool:
+        return self._open
+
+    def still(self) -> bool:
+        return self._ask()
 
 
 def _local_serial() -> Callable[[str, str], AbstractContextManager[None]]:
