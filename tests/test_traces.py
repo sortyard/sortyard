@@ -354,8 +354,8 @@ def test_an_export_that_fails_never_reaches_the_kernel_and_is_sent_again(
     drops spans, the oldest first."""
     now = datetime.now(UTC)
 
-    def queue(tracer: telemetry.Tracer, count: int) -> None:
-        for n in range(count):
+    def queue(tracer: telemetry.Tracer, count: int, first: int = 0) -> None:
+        for n in range(first, first + count):
             started = time.monotonic()
             tracer.span(
                 "stay building",
@@ -378,13 +378,16 @@ def test_an_export_that_fails_never_reaches_the_kernel_and_is_sent_again(
         down.flush()  # the collector is back: the three kept spans arrive
         assert (down.exported, len(otlp.spans)) == (3, 3) and otlp.violations == []
         otlp.refusing = True
-        queue(down, 3)
+        queue(down, 3, first=10)
         down.flush()
-        queue(down, 1)  # the outbox is full of kept spans: the oldest goes
+        queue(down, 1, first=13)  # the outbox is full of kept spans: the oldest (10) goes
         assert down.dropped == 3
         otlp.refusing = False
         down.flush()
         assert (down.exported, len(otlp.spans)) == (6, 6) and otlp.violations == []
+        # Kept in order: the requeued batch stays oldest first, so the overflow dropped 10.
+        last = [span.raw["spanId"] for span in otlp.spans[3:]]
+        assert last == [telemetry.span_id(WS, ITEM, "stay", n) for n in (11, 12, 13)]
     gone = telemetry.Tracer("t", "http://127.0.0.1:9/v1/traces", interval=3600)
     queue(gone, 1)
     finished = threading.Event()

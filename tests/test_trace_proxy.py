@@ -123,6 +123,8 @@ def test_an_https_collector_is_reached_by_a_connect_through_the_proxy(
         tracer.flush()  # the tunnel is refused here: logged and kept, never raised
     assert seen == [f"CONNECT {NAME}:443"]
     assert (tracer.failed, tracer.dropped, tracer.exported) == (1, 0, 0)
+    # The span is still queued for the next send, not discarded.
+    assert [span["spanId"] for span in tracer._outbox] == ["b" * 16]
 
 
 @pytest.mark.skipif(HELM is None, reason="helm not on PATH (CI sets SORTYARD_REQUIRE_HELM)")
