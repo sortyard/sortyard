@@ -109,7 +109,7 @@ from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
-from sortyard.services.findings_filed import FindingFiler, web_of
+from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -393,6 +393,7 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         policy=settings.decisions,
         ci_outage=github_actions_outage,
         tracer=tracer,
+        filed=source_finding(connect, redaction.masked),
     )
 
 

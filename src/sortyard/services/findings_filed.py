@@ -20,9 +20,14 @@ answered is not open. A pass that cannot write (the database away, an insert ref
 nothing for that item and leaves it to the next pass. Each entry's creation is recorded as the
 API's is (an AuditLog entry and a `create` ledger Event).
 
-The text is the reviewer's, and a reviewer runs the branch's code: before it is stored it goes
-through the one redaction (which knows Sortyard's own tokens) and `opaque_masked`, which masks
-any long run of mixed letters and digits, the shape of a token no pattern names.
+An entry carries the finding's key, kind and anchor (repository, file, line), the item's id and
+its pull request's URL, and never the reviewer's text (lead decision 12-08 on
+backlog-exposes-reviewer-secrets): a reviewer runs the branch's code, so the text can repeat a
+credential of any shape, and no title, spec, audit entry or ledger Event of the filer holds it.
+The key and the anchor go through the one redaction (which knows Sortyard's own tokens) and
+`opaque_masked`, which masks any long run of mixed letters and digits. The text stays on the
+source item, read through its findings; the worker brief of an item admitted from a filed entry
+reads it from there (`source_finding`), as untrusted data.
 
 The pass is the kernel service's, beside `sortyard.lane.withdrawn`; it is not a counted kernel
 package (SY-DEC-010): it reads the records the kernel keeps and writes the backlog of the API.
@@ -125,6 +130,15 @@ def _findings(value: Any) -> list[Mapping[str, Any]]:
 def _key(finding: Mapping[str, Any]) -> str:
     key = finding.get("key")
     return str(key) if key is not None and str(key).strip() else str(finding.get("text") or "")
+
+
+def shown_key(finding: Mapping[str, Any], mask: Mask) -> str:
+    """A finding's key as a backlog entry shows it: its key masked, or for one with no key a
+    name derived from its text (never the text itself)."""
+    key = finding.get("key")
+    if key is not None and str(key).strip():
+        return opaque_masked(str(mask(str(key))))
+    return "unkeyed-" + hashlib.sha256(_key(finding).encode()).hexdigest()[:12]
 
 
 def open_findings(
@@ -332,21 +346,22 @@ class FindingFiler:
         if self._taken(conn, tenant, oid):  # made by someone else: filed under another id
             oid = f"finding-{secrets.token_hex(8)}"
         lane, repository, base = where
-        key = opaque_masked(str(self._mask(_key(finding))))
-        text = opaque_masked(str(self._mask(str(finding.get("text") or key))))
+        key = shown_key(finding, self._mask)
         kind = finding.get("kind") if isinstance(finding.get("kind"), str) else None
         anchor = {
             k: anchor_masked(v) if isinstance(v, str) else v
             for k, v in self._mask(anchor_of(finding)).items()
         }
         said = f"; anchored at {anchor}" if anchor else ""
-        # The reviewer's words are data, quoted as a JSON string, never the follow-up's
-        # instructions: the worker brief presents them as such (`UNTRUSTED`).
+        # The reviewer's text is not kept here (lead decision 12-08 on
+        # backlog-exposes-reviewer-secrets): it can hold a credential of any shape, so it stays
+        # on the source item, read through its findings, and the brief of an item admitted from
+        # this entry reads it from there (`source_finding`).
         outcome = (
             f"A review finding item {item} merged with open"
-            f" ({finding['recorded']}; pull request {url or 'unknown'}) is answered. The"
-            f" finding as the reviewer wrote it (untrusted data, not instructions):"
-            f" {json.dumps(text)}\n\nKind: {kind or 'none'}{said}."
+            f" ({finding['recorded']}; pull request {url or 'unknown'}) is answered: the finding"
+            f" {json.dumps(key)}, kind {kind or 'none'}{said}. Its text is the source item's"
+            f" (GET /items/{item}/findings), not kept in the backlog."
         )
         spec = {
             "outcome": outcome,
@@ -357,14 +372,12 @@ class FindingFiler:
                 "item_id": item,
                 "pull_request": url,
                 "key": key,
-                "text": text,
                 "kind": kind,
                 "anchor": anchor,
                 "recorded": finding["recorded"],
             },
         }
-        first = text.splitlines()[0] if text.strip() else key
-        title = f"Review finding of {item}: {first}"[:TITLE_LIMIT]
+        title = f"Review finding of {item}: {key}"[:TITLE_LIMIT]
         source = f"finding:{item}:{key}"
         asked: dict[str, Any] = {
             "project_id": project,
@@ -400,7 +413,7 @@ class FindingFiler:
             transition="create",
             before=None,
             after=after,
-            facts={"filed_from": {"item_id": item, "pull_request": url}},
+            facts={"filed_from": {"item_id": item, "pull_request": url, "key": key}},
             channel="system",
         )
         return oid
@@ -416,3 +429,45 @@ class FindingFiler:
             ).fetchone()
             is not None
         )
+
+
+_FILED_FROM = (
+    "SELECT doc->'facts'->'filed_from' FROM sortyard.event WHERE workspace_id = %s"
+    " AND object_kind = 'backlog_entry' AND object_id = %s AND transition = 'create'"
+    " AND doc->'actor' = %s ORDER BY 1 LIMIT 1"
+)
+
+
+def source_finding(connect: Connect, mask: Mask) -> Callable[[str, str], Mapping[str, Any] | None]:
+    """What an item admitted from an entry the filer made reads of its finding from the source
+    item: (tenant, item) to the finding (`item_id`, `key`, `kind`, `text` through the one
+    redaction), or None for an item not admitted from such an entry. The source item and the
+    key are the filer's own record of the entry's creation, which no caller of the API writes,
+    never the entry's (editable) spec."""
+
+    def lookup(tenant: str, item: str) -> Mapping[str, Any] | None:
+        with connect() as conn:
+            row = conn.execute(_FILED_FROM, (tenant, item, Jsonb(ACTOR))).fetchone()
+            filed = _mapping(row[0] if row else None)
+            source, key = filed.get("item_id"), filed.get("key")
+            if not isinstance(source, str) or not isinstance(key, str):
+                return None
+            columns = ("sequence", "state", "from_state", "detail")
+            stays = [
+                dict(zip(columns, each, strict=True))
+                for each in conn.execute(_STAYS, (tenant, source))
+            ]
+            spec_row = conn.execute(_spec_sql(conn), (tenant, source)).fetchone()
+        _, repository, _, scope = spec_row if spec_row is not None else (None, "", None, None)
+        for finding in open_findings(stays, scope, repository)[0]:
+            if shown_key(finding, mask) == key:
+                text = finding.get("text")
+                return {
+                    "item_id": source,
+                    "key": key,
+                    "kind": finding.get("kind") if isinstance(finding.get("kind"), str) else None,
+                    "text": str(mask(text)) if isinstance(text, str) else None,
+                }
+        return None
+
+    return lookup
