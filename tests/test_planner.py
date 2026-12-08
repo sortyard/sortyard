@@ -1040,3 +1040,57 @@ def test_add_to_set_joining_a_gap_item_a_build_opened_tells_the_resolver_of_the_
     assert joined.id == gap.id and joined.open
     assert joined.output.startswith("connection refused\n")
     assert joined.output.count("(request r8)") == 1 and "lane capability file" in joined.output
+
+
+def test_an_open_add_to_set_request_is_waited_on_before_another_need_is_asked_about() -> None:
+    """One add-to-set answer opened a gap item for each of two needs. The first closes while
+    the lane file still does not declare it: planning waits on the second's open lane-file
+    change instead of asking about the first, so no proceed for the first lets the item past
+    the second's pending request. When that closes too, one question names both."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    first, second = UNKNOWN
+    world.tasks["ITEM-24"] = (first, second)
+    question = {
+        "cause": "request",
+        "request": {"id": "r10", "answer": "add-to-set", "via": policies.CHECKED},
+        "detail": {"need": NEED, "question": {"outcome": UNKNOWN_NEED, "detail": {
+            "lane": LANE.name, "need": first, "needs": [first, second]}}},
+    }  # fmt: skip
+    detail = policies.detail(question, "add-to-set")
+    assert detail is not None
+    call = {"tenant": TENANT, "item": "ITEM-24", "state": "waiting", "detail": detail}
+    assert planner.wait(call) is None
+    opened = {gap.need: gap for gap in gaps.all()}
+    gaps.close(opened[first].id)  # the lane file still does not declare it
+    planned = asyncio.run(_planned(planner, "ITEM-24", 4))
+    assert planned["outcome"] == "gap", planned
+    assert planned["detail"]["needs"] == [second]
+    assert planned["detail"]["gaps"] == [opened[second].id]
+    gaps.close(opened[second].id)
+    asked = asyncio.run(_planned(planner, "ITEM-24", 5))
+    assert asked["outcome"] == UNKNOWN_NEED, asked
+    assert asked["detail"]["needs"] == [first, second]
+    assert first not in world.probed and second not in world.probed
+
+
+def test_a_probe_gap_item_of_a_need_the_lane_file_dropped_does_not_hold_back_the_question() -> None:
+    """A probe failed on a need and opened its gap item; the lane file then stops declaring
+    that need while the gap item is still open. Nobody asked for a lane-file change, so
+    planning asks a person (add-to-set, re-scope, proceed) instead of waiting on the old gap."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    dropped = UNKNOWN[0]
+    world.tasks["ITEM-25"] = (dropped,)
+    probe_gap = gaps.open_or_link(
+        tenant=TENANT, lane=LANE.name, need=dropped, resolver="platform",
+        output="probe: connection refused", item="ITEM-25",
+    )  # fmt: skip
+    planned = asyncio.run(_planned(planner, "ITEM-25", 2))
+    assert planned["outcome"] == UNKNOWN_NEED, planned
+    assert planned["detail"]["needs"] == [dropped]
+    assert planned["detail"]["options"] == list(UNKNOWN_OPTIONS)
+    assert dropped not in world.probed
+    assert probe_gap.id in [gap.id for gap in gaps.for_item(TENANT, "ITEM-25")]

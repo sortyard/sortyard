@@ -423,6 +423,9 @@ PLANNER_OWNER = "dependency-planner"
 #: The planner's outcome for a need the lane file does not declare: a table whose planning stage
 #: takes it leads it to a decision, which asks a person (G3).
 UNKNOWN_NEED = "unknown-need"
+#: How a gap item's output begins a person's add-to-set request (the lane-file change asked
+#: for, sortyard.kernel.policy), so the planner tells it from a probe's or a build's gap item.
+ADD_TO_SET_REQUEST = "a person answered add-to-set"
 
 
 def _asks_unknown(state: State, states: Mapping[str, State]) -> bool:

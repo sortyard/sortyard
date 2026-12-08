@@ -41,6 +41,7 @@ from sortyard.engine import Engine, WorkflowNotFound
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Lane, Need
 from sortyard.kernel.item import UNKNOWN_NEED as UNKNOWN_NEED
 from sortyard.kernel.item import Owner, Payload, send_outcome, workflow_id
+from sortyard.kernel.states import ADD_TO_SET_REQUEST
 from sortyard.kernel.states import PLANNER_OWNER as PLANNER_OWNER
 
 CHECKER_OWNER = "capability-checker"
@@ -512,7 +513,9 @@ class Planner(Preflight):
         A need a person already answered proceed or re-scope for (the call's `settled`, which
         the item workflow keeps) is not asked about again, nor probed: the item goes on without
         it. A need a person answered add-to-set for whose gap item (the lane-file change) is
-        still open is not asked about again either: the item waits on that gap item."""
+        still open is not asked about again either: the item waits on that gap item, before
+        any other need is asked about. A gap item no add-to-set asked for (a probe's or a
+        build's) holds back no question."""
         tenant, item = str(call["tenant"]), str(call["item"])
         listed = call.get("settled")
         settled = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
@@ -541,9 +544,30 @@ class Planner(Preflight):
             # item closes, still asks about them (or waits on the open one). Only a need the
             # lane file now declares is probed and let go.
             kept = [gap.id for gap in found if gap.need in unknown]
-            pending = [gap for gap in found if gap.need in unknown and gap.open]
+            # A need a person answered add-to-set for is pending while the gap item carrying
+            # that request (the lane-file change) is open. A probe's or a build's gap item for a
+            # need the lane file no longer declares is no such request: that need is asked.
+            pending = [
+                gap
+                for gap in found
+                if gap.need in unknown and gap.open and ADD_TO_SET_REQUEST in gap.output
+            ]
             asking = [text for text in unknown if text not in {gap.need for gap in pending}]
             checked = self._check(call, task, keep=kept)
+            if checked["outcome"] == "ready" and pending:
+                # Asked already: the lane-file change is open. The item waits on it before any
+                # other need is asked about, so no answer (proceed) lets it past a lane-file
+                # change a person asked for and that is still pending.
+                detail = {
+                    **checked["detail"],
+                    "need": pending[0].need,
+                    "needs": [gap.need for gap in pending],
+                    "gaps": [gap.id for gap in pending],
+                    "resolver": lane.resolver,
+                }
+                if lane.gap_limit_text is not None:
+                    detail["limit"] = lane.gap_limit_text
+                return {"outcome": "gap", "detail": detail}
             if checked["outcome"] == "ready" and asking:
                 # Nothing to probe it against: a person says what the item does without it.
                 return {
@@ -558,18 +582,6 @@ class Planner(Preflight):
                         "finding": f"the lane file does not declare {', '.join(asking)}",
                     },
                 }
-            if checked["outcome"] == "ready" and pending:
-                # Asked already: the lane-file change for it is open. The item waits on it.
-                detail = {
-                    **checked["detail"],
-                    "need": pending[0].need,
-                    "needs": [gap.need for gap in pending],
-                    "gaps": [gap.id for gap in pending],
-                    "resolver": lane.resolver,
-                }
-                if lane.gap_limit_text is not None:
-                    detail["limit"] = lane.gap_limit_text
-                return {"outcome": "gap", "detail": detail}
         else:
             checked = self._check(call, task)
         if checked["outcome"] != "ready" or self._prerequisites is None:

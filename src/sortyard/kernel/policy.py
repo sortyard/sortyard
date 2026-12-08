@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-from sortyard.kernel.states import UNKNOWN_NEED
+from sortyard.kernel.states import ADD_TO_SET_REQUEST, UNKNOWN_NEED
 
 MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
 #: What a request checked by requestItemChange against the item's question carries as `via`
@@ -138,7 +138,7 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         # The request named, so the gap item opened for this answer is told from any other.
         asked_by = f" (request {request['id']})" if request.get("id") is not None else ""
         why = (
-            f"a person answered add-to-set{asked_by}: change the lane capability file of {lane}"
+            f"{ADD_TO_SET_REQUEST}{asked_by}: change the lane capability file of {lane}"
             f" to declare {', '.join(needs)} (a lane-file change for the lane's resolver;"
             " nothing is adopted)"
         )
