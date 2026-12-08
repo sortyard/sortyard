@@ -12,10 +12,12 @@ revocation: a revoked token is refused on every call, a push included (`push_wit
 
 from __future__ import annotations
 
+import contextlib
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 import psycopg
 import pytest
@@ -265,10 +267,10 @@ def test_a_stay_closing_during_a_refresh_closes_after_it_and_nothing_is_minted_a
         jobs = launcher._jobs
         write = jobs.refresh_secret
 
-        def writing(name: str, token: str, stamp: str) -> None:
+        def writing(name: str, token: str, stamp: str) -> bool:
             if not closing:
                 closing.append(y.stays.close("ITEM-1", closed))
-            write(name, token, stamp)
+            return write(name, token, stamp)
 
         if during == "mint":
             y.fake.arriving = at_mint
@@ -311,9 +313,9 @@ def test_a_refresh_whose_hold_is_lost_has_its_token_revoked_and_a_later_launch_r
         jobs = launcher._jobs
         write = jobs.refresh_secret
 
-        def writing(name: str, token: str, stamp: str) -> None:
+        def writing(name: str, token: str, stamp: str) -> bool:
             lose()  # the sweep reads the secret before this write lands
-            write(name, token, stamp)
+            return write(name, token, stamp)
 
         if during == "mint":
             y.stays.asking = lose  # lost as the mint returns, before the hold is asked again
@@ -326,6 +328,97 @@ def test_a_refresh_whose_hold_is_lost_has_its_token_revoked_and_a_later_launch_r
         review = y.token_of(4)
         assert all(refused(token, y) == 401 for token in y.fake.minted() if token != review)
         assert y.port.find_pull(Token(review, "", {}), REPO, BRANCH) is None  # live
+
+
+def test_a_token_an_in_flight_refresh_publishes_after_the_review_read_the_secret_is_revoked_before_the_review_job_is_made() -> (  # noqa: E501
+    None
+):
+    """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
+    later dispatch of the item is launched, and the later Job is created only after that
+    revocation: when the refresh's locks are lost after it found the stay held (a PostgreSQL
+    restart or failover), and its token reaches the fix's secret after the review's launch read
+    that secret, the token is revoked at GitHub before the review's Job is made"""
+    with yard() as y:
+        launcher, other = y.launcher(), y.launcher()  # `other`: another process's launcher
+        y.dispatch(launcher, "fixing", 3)
+        y.w.now += y.w.config.token_age
+        read, written, made = threading.Event(), threading.Event(), threading.Event()
+        later: list[threading.Thread] = []
+        live_at_create: list[list[str]] = []
+
+        def at_revoke(seen: object) -> None:
+            # The review's sweep has read the fix's secret: the refresh's write lands now.
+            revoking = getattr(seen, "operation", "") == "apps/revoke-installation-access-token"
+            if revoking and not read.is_set():
+                read.set()
+                written.wait(timeout=30)
+
+        creating = other._jobs.launch
+
+        def create(job: Mapping[str, Any], **kwargs: Any) -> bool:
+            live_at_create.append([t for t in y.fake.minted() if refused(t, y) == 0])
+            made.set()
+            return creating(job, **kwargs)
+
+        other._jobs.launch = create  # type: ignore[method-assign]
+        jobs = launcher._jobs
+        write = jobs.refresh_secret
+
+        def asked() -> None:
+            made.wait(timeout=30)
+
+        def writing(name: str, token: str, stamp: str) -> bool:
+            # Found held: then the hold's connection, and with it every lock, is lost; the item
+            # moves on and the review is launched by another process while the token is written.
+            y.stays.lost = True
+            # The refresh asks its hold again only once the review's Job is being made.
+            y.stays.asking = asked
+            y.stays.open["ITEM-1"] = 4
+            review = call("ITEM-1", "reviewing", 4, limit_seconds=1800.0)
+            later.append(threading.Thread(target=other.launch, args=(review,)))
+            later[0].start()
+            read.wait(timeout=30)
+            try:
+                return write(name, token, stamp)
+            finally:
+                written.set()
+
+        jobs.refresh_secret = writing  # type: ignore[method-assign]
+        y.fake.arriving = at_revoke
+        with pytest.raises(psycopg.OperationalError):
+            launcher.observe(call("ITEM-1", "fixing", 3))
+        later[0].join(timeout=30)
+        y.fake.arriving = None
+        assert not later[0].is_alive()
+        assert y.w.cluster.names("job") == [job_name(TENANT, "ITEM-1", 4)]
+        # When the review's Job was made, no token the fix's pod was ever given was live.
+        assert live_at_create == [[]]
+        review = y.token_of(4)
+        assert all(refused(token, y) == 401 for token in y.fake.minted() if token != review)
+
+
+def test_a_refresh_whose_write_reply_is_lost_leaves_the_open_stays_pod_a_live_token() -> None:
+    """refreshing the token of a Job of a closed stay mints nothing, and an open stay's Job is
+    not left with a revoked token: a refresh whose write landed but whose reply was lost reads
+    the secret back, and the pod's token is the live one its secret says is fresh"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        y.w.now += y.w.config.token_age
+        jobs = launcher._jobs
+        write = jobs.refresh_secret
+
+        def lost(name: str, token: str, stamp: str) -> bool:
+            write(name, token, stamp)
+            raise ConnectionResetError("the reply was lost")
+
+        jobs.refresh_secret = lost  # type: ignore[method-assign]
+        with contextlib.suppress(ConnectionResetError):
+            launcher.observe(call("ITEM-1", "fixing", 3))
+        jobs.refresh_secret = write  # type: ignore[method-assign]
+        launcher.observe(call("ITEM-1", "fixing", 3))  # the next poll
+        held = y.token_of(3)
+        assert refused(held, y) == 0  # the pod pushes with a live token
 
 
 def test_a_late_owner_call_of_a_closed_stay_makes_no_job_and_mints_no_token() -> None:

@@ -30,12 +30,15 @@ dispatches hold (`revoke`: DELETE /installation/token with that token), then del
 with what they created, so a Job whose stay closed before it ended (its limit passed) leaves
 nothing behind once the item is dispatched again, and a pod of an earlier stay that outlives its
 Job, whatever its mounted secret still says, is refused by GitHub when it pushes (one writer per
-stay: SY-DEC-040 P11, plan item X2). A revocation that fails fails the launch before anything is
-deleted or made, and the engine retries it, so no later Job runs while an earlier token is live.
+stay: SY-DEC-040 P11, plan item X2). A secret is deleted only as the version its tokens were read
+from, so a token a refresh wrote after that read is revoked too, locks held or not. A revocation
+that fails fails the launch before that secret is deleted or anything made, and the engine retries
+it, so no later Job runs while an earlier token is live.
 A Job that has ended has its tokens revoked as its secret is deleted, and a token is never
 minted again for a Job whose stay is closed (`current`): a refresh holds the stay open
 (`holding`, the item's row in the kernel) until its token is written, so the workflow closes it
-only after; a hold lost on the way (its connection dropped) has the token revoked.
+only after; a hold lost on the way (its connection dropped) has the token revoked and the secret
+marked due for a refresh, as has a write whose reply was lost and that is not in the secret.
 Launches and observations of one item hold the item's lock (`serial`, the kernel's advisory
 lock), and a dispatch whose stay has closed makes no Job: no token is minted or
 written between a later stay's sweep and its Job.
@@ -1078,6 +1081,9 @@ class Launcher:
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
+        # The Jobs whose token a refresh revoked after it may have reached their secret: the
+        # next observation of an open stay refreshes them, whatever their secret's stamp says.
+        self._stale: set[str] = set()
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -1185,11 +1191,11 @@ class Launcher:
         if self._closed(tenant, item, dispatch):
             return None
         work, mint = self._mint(tenant, item, state)
-        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
-        for job in earlier:  # every one first: nothing is deleted after a failed revocation
-            self._revoke_tokens(job)
-        for job in earlier:  # the secrets now, not when the Job's deletion gets to them
-            self._jobs.delete_secret(job)
+        # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
+        # (a refresh written after the read is read and revoked first), whether or not the item's
+        # locks held: no token of an earlier Job is live once the later Job is made.
+        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
+            self._jobs.revoke_secret(job, self._revoke)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
             chosen = self.chosen(tenant, state, name)
@@ -1209,14 +1215,6 @@ class Launcher:
         self._start(call, name, chosen, work, mint)
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
-
-    def _revoke_tokens(self, name: str) -> None:
-        """Revoke at GitHub every token the Job's own per-job secret holds (a GitHub failure
-        other than 401 or 404 raises: the caller's step fails and is retried)."""
-        if self._revoke is None:
-            return
-        for token in self._jobs.secret_tokens(name):
-            self._revoke(token)
 
     def _closed(self, tenant: str, item: str, dispatch: int) -> bool:
         return self._current is not None and not self._current(tenant, item, dispatch)
@@ -1297,7 +1295,10 @@ class Launcher:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if (
                 minted is not None
-                and not (minted.isdigit() and now - int(minted) < self._config.token_age)
+                and (
+                    name in self._stale
+                    or not (minted.isdigit() and now - int(minted) < self._config.token_age)
+                )
                 and not self._closed(tenant, item, dispatch)  # a closed stay's Job: none
             ):
                 # Under the item's lock: a later stay's launch sweeps the Job's tokens either
@@ -1306,8 +1307,7 @@ class Launcher:
             return None
         # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
         # pushes with none), then the secret is deleted.
-        self._revoke_tokens(name)
-        self._jobs.delete_secret(name)
+        self._jobs.revoke_secret(name, self._revoke)
         if status is None:
             return None
         if self._traced is not None:  # kept before a failover or a cleanup deletes it
@@ -1357,26 +1357,43 @@ class Launcher:
         asked again after the mint and after the write, on its own connection: when it was lost
         on the way (a PostgreSQL restart or failover drops the row's lock, and a later launch
         may have swept the Job's secret already), the token is revoked at once and the
-        observation fails, so no token outside a later sweep is left live for the pod."""
+        observation fails, so no token outside a later sweep is left live for the pod. A later
+        sweep revokes a token written after it read the secret too (`Jobs.revoke_secret`). A
+        token revoked here is withdrawn from the secret as well: the Job is due for a refresh,
+        so an open stay's pod is not left with a revoked token its secret calls fresh."""
         with self._held(tenant, item, dispatch) as hold:
             if not hold:
                 return  # closed: nothing is minted
             token = self._mint(tenant, item, state)[1]()
             try:
                 if hold.still():  # held through the mint: the token goes to the pod
-                    self._jobs.refresh_secret(name, token, stamp)
-                    if hold.still():  # and through the write: a later sweep revokes it
+                    written = self._write(name, token, stamp)
+                    if hold.still() and written:  # and through the write: a sweep revokes it
+                        self._stale.discard(name)
                         return
             except BaseException:
-                self._discard(token)
+                self._withdraw(name, token)
                 raise
-            self._discard(token)
+            self._withdraw(name, token)
 
-    def _discard(self, token: str) -> None:
-        """Revoke a token minted for a hold that did not last (a GitHub failure other than 401
-        or 404 raises)."""
-        if self._revoke is not None:
-            self._revoke(token)
+    def _write(self, name: str, token: str, stamp: str) -> bool:
+        """Write the token to the Job's secret: whether it is there. A write whose reply is
+        lost is reconciled by reading the secret back (an error when that fails too)."""
+        try:
+            return self._jobs.refresh_secret(name, token, stamp)
+        except Exception:
+            return self._jobs.secret_tokens(name)[:1] == [token]
+
+    def _withdraw(self, name: str, token: str) -> None:
+        """Revoke a token minted for a hold that did not last, or never written (a GitHub
+        failure other than 401 or 404 raises), and mark the Job's secret due for a refresh, in
+        case it holds the token: an open stay's next observation gives its pod a live one."""
+        self._stale.add(name)
+        try:
+            if self._revoke is not None:
+                self._revoke(token)
+        finally:
+            self._jobs.stale_secret(name)
 
     @contextmanager
     def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:

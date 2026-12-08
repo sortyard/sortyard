@@ -61,6 +61,9 @@ BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # may still be live at GitHub (a token lives an hour, and `WorkerConfig.token_age` can be far
 # less), so none is dropped. A Job's deadline bounds how many there are.
 REPLACED_KEY = "replaced"
+# How many times a sweep of a per-job secret reads it again when a refresh changed it after the
+# read: a refresh holds the item's lock, so more than one in between is a fault.
+SWEEPS = 5
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
@@ -122,13 +125,21 @@ class Jobs(Protocol):
         """The tokens the Job's own per-job secret holds: its token and the ones a refresh
         replaced. None when there is no such Secret or the Job does not own the one there."""
 
+    def revoke_secret(self, name: str, revoke: Callable[[str], None] | None) -> None:
+        """Revoke (`revoke`) every token the Job's own per-job secret holds, then delete it,
+        only as the version read: a token written in between is read and revoked before the
+        Secret goes, so none it ever held outlives this call live."""
+
+    def stale_secret(self, name: str) -> None:
+        """Mark the token of the per-job secret, if the secret exists, as due for a refresh."""
+
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
         nothing when no Secret has the name."""
 
-    def refresh_secret(self, name: str, token: str, stamp: str) -> None:
+    def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
         """Replace the token of the per-job secret, if the secret exists, keeping the token it
-        replaced among the replaced ones (`REPLACED_KEY`)."""
+        replaced among the replaced ones (`REPLACED_KEY`). Whether it was written."""
 
     def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
         """The log of each container of the Job's pod that has started, by container name:
@@ -377,19 +388,44 @@ class KubeJobs:
         held = [_decoded(data.get(TOKEN_KEY)), *_decoded(data.get(REPLACED_KEY)).splitlines()]
         return [token for token in dict.fromkeys(held) if token]
 
+    def revoke_secret(self, name: str, revoke: Callable[[str], None] | None) -> None:
+        # The version read is the delete's precondition (with its uid): a refresh written after
+        # the read (409) is read again, and its token revoked, before the Secret is deleted.
+        path = f"{self._core}/secrets/{name}"
+        for _ in range(SWEEPS):
+            found = self._own_secret(name)
+            if found is None:
+                return
+            data = found.get("data") or {}
+            held = [_decoded(data.get(TOKEN_KEY)), *_decoded(data.get(REPLACED_KEY)).splitlines()]
+            for token in dict.fromkeys(each for each in held if each):
+                if revoke is not None:
+                    revoke(token)
+            meta = found["metadata"]
+            pre = {"uid": meta["uid"], "resourceVersion": meta.get("resourceVersion")}
+            options = {"propagationPolicy": "Background", "preconditions": pre}
+            if self._call("DELETE", path, options, absent=(404, 409)) is not None:
+                return
+        raise JobsError(f"DELETE {path} failed: the Secret kept changing ({SWEEPS} reads)")
+
+    def stale_secret(self, name: str) -> None:
+        patch = {"metadata": {"annotations": {MINTED: ""}}}
+        path = f"{self._core}/secrets/{name}"
+        self._call("PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH)
+
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
         if found is None:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
 
-    def refresh_secret(self, name: str, token: str, stamp: str) -> None:
+    def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
         # The token replaced stays live at GitHub until it expires: it is kept, so that a later
         # stay of the item revokes it too. The version read is the patch's precondition, so a
         # refresh in between (409) is not lost from the list: the call fails, and is made again.
         found = self._own_secret(name)
         if found is None:
-            return
+            return False
         data = found.get("data") or {}
         replaced = [*_decoded(data.get(REPLACED_KEY)).splitlines(), _decoded(data.get(TOKEN_KEY))]
         kept = "\n".join(each for each in replaced if each)
@@ -398,7 +434,10 @@ class KubeJobs:
             metadata["resourceVersion"] = version
         patch = {"metadata": metadata, "stringData": {TOKEN_KEY: token, REPLACED_KEY: kept}}
         path = f"{self._core}/secrets/{name}"
-        self._call("PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH)
+        done = self._call(
+            "PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH
+        )
+        return done is not None
 
     def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
         pods = sorted(

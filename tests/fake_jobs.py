@@ -278,12 +278,14 @@ class FakeCluster:
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
         if method == "DELETE":
-            # A uid precondition, as the API server holds it: 409 Conflict on another object.
-            uid = ((request or {}).get("preconditions") or {}).get("uid")
-            if uid is not None and uid != current["metadata"].get("uid"):
-                return self._status(
-                    409, "Conflict", f'{resource}s "{name}": the precondition on uid failed'
-                )
+            # A uid precondition, as the API server holds it: 409 Conflict on another object;
+            # and a resourceVersion one: 409 Conflict on another version of the object.
+            pre = (request or {}).get("preconditions") or {}
+            for key in ("uid", "resourceVersion"):
+                if pre.get(key) is not None and pre[key] != current["metadata"].get(key):
+                    return self._status(
+                        409, "Conflict", f'{resource}s "{name}": the precondition on {key} failed'
+                    )
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
