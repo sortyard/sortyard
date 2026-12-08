@@ -137,3 +137,29 @@ def test_the_proxy_is_a_value_set_on_the_kernel(tmp_path: pathlib.Path) -> None:
     assert kernel_env["SORTYARD_OTLP_PROXY"] == {"name": "SORTYARD_OTLP_PROXY", "value": proxy}
     api = containers(component(docs, "Deployment", "api"))["api"]
     assert "SORTYARD_OTLP_PROXY" not in env_of(api)
+
+
+def test_an_https_export_through_the_proxy_names_the_collector_as_its_host() -> None:
+    """Seen on pegasus 12-08: an export pointed at the proxy carried Host sortyard-tailnet:1055,
+    and the tailnet's gateway answered 404 ("fault filter abort"). The Host the collector gets,
+    inside the tunnel, is the collector's own."""
+    tracer = telemetry.Tracer(
+        "sortyard-kernel", f"https://{NAME}/v1/traces", proxy="http://sortyard-tailnet:1055"
+    )
+    request = tracer.request([])
+    assert request.get_header("Host") == NAME
+    assert request.host == "sortyard-tailnet:1055"  # the connection goes to the proxy
+    direct = telemetry.Tracer("sortyard-kernel", f"https://{NAME}/v1/traces").request([])
+    assert direct.get_header("Host") is None  # set by urllib from the URL, as before
+
+
+def test_a_configured_host_header_does_not_replace_the_collectors_through_the_proxy() -> None:
+    tracer = telemetry.Tracer(
+        "sortyard-kernel",
+        f"https://{NAME}/v1/traces",
+        headers={"Host": "sortyard-tailnet:1055"},
+        proxy="http://sortyard-tailnet:1055",
+    )
+    request = tracer.request([])
+    sent = {k.lower(): v for k, v in request.header_items()}
+    assert sent["host"] == NAME

@@ -242,16 +242,27 @@ class Tracer:
         done.start()
         done.join(timeout)
 
+    def request(self, batch: list[dict[str, Any]]) -> urllib.request.Request:
+        """The export of `batch`, pointed at the proxy when there is one. Its Host header is
+        the collector's, set before the request is pointed at the proxy: urllib takes Host
+        from the request's host, which `set_proxy` turns into the proxy's (seen on pegasus
+        12-08: the tailnet's gateway answered 404 to Host sortyard-tailnet:1055)."""
+        request = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(self.payload(batch)).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", **self._headers},
+        )
+        if self._proxy is not None:  # through the proxy: CONNECT for https, else via it
+            for name in [k for k in request.headers if k.lower() == "host"]:
+                request.remove_header(name)  # a configured Host would win over this one
+            request.add_unredirected_header("Host", request.host)
+            request.set_proxy(self._proxy, "http")
+        return request
+
     def _export(self, batch: list[dict[str, Any]]) -> None:
         try:
-            request = urllib.request.Request(
-                self.endpoint,
-                data=json.dumps(self.payload(batch)).encode(),
-                method="POST",
-                headers={"Content-Type": "application/json", **self._headers},
-            )
-            if self._proxy is not None:  # through the proxy: CONNECT for https, else via it
-                request.set_proxy(self._proxy, "http")
+            request = self.request(batch)
             with self._opener.open(request, timeout=TIMEOUT) as reply:
                 body = reply.read(REPLY_BYTES)
         except Exception as failure:  # refused, unreachable, a redirect, a bad endpoint
