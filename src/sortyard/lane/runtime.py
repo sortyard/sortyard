@@ -252,7 +252,8 @@ def build(
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound.
     `credential_use` records each worker Job attempt's use of the stored credential it was
-    made with, on behalf of its stay's run (`worker.CredentialUse`); none: none recorded.
+    made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
+    (`worker.CredentialUse`); none: none recorded.
     `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
     stay's run (`worker.WorkerActs`); none: none recorded."""
     items, gaps = Items(connect), PgGapRegistry(connect)

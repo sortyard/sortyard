@@ -1660,21 +1660,29 @@ def _flow(
     *,
     until: tuple[str, ...] = ("building",),
     review: str = "review",
+    stored: bool = False,
 ) -> None:
     """A world; each of ``phases`` in turn is a person flow through the API (called with the
     world, it answers the items it admitted), after which the kernel service runs until each
     item admitted so far has entered every state of ``until`` (or ended); then
     ``check(w)``. The API's credential store and the Jobs' cluster are two fakes here, so the
     kernel resolves against the credential registry (SORTYARD_CREDENTIAL_STORE: not the
-    kubernetes store)."""
+    kubernetes store). With ``stored`` they are one, as the chart deploys them: the kernel
+    reads the kubernetes store the API writes, of the API's credential workspace, and the
+    stages' providers run on its credentials (claude on a Claude subscription or key, codex on
+    a Codex subscription or key), so each Job is made with the stored credential it runs on."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
 
     async def run() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
+        async with world(tmp_path, adopted=None, actions=actions, stored=stored) as w:
+            if stored:
+                w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+                _providers(w, actions)
+            else:
+                w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
             items: list[str] = []
 
             def entered() -> bool:
@@ -1697,6 +1705,31 @@ def _flow(
 
 
 ENDED = {"merged", "escalated", "withdrawn"}
+
+
+def _providers(w: Any, actions: dict[str, str]) -> None:
+    """The deployment's provider templates, each the scripted agent of its stage (claude
+    builds, codex reviews), on the stored credentials of its provider."""
+    import json
+    import tomllib
+
+    from tests.worker_harness import agent_command
+
+    config = w.root / "worker.toml"
+    held = tomllib.loads(config.read_text())
+    build = agent_command(w.root, actions["build"], "build")
+    review = agent_command(w.root, actions["review"], "review")
+    config.write_text(
+        config.read_text()
+        + "[providers.claude]\n"
+        + f"argv = {json.dumps([*build, '--model', '{model}'])}\n"
+        + 'credentials = ["byos/claude", "byok/anthropic"]\n'
+        + "[providers.codex]\n"
+        + f"argv = {json.dumps([*review, '-m', '{model}'])}\n"
+        + 'credentials = ["byos/codex", "byok/openai"]\n'
+        + 'credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }\n'
+    )
+    assert "providers" not in held  # the world's own config names none
 
 
 def _admit(w: Any, token: str, item: str) -> str:

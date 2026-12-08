@@ -1183,7 +1183,7 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
 CredentialUse = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
 #: Records what an ended Job attempt's own result shows its worker did: (tenant, item, stage,
 #: dispatch, attempt, Job name, {"report": the outcome it reported, "pushed": the head it
-#: pushed or None}).
+#: pushed or None, "ran": whether its agent ran}).
 WorkerActs = Callable[[str, str, str, int, int, str, Mapping[str, Any]], Any]
 
 
@@ -1201,6 +1201,9 @@ def worker_acts(message: str) -> dict[str, Any] | None:
     return {
         "report": result["outcome"][:40],
         "pushed": pushed if isinstance(pushed, str) and _HEAD.fullmatch(pushed) else None,
+        # The agent ran: its entry point passed the credential's seal check, started the
+        # command and sealed the sentinel push read (sortyard.services.worker.push).
+        "ran": result.get("ran") is True,
     }
 
 
@@ -1234,7 +1237,8 @@ class Launcher:
         # that evidence, never from the outcome the workflow takes. None: none recorded.
         self._acted = acted
         # Records each Job attempt's use of the stored credential it was made with (SY-DEC-028
-        # (4).1): what the Job holds, not what was resolved for its run. None: none recorded.
+        # (4).1): what the Job holds, not what was resolved for its run, once its own result
+        # says its agent ran on it. None: none recorded.
         self._used = used
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
@@ -1451,13 +1455,6 @@ class Launcher:
             return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
-        if self._used is not None and chosen.get("credential"):
-            # The Job is made: the credential it holds, by the attempt (a failover's its own).
-            held = self._jobs.get(name)
-            kept = (_kept(held) if held else {}) or chosen
-            if credential := kept.get("credential"):
-                used = {**credential, "provider": kept.get("provider")}
-                self._used(tenant, item, MODES[state], dispatch, attempt, name, used)
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
@@ -1508,11 +1505,20 @@ class Launcher:
             dispatch = int(stay["dispatch"])
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
-        if self._acted is not None and (acts := worker_acts(status.message)) is not None:
-            # The worker's report, and its push when its result names one: a failed Job's too
-            # (a build stopped at its limit pushes, then fails), whatever outcome follows.
+        if (acts := worker_acts(status.message)) is not None:
             attempt = attempt_of(name, job_name(tenant, item, dispatch))
-            self._acted(tenant, item, MODES[state], dispatch, attempt, name, acts)
+            if self._acted is not None:
+                # The worker's report, and its push when its result names one: a failed Job's
+                # too (a build stopped at its limit pushes, then fails), whatever follows.
+                self._acted(tenant, item, MODES[state], dispatch, attempt, name, acts)
+            used = self._used if acts["ran"] else None
+            held = self._jobs.get(name) if used is not None else None
+            if used is not None and held and (credential := _kept(held).get("credential")):
+                # The worker's evidence that its agent ran on the credential the Job holds
+                # (seal checked, command started): a Job whose pod never started, or whose
+                # credential was refused, says no such thing and records no use.
+                given = {**credential, "provider": _kept(held).get("provider")}
+                used(tenant, item, MODES[state], dispatch, attempt, name, given)
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.

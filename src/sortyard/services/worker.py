@@ -1196,7 +1196,10 @@ class Pushed(WorkerError):
 class Reported(WorkerError):
     """A failed result that carries the agent's stats all the same, and says when the agent
     was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces),
-    and the head it pushed when it pushed (`pushed`)."""
+    and the head it pushed when it pushed (`pushed`). It is a result of an agent that ran
+    (`ran`): the sentinel was sealed by its entry point."""
+
+    ran = True
 
     def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
@@ -1205,7 +1208,11 @@ class Reported(WorkerError):
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report (`_report`), with the agent's stats."""
+    """Wait for the agent to end, then report (`_report`), with the agent's stats. Every
+    result after the sentinel's seal held, a failed one too, says the agent ran (`ran`): its
+    entry point passed the credential's seal check and started the agent command, which is the
+    lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
+    agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
     status, answer, stats = _sealed(work, str(record["key"]))
     try:
@@ -1213,7 +1220,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
-    return _with_stats(result, stats)
+    return _with_stats({**result, "ran": True}, stats)
 
 
 def _report(
@@ -1288,8 +1295,15 @@ def _report(
         return {"outcome": "no-change", "head": before}
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
-        raise WorkerError(f"the remote branch {branch} is not at the pushed head")
+    # GitHub accepted the push: from here every failure still names the head pushed (`Pushed`),
+    # the lane's evidence of the push, a read of the branch after it that fails too.
+    try:
+        tip = git("ls-remote", url, ref, cwd=origin, url=url).split()[:1]
+    except WorkerError as error:
+        said = f"{head} was pushed to {branch}; reading the branch back: {error}"
+        raise Pushed(said, head) from error
+    if tip != [head]:
+        raise Pushed(f"{head} was pushed to {branch}, but the remote branch is not at it", head)
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
         said = f"the agent command was stopped at its limit; its work was pushed to {branch}"
         raise Pushed(f"{said} at {head}", head)
@@ -1400,10 +1414,13 @@ def _fit(result: dict[str, Any]) -> str:
     if _size(result) <= RESULT_BUDGET:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
+    # The evidence of what the worker did (its push, and that its agent ran) is kept.
+    kept = {key: result[key] for key in ("pushed", "ran") if key in result}
     return json.dumps(
         {
             "outcome": FAILED,
             "reason": f"the result does not fit the termination message ({size} bytes)",
+            **kept,
         },
         separators=(",", ":"),
     )
@@ -1455,6 +1472,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result["timeout"] = True
         if isinstance(pushed := getattr(error, "pushed", None), str):
             result["pushed"] = pushed  # failed, but its work is on the branch
+        if getattr(error, "ran", False):
+            result["ran"] = True  # failed, but its agent ran on the Job's credential
         result = _with_stats(result, getattr(error, "stats", None))
     text = _fit(result)
     print(text, flush=True)

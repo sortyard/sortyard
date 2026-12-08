@@ -1336,7 +1336,8 @@ def record_credential_use(
     attempt: an AuditLog entry (action ``use``) and its Event naming the credential by id and
     scope (never its value), by the worker's service account on behalf of the principal the
     stay's run is bound to, with its acting identity and the run, from the run's stored binding.
-    What the resolver chose is not what is recorded: only what a Job was made to run on.
+    What the resolver chose is not what is recorded: only what a Job was made to run on, once
+    the Job's own result says its agent ran on it (seal checked, command started).
     Nothing is recorded for a Job on no stored credential or a stay whose run has no binding;
     answers whether a use was recorded."""
     slot = str(credential.get("slot") or "")
@@ -1486,7 +1487,7 @@ def credential_uses(
     connect: Callable[[], Any],
 ) -> Callable[[str, str, str, int, int, str, Mapping[str, Any]], bool]:
     """The lane launcher's `used` (sortyard.lane.worker.CredentialUse): `record_credential_use`
-    of a worker Job attempt just made, in its own transaction."""
+    of a worker Job attempt whose result says its agent ran, in its own transaction."""
 
     def used(
         tenant: str,
