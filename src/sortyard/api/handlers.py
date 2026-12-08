@@ -1776,7 +1776,7 @@ SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.wo
 CONFLICTS = re.compile(r"c(\d+)")
 # A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
 ANSWER_TEXT = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
-_FINDING_RUNS = (
+FINDING_RUNS = (
     "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
     " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
 )
@@ -1938,7 +1938,7 @@ def get_item_findings(req: Request) -> Reply:
     findings left open after it: the convergence of its reviews."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
+        rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
     # Read through the one redaction every item read uses (audit S1): the rounds are built
     # from what listItemRuns would serve of each stay, never from more.
     rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
@@ -3007,10 +3007,58 @@ _ADMIT_OPTIONAL = {"risk_tier": "medium", "base": "main", "milestone_id": None, 
 _ADMIT_LISTS = ("needs", "blocked_by")
 
 
+#: Who files the review findings a merged item left open in its project's backlog
+#: (sortyard.services.findings_filed), on its AuditLog entries and ledger Events.
+FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
+_FILED_ENTRY = (
+    "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
+    " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
+    "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
+    "   AND e.doc->'actor' = %s"
+    " WHERE b.workspace_id = %s AND b.id = %s LIMIT 1"
+)
+
+
+def claim_id(conn: Any, tenant: str, oid: str) -> None:
+    """Hold the id `oid` until the transaction ends. The findings filer takes it before it
+    checks and names an entry `oid`, admitItem before it checks and admits an item `oid`, so
+    neither checks the id while the other is claiming it (sy-review-findings-filed)."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"id:{tenant}:{oid}",))
+
+
+def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
+    """Refuse (422) an admitItem that takes the id of an entry the findings filer made, in any
+    state (open, admitted or dropped) and any project, or whose spec names another project's
+    item as the finding it came from: an item admitted from a filed finding is admitted from
+    its entry, in its own project (POST /backlog/{id}/admit), and reads only its own project's
+    findings. The id is claimed first, as the filer claims it, so a filing and this admission
+    cannot both take it."""
+    project = text["project_id"]
+    claim_id(req.conn, req.workspace_id, text["id"])
+    row = req.conn.execute(
+        _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
+    ).fetchone()
+    if row is not None:
+        raise unprocessable(
+            "id is a filed review finding's backlog entry: admit it through its entry,"
+            " in its own project"
+        )
+    finding = spec.get("finding")
+    source = finding.get("item_id") if isinstance(finding, dict) else None
+    if source is not None:
+        found = req.conn.execute(
+            "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (req.workspace_id, str(source)),
+        ).fetchone()
+        if found is None or found[0] != project:
+            raise unprocessable("spec.finding names an item of another project, or none")
+
+
 @handles("admitItem")
 def admit_item(req: Request) -> Reply:
     text, lists, spec = admission_request(object_body(req))
     in_project_scope(req.principal, text["project_id"])
+    not_a_filed_reference(req, text, spec)
     created, admitted = admit(req, text, lists, spec)
     return Reply(201 if created else 200, admitted)
 
