@@ -1955,6 +1955,8 @@ def test_long_proof_and_many_answers_still_fit_the_termination_message(
     }
     built = proved(tmp_path, "long", "commit:a.txt", long)
     assert built["outcome"] == "built"
+    # Whole, as push writes it, within the share the kubelet keeps in a four-container Job.
+    assert len(json.dumps(built, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 3072
     # The end of each output is what is kept: where a failure says what failed.
     assert built["proof"][0]["output"].endswith("END\n")
     assert built["proof"][1]["output"].endswith("TAIL\n")

@@ -106,10 +106,12 @@ configuration or in a remote URL. It is read from its file when it is used, so a
 launcher refreshed is the one that pushes. Its value is cut from every message. git runs
 without the host's or the user's configuration.
 
-The termination message is capped at 4096 bytes by Kubernetes, so the result is kept compact:
-each finding's text is cut to 600 characters, trailing findings are dropped (and counted in
-`dropped`), and the leading finding's text is cut further until the result is under 3500
-bytes. A verify result is under 3500 bytes by construction (`_verified`).
+The termination message is capped by Kubernetes at 4096 bytes, and at 12 KiB across the pod's
+containers shared equally (3072 bytes for push in a Job that proves, which has four), so the
+result is kept compact: each finding's text is cut to 600 characters, trailing findings are
+dropped (and counted in `dropped`), the proof's outputs are cut, and the leading finding's text
+is cut further until the result is under `RESULT_BUDGET` (2900) bytes. A verify result is under
+it by construction (`_verified`).
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -155,7 +157,13 @@ WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
-TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB across
+# all of a pod's containers, init containers included, shared equally: a Job that proves (T1)
+# has four (clone, agent, proof, push), so push keeps 3072 bytes, and a result cut there does not
+# parse (the observer then gets no outcome and the stay waits out its limit). The budget is under
+# the smallest share, so every result parses whatever the Job's shape.
+TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
+TEXT_LIMIT, RESULT_BUDGET = 600, 2900
 # The most bytes (as JSON) of a finding's repository or file anchor kept on the result: a
 # longer one is left out, never cut (a cut path could leave an allowed path), and the finding
 # is then judged inside the scope.
@@ -1491,7 +1499,7 @@ def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
     could come from a secret); `credential:VARIABLE` when the variable is set and not empty
     (its value is never read into the result, only whether it is there); `data:PATH` when the
     absolute path exists and can be read. Each need gets `passed` and `output`, what was found.
-    The result stays within `RESULT_BUDGET` bytes, under the 4096 the kubelet keeps of a
+    The result stays within `RESULT_BUDGET` bytes, under what the kubelet keeps of a
     termination message, so that it is never cut into what does not parse: outputs are cut,
     and a need that does not fit is left out (the lane reports it unreported, a gap).
     """
