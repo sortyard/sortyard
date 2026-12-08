@@ -282,6 +282,85 @@ def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write
     launcher(cluster).pass_once()
 
 
+@requires_postgres
+def test_case_1_a_stale_admission_or_store_write_landing_late_restores_nothing(
+    api: Api,
+) -> None:
+    """Every write to the slot is fenced (R3), the admission of a sign-in to write it too. The
+    kernel service's admission of a flow times out, its request still in flight; the next pass
+    admits the flow again and starts its Job, whose fenced credential write then times out
+    too. Removed (204), then signed in again by a later flow, then set by a pasted value: each
+    time, the stale admission landing late is refused, so it restores no fence and the Job's
+    late write stays refused: the slot is neither recreated nor overwritten. The same for the
+    store's other writes (a removal, a pasted value) whose request times out and lands after
+    the slot was written since."""
+    from sortyard.lane.jobs import JobsError
+
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    name, path = "readmitted", "/credentials/byos/claude/readmitted"
+    slot = f"byos/claude/{name}"
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    admission = _HeldWrite(cluster)
+    admission.go.set()  # its client gives up at once; the request stays in flight
+    with pytest.raises(JobsError):
+        SignInLauncher(admission.client(), IMAGE, "sy-sortyard-sign-in").pass_once()
+    assert admission.sent, "the kernel service never admitted the flow"
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "requested"
+    launcher(cluster).pass_once()  # the next pass admits it again and starts its Job
+    held = _HeldWrite(cluster)
+    thread, ended = _run_held_job(cluster, held, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    assert held.arrived.wait(30), "the Job never wrote the credential"
+    held.go.set()
+    thread.join(timeout=30)
+    assert ended == [1]
+    launcher(cluster).pass_once()
+    assert api.ws("DELETE", path, "admin").status == 204
+    # The stale admission lands after the removal: refused, the Job's late write with it.
+    assert admission.land() is None
+    _lands_refused(held)
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    assert not KubernetesCredentialStore(jobs).describe(slot)["set"]
+    # Signed in again by a later flow: the same, the later flow's value stays.
+    cluster.finish(job_name(flow), "", 1, container="sign-in")
+    launcher(cluster).pass_once()
+    assert poll(api, flow)["state"] == "failed"
+    _signed_in(api, name)
+    replaced = _stored(api, name)
+    revision = KubernetesCredentialStore(jobs).describe(slot).get("revision")
+    assert replaced is not None and revision not in (None, flow)
+    assert admission.land() is None
+    _lands_refused(held)
+    assert _stored(api, name) == replaced
+    assert KubernetesCredentialStore(jobs).describe(slot).get("revision") == revision
+    # A removal whose request timed out, landing after a pasted value: refused.
+    removal = _HeldWrite(cluster)
+    removal.go.set()
+    with pytest.raises(Exception, match="TimeoutError"):
+        KubernetesCredentialStore(removal.client()).remove(slot)
+    pasted = {"files": {KEY: "sk-ant-oat01-pasted"}}
+    assert api.ws("PUT", path, "admin", pasted).status == 200
+    assert removal.land() is None
+    assert admission.land() is None
+    _lands_refused(held)
+    assert _stored(api, name) == b"sk-ant-oat01-pasted"
+    # A pasted value whose request timed out, landing after the removal: refused.
+    rewrite = _HeldWrite(cluster)
+    rewrite.go.set()
+    with pytest.raises(Exception, match="TimeoutError"):
+        KubernetesCredentialStore(rewrite.client()).put(slot, {KEY: b"sk-ant-oat01-stale"})
+    assert api.ws("DELETE", path, "admin").status == 204
+    assert rewrite.land() is None
+    _lands_refused(held)
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    assert not KubernetesCredentialStore(jobs).describe(slot)["set"]
+
+
 def _earlier_image_storing(api: Api, name: str) -> str:
     """A sign-in of ``name`` whose Job runs an earlier image: it claimed the write (`storing`)
     without saying its write is fenced, so its write is a patch the store cannot refuse."""
