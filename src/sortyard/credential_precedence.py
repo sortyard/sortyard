@@ -664,7 +664,7 @@ class SignInChannel(Protocol):
 #: a removal cancels (`ClaudeChannel.cancel`): before an approval code was accepted. A Job
 #: `verifying` holds the person's accepted code and is about to claim the write (`storing`): it
 #: refuses the removal, as a storing one does, until it can no longer write.
-JOB_CANCELLABLE = ("requested", "starting", "awaiting_code")
+JOB_CANCELLABLE = ("requested", "admitting", "starting", "awaiting_code")
 
 
 def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None) -> None:

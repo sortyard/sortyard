@@ -33,6 +33,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
 from sortyard.api.store import audit
+from sortyard.lane.jobs import METADATA_ONLY
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import claude_signin as signin
 from sortyard.services.claude_signin import CHANNEL, Channel, SignInError, notes_of, swap
@@ -288,8 +289,9 @@ def test_case_1_a_stale_admission_or_store_write_landing_late_restores_nothing(
 ) -> None:
     """Every write to the slot is fenced (R3), the admission of a sign-in to write it too. The
     kernel service's admission of a flow times out, its request still in flight; the next pass
-    admits the flow again and starts its Job, whose fenced credential write then times out
-    too. Removed (204), then signed in again by a later flow, then set by a pasted value: each
+    never admits it again (the flow fails: its Job was not started), and the next sign-in's
+    Job, admitted in turn, has its fenced credential write time out too. Removed (204), then
+    signed in again by a later flow, then set by a pasted value: each
     time, the stale admission landing late is refused, so it restores no fence and the Job's
     late write stays refused: the slot is neither recreated nor overwritten. The same for the
     store's other writes (a removal, a pasted value) whose request times out and lands after
@@ -309,8 +311,14 @@ def test_case_1_a_stale_admission_or_store_write_landing_late_restores_nothing(
     with pytest.raises(JobsError):
         SignInLauncher(admission.client(), IMAGE, "sy-sortyard-sign-in").pass_once()
     assert admission.sent, "the kernel service never admitted the flow"
-    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "requested"
-    launcher(cluster).pass_once()  # the next pass admits it again and starts its Job
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "admitting"
+    launcher(cluster).pass_once()  # never admitted again: no Job of it, so it fails
+    assert poll(api, flow)["state"] == "failed"
+    assert job_name(flow) not in cluster.names("job")
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
     held = _HeldWrite(cluster)
     thread, ended = _run_held_job(cluster, held, flow, name)
     until(lambda: poll(api, flow).get("authorize_url"))
@@ -359,6 +367,84 @@ def test_case_1_a_stale_admission_or_store_write_landing_late_restores_nothing(
     _lands_refused(held)
     assert _stored(api, name) is None and _registered(api, slot) == []
     assert not KubernetesCredentialStore(jobs).describe(slot)["set"]
+
+
+class _LostAnswer:
+    """The kernel service's client on which the Job's creation lands but its answer is lost
+    (`lose_post`), and whose first read of the sign-in channel is answered with ``stale``
+    (`stale`): a pass that read `requested` before another pass claimed the flow."""
+
+    def __init__(self, cluster: Any, *, stale: Any = None, lose_post: bool = False) -> None:
+        self.cluster, self.stale, self.lose_post = cluster, stale, lose_post
+
+    def client(self) -> Any:
+        from sortyard.lane.jobs import JobsError, KubeJobs
+
+        lost = self
+
+        class Lost(KubeJobs):
+            def _call(self, method: str, path: str, body: Any = None, **kw: Any) -> Any:
+                if method == "GET" and path.endswith(f"/secrets/{CHANNEL}") and lost.stale:
+                    stale, lost.stale = lost.stale, None
+                    return stale
+                answer = super()._call(method, path, body, **kw)
+                if method == "POST" and path.endswith("/jobs") and lost.lose_post:
+                    raise JobsError(f"{method} {path} failed: TimeoutError")
+                return answer
+
+        cluster = self.cluster
+        return Lost(cluster.url, cluster.namespace, token=lambda: cluster.token)
+
+
+@requires_postgres
+def test_case_1_a_flow_is_admitted_once_so_a_retry_never_restores_its_fence(api: Api) -> None:
+    """The kernel service creates a flow's Job but loses the answer; another pass read the
+    channel's `requested` before that and resumes only after the Job stored its write in
+    flight, reported failed and the credential was removed (204). The resumed pass does not
+    admit the flow again on the removed slot (only the pass that claimed the flow on the
+    channel admits it, once), so the Job's write landing late is refused (R3): the slot is
+    not recreated. Then a pasted value and the same again: the value stays."""
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    name, path = "admitted-once", "/credentials/byos/claude/admitted-once"
+    slot = f"byos/claude/{name}"
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    requested = jobs._call("GET", f"{jobs._core}/secrets/{CHANNEL}", accept=METADATA_ONLY)
+    assert notes_of(requested)["state"] == "requested"
+    from sortyard.lane.jobs import JobsError
+
+    with pytest.raises(JobsError, match="TimeoutError"):
+        SignInLauncher(
+            _LostAnswer(cluster, lose_post=True).client(), IMAGE, "sy-sortyard-sign-in"
+        ).pass_once()
+    assert job_name(flow) in cluster.names("job")
+    held = _HeldWrite(cluster)
+    thread, ended = _run_held_job(cluster, held, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    assert held.arrived.wait(30), "the Job never wrote the credential"
+    held.go.set()
+    thread.join(timeout=30)
+    assert ended == [1]
+    assert api.ws("DELETE", path, "admin").status == 204
+    # The pass that read `requested` before resumes now, after the removal.
+    resumed = _LostAnswer(cluster, stale=requested)
+    SignInLauncher(resumed.client(), IMAGE, "sy-sortyard-sign-in").pass_once()
+    _lands_refused(held)
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    assert not KubernetesCredentialStore(jobs).describe(slot)["set"]
+    # The same after a pasted value: the resumed pass admits nothing, the value stays.
+    pasted = {"files": {KEY: "sk-ant-oat01-pasted"}}
+    assert api.ws("PUT", path, "admin", pasted).status in (200, 201)
+    SignInLauncher(
+        _LostAnswer(cluster, stale=requested).client(), IMAGE, "sy-sortyard-sign-in"
+    ).pass_once()
+    _lands_refused(held)
+    assert _stored(api, name) == b"sk-ant-oat01-pasted"
+    assert poll(api, flow)["state"] == "failed"
 
 
 def _earlier_image_storing(api: Api, name: str) -> str:

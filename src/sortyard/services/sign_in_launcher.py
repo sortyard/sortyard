@@ -19,7 +19,10 @@ worker namespace, reads the channel's metadata every pass and:
 
 Before it starts a flow's Job it admits the flow to write the slot (the slot's fence,
 `KubernetesCredentialStore.admit`): the Job's write tests it, so a write of an older flow's
-Job is refused by the store from then on (R3).
+Job is refused by the store from then on (R3). A flow is admitted once: the pass that admits
+it first claims it (`requested` to `admitting`, a conditional write on the channel), so no
+other pass, retry or late request admits it again after its slot was removed or replaced; a
+flow left `admitting` gets its Job if one was created and fails otherwise.
 
 Every write to the channel is conditional (claude_signin.swap), as the API's and the Job's are.
 
@@ -41,9 +44,11 @@ from sortyard.secrets import CredentialStoreError
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services.claude_signin import (
     ACTIVE,
+    ADMITTING,
     CHANNEL,
     JOB_ENDED,
     KIND,
+    NOT_STARTED,
     may_write,
     notes_of,
     swap,
@@ -155,8 +160,18 @@ class SignInLauncher:
         path = f"{self._client._batch}/jobs/{job_name(flow)}"
         slot = f"{KIND}/{notes.get('name') or 'default'}"
         if state == "requested":
-            # The flow is admitted to write its slot before its Job exists: from here on a
-            # write of any earlier flow's Job is refused by the store.
+            # The flow is claimed for admission first, by a write conditional on the channel
+            # still saying `requested` for it (`_mark`): one pass, of all that ever read it so,
+            # admits it, once. A pass that read `requested` earlier, or a retry after a lost
+            # answer, finds its claim refused and admits nothing, so no late admission can
+            # restore a fence the slot lost since (a removal, a replacement) while this flow's
+            # Job may have a write outstanding (R3).
+            if not self._mark(flow, "requested", ADMITTING):
+                return
+            # Admitted to write its slot before its Job exists: from here on a write of any
+            # earlier flow's Job is refused by the store. The admission is itself fenced on
+            # the Secret's version it read (`_patch`), and no Job of this flow exists before
+            # it, so no write of this flow is outstanding whichever version that is.
             try:
                 KubernetesCredentialStore(self._client).admit(slot, flow)
             except CredentialStoreError as error:
@@ -169,8 +184,17 @@ class SignInLauncher:
                 self._client.namespace,
             )
             self._client._call("POST", f"{self._client._batch}/jobs", job, absent=409)
-            self._mark(flow, "requested", "starting")
+            self._mark(flow, ADMITTING, "starting")
             log.info("sign-in %s: Job started", flow)
+        elif state == ADMITTING:
+            # A pass claimed the flow and did not see it through (its admission or its Job's
+            # creation failed, or their answers were lost). Never admitted again: its Job, if
+            # it was created, goes on; without one the flow fails, and a Job whose creation
+            # lands later finds it failed and writes nothing.
+            if self._client._call("GET", path, absent=404):
+                self._mark(flow, ADMITTING, "starting")
+            elif self._mark(flow, ADMITTING, "failed", NOT_STARTED, **{"from": ADMITTING}):
+                log.info("sign-in %s: its Job was not started", flow)
         elif state == "cancelled":
             self._client._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
             self._mark(flow, "cancelled", "stopped")

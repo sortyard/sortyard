@@ -88,7 +88,19 @@ class SignInError(Exception):
 
 
 #: A Job serves the flow in these states; `cancelled` waits for the kernel service to stop it.
-ACTIVE = ("requested", "starting", "awaiting_code", "verifying", "storing", "cancelled")
+ACTIVE = (
+    "requested",
+    "admitting",
+    "starting",
+    "awaiting_code",
+    "verifying",
+    "storing",
+    "cancelled",
+)
+#: The kernel service claimed the flow to admit it and start its Job (sign_in_launcher): once.
+ADMITTING = "admitting"
+#: The kernel service's reason for a flow it claimed and saw no Job of.
+NOT_STARTED = "the sign-in Job could not be started; start the sign-in again"
 #: The channel is free for a new flow in these (or with no flow at all).
 IDLE = ("complete", "failed", "stopped")
 _TRIES = 5
@@ -269,7 +281,7 @@ class ApiChannel:
     def cancel(self, flow: str) -> bool:
         """Ask the kernel service to stop the Job of `flow`; False once the Job is storing the
         credential (too late to cancel). A flow the channel no longer serves is already over."""
-        live = ("requested", "starting", "awaiting_code", "verifying")
+        live = ("requested", ADMITTING, "starting", "awaiting_code", "verifying")
         if self._swap(
             lambda n: n.get("flow") == flow and n.get("state") in live,
             {"state": "cancelled"},
@@ -412,7 +424,7 @@ def sign_in(
             raise SignInError("could not read the authorize URL from claude setup-token")
         channel.report(
             "awaiting_code",
-            after=("requested", "starting"),
+            after=("requested", ADMITTING, "starting"),
             authorize_url=url,
             reason="",
             fenced=channel.flow,  # its write tests the slot's fence (`may_write`)

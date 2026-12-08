@@ -409,6 +409,7 @@ def cancel_codex_sign_in(req: Request) -> Reply:
 CLAUDE_TOKEN_LIFETIME = timedelta(days=365)
 _CLAUDE_PENDING = {
     "requested": "starting the sign-in",
+    "admitting": "starting the sign-in",
     "starting": "starting the sign-in",
     "awaiting_code": "open the authorize link, sign in, and paste the code shown",
     "verifying": "verifying the code with Claude",
