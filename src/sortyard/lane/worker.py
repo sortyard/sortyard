@@ -128,6 +128,8 @@ from sortyard.lane.jobs import (
     Jobs,
     JobsError,
     JobStatus,
+    Uncollected,
+    result_line,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -1426,6 +1428,7 @@ class Launcher:
         used: CredentialUse | None = None,
         acted: WorkerActs | None = None,
         full_log: FullLog | None = None,
+        drained: Callable[[str, str, int | None, str], bool] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # Records the push and report an ended Job's own result shows (SY-DEC-028 (4).1): from
@@ -1439,6 +1442,10 @@ class Launcher:
         # brought up to date first): where a review's whole result is read from. None: none
         # can be read, so a result that names a whole one is unreadable.
         self._full_log = full_log
+        # Whether a Job's log was read to its end into the kept log (the dispatch's, from its
+        # label; None for a Job with none): asked by a sweep before it deletes a Job whose
+        # results are final (R4), which keeps the Job otherwise. None: no log is kept.
+        self._drained = drained
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
         # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
@@ -1838,15 +1845,26 @@ class Launcher:
         (never from push's report, the Job's acceptance or the slot's current scope). Each is
         recorded once per Job attempt, however often it is seen."""
         attempt = attempt_of(name, job_name(tenant, item, dispatch))
-        if self._acted is not None and (acts := worker_acts(status.message)) is not None:
+        # Each pod's own results (`JobStatus.pods`), then the summary: one pod's empty or failed
+        # message never hides another's report or sealed start record.
+        by_pod = [dict(pod.messages) for pod in getattr(status, "pods", ()) or ()]
+        reports = [
+            acts
+            for text in [status.message, *(m.get(RESULT_CONTAINER, "") for m in by_pod)]
+            if (acts := worker_acts(result_line(text))) is not None
+        ]
+        if self._acted is not None and reports:
+            acts = reports[0]
             # The worker's report, and its push when its result names one: a failed Job's
             # too (a build stopped at its limit pushes, then fails), whatever follows.
             self._acted(tenant, item, stage, dispatch, attempt, name, acts)
         if self._used is None:
             return
         held = self._jobs.get(name)
-        messages = {RESULT_CONTAINER: status.message, **status.messages}  # push's whole
-        record = use_record(messages, held, name)
+        record = None
+        for messages in [*by_pod, {RESULT_CONTAINER: status.message, **status.messages}]:
+            if (record := use_record(messages, held, name)) is not None:
+                break
         if record is not None:
             # A Job whose pod never started, whose credential was refused, or whose command
             # could not be launched wrote no record: no use.
@@ -1854,28 +1872,35 @@ class Launcher:
             self._used(tenant, item, stage, dispatch, attempt, name, given)
 
     def _collect(self, tenant: str, item: str, name: str) -> bool:
+        return self._collected(tenant, item, name)[0]
+
+    def _collected(
+        self, tenant: str, item: str, name: str
+    ) -> tuple[bool, JobStatus | None, int | None]:
         """Audit the earlier Job `name` from its containers' own results, whatever its Job-level
         condition says: its stay may have ended before its result was read (it ran past the
         stay's limit), and once it is deleted its result is gone. An agent that started has its
         use recorded though push never wrote. A Job made before Jobs were labelled with their
         stage is not audited. Answers whether the Job may be deleted (`JobStatus.final`): its
         pod has ended, so every container's final result is there and was read, or it has no
-        pod and never will. Each audit is recorded once, however often it is read."""
+        pod and never will. Each audit is recorded once, however often it is read. With it,
+        the status read and the Job's dispatch (from its label; None when it has none)."""
         results = getattr(self._jobs, "results", None)
         status = results(name) if results is not None else self._jobs.status(name)
         if status is None:
-            return True  # gone already: nothing is left to read
-        if self._acted is not None or self._used is not None:
-            held = self._jobs.get(name)
-            labels = (held or {}).get("metadata", {}).get("labels") or {}
-            stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
-            if stage in set(MODES.values()) and number.isdigit():
-                self._audit(tenant, item, str(stage), int(number), name, status)
-                if status.unstarted and self._acted is not None:  # the one exception, recorded
-                    attempt = attempt_of(name, job_name(tenant, item, int(number)))
-                    unstarted = {"report": None, "pushed": None, "unstarted": True}
-                    self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
-        return bool(status.final)
+            return True, None, None  # gone already: nothing is left to read
+        held = self._jobs.get(name)
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        dispatch = int(number) if number.isdigit() else None
+        recorded = self._acted is not None or self._used is not None
+        if recorded and stage in set(MODES.values()) and number.isdigit():
+            self._audit(tenant, item, str(stage), int(number), name, status)
+            if status.unstarted and self._acted is not None:  # the one exception, recorded
+                attempt = attempt_of(name, job_name(tenant, item, int(number)))
+                unstarted = {"report": None, "pushed": None, "unstarted": True}
+                self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
+        return bool(status.final), status, dispatch
 
     def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
         """The one rule for every path that deletes a Job of the item's dispatches before
@@ -1891,14 +1916,27 @@ class Launcher:
         kept, refused = [], []
         for job in earlier:
             try:
-                final = self._collect(tenant, item, job)
+                final, status, number = self._collected(tenant, item, job)
+                # Its log too, read to its end into the kept log before it goes (a review's
+                # whole result may be there alone): not drained yet is not collected.
+                # A pod that never started printed nothing: the one exception, recorded.
+                if final and status is not None and not status.unstarted and self._drained:
+                    final = self._drained(tenant, item, number, job)
             except JobsError:  # not read: not collected, so kept and read again
                 final = False
             if not final:
                 kept.append(job)
                 continue
             try:
-                self._jobs.delete(job)
+                # Only the pod versions read and collected are let go: a pod that appeared or
+                # changed since keeps the Job (`KubeJobs.delete_collected`).
+                delete = getattr(self._jobs, "delete_collected", None)
+                if delete is not None and status is not None:
+                    delete(job, status)
+                else:
+                    self._jobs.delete(job)
+            except Uncollected:  # a pod not collected as read: kept, collected again
+                kept.append(job)
             except JobsError as error:  # collected already: the others are swept all the same
                 refused.append(f"{job}: {error}")
         if refused and not kept:  # every result collected: only the deletes are left

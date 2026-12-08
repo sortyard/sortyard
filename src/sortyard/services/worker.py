@@ -894,10 +894,19 @@ def _kill_descendants() -> bool:
 
 
 def _start(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, stdout: int, env: dict[str, str]
+    argv: Sequence[str],
+    text: str,
+    cwd: pathlib.Path,
+    stdout: int,
+    env: dict[str, str],
+    started: Callable[[], None] | None = None,
 ) -> Any:
-    """Start the agent command with `text` on its standard input, fed from a thread."""
+    """Start the agent command with `text` on its standard input, fed from a thread. `started`
+    is called the moment its program was executed (`Popen` returned), before anything else here
+    can fail: a command that ran is never taken for one that could not be launched (R2)."""
     child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
+    if started is not None:
+        started()  # its program was executed: a command that could not be is OSError
 
     def feed() -> None:
         assert child.stdin is not None
@@ -1026,9 +1035,7 @@ def _run(
     exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
-        child = _start(argv, text, cwd, output.child_fd, env)
-        if started is not None:
-            started()  # its program was executed: a command that could not be is OSError
+        child = _start(argv, text, cwd, output.child_fd, env, started)
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit

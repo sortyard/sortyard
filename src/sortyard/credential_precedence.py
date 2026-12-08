@@ -1320,6 +1320,13 @@ def run_parties(run: Run) -> dict[str, Any]:
     }
 
 
+def _audit_lock(conn: Conn, run: str, job: str) -> None:
+    """Hold, to the transaction's end, the lock every recorder of a Job attempt's audits (its
+    use, push, report, never-started deletion) takes before it checks for one and inserts it:
+    two recorders of the same Job (an observer and a cleanup) never both insert."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"run-audit:{run}:{job}"])
+
+
 def record_credential_use(
     conn: Conn,
     *,
@@ -1352,6 +1359,9 @@ def record_credential_use(
     run = get_run(conn, expected)
     if run is None:
         return False
+    # One audit per Job attempt across concurrent recorders (an observer and a cleanup that
+    # read the same Job): the check and the insert run under one lock per run and Job.
+    _audit_lock(conn, run.id, job)
     used = conn.execute(
         "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'use'"
         " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
@@ -1409,6 +1419,7 @@ def record_worker_acts(
     run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
     if run is None:
         return []
+    _audit_lock(conn, run.id, job)  # the check and the insert of each, one recorder at a time
     done: list[str] = []
     pushed, reported = acts.get("pushed"), acts.get("report")
     for action, after in (

@@ -306,6 +306,7 @@ def build(
         used=credential_use,
         acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
+        drained=lambda tenant, item, dispatch, job: log_drained(tenant, item, dispatch, job),
     )
     merged = merged_states(table)
 
@@ -676,6 +677,20 @@ def build(
             for step, text in read.items()
             for line in text.splitlines()
         ]
+
+    def log_drained(tenant: str, item: str, dispatch: int | None, job: str) -> bool:
+        """Whether the Job's log was read to its end into the kept log, read on to its end
+        first (a collector pass may be between passes): what a sweep asks before deleting a
+        Job (R4). Without a collector no log is kept, and none is lost by a delete."""
+        if collector is None:
+            return True
+        if dispatch is None:
+            return False  # its log cannot be found: kept, never deleted with its lines
+        logs = JobLogs(connect)
+        logs.open(tenant, item, dispatch)  # as a collector pass opens it
+        collector.collect(tenant, item, dispatch, stay_open=True)
+        state = logs.state(tenant, item, dispatch)
+        return state.done or job in state.drained  # done: nothing more is ever kept
 
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)
