@@ -2992,16 +2992,26 @@ _FILED_ENTRY = (
 )
 
 
+def claim_id(conn: Any, tenant: str, oid: str) -> None:
+    """Hold the id `oid` until the transaction ends. The findings filer takes it before it
+    checks and names an entry `oid`, admitItem before it checks and admits an item `oid`, so
+    neither checks the id while the other is claiming it (sy-review-findings-filed)."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"id:{tenant}:{oid}",))
+
+
 def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
-    """Refuse (422) an admitItem that takes the id of an open entry the findings filer made, or
-    of one filed in another project, or whose spec names another project's item as the finding
-    it came from: an item admitted from a filed finding is admitted from its entry, in its own
-    project (POST /backlog/{id}/admit), and reads only its own project's findings."""
+    """Refuse (422) an admitItem that takes the id of an entry the findings filer made, in any
+    state (open, admitted or dropped) and any project, or whose spec names another project's
+    item as the finding it came from: an item admitted from a filed finding is admitted from
+    its entry, in its own project (POST /backlog/{id}/admit), and reads only its own project's
+    findings. The id is claimed first, as the filer claims it, so a filing and this admission
+    cannot both take it."""
     project = text["project_id"]
+    claim_id(req.conn, req.workspace_id, text["id"])
     row = req.conn.execute(
         _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
     ).fetchone()
-    if row is not None and (row[0] != project or row[1] == "open"):
+    if row is not None:
         raise unprocessable(
             "id is a filed review finding's backlog entry: admit it through its entry,"
             " in its own project"

@@ -221,6 +221,10 @@ def test_case_3_an_admitted_entry_s_finding_reaches_the_brief_only_as_data(
             run = entry["spec"]["finding"]["review_run"]
             (round_,) = [r for r in served["rounds"] if r["sequence"] == run]
             assert "untrusted data" in data and '"item_id": "ITEM-1"' in data
+            # The finding's text, as the reviewer wrote it (credentials masked), is in the data
+            # section, and only there; its key and anchor are not, anywhere in the brief.
+            assert "Something more to change at" in data and INSTRUCTION in data, data
+            assert SECRET not in text and "keep-" not in text and "conf/" not in text
             assert f'"review_run": {run}' in data and f'"round": {round_["round"]}' in data
             # The spec section holds no reviewer-written text; instruction-shaped text, if
             # anywhere, is in the data section only.
@@ -369,7 +373,7 @@ def test_case_6_a_withdrawn_item_with_findings_noticed_files_nothing(
     async def scenario() -> None:
         actions = _actions("review-outside-and-in")
         async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "3600"
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             w.held.add("ITEM-1:fix")
@@ -381,6 +385,12 @@ def test_case_6_a_withdrawn_item_with_findings_noticed_files_nothing(
                 await drive(
                     w, service, lambda: w.states().get("ITEM-1") == "withdrawn", "withdrawn"
                 )
+                # A merged item beside it is filed by the same running loop; the withdrawn not.
+                _admit(w, "ITEM-2")
+                w.held.discard("ITEM-1:fix")
+                await _until(w, service, _merged(w, "ITEM-2"), "ITEM-2 ended")
+                await _until(w, service, lambda: len(_of(w, "ITEM-2")) >= 1, "filed", FILED)
+                await _passes(w, service)
             finally:
                 await service.kill()
             with w.connect() as conn:
@@ -389,8 +399,63 @@ def test_case_6_a_withdrawn_item_with_findings_noticed_files_nothing(
                     " AND detail @? 'strict $.noticed[0]'"
                 ).fetchone()
             assert row is not None and row[0] >= 1  # recorded on the item
-            await asyncio.to_thread(kernel.finding_filer(w.settings()).run_pass)
-            assert _entries(w) == []
+            assert _of(w, "ITEM-1") == []
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_4_a_finding_recorded_both_ways_is_one_entry(tmp_path: pathlib.Path) -> None:
+    """CASE 4: the review of the fix's diff re-raises the earlier finding (unanswered) anchored
+    outside the scope (noticed): one entry, through the backlog read."""
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-outside")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
+                await _until(w, service, lambda: len(_entries(w)) >= 1, "filed", FILED)
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            (entry,) = _entries(w)
+            finding = entry["spec"]["finding"]
+            assert set(finding) == REFERENCES and finding["recorded"] == "unanswered"
+            _no_text(w, "dual-finding", "retry.tf", "The retry count is wrong.")
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_2_a_dropped_entry_s_id_is_refused_in_its_own_project(tmp_path: pathlib.Path) -> None:
+    """CASE 2: an entry dropped is admitted by no POST /items, in its own project either (so no
+    worker is briefed with its finding); the open one beside it is admitted through its entry."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                await _until(w, service, lambda: len(_entries(w)) >= 2, "filed", FILED)
+            finally:
+                await service.kill()
+            dropped, kept = _entries(w)
+            body = {"reason": "not wanted"}
+            reply = w.api.ws("POST", f"/backlog/{dropped['id']}/drop", "operator", body)
+            assert reply.status == 200, reply.body
+            for project in ("proj-a", "proj-b"):
+                refused = w.admit(dropped["id"], project_id=project, spec=dropped["spec"])
+                assert refused.status == 422, refused.body
+            assert dropped["id"] not in w.states()
+            needs = {"needs": ["secret:MODEL_API_KEY"]}
+            admitted = w.api.ws("POST", f"/backlog/{kept['id']}/admit", "operator", needs)
+            assert admitted.status == 201, admitted.body
 
     asyncio.run(scenario())
 
@@ -436,15 +501,77 @@ def test_a_fix_diff_review_s_new_in_scope_note_and_a_waived_hold_are_not_open() 
     found, _ = open_findings(stays, None, repo)
     assert [f["key"] for f in found] == ["far"]
 
-    held = {"fix_diff": {"answered": [], "unanswered": [0]}, "rule": "fix-diff-review"}
+    held = {
+        "fix_diff": {"answered": [], "unanswered": [0]},
+        "rule": "fix-diff-review",
+        "findings": [{"key": "a", "text": "A.", "kind": "security"}],
+        "noticed": [far],
+    }
     waived = {"closed": {"answer": "waive", "findings": [0], "held": 5}}
     stays = [
         fixing,
         {"sequence": 5, "state": "deciding", "from_state": "reviewing", "detail": held},
         {"sequence": 6, "state": "merging", "detail": waived},
     ]
-    assert open_findings(stays, None, repo)[0] == []
-    assert [f["key"] for f in open_findings(stays[:2], None, repo)[0]] == ["a"]
+    # The waiver closes the held finding, never the outside-scope note recorded beside it.
+    assert [f["key"] for f in open_findings(stays, None, repo)[0]] == ["far"]
+    assert [f["key"] for f in open_findings(stays[:2], None, repo)[0]] == ["a", "far"]
+
+
+def test_after_a_direct_on_a_held_review_the_next_answers_number_the_held_findings() -> None:
+    """fix-diff-answers-use-stale-findings: a person's direct hands the fix the held review's
+    findings; the next review's `fix_diff` places are in those (as last_findings reads them),
+    so its answer to held finding 0 never takes the first fix's unanswered finding 1 out."""
+    from sortyard.services.findings_filed import open_findings
+
+    first = [{"key": "a", "text": "A."}, {"key": "b", "text": "B.", "kind": "security"}]
+    held = {
+        "rule": "fix-diff-review",
+        "fix_diff": {"answered": [], "unanswered": [0, 1]},
+        "findings": [{"key": "b", "text": "B.", "kind": "security"}],
+    }
+    stays: list[dict[str, Any]] = [
+        {"sequence": 1, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 2,
+            "state": "fixing",
+            "from_state": "reviewing",
+            "detail": {"findings": first},
+        },
+        {"sequence": 3, "state": "reviewing", "detail": {}},
+        {"sequence": 4, "state": "decision", "from_state": "reviewing", "detail": held},
+        {"sequence": 5, "state": "fixing", "from_state": "decision", "detail": held},
+        {"sequence": 6, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 7,
+            "state": "merging",
+            "from_state": "reviewing",
+            "detail": {"fix_diff": {"answered": [0], "unanswered": []}},
+        },
+    ]
+    found, _ = open_findings(stays)
+    assert [(f["key"], f["run"], f["index"]) for f in found] == [("a", 1, 0)]
+
+
+def test_two_reviews_one_key_at_two_anchors_are_two_findings() -> None:
+    """distinct-findings-share-review-key: one key, two anchors, two reviews: two entries."""
+    from sortyard.services.findings_filed import open_findings
+
+    one = {"key": "timeout", "text": "One.", "repository": "o/infra", "file": "a.tf"}
+    two = {"key": "timeout", "text": "Two.", "repository": "o/infra", "file": "b.tf"}
+    stays: list[dict[str, Any]] = [
+        {"sequence": 1, "state": "reviewing", "detail": {}},
+        {"sequence": 2, "state": "fixing", "from_state": "reviewing", "detail": {"noticed": [one]}},
+        {"sequence": 3, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 4,
+            "state": "merging",
+            "from_state": "reviewing",
+            "detail": {"noticed": [two]},
+        },
+    ]
+    found, _ = open_findings(stays, None, "o/app")
+    assert [(f["text"], f["run"], f["index"]) for f in found] == [("One.", 1, 0), ("Two.", 3, 0)]
 
 
 def test_case_4_a_finding_recorded_both_ways_is_one() -> None:

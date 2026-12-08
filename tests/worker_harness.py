@@ -226,6 +226,14 @@ elif action in ("review-outside", "review-outside-and-in"):
         print(json.dumps({"verdict": "approve", "checked": ["fix.txt"], "evidence": ["ls"]}))
     else:
         print(json.dumps({"verdict": "findings", "findings": found}))
+elif action == "review-reraise-outside":
+    # The first review finds one problem in the item's repository; the review of the fix's diff
+    # raises it again (same key) anchored outside the scope: recorded both ways (CASE 4).
+    handed = brief()
+    found = {"key": "dual-finding", "text": "The retry count is wrong.", "kind": "other"}
+    if "fix-diff-review" in handed.get("text", ""):
+        found = {**found, "repository": "walwarden/infra", "file": "retry.tf"}
+    print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action == "review-many":
     # A review with far more findings than the termination message holds (60, each a few
     # hundred characters, two of them naming a credential so the kept log's mask would rewrite
