@@ -55,8 +55,10 @@ BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
-# A pod's log is plain text.
-LOG = "text/plain"
+# A pod's log is plain text, but the API server negotiates the log subresource as an object:
+# `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
+# every log read failed), while `*/*` is answered with the text.
+LOG = "*/*"
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
@@ -66,12 +68,14 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, and
-    the exit status of each of its pod's containers that has ended (`exits`, by name)."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, the
+    exit status of each of its pod's containers that has ended (`exits`, by name), and why it
+    failed, as its Failed condition says (`DeadlineExceeded`, say; shown on its trace only)."""
 
     phase: str
     message: str = ""
     exits: dict[str, int] = field(default_factory=dict)
+    reason: str = ""
 
 
 class Jobs(Protocol):
@@ -284,7 +288,12 @@ class KubeJobs:
                     exits[str(container.get("name"))] = code
                 if container.get("name") == RESULT_CONTAINER:
                     message = str(terminated.get("message") or "")
-        return JobStatus(phase, message, exits)
+        failed = [
+            str(c.get("reason") or "")
+            for c in (job.get("status") or {}).get("conditions") or ()
+            if c.get("type") == "Failed" and c.get("status") == "True"
+        ]
+        return JobStatus(phase, message, exits, (failed or [""])[0])
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

@@ -55,6 +55,11 @@ AGENT = r"""
 import json, os, pathlib, re, subprocess, sys
 
 seen, action = pathlib.Path(sys.argv[1]), sys.argv[2]
+if action.startswith("stats:"):
+    # stats:<json>|<action>: report this run's stats (I123, traces) where the worker says, then
+    # do the action.
+    said, action = action[len("stats:"):].split("|", 1)
+    pathlib.Path(os.environ["SORTYARD_STATS_FILE"]).write_text(said)
 
 
 def git(*args):
@@ -275,6 +280,7 @@ def run_worker(
     token_in: str = "file",
     block_sigterm: bool = False,
     forward: Callable[[str, str], None] | None = None,
+    stats: bool = False,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -287,6 +293,11 @@ def run_worker(
     with SIGTERM blocked, as the agent command it runs does, until that unblocks it. Given
     `forward`, each line a step prints (standard output and standard error, as they come) is
     handed to it with the step's name while the step runs: its container's log.
+
+    The result's `stats` (the run's numbers, which the worker now always adds: I123, traces) are
+    set aside unless `stats`, so a test of what else the result says compares it whole; the
+    trace tests and the runtime harness, which hand the result on as the termination message,
+    keep them.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
@@ -312,6 +323,11 @@ def run_worker(
             assert status == 0, "the agent container always exits 0"
         elif status != 0:
             break
+    if not stats:
+        result = json.loads(text)
+        if isinstance(result, dict) and "stats" in result:
+            kept = {k: v for k, v in result.items() if k != "stats"}
+            text = json.dumps(kept, separators=(",", ":"))
     return status, text
 
 

@@ -37,6 +37,8 @@ import jsonschema  # type: ignore[import-untyped]
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
+from sortyard.telemetry import trace_id
+
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
 OPENAPI = json.loads((SPEC / "openapi.json").read_text())
@@ -388,6 +390,7 @@ class FakeKernelApi:
             "detail": {},
             "definitions": DEFAULTS,
             "stop": None,  # the fake's items are never stopped (getItem's `stop`)
+            "trace_id": trace_id(self.workspace, item.admitted["id"]),  # getItem's (I123, traces)
         }
 
     def _get_item_timeline(
