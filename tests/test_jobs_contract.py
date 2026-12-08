@@ -112,11 +112,22 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        # A Job that failed with no pod: nothing more is written, so it is final.
-        gone = JobStatus(FAILED, reason="DeadlineExceeded", final=True)
+        # A Job whose deadline ended it before its pod was bound: the pod is held until
+        # collected (marked for deletion), never bound, so known never to start: final.
+        gone = JobStatus(FAILED, reason="DeadlineExceeded", final=True, unstarted=True)
         assert jobs.status("sy-two-1") == gone
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-1-")]
+        # A pod that started and whose push wrote, then the Job's deadline: the pod is held
+        # with what push wrote, until `delete` lets it go.
+        assert jobs.launch(job("sy-two-2"), brief="{}", token=mint, stamp="100") is True
+        cluster.finish("sy-two-2", '{"outcome":"built"}', running=("agent",))
+        cluster.fail("sy-two-2")
+        held = jobs.status("sy-two-2")
+        assert held is not None and held.final and held.message == '{"outcome":"built"}'
+        jobs.delete("sy-two-2")
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-2-")]
         exchanges = list(cluster.exchanges)
         # The fake itself found nothing out of contract, and no Secret's data was read but a
         # Job's own per-job secret (its tokens).
@@ -164,7 +175,17 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
             assert consumes == ["*/*"] or sent in consumes
         assert contract.errors(exchange.schema, exchange.response) == []
         kinds.add(exchange.response["kind"])
-    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL, "log"}
+    assert kinds == {
+        "Job",
+        "JobList",
+        "ConfigMap",
+        "Secret",
+        "PodList",
+        "Pod",
+        "Status",
+        PARTIAL,
+        "log",
+    }
     # The answers that carry the port's meaning were all seen: created, found, not found,
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}

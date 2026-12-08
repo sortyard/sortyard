@@ -289,6 +289,28 @@ class FakeCluster:
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
+        if method == "PATCH" and resource == "pod":
+            # A JSON merge patch of a Pod's finalizers only, as the version read: a pod marked
+            # for deletion goes once none is left. Anything else in a patch is refused.
+            meta = request.get("metadata") or {}
+            if set(request) - {"metadata"} or set(meta) - {"finalizers", "resourceVersion"}:
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(409, "Conflict", f'pods "{name}": the object has been modified')
+            if "finalizers" in meta:
+                if meta["finalizers"]:
+                    current["metadata"]["finalizers"] = list(meta["finalizers"])
+                else:
+                    current["metadata"].pop("finalizers", None)
+            self._serial += 1
+            current["metadata"]["resourceVersion"] = str(self._serial)
+            if "deletionTimestamp" in current["metadata"] and not current["metadata"].get(
+                "finalizers"
+            ):
+                self._remove("pod", name)
+            return 200, copy.deepcopy(current)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
             # removes a key. Anything else in a patch is refused.
@@ -406,6 +428,12 @@ class FakeCluster:
                     "uid": str(uuid.uuid4()),
                     "labels": dict((template.get("metadata") or {}).get("labels") or {}),
                     "ownerReferences": [self._owner(stored)],
+                    "resourceVersion": str(self._serial),
+                    **(
+                        {"finalizers": list(held)}
+                        if (held := (template.get("metadata") or {}).get("finalizers"))
+                        else {}
+                    ),
                 },
                 "spec": copy.deepcopy(template["spec"]),
                 "status": {"phase": "Pending"},
@@ -431,6 +459,12 @@ class FakeCluster:
         return {"kind": kind, "apiVersion": version, "metadata": {}, "items": items}
 
     def _remove(self, resource: str, name: str, *, cascade: bool = True) -> None:
+        held = self.objects.get((resource, name))
+        if held is not None and held["metadata"].get("finalizers"):
+            # As the API server does: an object with finalizers is only marked for deletion,
+            # and goes once they are all taken off.
+            held["metadata"].setdefault("deletionTimestamp", "2026-01-01T00:00:00Z")
+            return
         gone = self.objects.pop((resource, name), None)
         if gone is None or not cascade:
             return
@@ -616,10 +650,25 @@ class FakeCluster:
                     kept.append((now, part))
 
     def fail(self, job: str, reason: str = "DeadlineExceeded") -> None:
-        """The Job failed without its worker reporting; its pods are gone."""
+        """The Job failed without its worker reporting (its deadline, say): the Job controller
+        deletes its pod. A pod held until collected stays, marked for deletion, its containers
+        ended (killed, those still running) and what each had written kept; any other is gone."""
         with self._lock:
             uid = self.objects[("job", job)]["metadata"]["uid"]
-            self.objects.pop(("pod", self._pod_of(job)["metadata"]["name"]))
+            pod = self._pod_of(job)
+            if pod["metadata"].get("finalizers"):
+                status = pod.setdefault("status", {})
+                for kind in ("initContainerStatuses", "containerStatuses"):
+                    for made in status.get(kind) or ():
+                        if (made.get("state") or {}).get("terminated") is None and made.get(
+                            "state"
+                        ):
+                            made["state"] = {"terminated": {"exitCode": 137, "reason": "Error"}}
+                bound = pod["spec"].get("nodeName") or status.get("containerStatuses")
+                status["phase"] = "Failed" if bound else status.get("phase", "Pending")
+                self._remove("pod", pod["metadata"]["name"])
+            else:
+                self.objects.pop(("pod", pod["metadata"]["name"]))
             self.objects[("job", job)]["status"] = {
                 "failed": 1,
                 "conditions": [{"type": "Failed", "status": "True", "reason": reason}],

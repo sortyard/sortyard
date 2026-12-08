@@ -67,6 +67,11 @@ SWEEPS = 5
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
+# On each worker Job's pod: held until the launcher has collected its containers' results and
+# lets it go (`KubeJobs.delete`), so a pod that started is never removed with its results unread
+# (the Job's deadline, an eviction, the garbage collector), and a Job that has ended with no pod
+# listed had none, or had it collected already: positive evidence, not an absence.
+COLLECT_FINALIZER = "sortyard.dev/collect"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -377,9 +382,14 @@ class KubeJobs:
         # the Job's deadline does, which removes it: then the Job has ended with no pod.
         ended = ("Succeeded", "Failed")
         never = [pod for pod in pods if _never_starts(pod)]
+        # No pod listed is final only for a Job whose pods are held until collected
+        # (`COLLECT_FINALIZER`): then it never had one. Of any other Job (one made before pods
+        # were held) a pod may have been removed with its results unread: never final.
+        template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
+        held = COLLECT_FINALIZER in (template.get("finalizers") or ())
         final = all(
             (pod.get("status") or {}).get("phase") in ended or _never_starts(pod) for pod in pods
-        ) and (bool(pods) or phase != RUNNING)
+        ) and (bool(pods) or (phase != RUNNING and held))
         for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 if (container.get("state") or {}).get("running") is not None:
@@ -423,8 +433,27 @@ class KubeJobs:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
+        self._release(name)
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
+
+    def _release(self, name: str) -> None:
+        """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read):
+        called only by `delete`, which every path takes once the pods' results are collected."""
+        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+            meta = pod.get("metadata") or {}
+            held = list(meta.get("finalizers") or ())
+            if COLLECT_FINALIZER not in held:
+                continue
+            left = [f for f in held if f != COLLECT_FINALIZER]
+            patch = {
+                "metadata": {
+                    "finalizers": left or None,
+                    "resourceVersion": meta.get("resourceVersion"),
+                }
+            }
+            path = f"{self._core}/pods/{meta.get('name')}"
+            self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []

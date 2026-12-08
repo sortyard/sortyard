@@ -116,6 +116,7 @@ from sortyard.kernel.preflight import (
 from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
+    COLLECT_FINALIZER,
     DISPATCH_LABEL,
     ITEM_LABEL,
     JOB_LABEL,
@@ -963,7 +964,13 @@ def manifest(
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
-            "template": {"metadata": {"labels": labels}, "spec": pod},
+            # The pod is held (`COLLECT_FINALIZER`) until the launcher has collected its
+            # containers' results: the Job's deadline, an eviction or a garbage collector
+            # deletes it only once `Jobs.delete` lets it go.
+            "template": {
+                "metadata": {"labels": labels, "finalizers": [COLLECT_FINALIZER]},
+                "spec": pod,
+            },
         },
     }
 
@@ -2160,6 +2167,7 @@ def probe_manifest(
     than never starting. It mounts no per-job secret: a probe holds no token."""
     job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen)
     job["spec"]["ttlSecondsAfterFinished"] = config.ttl  # a probe runs no worker action
+    job["spec"]["template"]["metadata"].pop("finalizers", None)  # nothing of it is collected
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []

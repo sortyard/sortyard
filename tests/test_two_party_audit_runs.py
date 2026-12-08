@@ -1102,3 +1102,70 @@ def test_case_4a_a_use_is_recorded_only_once_the_agents_program_was_executed(
             for dispatch in (1, 2, 3):
                 assert _lane_uses(connect, dispatch) == []
             assert len(_lane_uses(connect, 4)) == 1
+
+
+@requires_postgres
+def test_case_4c_a_job_its_deadline_ended_after_push_wrote_is_collected_before_it_is_deleted() -> (
+    None
+):
+    """CASE 4c and R4 (collect before delete): a withdrawn item's Job whose push wrote its
+    result (GitHub accepted the push) while its agent still ran, then the Job's deadline ended it.
+    The Job controller deletes its pod, but the pod is held until collected: the item's end
+    records the push, the report and the use from push's own result before the Job and its
+    pod go. A Job whose deadline ended it before its pod was bound is known never to start."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            agent = _started(w, 1)
+            pushed = _with_use(result("built", pushed=HEAD), agent)
+            w.cluster.finish(name, pushed, running=("agent",))
+            w.cluster.fail(name)  # its deadline: the Job controller deletes its pod
+            assert launcher.collect_all(TENANT, "ITEM-1") == []  # the item's end
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            did = sorted(
+                _audited(connect, TENANT, run, ("push", "report")), key=lambda d: d["action"]
+            )
+            assert [d["action"] for d in did] == ["push", "report"]
+            assert did[0]["after"]["head"] == HEAD
+            assert len(_lane_uses(connect, 1)) == 1
+            assert launcher._jobs.get(name) is None
+            assert not [p for p in w.cluster.names("pod") if p.startswith(f"{name}-")]
+
+
+@requires_postgres
+def test_case_4c_an_earlier_job_that_pushes_during_ci_is_audited_then(tmp_path: Any) -> None:
+    """CASE 4c and R4: an earlier Job kept at the last worker observation (its push still ran)
+    pushes and reports while the item is in CI. The CI stay's look collects it then, and a
+    merged item's end collects every Job before the merge is recorded."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            first = job_name(TENANT, "ITEM-1", 1)
+            agent = _started(w, 1)
+            w.cluster.finish(first, "", running=("push",))
+            assert launcher.launch(stay(2)) is None
+            second = job_name(TENANT, "ITEM-1", 2)
+            w.cluster.finish(second, result("built", pushed=HEAD))
+            assert launcher.observe(stay(2)) is not None  # the last worker observation
+            assert launcher._jobs.get(first) is not None  # kept: its push still runs
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            assert _audited(connect, TENANT, run, ("push", "report")) == []
+            # In CI: dispatch 1's push wrote; the CI look collects it, deleting nothing.
+            w.cluster.finish(first, _with_use(result("built", pushed=HEAD), agent))
+            launcher.collect_only(TENANT, "ITEM-1")
+            assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
+            assert launcher._jobs.get(first) is not None
+            assert launcher.collect_all(TENANT, "ITEM-1") == []  # the merged item's end
+            assert launcher._jobs.get(first) is None
+            assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
