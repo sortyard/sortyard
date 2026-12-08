@@ -54,6 +54,12 @@ def problem(error: ApiError) -> Answer:
     return Answer(error.status, error.problem(), PROBLEM)
 
 
+def header(headers: Mapping[str, str], name: str) -> str | None:
+    """A request header by name, in any casing (HTTP header names are case-insensitive)."""
+    wanted = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == wanted), None)
+
+
 def bearer(headers: Mapping[str, str]) -> str | None:
     value = headers.get("Authorization") or headers.get("authorization") or ""
     scheme, _, token = value.partition(" ")
@@ -170,9 +176,7 @@ def _authorized(
                     "session_changed",
                 )
             )
-    identity_id = headers.get(auth.ACTING_IDENTITY_HEADER) or headers.get(
-        auth.ACTING_IDENTITY_HEADER.lower()
-    )
+    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
     if identity_id:
         try:
             principal = auth.act_as(conn, principal, identity_id)
@@ -210,7 +214,7 @@ def _authorized(
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
-        with conn.transaction():
+        with conn.transaction(), store.caller(principal.actor, auth.on_behalf_of(conn, principal)):
             reply = handlers.HANDLERS[op.operation_id](request)
             read = PROTECTED_READS.get(op.operation_id)
             if read is not None and 200 <= reply.status < 300:

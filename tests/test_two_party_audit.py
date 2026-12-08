@@ -63,24 +63,33 @@ def person(api: Api) -> tuple[str, str]:
 
 
 def call(
-    api: Api, method: str, rest: str, token: str, body: Any = None, identity: str | None = None
+    api: Api,
+    method: str,
+    rest: str,
+    token: str,
+    body: Any = None,
+    identity: str | None = None,
+    header: str = IDENTITY_HEADER,
 ) -> tuple[int, Any]:
-    """One request with a raw token, optionally through an acting identity."""
-    import urllib.error
-    import urllib.request
+    """One request with a raw token, optionally through an acting identity named in
+    ``header``, sent with its name spelled exactly so (http.client keeps a header's casing)."""
+    import http.client
+    from urllib.parse import urlsplit
 
+    url = urlsplit(f"{api.base}/v1/workspaces/{WS}{rest}")
+    headers = {"Authorization": f"Bearer {token}"}
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(f"{api.base}/v1/workspaces/{WS}{rest}", data=data, method=method)
-    req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
-        req.add_header("Content-Type", "application/json")
+        headers["Content-Type"] = "application/json"
     if identity is not None:
-        req.add_header(IDENTITY_HEADER, identity)
+        headers[header] = identity
+    conn = http.client.HTTPConnection(url.hostname or "localhost", url.port, timeout=10)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw, status = resp.read(), resp.status
-    except urllib.error.HTTPError as err:
-        raw, status = err.read(), err.code
+        conn.request(method, url.path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw, status = resp.read(), resp.status
+    finally:
+        conn.close()
     return status, json.loads(raw) if raw else None
 
 
@@ -90,13 +99,17 @@ def file_entry(api: Api, eid: str, token: str, identity: str | None = None) -> N
     assert status == 201, answer
 
 
-def trail(api: Api, kind: str, oid: str, action: str = "create") -> tuple[dict[str, Any], Any]:
-    """The object's AuditLog entry for ``action`` and the ledger Event it refers to."""
+def trail(
+    api: Api, kind: str, oid: str, action: str = "create", actor: str = "%"
+) -> tuple[dict[str, Any], Any]:
+    """The object's AuditLog entry for ``action`` (by ``actor``, an id pattern) and the ledger
+    Event it refers to."""
     with api.db() as conn:
         rows = conn.execute(
             "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = %s"
-            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = %s",
-            [kind, oid, action],
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = %s"
+            " AND doc -> 'actor' ->> 'id' LIKE %s",
+            [kind, oid, action, actor],
         ).fetchall()
         assert len(rows) == 1, rows
         entry = rows[0][0]
@@ -147,6 +160,38 @@ def test_case_2_an_action_through_an_acting_identity_records_the_identity_and_it
     # Another principal's identity, or a revoked one, is no way in.
     status, answer = call(api, "POST", "/backlog", token, None, "identity-unknown")
     assert status == 403 and answer["reason_code"] == "identity"
+    # The header is read in any casing: never silently the person acting directly.
+    body = {"id": "bl-cased", "project_id": "proj-a", "title": "Cased", "spec": SPEC}
+    status, answer = call(
+        api, "POST", "/backlog", token, body, twin.id, "x-SORTYARD-acting-IDENTITY"
+    )
+    assert status == 201, answer
+    entry, _ = trail(api, "backlog_entry", "bl-cased")
+    assert parties(entry)[0] == {"kind": "identity", "id": twin.id}
+
+
+def test_case_2_an_acting_identity_reaches_only_what_its_own_rights_hold(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    with api.db() as conn:
+        owner = p.member(conn, WS, pid)
+        assert owner is not None
+        starter = p.create_identity(conn, owner, "agent", "olivia-starter", {p.START_STAGE})
+        reader = p.create_identity(conn, owner, "agent", "olivia-reader", {p.VIEW})
+    # stage.start alone, without view: no protected read, no credential list, no write.
+    for method, rest in (("GET", f"/items/{ITEM}"), ("GET", "/credentials")):
+        status, answer = call(api, method, rest, token, None, starter.id)
+        assert status == 403, (rest, answer)
+    body = {"id": "bl-starter", "project_id": "proj-a", "title": "Starter", "spec": SPEC}
+    status, answer = call(api, "POST", "/backlog", token, body, starter.id)
+    assert status == 403, answer
+    # view alone reads, and writes nothing.
+    status, answer = call(api, "GET", f"/items/{ITEM}", token, None, reader.id)
+    assert status == 200, answer
+    body = {"id": "bl-reader", "project_id": "proj-a", "title": "Reader", "spec": SPEC}
+    status, answer = call(api, "POST", "/backlog", token, body, reader.id)
+    assert status == 403, answer
 
 
 def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) -> None:
@@ -165,6 +210,13 @@ def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) 
 
 
 def test_case_4_a_human_operator_token_records_legacy_operator(api: Api) -> None:
+    # A person whose principal id is the operator account's id: the token's type decides.
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+            ["op-operator", "https://idp.test/", "collides"],
+        )
+        p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
     file_entry(api, "bl-legacy", api.tokens["operator"])
     entry, event = trail(api, "backlog_entry", "bl-legacy")
     expected = (
@@ -182,7 +234,7 @@ def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_co
     pid, token = person
     status, item = call(api, "GET", f"/items/{ITEM}", token)
     assert status == 200, item
-    entry, _ = trail(api, "item", ITEM, "read")
+    entry, _ = trail(api, "item", ITEM, "read", pid)
     assert parties(entry) == (
         {"kind": "operator", "id": pid},
         {"kind": "principal", "id": pid},

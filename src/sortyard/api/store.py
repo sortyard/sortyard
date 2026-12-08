@@ -14,7 +14,9 @@ import binascii
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -297,8 +299,27 @@ def parties(
     return Parties(dict(actor), dict(on_behalf_of), acting_identity_id)
 
 
+#: The authenticated caller of the request being answered: its actor and the principal it is on
+#: behalf of, read from how it authenticated (its token type), never inferred from its id.
+_CALLER: ContextVar[tuple[Doc, Doc] | None] = ContextVar("sortyard_caller", default=None)
+
+
+@contextmanager
+def caller(actor: Doc, on_behalf_of: Doc) -> Iterator[None]:
+    """Within this block, a write by ``actor`` (the request's authenticated caller) is on
+    behalf of ``on_behalf_of``, as the caller's credential established it."""
+    token = _CALLER.set((dict(actor), dict(on_behalf_of)))
+    try:
+        yield
+    finally:
+        _CALLER.reset(token)
+
+
 def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
     kind, oid = actor["kind"], actor["id"]
+    known = _CALLER.get()
+    if known is not None and known[0] == actor:
+        return dict(known[1])
     if kind == "identity":
         row = conn.execute(
             "SELECT principal_id FROM sortyard.acting_identity WHERE workspace_id = %s AND id = %s",
@@ -306,7 +327,13 @@ def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
         ).fetchone()
         return {"kind": "principal", "id": "" if row is None else row[0]}
     if kind == "operator":
-        row = conn.execute("SELECT kind FROM sortyard.principal WHERE id = %s", [oid]).fetchone()
+        # Outside a request (sign-in, invites: `sortyard.principals`), an operator actor is a
+        # person of this workspace; any other operator id is a legacy operator account.
+        row = conn.execute(
+            "SELECT p.kind FROM sortyard.principal AS p JOIN sortyard.workspace_member AS m"
+            " ON m.principal_id = p.id WHERE m.workspace_id = %s AND p.id = %s",
+            [workspace_id, oid],
+        ).fetchone()
         if row is not None and row[0] == "human":
             return {"kind": "principal", "id": oid}
         return dict(LEGACY_OPERATOR)
