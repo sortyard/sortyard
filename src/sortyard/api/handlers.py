@@ -2310,6 +2310,10 @@ def question_answers(table_record: Any, detail: Any) -> Doc | None:
     return {"cause": cause, "answers": list(policies.offered(offered, cause))}
 
 
+#: A fix's outcome when it says it cannot go on (table version 7 on): a decision.
+STUCK = "stuck"
+
+
 def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Doc]:
     """The findings an unresolved question leaves open: those its fix (the stay it came from)
     was handed and did not settle (`unresolved`, their places in that stay's findings), each
@@ -2617,6 +2621,16 @@ def answer_checked(
         # which answers each by key. Marked on the request, so a request from before this was
         # read replays as it was (Temporal keeps the signal's input in the history).
         carried["carry_held"] = True
+    elif answer in policies.DIRECTING and question is not None and cause == STUCK:
+        # A fix that ended stuck (it said it cannot go on) was handed findings: a person's words
+        # for it (continue, direct, ...) go on with them, never instead of them (12-08: a
+        # continue on sy-two-party-audit-run-binding-2 handed the next fix only the words). A
+        # re-scope keeps those inside its new scope (X1).
+        handed = handed_findings(req.conn, req.workspace_id, item_id)
+        if answer == "re-scope":
+            scope = scopes.of(brought.get("scope"), row["repository"])
+            handed = [f if scopes.inside(scope, row["repository"], f) else None for f in handed]
+        carried["carries"] = [n for n, f in enumerate(handed) if f is not None]
     elif answer == "re-scope" and question is not None and cause == UNKNOWN_NEED:
         # A need the lane file does not declare stopped the work (G3), perhaps a fix of a
         # review's findings: the fix the answer starts goes on with the findings that fix was
