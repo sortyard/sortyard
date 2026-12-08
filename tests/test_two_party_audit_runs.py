@@ -17,6 +17,7 @@ from __future__ import annotations
 import http.client
 import json
 import pathlib
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -412,13 +413,15 @@ def test_case_1_a_build_stopped_at_its_limit_that_pushed_records_its_push_and_re
             stopped = "the agent command was stopped at its limit; its work was pushed"
             message = result("failed", reason=stopped, timeout=True, pushed=HEAD)
             w.cluster.finish(job_name(TENANT, "ITEM-1", 1), message, exit_code=1)
+            pod = w.cluster._pod_of(job_name(TENANT, "ITEM-1", 1))["metadata"]["name"]
             reply = launcher.observe(stay)
             assert reply is not None and reply["outcome"] == ENDED
             assert launcher.observe(stay) is not None  # observed again: recorded once
             did = sorted(
                 _audited(connect, TENANT, run_id, ("push", "report")), key=lambda d: d["action"]
             )
-            job = {"stage": "build", "attempt": 0, "job": job_name(TENANT, "ITEM-1", 1)}
+            # Kept by the pod that wrote it.
+            job = {"stage": "build", "attempt": 0, "job": job_name(TENANT, "ITEM-1", 1), "pod": pod}
             assert [(d["action"], d["after"]) for d in did] == [
                 ("push", {"head": HEAD, **job}),
                 ("report", {"outcome": "failed", **job}),
@@ -472,6 +475,7 @@ def test_case_1_a_timed_out_build_that_pushed_is_audited_before_a_later_dispatch
             message = result("failed", reason=stopped, timeout=True, pushed=HEAD)
             name = job_name(TENANT, "ITEM-1", 1)
             w.cluster.finish(name, message, exit_code=1)
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
             # The stay ended at its limit, unobserved: the item's next dispatch is launched.
             later = call("ITEM-1", "building", 2) | {"limit_seconds": 3600.0, "deadline": deadline}
             assert launcher.launch(later) is None
@@ -479,7 +483,7 @@ def test_case_1_a_timed_out_build_that_pushed_is_audited_before_a_later_dispatch
             did = sorted(
                 _audited(connect, TENANT, run_id, ("push", "report")), key=lambda d: d["action"]
             )
-            job = {"stage": "build", "attempt": 0, "job": name}
+            job = {"stage": "build", "attempt": 0, "job": name, "pod": pod}
             assert [(d["action"], d["after"]) for d in did] == [
                 ("push", {"head": HEAD, **job}),
                 ("report", {"outcome": "failed", **job}),
@@ -752,8 +756,9 @@ def test_case_5_an_agent_that_started_records_its_use_though_push_never_wrote() 
 def test_case_7_a_later_dispatch_collects_the_earlier_jobs_results_before_deleting_it() -> None:
     """CASE 4c: an earlier Job whose containers have ended, though its Job-level condition has
     not been set (it still reads as running), is collected by the later dispatch that replaces
-    it: its push and report from push's result and its credential use from its agent's record,
-    before the Job is deleted."""
+    it: its push and report from push's result and its credential use from its agent's record.
+    It is kept while its controller can still add a pod (R4), and deleted once its condition
+    says it ended."""
     from sortyard import credential_precedence as cp
     from sortyard.lane.worker import job_name
     from tests import kernel_db
@@ -770,6 +775,12 @@ def test_case_7_a_later_dispatch_collects_the_earlier_jobs_results_before_deleti
                 messages={"witness": _started(w, 1)},
             )
             assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is not None  # active: its controller can add a pod
+            w.cluster.objects[("job", name)]["status"] = {
+                "succeeded": 1,
+                "conditions": [{"type": "Complete", "status": "True"}],
+            }
+            assert launcher.observe(stay(2)) is None
             assert launcher._jobs.get(name) is None  # the earlier Job is gone
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             did = sorted(
@@ -1451,6 +1462,12 @@ def test_case_8_a_failed_clone_is_final_and_a_running_init_container_is_not() ->
             assert launcher._jobs.get(name) is not None  # containers unaccounted for
             failed = {"terminated": {"exitCode": 128, "message": "clone failed"}}
             pod["status"] = {"phase": "Failed", **_statuses(pod, **{clone: failed}, **apps)}
+            w.cluster.objects[("job", name)]["status"] = {
+                "failed": 1,
+                "conditions": [
+                    {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
+                ],
+            }
             assert launcher.observe(stay(2)) is None
             assert launcher._jobs.get(name) is None  # nothing after the clone ever starts
 
@@ -1501,6 +1518,7 @@ def test_case_7_a_job_is_deleted_only_once_its_log_was_read_to_its_end() -> None
                 item: str,
                 dispatch: Any,
                 job: str,
+                status: Any = None,
                 asked: list[Any] = asked,
                 drained: list[str] = drained,
             ) -> bool:
@@ -1576,3 +1594,189 @@ def test_case_2_two_recorders_of_one_job_record_its_push_and_report_once() -> No
             other.join(30)
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
+
+
+def _kept_lines(connect: Any, dispatch: int) -> list[tuple[str, str]]:
+    """The kept log of ITEM-1's dispatch: (container, text) of each line."""
+    from sortyard.kernel.store import read_log
+    from tests.test_lane_worker import TENANT
+
+    lines: list[tuple[str, str]] = []
+    after = 0
+    with connect() as conn:
+        while page := read_log(conn, TENANT, "ITEM-1", dispatch, after).lines:
+            lines += [(str(line["container"]), str(line["text"])) for line in page]
+            after = int(page[-1]["seq"])
+    return lines
+
+
+def _with_collector(connect: Any, launcher: Any) -> Any:
+    """The kernel's log collector on the lane's Jobs, and the sweep's log check on it, as the
+    kernel's runtime wires them (`log_drained`: a final read of every collected pod)."""
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.joblog import LogCollector
+
+    collector = LogCollector(
+        jobs=launcher._jobs, logs=JobLogs(connect), stays=lambda: [], mask=lambda text: text
+    )
+
+    def drained(tenant: str, item: str, dispatch: Any, job: str, status: Any = None) -> bool:
+        if dispatch is None or status is None:
+            return False
+        return collector.final_read(tenant, item, dispatch, job, status)
+
+    launcher._drained = drained
+    return collector
+
+
+@requires_postgres
+def test_case_7_every_pods_final_log_lines_are_kept_before_the_job_is_deleted() -> None:
+    """CASE 7 and R4 (collect before delete): a replaced Job's two pods each printed lines,
+    and its agent printed a last line after a collector pass had read its log while the Job's
+    condition already said it ended (a container still ran). The later dispatch deletes the
+    Job only once every line of every pod, the last one too, is in the kept log."""
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            collector = _with_collector(connect, launcher)
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            with connect() as conn:  # the item the kept log is of
+                conn.execute(
+                    "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                    " VALUES (%s, 'ITEM-1', 'proj-a', 't', 'medium')",
+                    [TENANT],
+                )
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            w.cluster.write(name, "agent", "first pod: working\n")
+            w.cluster.finish(name, "", exit_code=1, running=("agent",))
+            first = w.cluster._pod_of(name)
+            # Its replacement, ended, with lines of its own and push's report.
+            done = {"terminated": {"exitCode": 0, "message": result("built", pushed=HEAD)}}
+            second = _second_pod(
+                w, name, "b", {"phase": "Succeeded", **_statuses(first, push=done)}
+            )
+
+            w.cluster.printed[(second["metadata"]["name"], "agent")] = [
+                (time.time(), "second pod: pushed\n")
+            ]
+            # The Job controller says it ended, while the first pod's agent still runs.
+            w.cluster.objects[("job", name)]["status"] = {
+                "failed": 1,
+                "conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}],
+            }
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            w.cluster.write(name, "agent", "first pod: last line\n")
+            w.cluster.finish(name, "", exit_code=1)  # now every container has ended
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is None
+            texts = [text for _, text in _kept_lines(connect, 1)]
+            for line in ("first pod: working", "second pod: pushed", "first pod: last line"):
+                assert line in texts, (line, texts)
+
+
+@requires_postgres
+def test_case_7_an_active_job_is_never_released_while_its_controller_can_add_a_pod() -> None:
+    """CASE 7 and R4: an earlier Job whose pod has ended but whose condition has not been set
+    is still active: its controller can add a pod at any moment (here, a running replacement
+    appears between the cleanup's read and its first finalizer patch). Nothing of it is let go
+    while it is active: the Job is kept and found again, its pods keep their finalizers, and
+    the replacement's push is recorded once it ends, before the Job is deleted."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.jobs import COLLECT_FINALIZER
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, "", exit_code=1, condition=False)
+            first = w.cluster._pod_of(name)
+            made: list[dict[str, Any]] = []
+            real = launcher._jobs._call
+
+            def late(
+                method: str,
+                path: str,
+                *args: Any,
+                made: list[Any] = made,
+                name: str = name,
+                first: Any = first,
+                real: Any = real,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "PATCH" and "/pods/" in path and not made:
+                    running = {"running": {"startedAt": "2026-01-01T00:00:00Z"}}
+                    made.append(
+                        _second_pod(
+                            w, name, "b", {"phase": "Running", **_statuses(first, push=running)}
+                        )
+                    )
+                return real(method, path, *args, **kwargs)
+
+            launcher._jobs._call = late
+            running = {"running": {"startedAt": "2026-01-01T00:00:00Z"}}
+            assert launcher.launch(stay(2)) is None
+            if not made:  # the cleanup patched nothing: the replacement appears now
+                made.append(
+                    _second_pod(
+                        w, name, "b", {"phase": "Running", **_statuses(first, push=running)}
+                    )
+                )
+            assert launcher._jobs.get(name) is not None  # kept
+            for pod in (first, made[0]):
+                held = w.cluster.objects[("pod", pod["metadata"]["name"])]["metadata"]
+                assert COLLECT_FINALIZER in held.get("finalizers", ()), pod["metadata"]["name"]
+                assert held.get("deletionTimestamp") is None
+            # The replacement pushes and ends; then the Job's condition says it ended.
+            done = {"terminated": {"exitCode": 0, "message": result("built", pushed=HEAD)}}
+            pod = w.cluster.objects[("pod", made[0]["metadata"]["name"])]
+            pod["status"] = {"phase": "Succeeded", **_statuses(first, push=done)}
+            w.cluster.objects[("job", name)]["status"] = {
+                "succeeded": 1,
+                "conditions": [{"type": "Complete", "status": "True"}],
+            }
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            assert launcher._jobs.get(name) is None
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            (push,) = _audited(connect, TENANT, run, ("push",))
+            assert push["after"]["head"] == HEAD
+            assert push["after"]["pod"] == made[0]["metadata"]["name"]
+
+
+@requires_postgres
+def test_case_7_a_later_pods_push_is_recorded_though_an_earlier_pod_reported() -> None:
+    """CASE 7 and R4: a replaced Job's first pod failed with a valid failure report and no push;
+    its replacement failed too, with a report naming the head it pushed. Each pod's report is
+    its own evidence: the later pod's push is recorded, by pod, before the Job is deleted."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("failed", reason="the agent crashed"), exit_code=1)
+            first = w.cluster._pod_of(name)
+            stopped = "the agent command was stopped at its limit; its work was pushed"
+            pushed = result("failed", reason=stopped, timeout=True, pushed=HEAD)
+            done = {"terminated": {"exitCode": 1, "message": pushed}}
+            second = _second_pod(w, name, "b", {"phase": "Failed", **_statuses(first, push=done)})
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is None
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            (push,) = _audited(connect, TENANT, run, ("push",))
+            assert push["after"]["head"] == HEAD
+            assert push["after"]["pod"] == second["metadata"]["name"]
+            reports = _audited(connect, TENANT, run, ("report",))
+            assert sorted(r["after"]["pod"] for r in reports) == sorted(
+                [first["metadata"]["name"], second["metadata"]["name"]]
+            )

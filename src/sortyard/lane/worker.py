@@ -1452,7 +1452,7 @@ class Launcher:
         used: CredentialUse | None = None,
         acted: WorkerActs | None = None,
         full_log: FullLog | None = None,
-        drained: Callable[[str, str, int | None, str], bool] | None = None,
+        drained: Callable[..., bool] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # Records the push and report an ended Job's own result shows (SY-DEC-028 (4).1): from
@@ -1871,17 +1871,23 @@ class Launcher:
         attempt = attempt_of(name, job_name(tenant, item, dispatch))
         # Each pod's own results (`JobStatus.pods`), then the summary: one pod's empty or failed
         # message never hides another's report or sealed start record.
-        by_pod = [dict(pod.messages) for pod in getattr(status, "pods", ()) or ()]
+        pods = tuple(getattr(status, "pods", ()) or ())
+        by_pod = [dict(pod.messages) for pod in pods]
+        # Every pod's report, kept by pod (its name): a later pod's push is recorded though an
+        # earlier one reported too. Only a Job read with no pod is recorded from its summary.
         reports = [
-            acts
-            for text in [status.message, *(m.get(RESULT_CONTAINER, "") for m in by_pod)]
+            ({**acts, "pod": pod.name} if pod is not None else acts)
+            for pod, text in (
+                [(pod, pod.messages.get(RESULT_CONTAINER, "")) for pod in pods]
+                or [(None, status.message)]
+            )
             if (acts := worker_acts(result_line(text))) is not None
         ]
-        if self._acted is not None and reports:
-            acts = reports[0]
-            # The worker's report, and its push when its result names one: a failed Job's
-            # too (a build stopped at its limit pushes, then fails), whatever follows.
-            self._acted(tenant, item, stage, dispatch, attempt, name, acts)
+        if self._acted is not None:
+            for acts in reports:
+                # The worker's report, and its push when its result names one: a failed Job's
+                # too (a build stopped at its limit pushes, then fails), whatever follows.
+                self._acted(tenant, item, stage, dispatch, attempt, name, acts)
         if self._used is None:
             return
         held = self._jobs.get(name)
@@ -1945,7 +1951,7 @@ class Launcher:
                 # whole result may be there alone): not drained yet is not collected.
                 # A pod that never started printed nothing: the one exception, recorded.
                 if final and status is not None and not status.unstarted and self._drained:
-                    final = self._drained(tenant, item, number, job)
+                    final = self._drained(tenant, item, number, job, status)
             except JobsError:  # not read: not collected, so kept and read again
                 final = False
             if not final:

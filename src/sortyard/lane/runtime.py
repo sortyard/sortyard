@@ -306,7 +306,9 @@ def build(
         used=credential_use,
         acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
-        drained=lambda tenant, item, dispatch, job: log_drained(tenant, item, dispatch, job),
+        drained=lambda tenant, item, dispatch, job, status=None: log_drained(
+            tenant, item, dispatch, job, status
+        ),
     )
     merged = merged_states(table)
 
@@ -678,19 +680,19 @@ def build(
             for line in text.splitlines()
         ]
 
-    def log_drained(tenant: str, item: str, dispatch: int | None, job: str) -> bool:
-        """Whether the Job's log was read to its end into the kept log, read on to its end
-        first (a collector pass may be between passes): what a sweep asks before deleting a
-        Job (R4). Without a collector no log is kept, and none is lost by a delete."""
+    def log_drained(
+        tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
+    ) -> bool:
+        """Whether every pod of the Job that `status` read and collected (each final) had its
+        log read to its end into the kept log, read now, whatever a cached marker says (a
+        collector pass may be between passes, or have marked it before a last line): what a
+        sweep asks before letting a Job's pods go (R4). Without a collector no log is kept,
+        and none is lost by a delete."""
         if collector is None:
             return True
-        if dispatch is None:
+        if dispatch is None or status is None:
             return False  # its log cannot be found: kept, never deleted with its lines
-        logs = JobLogs(connect)
-        logs.open(tenant, item, dispatch)  # as a collector pass opens it
-        collector.collect(tenant, item, dispatch, stay_open=True)
-        state = logs.state(tenant, item, dispatch)
-        return state.done or job in state.drained  # done: nothing more is ever kept
+        return collector.final_read(tenant, item, dispatch, job, status)
 
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

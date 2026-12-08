@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
-from sortyard.lane.jobs import RUNNING, Jobs
+from sortyard.lane.jobs import RUNNING, Jobs, JobStatus
 from sortyard.lane.worker import FAILOVERS, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
@@ -222,6 +222,11 @@ class LogCollector:
             found.append(name)
         return found
 
+    def _results(self, name: str) -> JobStatus | None:
+        """The Job's status with each of its pods as read now (`KubeJobs.results`)."""
+        results = getattr(self._jobs, "results", None)
+        return results(name) if results is not None else self._jobs.status(name)
+
     def collect(self, tenant: str, item: str, dispatch: int, *, stay_open: bool) -> int:
         """Read on the dispatch's log; end it once its stay has closed. Lines kept."""
         state = self._logs.state(tenant, item, dispatch)
@@ -231,13 +236,18 @@ class LogCollector:
         for name in self._chain(tenant, item, dispatch):
             if name in state.drained:
                 continue
-            status = self._jobs.status(name)
-            ended = status is None or status.phase != RUNNING
+            status = self._results(name)
+            # Ended only once its controller makes no pod (its condition) and every pod's every
+            # container has ended, read fresh now (`JobStatus.final`): a container still running
+            # prints on, whatever the Job's condition says. A pod that never starts prints none.
+            ended = status is None or status.unstarted or (status.phase != RUNNING and status.final)
             running = running or not ended
-            read = self._read(tenant, item, dispatch, name, final=ended)
+            read = self._read(tenant, item, dispatch, name, status, final=ended)
             if read is None:
-                lost = lost or ended  # its pod is gone: its last lines cannot be read
-                continue
+                lost = lost or (ended and not (status is not None and status.unstarted))
+                if not (ended and status is not None and status.unstarted):
+                    continue
+                read = 0
             kept += read
             if ended:
                 self._logs.drained(tenant, item, dispatch, name)
@@ -252,14 +262,59 @@ class LogCollector:
             self._logs.end(tenant, item, dispatch, incomplete=not whole)
         return kept
 
-    def _read(self, tenant: str, item: str, dispatch: int, job: str, *, final: bool) -> int | None:
-        """Keep what the Job's containers printed since their cursors; None: no pod."""
-        cursors = self._logs.cursors(tenant, item, dispatch, job)
+    def final_read(
+        self, tenant: str, item: str, dispatch: int, job: str, status: JobStatus
+    ) -> bool:
+        """Before the Job's pods are let go (R4): each pod `status` read and collected, every
+        one final, has its log read to its end into the kept log now, whatever a cached marker
+        says (`drained`, the log's end). Whether every one was read (a pod not final, or whose
+        log could not be read, keeps the Job)."""
+        if status.unstarted:
+            return True  # its pods never started: they printed nothing
+        pods = tuple(getattr(status, "pods", ()) or ())
+        if not pods or not all(pod.final for pod in pods):
+            return False
+        self._logs.open(tenant, item, dispatch)
+        for pod in pods:
+            if self._read_pod(tenant, item, dispatch, job, pod.name, final=True) is None:
+                return False
+        return True
+
+    def _read(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        status: JobStatus | None,
+        *,
+        final: bool,
+    ) -> int | None:
+        """Keep what every pod of the Job printed since their cursors; None: no pod, or one
+        whose log could not be read (gone)."""
+        pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
+        if not pods:
+            return None
+        kept = 0
+        for pod in pods:
+            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final)
+            if read is None:
+                return None
+            kept += read
+        return kept
+
+    def _read_pod(
+        self, tenant: str, item: str, dispatch: int, job: str, pod: str, *, final: bool
+    ) -> int | None:
+        """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
+        pod: `job/pod`); None: the pod is gone."""
+        key = f"{job}/{pod}"
+        cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
         since = {
             step: math.ceil(now - at.timestamp()) + OVERLAP for step, (at, _) in cursors.items()
         }
-        read = self._jobs.logs(job, since, READ_CAP)
+        read = self._jobs.logs(job, since, READ_CAP, pod=pod)
         if read is None:
             return None
         kept = 0
@@ -267,5 +322,5 @@ class LogCollector:
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)
             if cursor is not None:
-                kept += self._logs.keep(tenant, item, dispatch, job, step, was, lines, cursor)
+                kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
         return kept

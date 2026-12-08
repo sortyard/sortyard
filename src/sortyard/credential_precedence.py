@@ -1422,6 +1422,10 @@ def record_worker_acts(
     _audit_lock(conn, run.id, job)  # the check and the insert of each, one recorder at a time
     done: list[str] = []
     pushed, reported = acts.get("pushed"), acts.get("report")
+    # The pod of the Job that wrote it: each pod's push and report is its own evidence, kept by
+    # pod (R4), so one pod's report never stands for another's push.
+    pod = acts.get("pod") if isinstance(acts.get("pod"), str) else None
+    where = {"pod": pod} if pod else {}
     for action, after in (
         ("push", {"head": pushed} if isinstance(pushed, str) and pushed else None),
         ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
@@ -1432,8 +1436,9 @@ def record_worker_acts(
             continue
         seen = conn.execute(
             "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = %s"
-            " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s LIMIT 1",
-            [run.workspace_id, action, run.id, job],
+            " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s"
+            " AND coalesce(doc -> 'after' ->> 'pod', '') = %s LIMIT 1",
+            [run.workspace_id, action, run.id, job, pod or ""],
         ).fetchone()
         if seen is not None:
             continue
@@ -1446,7 +1451,7 @@ def record_worker_acts(
             action=action,
             transition=action,
             before=None,
-            after={**after, "stage": run.stage, "attempt": attempt, "job": job},
+            after={**after, "stage": run.stage, "attempt": attempt, "job": job, **where},
             facts={**after, "attempt": attempt},
             channel="system",
             **run_parties(run),

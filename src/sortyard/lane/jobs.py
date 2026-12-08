@@ -188,8 +188,11 @@ class Jobs(Protocol):
         """Replace the token of the per-job secret, if the secret exists, keeping the token it
         replaced among the replaced ones (`REPLACED_KEY`). Whether it was written."""
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
-        """The log of each container of the Job's pod that has started, by container name:
+    def logs(
+        self, name: str, since: Mapping[str, int], limit: int, pod: str | None = None
+    ) -> dict[str, str] | None:
+        """The log of each container of the Job's pod (`pod`, by name; unnamed, its latest)
+        that has started, by container name:
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
         (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
@@ -557,21 +560,55 @@ class KubeJobs:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
-        self._release(name, collected)
-        self._delete(f"{self._batch}/jobs/{name}")
+        job = self._release(name, collected)
+        if job is not None:  # only the Job read, never one made again under its name
+            uid = (job.get("metadata") or {}).get("uid")
+            options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
+            self._call("DELETE", f"{self._batch}/jobs/{name}", options, absent=(404, 409))
         self._delete(f"{self._core}/configmaps/{name}")
 
-    def _release(self, name: str, collected: JobStatus | None) -> None:
+    def _release(self, name: str, collected: JobStatus | None) -> Mapping[str, Any] | None:
         """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read),
-        only once every pod listed now was collected as that version, or (nothing collected
-        given) is final as read now. Called only by `delete_collected`."""
+        only once its controller can add no pod and every pod listed after that was collected
+        as that version, or (nothing collected given) is final as read now. The Job, read
+        fresh here, has ended (its Complete or Failed condition: its controller makes no pod
+        after it); a Job still active is let go only when its every pod will never start (the
+        one exception), and then only once it is suspended, so its controller makes none in
+        between. Answers the Job as read (its uid is the delete's precondition), None when it
+        is gone. Called only by `delete_collected`."""
+        job = self.get(name)
+        suspended = False
+        # Gone: no controller adds a pod; any left of it is let go only as below.
+        if job is not None and _phase(job) == RUNNING:
+            listed = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
+            never = (
+                collected.unstarted
+                if collected is not None
+                else bool(listed) and all(_never_starts(pod) for pod in listed)
+            )
+            if not never:
+                raise Uncollected(
+                    f"DELETE {self._batch}/jobs/{name} refused: it is still active, its"
+                    " controller can add pods (kept)"
+                )
+            # The one exception: suspended first, so no pod is made after the list below.
+            meta = job.get("metadata") or {}
+            patch = {"metadata": {"resourceVersion": meta.get("resourceVersion")}}
+            patch["spec"] = {"suspend": True}
+            path = f"{self._batch}/jobs/{name}"
+            job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) or job
+            suspended = True
         pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
         taken = {
             (pod.uid, pod.version) for pod in (collected.pods if collected else ()) if pod.final
         }
         for pod in pods:
             meta = pod.get("metadata") or {}
-            mine = (meta.get("uid"), meta.get("resourceVersion")) in taken
+            mine = (meta.get("uid"), meta.get("resourceVersion")) in taken or (
+                # Suspended, its controller marks its pods for deletion: one that will never
+                # start, as read now, has nothing to collect.
+                suspended and _never_starts(pod)
+            )
             if not (mine if collected is not None else _pod_final(pod)):
                 raise Uncollected(
                     f"DELETE {self._batch}/jobs/{name} refused: its pod {meta.get('name')}"
@@ -591,6 +628,7 @@ class KubeJobs:
             }
             path = f"{self._core}/pods/{meta.get('name')}"
             self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+        return job
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []
@@ -673,22 +711,26 @@ class KubeJobs:
         )
         return done is not None
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
+    def logs(
+        self, name: str, since: Mapping[str, int], limit: int, pod: str | None = None
+    ) -> dict[str, str] | None:
         pods = sorted(
             self._labelled(f"{self._core}/pods", JOB_LABEL, name),
             key=lambda pod: str((pod.get("metadata") or {}).get("creationTimestamp") or ""),
         )
+        if pod is not None:  # that pod of the Job (`JobStatus.pods`), each read on its own
+            pods = [each for each in pods if (each.get("metadata") or {}).get("name") == pod]
         if not pods:
             return None
-        pod = pods[-1]  # a Job runs one pod (backoffLimit 0): the latest, should there be more
-        spec = pod.get("spec") or {}
+        chosen = pods[-1]  # unnamed: the latest
+        spec = chosen.get("spec") or {}
         found: dict[str, str] = {}
         for container in [*(spec.get("initContainers") or ()), *(spec.get("containers") or ())]:
             step = str(container.get("name"))
             query = {"container": step, "timestamps": "true", "limitBytes": str(limit)}
             if step in since:
                 query["sinceSeconds"] = str(max(1, int(since[step])))
-            path = f"{self._core}/pods/{pod['metadata']['name']}/log"
+            path = f"{self._core}/pods/{chosen['metadata']['name']}/log"
             # 400: the container has not started yet. A pod gone meanwhile (404) is an error:
             # its log was not read whole, and the next read finds it gone.
             raw = self._raw(
