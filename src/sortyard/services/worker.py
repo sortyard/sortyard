@@ -1076,7 +1076,7 @@ def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None,
     return max(0.0, seconds - (time.time() - began)), grace
 
 
-#: The credential-use record `push` carried (`_carry`): kept on every message it writes after.
+#: The credential-use record the `witness` container wrote (`_carry`), its message alone.
 _USED: dict[str, Any] = {}
 
 
@@ -1125,8 +1125,8 @@ def _hand_over(
     brief: Mapping[str, Any], work: pathlib.Path, key: str, wait: float
 ) -> Handed | None:
     """Before the agent process starts with the Job's credential (seal checked): connect to
-    `push`, which alone writes the credential-use record (SY-DEC-028 (4).1), and only once told
-    on this connection that the agent's program was executed (`_launched`). The connection is
+    the `witness` container, which alone writes the credential-use record (SY-DEC-028 (4).1),
+    and only once told on this connection that the agent's program was executed (`_launched`). The connection is
     made before any agent code exists and is not inherited by it, so nothing the agent runs can
     take it, write into it or take its word back. Push not listening within `wait` seconds:
     `WorkerError`, and the agent does not start. None for a Job on no stored credential."""
@@ -1173,13 +1173,13 @@ _CARRY: dict[str, dict[str, Any]] = {}
 
 
 def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
-    """`push`, without blocking: listen on the workspace's socket, take the first connection
+    """The witness, without blocking: listen on the workspace's socket, take the first connection
     (the entry point's), and on its keyed word that the agent's program was executed write the
     sealed credential-use record (the Job attempt, the credential id and the scope captured at
-    selection, the run), once, at once, as the first line of its own termination message, which
-    the agent cannot write at any time, and which push's final report is appended to, never
-    written over. A connection closed with no word (the program was not executed, or the entry
-    point stopped before) records nothing."""
+    selection, the run), once, at once, as the whole of its own termination message, which
+    neither the agent nor push can write at any time (push's report is its own message, and
+    a kill of push never touches it). A connection closed with no word (the program was not
+    executed, or the entry point stopped before) records nothing."""
     record = _use_record(brief)
     held = _CARRY.setdefault(str(work), {})
     if record is None or _USED or held.get("done"):
@@ -1225,6 +1225,28 @@ def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
             os.unlink(work / USE_SOCKET)
 
 
+def witness(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any] | None:
+    """The `witness` container (R2): it alone writes the Job attempt's sealed start record, to
+    its own termination message, which neither the agent's user (another container) nor `push`
+    (whose report is its own message) can write. It listens before the agent's entry point
+    connects, writes the record once that entry point says, keyed, that the agent's program was
+    executed, and then ends; a connection closed with no word, or an agent container that ended
+    (its sentinel) without ever connecting, ends it with no use. None once the record is
+    written (the message holds it alone); else the no-use result."""
+    key = os.environ.get(START_KEY_ENV) or ""
+    if not key or _use_record(brief) is None:
+        return {"outcome": "no-use"}
+    held = _CARRY.setdefault(str(work), {})
+    while not _USED and not held.get("done"):
+        _carry(brief, work, key)
+        if held.get("conn") is None and os.path.lexists(work / SENTINEL):
+            _carry(brief, work, key)  # a connection made just before the sentinel
+            if held.get("conn") is None:
+                break
+        time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
+    return None if _USED else {"outcome": "no-use"}
+
+
 def _termination() -> pathlib.Path:
     return pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG)
 
@@ -1267,7 +1289,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel. Once the command's program is executed,
     push is told so on the connection made before it (`_hand_over`, `_launched`), and the step's
-    credential-use record, which push alone writes then, stands."""
+    credential-use record, which the witness alone writes then, stands."""
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
@@ -1305,7 +1327,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
 
         def began_on_credential() -> None:
             ran.append(True)
-            _launched(handed, key)  # its program was executed: push records the use
+            _launched(handed, key)  # its program was executed: the witness records the use
 
         try:
             status, answer = _run(
@@ -1345,9 +1367,7 @@ def _sealed(
     `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
-        _carry(brief, work, key)  # the agent's start, carried as soon as it is there
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
-    _carry(brief, work, key)
     try:
         # Not through a link, and never blocking on what was put there.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
@@ -1821,9 +1841,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = args[:1]
     result: dict[str, Any]
     try:
-        if step not in (["clone"], ["agent"], ["push"], ["probe"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push|probe")
+        if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
+        if step == ["witness"]:
+            said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
+            if said is not None:
+                _termination().write_text(json.dumps(said))
+            return 0
         if step == ["probe"]:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
@@ -1865,13 +1890,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(FULL_MARKER + full_line(result.whole), flush=True)
     text = _fit(result)
     print(text, flush=True)
-    if step == ["push"] and _USED:
-        # Its agent started: the sealed use record is the message's first line already, and
-        # stays there; the report is appended, so a kill while it is written leaves the record.
-        with _termination().open("a") as message:
-            message.write("\n" + text)
-    else:
-        _termination().write_text(text)
+    if step == ["witness"]:
+        return 0  # the witness's message is its record or none: never a report
+    _termination().write_text(text)
     failed = json.loads(text)["outcome"] == FAILED
     return 1 if failed and step != ["agent"] else 0
 

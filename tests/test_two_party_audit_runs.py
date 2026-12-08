@@ -348,7 +348,7 @@ def test_case_4_a_use_stands_though_the_agent_rewrote_its_termination_log(tmp_pa
 
     def rewritten(brief: Any, text: str, status: int, agent: Any) -> Any:
         if brief["mode"] == "build":
-            agent = {"agent": json.dumps({"outcome": "agent-ended", "status": "0"})}
+            agent = {**agent, "agent": json.dumps({"outcome": "agent-ended", "status": "0"})}
         return text, status, agent
 
     def flow(w: Any) -> list[str]:
@@ -490,7 +490,7 @@ def test_case_1_a_timed_out_build_that_pushed_is_audited_before_a_later_dispatch
 
 
 @requires_postgres
-def test_case_4_a_command_that_could_not_be_launched_records_no_credential_use(
+def test_case_6_a_command_that_could_not_be_launched_records_no_credential_use(
     tmp_path: Any,
 ) -> None:
     """CASE 4: Alice's build Job is made with the workspace's Claude subscription, but its agent
@@ -664,7 +664,7 @@ def test_case_4_the_scope_recorded_is_the_one_captured_at_selection() -> None:
                     [SLOT, TENANT, alice, SLOT],
                 )
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.finish(name, _with_use(result("built", pushed=None), agent))
+            w.cluster.finish(name, result("built", pushed=None), messages={"witness": agent})
             assert launcher.observe(stay(1)) is not None
             (use,) = _lane_uses(connect, 1)
             named = {"credential_id": SLOT, "credential_scope": "workspace"}
@@ -678,7 +678,7 @@ def test_case_4_the_scope_recorded_is_the_one_captured_at_selection() -> None:
 
 
 @requires_postgres
-def test_case_4a_no_start_no_use(tmp_path: Any) -> None:
+def test_case_6_no_start_no_use(tmp_path: Any) -> None:
     """CASE 4a: a Pod that never starts, and an agent step whose seal check refuses the
     credential, record no credential use (a command that cannot be launched: the test above
     through the API)."""
@@ -729,7 +729,7 @@ def test_case_4a_no_start_no_use(tmp_path: Any) -> None:
 
 
 @requires_postgres
-def test_case_4b_an_agent_that_started_records_its_use_though_push_never_wrote() -> None:
+def test_case_5_an_agent_that_started_records_its_use_though_push_never_wrote() -> None:
     """CASE 4b: the agent started, then the push container was killed before writing its
     result: exactly one credential-use record for that attempt, however often it is seen."""
     from sortyard.lane.worker import job_name
@@ -740,7 +740,7 @@ def test_case_4b_an_agent_that_started_records_its_use_though_push_never_wrote()
         with _lane(connect) as (w, launcher, alice, stay):
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.finish(name, _started(w, 1), exit_code=137)
+            w.cluster.finish(name, "", exit_code=137, messages={"witness": _started(w, 1)})
             assert launcher.observe(stay(1)) is not None
             assert launcher.observe(stay(1)) is not None  # seen again: still one
             (use,) = _lane_uses(connect, 1)
@@ -749,7 +749,7 @@ def test_case_4b_an_agent_that_started_records_its_use_though_push_never_wrote()
 
 
 @requires_postgres
-def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_deleting_it() -> None:
+def test_case_7_a_later_dispatch_collects_the_earlier_jobs_results_before_deleting_it() -> None:
     """CASE 4c: an earlier Job whose containers have ended, though its Job-level condition has
     not been set (it still reads as running), is collected by the later dispatch that replaces
     it: its push and report from push's result and its credential use from its agent's record,
@@ -764,7 +764,10 @@ def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_delet
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
             w.cluster.finish(
-                name, _with_use(result("built", pushed=HEAD), _started(w, 1)), condition=False
+                name,
+                result("built", pushed=HEAD),
+                condition=False,
+                messages={"witness": _started(w, 1)},
             )
             assert launcher.launch(stay(2)) is None
             assert launcher._jobs.get(name) is None  # the earlier Job is gone
@@ -781,7 +784,7 @@ def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_delet
 
 
 @requires_postgres
-def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_written() -> None:
+def test_case_7_an_earlier_job_still_running_is_kept_until_its_containers_have_written() -> None:
     """CASE 4c: an earlier Job whose push container still runs when a later dispatch replaces
     it is not deleted with what it has not written yet: its token is revoked, the Job kept, and
     its push and report are recorded once push has written them, when the item's end collects
@@ -805,7 +808,7 @@ def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_
             assert launcher.collect_all(TENANT, "ITEM-1") == [name]
             assert launcher._jobs.get(name) is not None
             # GitHub accepted push's push; then push wrote its result, after the replacement.
-            w.cluster.finish(name, _with_use(result("built", pushed=HEAD), agent))
+            w.cluster.finish(name, result("built", pushed=HEAD), messages={"witness": agent})
             assert launcher.collect_all(TENANT, "ITEM-1") == []
             (use,) = _lane_uses(connect, 1)  # its agent started: from push's message
             assert launcher._jobs.get(name) is None
@@ -865,7 +868,7 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
 
 
 @requires_postgres
-def test_case_4_only_a_record_sealed_for_the_attempt_observed_is_a_use(tmp_path: Any) -> None:
+def test_case_6_only_a_record_sealed_for_the_attempt_observed_is_a_use(tmp_path: Any) -> None:
     """CASE 4 (one evidence rule): the agent can write its own termination message and the
     Job's log, but cannot read the start key its record is sealed with. A record it makes up
     (an unkeyed digest, a key of its own), a log line naming the Job attempt, or the genuine
@@ -891,20 +894,24 @@ def test_case_4_only_a_record_sealed_for_the_attempt_observed_is_a_use(tmp_path:
             for made_up in (unkeyed, own_key):
                 said = json.dumps({"outcome": "agent-started", "used": made_up})
                 w.cluster.write(first, "agent", f"sortyard-worker: credential used {said}\n")
-                w.cluster.finish(first, said, exit_code=137, messages={"agent": said})
+                w.cluster.finish(
+                    first, said, exit_code=137, messages={"agent": said, "witness": said}
+                )
                 assert launcher.observe(stay(1)) is not None
             assert _lane_uses(connect, 1) == []
             # Dispatch 2's agent replays dispatch 1's genuine record; its pod never got far.
             assert launcher.launch(stay(2)) is None
             second = job_name(TENANT, "ITEM-1", 2)
-            w.cluster.finish(second, genuine, exit_code=137, messages={"agent": genuine})
+            w.cluster.finish(
+                second, "", exit_code=137, messages={"agent": genuine, "witness": genuine}
+            )
             assert launcher.observe(stay(2)) is not None
             assert _lane_uses(connect, 2) == []
             assert _lane_uses(connect, 1) == []
 
 
 @requires_postgres
-def test_case_4b_push_carries_the_sealed_start_though_the_agent_rewrote_its_message(
+def test_case_5_the_witness_carries_the_sealed_start_though_the_agent_rewrote_its_message(
     tmp_path: Any,
 ) -> None:
     """CASE 4b: the agent started, then rewrote its own termination message, and push was killed
@@ -920,7 +927,9 @@ def test_case_4b_push_carries_the_sealed_start_though_the_agent_rewrote_its_mess
             name = job_name(TENANT, "ITEM-1", 1)
             _agent, pushed = _carried(w, 1, tmp_path)
             rewritten = json.dumps({"outcome": "agent-ended", "status": "0"})
-            w.cluster.finish(name, pushed, exit_code=137, messages={"agent": rewritten})
+            w.cluster.finish(
+                name, "", exit_code=137, messages={"agent": rewritten, "witness": pushed}
+            )
             assert launcher.observe(stay(1)) is not None
             assert launcher.observe(stay(1)) is not None
             (use,) = _lane_uses(connect, 1)
@@ -930,7 +939,7 @@ def test_case_4b_push_carries_the_sealed_start_though_the_agent_rewrote_its_mess
 
 
 @requires_postgres
-def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_the_next_look(
+def test_case_8_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_the_next_look(
     tmp_path: Any,
 ) -> None:
     """CASE 4c: an earlier Job whose pod status is incomplete (push has no status yet: neither
@@ -969,7 +978,7 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
             assert ("secret", name) not in w.cluster.objects  # its token revoked and gone
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             assert _audited(connect, TENANT, run, ("push", "report")) == []
-            w.cluster.finish(name, _with_use(result("built", pushed=HEAD), pushed))
+            w.cluster.finish(name, result("built", pushed=HEAD), messages={"witness": pushed})
             assert launcher.observe(stay(2)) is None  # dispatch 2 runs; dispatch 1 collected
             assert launcher._jobs.get(name) is None
             did = sorted(
@@ -1005,7 +1014,7 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
 
 
 @requires_postgres
-def test_case_4a_a_use_is_recorded_only_once_the_agents_program_was_executed(
+def test_case_5_a_use_is_recorded_only_once_the_agents_program_was_executed(
     tmp_path: Any,
 ) -> None:
     """CASE 4a (no start, no use) and the one evidence rule: push writes the record only when
@@ -1096,8 +1105,10 @@ def test_case_4a_a_use_is_recorded_only_once_the_agents_program_was_executed(
                         launched,
                     )
                     assert "used" in json.loads(said)
-                    said += '\n{"outcome": "pushed", "he'
-                w.cluster.finish(name, said, exit_code=137)
+                # Push killed while it wrote its report: the witness's message is apart from it.
+                w.cluster.finish(
+                    name, '{"outcome": "pushed", "he', exit_code=137, messages={"witness": said}
+                )
                 assert launcher.observe(stay(dispatch)) is not None
             for dispatch in (1, 2, 3):
                 assert _lane_uses(connect, dispatch) == []
@@ -1105,7 +1116,7 @@ def test_case_4a_a_use_is_recorded_only_once_the_agents_program_was_executed(
 
 
 @requires_postgres
-def test_case_4c_a_job_its_deadline_ended_after_push_wrote_is_collected_before_it_is_deleted() -> (
+def test_case_8_a_job_its_deadline_ended_after_push_wrote_is_collected_before_it_is_deleted() -> (
     None
 ):
     """CASE 4c and R4 (collect before delete): a withdrawn item's Job whose push wrote its
@@ -1123,8 +1134,8 @@ def test_case_4c_a_job_its_deadline_ended_after_push_wrote_is_collected_before_i
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
             agent = _started(w, 1)
-            pushed = _with_use(result("built", pushed=HEAD), agent)
-            w.cluster.finish(name, pushed, running=("agent",))
+            pushed = result("built", pushed=HEAD)
+            w.cluster.finish(name, pushed, running=("agent",), messages={"witness": agent})
             w.cluster.fail(name)  # its deadline: the Job controller deletes its pod
             assert launcher.collect_all(TENANT, "ITEM-1") == []  # the item's end
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
@@ -1139,7 +1150,7 @@ def test_case_4c_a_job_its_deadline_ended_after_push_wrote_is_collected_before_i
 
 
 @requires_postgres
-def test_case_4c_an_earlier_job_that_pushes_during_ci_is_audited_then(tmp_path: Any) -> None:
+def test_case_7_an_earlier_job_that_pushes_during_ci_is_audited_then(tmp_path: Any) -> None:
     """CASE 4c and R4: an earlier Job kept at the last worker observation (its push still ran)
     pushes and reports while the item is in CI. The CI stay's look collects it then, and a
     merged item's end collects every Job before the merge is recorded."""
@@ -1162,10 +1173,101 @@ def test_case_4c_an_earlier_job_that_pushes_during_ci_is_audited_then(tmp_path: 
             run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
             assert _audited(connect, TENANT, run, ("push", "report")) == []
             # In CI: dispatch 1's push wrote; the CI look collects it, deleting nothing.
-            w.cluster.finish(first, _with_use(result("built", pushed=HEAD), agent))
+            w.cluster.finish(first, result("built", pushed=HEAD), messages={"witness": agent})
             launcher.collect_only(TENANT, "ITEM-1")
             assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
             assert launcher._jobs.get(first) is not None
             assert launcher.collect_all(TENANT, "ITEM-1") == []  # the merged item's end
             assert launcher._jobs.get(first) is None
             assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
+
+
+@requires_postgres
+def test_case_5_the_start_record_counts_only_from_the_witness_never_from_push() -> None:
+    """CASE 5 (R2): the start record is written only to the witness container's termination
+    message, a container the agent's user cannot write, holding the start key and no token,
+    which is not push. The launcher accepts only that copy: a genuine sealed record found in
+    push's report is no use; push killed before its report loses none."""
+    from sortyard.lane.worker import START_KEY_ENV, WITNESS, job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            pod = w.cluster.get("job", name)["spec"]["template"]["spec"]
+            made = {c["name"]: c for c in pod["containers"]}
+            assert WITNESS in made and WITNESS != "push"
+            seen = made[WITNESS]
+            assert START_KEY_ENV in {v["name"] for v in seen["env"]}
+            assert {m["name"] for m in seen["volumeMounts"]} == {"brief", "work"}
+            assert START_KEY_ENV not in {v["name"] for v in made["agent"].get("env") or ()}
+            genuine = _started(w, 1)
+            # The genuine record in push's message (its first line, the report after): no use.
+            w.cluster.finish(
+                name,
+                genuine + "\n" + result("built", pushed=HEAD),
+                messages={"witness": json.dumps({"outcome": "no-use"}), "agent": genuine},
+            )
+            assert launcher.observe(stay(1)) is not None
+            assert _lane_uses(connect, 1) == []
+            # Push killed before it wrote anything: the witness's record stands, once.
+            assert launcher.launch(stay(2)) is None
+            second = job_name(TENANT, "ITEM-1", 2)
+            w.cluster.finish(second, "", exit_code=137, messages={"witness": _started(w, 2)})
+            assert launcher.observe(stay(2)) is not None
+            assert launcher.observe(stay(2)) is not None
+            (use,) = _lane_uses(connect, 2)
+            assert _parties(use)[:3] == (WORKER, _principal(alice), None)
+            assert (use["after"]["credential_id"], use["after"]["job"]) == (SLOT, second)
+
+
+@requires_postgres
+def test_case_6_the_push_report_and_a_log_line_the_agent_writes_record_no_use() -> None:
+    """CASE 6 (R2: no inference): a Job accepted and seen to end with a pushed report, a log
+    line naming the credential and the agent's own message carrying a record, but no record
+    from the witness, records no use."""
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            genuine = _started(w, 1)
+            w.cluster.write(name, "agent", f"sortyard-worker: credential use {genuine}\n")
+            w.cluster.finish(name, result("built", pushed=HEAD), messages={"agent": genuine})
+            assert launcher.observe(stay(1)) is not None
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            assert _lane_uses(connect, 1) == []
+
+
+@requires_postgres
+def test_case_8_a_container_still_running_is_not_final_whatever_the_pod_phase_says() -> None:
+    """CASE 8 (R4: fresh status): an earlier Job whose pod reads Succeeded while its push
+    container still runs is not deleted by the dispatch that replaces it nor by the item's
+    end; once push has written, both are collected and the Job deleted."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            agent = _started(w, 1)
+            w.cluster.finish(name, "", running=("push",))
+            with w.cluster._lock:
+                w.cluster._pod_of(name)["status"]["phase"] = "Succeeded"
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is not None
+            assert launcher.collect_all(TENANT, "ITEM-1") == [name]
+            assert launcher._jobs.get(name) is not None
+            w.cluster.finish(name, result("built", pushed=HEAD), messages={"witness": agent})
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            assert launcher._jobs.get(name) is None
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            assert len(_audited(connect, TENANT, run, ("push", "report", "use"))) == 3

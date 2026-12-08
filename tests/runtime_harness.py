@@ -214,6 +214,9 @@ class World:
             with contextlib.suppress(KeyError):  # deleted while its pod ran
                 said = self.root / "jobs" / name / "agent-result.json"
                 agent = {"agent": said.read_text()} if said.exists() else {}
+                seen = self.root / "jobs" / name / "witness-result.json"
+                if seen.exists():  # the witness's message: the sealed start record, or none
+                    agent["witness"] = seen.read_text()
                 if self.ends is not None:
                     text, status, agent = self.ends(brief, text, status, agent)
                 self.cluster.finish(name, text, status, messages=agent)

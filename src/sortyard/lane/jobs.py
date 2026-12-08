@@ -387,20 +387,36 @@ class KubeJobs:
         # were held) a pod may have been removed with its results unread: never final.
         template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
         held = COLLECT_FINALIZER in (template.get("finalizers") or ())
-        final = all(
-            (pod.get("status") or {}).get("phase") in ended or _never_starts(pod) for pod in pods
-        ) and (bool(pods) or (phase != RUNNING and held))
-        for pod in pods[:1]:
+
+        # A container still running (or not yet terminated) is not final, whatever the pod's
+        # phase says: the phase is read with the containers' own states, fresh, every pod.
+        def done(pod: Mapping[str, Any]) -> bool:
+            status = pod.get("status") or {}
+            if _never_starts(pod):
+                return True
+            if status.get("phase") not in ended:
+                return False
+            return all(
+                isinstance((c.get("state") or {}).get("terminated"), Mapping)
+                for c in status.get("containerStatuses") or ()
+            )
+
+        final = all(done(pod) for pod in pods) and (bool(pods) or (phase != RUNNING and held))
+        # Every pod of the Job is read: the first (the one that succeeded first) gives each
+        # container's result, another pod fills what the first has not.
+        for index, pod in enumerate(pods):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
-                if (container.get("state") or {}).get("running") is not None:
-                    live.append(str(container.get("name")))
+                cname = str(container.get("name"))
+                running = (container.get("state") or {}).get("running") is not None
+                if running and cname not in live:
+                    live.append(cname)
                 terminated = (container.get("state") or {}).get("terminated")
-                if not isinstance(terminated, Mapping):
+                if not isinstance(terminated, Mapping) or (index and cname in messages):
                     continue
                 if type(code := terminated.get("exitCode")) is int:
-                    exits[str(container.get("name"))] = code
-                messages[str(container.get("name"))] = str(terminated.get("message") or "")
-                if container.get("name") == RESULT_CONTAINER:
+                    exits[cname] = code
+                messages[cname] = str(terminated.get("message") or "")
+                if cname == RESULT_CONTAINER:
                     message = result_line(str(terminated.get("message") or ""))
         failed = [
             str(c.get("reason") or "")

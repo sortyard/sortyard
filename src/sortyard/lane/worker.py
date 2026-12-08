@@ -190,6 +190,8 @@ FULL_MARKER = "sortyard-worker: full result "
 # its credential-use record is sealed with (sortyard.services.worker.START_KEY_ENV), and the
 # field of the Job's choice annotation the launcher keeps it in, to check the seal.
 START_KEY_ENV, START_KEY = "SORTYARD_START_KEY", "start_key"
+# The container that alone writes the sealed start record (sortyard.services.worker.witness).
+WITNESS = "witness"
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
 
 
@@ -968,11 +970,19 @@ def manifest(
     clone = container(CLONE, holds_token, trusted)
     agent = container(AGENT, [*lane_secrets, limit_env], mounted)
     push = container(RESULT_CONTAINER, holds_token, trusted)
+    # The witness (R2): holds the attempt's start key and no token; its termination message is
+    # the place the agent's user cannot write, separate from push's report, and the only one a
+    # credential use is read from (`use_record`).
+    witnessed = (
+        [container(WITNESS, envs({START_KEY_ENV: str((chosen or {})[START_KEY])}), [])]
+        if (chosen or {}).get(START_KEY)
+        else []
+    )
     pod = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "initContainers": [clone],
-        "containers": [agent, push],
+        "containers": [agent, push, *witnessed],
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
@@ -1371,9 +1381,10 @@ def use_record(
         "credential_scope": held.get("scope"),
         "job": name,
     }
-    # Push's message only, never the agent container's (the agent writes it): its first line,
-    # which push writes once the agent's program was executed, and appends its report after.
-    for line in (messages.get(RESULT_CONTAINER) or "").split("\n")[:1]:
+    # The witness's message only, never the agent container's (the agent writes it) nor push's
+    # (its report, which a kill of push can cut or lose): the witness writes it once the agent's
+    # program was executed, and nothing else ever.
+    for line in (messages.get(WITNESS) or "").split("\n")[:1]:
         said = _loaded(line)
         used = said.get("used") if isinstance(said, Mapping) else None
         if not isinstance(used, Mapping) or not isinstance(used.get("seal"), str):
