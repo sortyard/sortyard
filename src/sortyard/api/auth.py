@@ -442,6 +442,46 @@ def authenticate_session(conn: Conn, token: str) -> Principal | None:
     )
 
 
+#: The header a signed-in person's request names one of their acting identities in, to act
+#: through it (SY-DEC-028 (2)): the request's actor is then the identity, on behalf of the person.
+ACTING_IDENTITY_HEADER = "X-Sortyard-Acting-Identity"
+
+
+def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
+    """``principal`` (a signed-in person) acting through its acting identity ``identity_id``:
+    the actor is the identity, and its role on the §7 matrix narrows to what the person's
+    rights and the identity's rights both hold (``principal_rights ∩ identity_rights``).
+    Refused (403 ``identity``) for a token that is not a person's session, an identity that is
+    not theirs or is revoked, or one left with no right to act at all."""
+    person = principal.actor
+    if person.get("kind") != "operator" or not principal.token_id.startswith("session-"):
+        raise store.forbidden("only a signed-in person acts through an acting identity", "identity")
+    identity = principals.get_identity(conn, principal.workspace_id, identity_id)
+    member = principals.member(conn, principal.workspace_id, str(person.get("id")))
+    if identity is None or member is None or identity.principal_id != member.principal_id:
+        raise store.forbidden(f"no acting identity {identity_id!r} of this principal", "identity")
+    if identity.revoked_at is not None:
+        raise store.forbidden(f"acting identity {identity_id!r} is revoked", "identity_revoked")
+    rights = principals.effective_rights(member, identity)
+    manages = {principals.INVITE, principals.SHARED_CREDENTIAL_WRITE} <= rights
+    if principal.role == "admin" and manages:
+        role = "admin"
+    elif principal.role in ("admin", "operator") and principals.START_STAGE in rights:
+        role = "operator"
+    elif principals.VIEW in rights:
+        role = "viewer"
+    else:
+        raise store.forbidden(f"acting identity {identity_id!r} holds no right to act", "narrowed")
+    return Principal(
+        actor={"kind": "identity", "id": identity.id},
+        role=role,
+        workspace_id=principal.workspace_id,
+        project_id=principal.project_id,
+        token_id=principal.token_id,
+        expires_at=principal.expires_at,
+    )
+
+
 def authenticate(conn: Conn, token: str) -> Principal | None:
     """The principal behind a bearer token or a session token; None when unknown, expired,
     revoked, or its binding (membership) no longer grants it."""

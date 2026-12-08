@@ -1,0 +1,246 @@
+"""Two-party audit (SY-DEC-028 (4), build entry 5; item sy-two-party-audit-2).
+
+Every AuditLog entry and its ledger Event say who acted (``actor``: the acting identity, or the
+principal itself acting directly) and for whom (``on_behalf_of``: the accountable human
+principal, the workspace's system principal for a pre-run machine action, or the reserved
+``legacy_operator`` for a human operator token), neither empty; and a read of a protected
+resource writes a ``read`` entry with both parties and none of the resource's content.
+
+CASES 1 to 5 act through the API and then read the audit log and the ledger; CASE 6 is at the
+audit write boundary, where the guard lives.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from sortyard import principals as p
+from sortyard.api import handlers, store
+from sortyard.auth.ports import Assertion, Principal, SecondFactor
+from sortyard.kernel import capabilities
+from tests.api_harness import ITEM, WS, Api, FakeStarts, running_api
+from tests.pg import requires_postgres
+
+pytestmark = requires_postgres
+
+LANE = capabilities.load(capabilities.example_text())
+SPEC = {
+    "outcome": "the backlog holds an entry",
+    "acceptance": [{"test": "tests/test_two_party_audit.py", "name": "it is created"}],
+}
+IDENTITY_HEADER = "X-Sortyard-Acting-Identity"
+COUNTS = "SELECT (SELECT count(*) FROM sortyard.audit_log), (SELECT count(*) FROM sortyard.event)"
+
+
+def assertion(subject: str) -> Assertion:
+    now = dt.datetime.now(dt.UTC)
+    return Assertion(
+        principal=Principal(issuer="https://idp.test/", subject=subject),
+        second_factor=SecondFactor(asserted=True, method="otp", at=now, source="claim"),
+        issued_at=now,
+        expires_at=now + dt.timedelta(hours=1),
+    )
+
+
+@pytest.fixture(scope="module")
+def api() -> Iterator[Api]:
+    yield from running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts()))
+
+
+@pytest.fixture(scope="module")
+def person(api: Api) -> tuple[str, str]:
+    """A signed-in owner of the workspace: their principal id and session token."""
+    with api.db() as conn:
+        pid = p.ensure_principal(conn, "https://idp.test/", "olivia")
+        p.add_member(conn, WS, pid, "owner", actor={"kind": "system", "id": "bootstrap"})
+        session = p.start_session(conn, WS, assertion("olivia"))
+    return pid, session.token
+
+
+def call(
+    api: Api, method: str, rest: str, token: str, body: Any = None, identity: str | None = None
+) -> tuple[int, Any]:
+    """One request with a raw token, optionally through an acting identity."""
+    import urllib.error
+    import urllib.request
+
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(f"{api.base}/v1/workspaces/{WS}{rest}", data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if identity is not None:
+        req.add_header(IDENTITY_HEADER, identity)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw, status = resp.read(), resp.status
+    except urllib.error.HTTPError as err:
+        raw, status = err.read(), err.code
+    return status, json.loads(raw) if raw else None
+
+
+def file_entry(api: Api, eid: str, token: str, identity: str | None = None) -> None:
+    body = {"id": eid, "project_id": "proj-a", "title": f"Entry {eid}", "spec": SPEC}
+    status, answer = call(api, "POST", "/backlog", token, body, identity)
+    assert status == 201, answer
+
+
+def trail(api: Api, kind: str, oid: str, action: str = "create") -> tuple[dict[str, Any], Any]:
+    """The object's AuditLog entry for ``action`` and the ledger Event it refers to."""
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = %s"
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = %s",
+            [kind, oid, action],
+        ).fetchall()
+        assert len(rows) == 1, rows
+        entry = rows[0][0]
+        found = conn.execute(
+            "SELECT doc FROM sortyard.event WHERE doc -> 'refs' ? %s",
+            [f"audit-log:{entry['id']}"],
+        ).fetchone()
+    return entry, None if found is None else found[0]
+
+
+def parties(doc: dict[str, Any]) -> tuple[Any, Any, Any]:
+    return doc.get("actor"), doc.get("on_behalf_of"), doc.get("acting_identity_id", "absent")
+
+
+def test_case_1_a_direct_action_records_the_principal_as_both_parties(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    file_entry(api, "bl-direct", token)
+    entry, event = trail(api, "backlog_entry", "bl-direct")
+    expected = ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
+    assert parties(entry) == expected
+    assert event is not None and parties(event) == expected
+
+
+def test_case_2_an_action_through_an_acting_identity_records_the_identity_and_its_principal(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    with api.db() as conn:
+        owner = p.member(conn, WS, pid)
+        assert owner is not None
+        twin = p.create_identity(conn, owner, "twin", "olivia-twin", owner.rights)
+        agent = p.create_identity(conn, owner, "agent", "olivia-agent", owner.rights)
+    file_entry(api, "bl-twin", token, twin.id)
+    file_entry(api, "bl-agent", token, agent.id)
+    for eid, identity in (("bl-twin", twin.id), ("bl-agent", agent.id)):
+        entry, event = trail(api, "backlog_entry", eid)
+        expected = (
+            {"kind": "identity", "id": identity},
+            {"kind": "principal", "id": pid},
+            identity,
+        )
+        assert parties(entry) == expected
+        assert event is not None and parties(event) == expected
+    # Two identities of one principal are told apart.
+    assert twin.id != agent.id
+    # Another principal's identity, or a revoked one, is no way in.
+    status, answer = call(api, "POST", "/backlog", token, None, "identity-unknown")
+    assert status == 403 and answer["reason_code"] == "identity"
+
+
+def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) -> None:
+    status, answer = call(
+        api,
+        "POST",
+        "/backlog",
+        api.tokens["grooming-agent"],
+        {"id": "bl-groomed", "project_id": "proj-a", "title": "Groomed", "spec": SPEC},
+    )
+    assert status == 201, answer
+    entry, event = trail(api, "backlog_entry", "bl-groomed")
+    expected = ({"kind": "agent", "id": "sa-groomer"}, {"kind": "system", "id": "system"}, None)
+    assert parties(entry) == expected
+    assert event is not None and parties(event) == expected
+
+
+def test_case_4_a_human_operator_token_records_legacy_operator(api: Api) -> None:
+    file_entry(api, "bl-legacy", api.tokens["operator"])
+    entry, event = trail(api, "backlog_entry", "bl-legacy")
+    expected = (
+        {"kind": "operator", "id": "op-operator"},
+        {"kind": "legacy_operator", "id": "legacy_operator"},
+        None,
+    )
+    assert parties(entry) == expected
+    assert event is not None and parties(event) == expected
+
+
+def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_content(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    status, item = call(api, "GET", f"/items/{ITEM}", token)
+    assert status == 200, item
+    entry, _ = trail(api, "item", ITEM, "read")
+    assert parties(entry) == (
+        {"kind": "operator", "id": pid},
+        {"kind": "principal", "id": pid},
+        None,
+    )
+    assert entry["object"] == {"kind": "item", "id": ITEM}
+    assert entry["before"] is None and entry["after"] is None
+    assert "An item" not in json.dumps(entry)  # the item's title: no content of the resource
+
+    status, listed = call(api, "GET", "/credentials", api.tokens["admin"])
+    assert status == 200, listed
+    entry, _ = trail(api, "credentials", WS, "read")
+    assert parties(entry) == (
+        {"kind": "operator", "id": "op-admin"},
+        {"kind": "legacy_operator", "id": "legacy_operator"},
+        None,
+    )
+    assert entry["before"] is None and entry["after"] is None
+
+
+@pytest.mark.parametrize(
+    "actor, on_behalf_of",
+    [
+        ({"kind": "operator", "id": ""}, None),
+        ({}, {"kind": "principal", "id": "principal-x"}),
+        ({"kind": "operator", "id": "op-x"}, {"kind": "principal", "id": ""}),
+        ({"kind": "identity", "id": "identity-nobody"}, None),  # its principal is not found
+    ],
+)
+def test_case_6_an_empty_party_is_refused_and_nothing_is_written(
+    api: Api, actor: dict[str, str], on_behalf_of: dict[str, str] | None
+) -> None:
+    with api.db() as conn:
+        before = conn.execute(COUNTS).fetchone()
+        with pytest.raises(store.EmptyParty):
+            store.audit(
+                conn,
+                WS,
+                actor,
+                "update",
+                "lane",
+                "lane-a",
+                None,
+                {"max_concurrent_chains": 2},
+                on_behalf_of=on_behalf_of,
+            )
+        if on_behalf_of is None:
+            with pytest.raises(store.EmptyParty):
+                store.record(
+                    conn,
+                    WS,
+                    actor,
+                    "lane",
+                    "lane-a",
+                    action="update",
+                    transition="update",
+                    before=None,
+                    after={"max_concurrent_chains": 2},
+                )
+        after = conn.execute(COUNTS).fetchone()
+    assert after == before

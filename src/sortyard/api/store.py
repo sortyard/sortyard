@@ -230,6 +230,89 @@ def exists(conn: Conn, table: str, workspace_id: str, oid: str) -> bool:
     return conn.execute(query.format(_table(table)), [workspace_id, oid]).fetchone() is not None
 
 
+#: The reserved principal a pre-run machine action (a service account, a sensor, grooming,
+#: housekeeping, the system itself) is on behalf of (SY-DEC-028 (4).2): one per workspace, the
+#: entry's own workspace naming which.
+SYSTEM_PRINCIPAL: Doc = {"kind": "system", "id": "system"}
+#: The reserved principal a human operator token acts for until the session cutover (build
+#: entry 8): an operator token names no principal, and the party is never left empty.
+LEGACY_OPERATOR: Doc = {"kind": "legacy_operator", "id": "legacy_operator"}
+
+
+class EmptyParty(ApiError):
+    """An audit or ledger write without both parties: refused before anything is written."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(500, "Internal Server Error", detail, "empty_party")
+
+
+@dataclass(frozen=True)
+class Parties:
+    """Who acted (``actor``: the acting identity, or the principal itself acting directly) and
+    for whom (``on_behalf_of``: the accountable human principal, the workspace's system
+    principal for a machine action, or the legacy operator for an operator token)."""
+
+    actor: Doc
+    on_behalf_of: Doc
+    acting_identity_id: str | None = None
+
+    def fields(self) -> Doc:
+        return {
+            "actor": self.actor,
+            "on_behalf_of": self.on_behalf_of,
+            "acting_identity_id": self.acting_identity_id,
+        }
+
+
+def _filled(party: Any) -> bool:
+    return (
+        isinstance(party, Mapping)
+        and isinstance(party.get("kind"), str)
+        and bool(party.get("kind"))
+        and isinstance(party.get("id"), str)
+        and bool(party.get("id"))
+    )
+
+
+def parties(
+    conn: Conn,
+    workspace_id: str,
+    actor: Doc,
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+) -> Parties:
+    """Both parties of a write by ``actor``; refused (`EmptyParty`) if either is empty.
+
+    ``on_behalf_of`` is derived when not given: an acting identity's principal, as stored; a
+    human principal (a signed-in session) itself; an operator token's `LEGACY_OPERATOR`; and
+    for an agent, a sensor or the system, the workspace's `SYSTEM_PRINCIPAL`."""
+    if not _filled(actor):
+        raise EmptyParty(f"an audit write names no actor: {actor!r}")
+    if actor["kind"] == "identity":
+        acting_identity_id = actor["id"]
+    if on_behalf_of is None:
+        on_behalf_of = _on_behalf_of(conn, workspace_id, actor)
+    if not _filled(on_behalf_of):
+        raise EmptyParty(f"an audit write by {actor!r} names no principal it acts for")
+    return Parties(dict(actor), dict(on_behalf_of), acting_identity_id)
+
+
+def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
+    kind, oid = actor["kind"], actor["id"]
+    if kind == "identity":
+        row = conn.execute(
+            "SELECT principal_id FROM sortyard.acting_identity WHERE workspace_id = %s AND id = %s",
+            [workspace_id, oid],
+        ).fetchone()
+        return {"kind": "principal", "id": "" if row is None else row[0]}
+    if kind == "operator":
+        row = conn.execute("SELECT kind FROM sortyard.principal WHERE id = %s", [oid]).fetchone()
+        if row is not None and row[0] == "human":
+            return {"kind": "principal", "id": oid}
+        return dict(LEGACY_OPERATOR)
+    return dict(SYSTEM_PRINCIPAL)
+
+
 def append_event(
     conn: Conn,
     workspace_id: str,
@@ -242,13 +325,17 @@ def append_event(
     after: str | None = None,
     facts: Doc | None = None,
     refs: Sequence[str] = (),
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
 ) -> Doc:
-    """Append one ledger Event; returns it with its assigned ``seq``."""
+    """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
+    (`parties`), and is refused, unwritten, without them."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id)
     event: Doc = {
         "id": new_id("evt"),
         "workspace_id": workspace_id,
         "ts": now(),
-        "actor": actor,
+        **both.fields(),
         "object": {"kind": kind, "id": oid},
         "transition": {"name": transition, "from": before, "to": after},
         "facts": facts or {},
@@ -270,12 +357,18 @@ def audit(
     after: Doc | None,
     reason: str | None = None,
     channel: str = "api",
+    *,
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
 ) -> Doc:
+    """Write one AuditLog entry. It carries both parties (`parties`): with either empty it is
+    refused and nothing is written."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id)
     entry: Doc = {
         "id": new_id("audit"),
         "workspace_id": workspace_id,
         "ts": now(),
-        "actor": actor,
+        **both.fields(),
         "channel": channel,
         "action": action,
         "object": {"kind": kind, "id": oid},
@@ -304,8 +397,23 @@ def record(
     refs: Sequence[str] = (),
     channel: str = "api",
 ) -> Doc:
-    """A mutation's paper trail: the AuditLog entry and the ledger Event. Returns the Event."""
-    entry = audit(conn, workspace_id, actor, action, kind, oid, before, after, reason, channel)
+    """A mutation's paper trail: the AuditLog entry and the ledger Event, both with the same
+    two parties. Returns the Event."""
+    both = parties(conn, workspace_id, actor)
+    entry = audit(
+        conn,
+        workspace_id,
+        actor,
+        action,
+        kind,
+        oid,
+        before,
+        after,
+        reason,
+        channel,
+        on_behalf_of=both.on_behalf_of,
+        acting_identity_id=both.acting_identity_id,
+    )
     return append_event(
         conn,
         workspace_id,
@@ -317,7 +425,15 @@ def record(
         after=_state(after),
         facts=facts,
         refs=[f"audit-log:{entry['id']}", *refs],
+        on_behalf_of=both.on_behalf_of,
+        acting_identity_id=both.acting_identity_id,
     )
+
+
+def audit_read(conn: Conn, workspace_id: str, actor: Doc, kind: str, oid: str) -> Doc:
+    """A read of a protected resource: one AuditLog entry, action ``read``, naming the resource
+    and both parties, and none of its content."""
+    return audit(conn, workspace_id, actor, "read", kind, oid, None, None)
 
 
 def _state(doc: Doc | None) -> str | None:
