@@ -150,6 +150,8 @@ def test_a_setting_that_is_present_and_wrong_stops_the_service_too(
         "SORTYARD_LANES_DIR": [str(tmp_path / "empty"), str(tmp_path / "broken")],
         "SORTYARD_DECISION_POLICY": [str(tmp_path / "policy.toml")],
         "SORTYARD_OBSERVER_INTERVAL_SECONDS": ["0", "soon"],
+        # An http://host:port proxy only, with no credential in it (said on stderr otherwise).
+        "SORTYARD_OTLP_PROXY": ["socks5://tailnet:1055", "http://u:secret@tailnet:1055"],
     }
     for name, values in wrong.items():
         for value in values:

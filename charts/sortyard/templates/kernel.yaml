@@ -220,6 +220,10 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.observability.otlpProxy }}
+            - name: SORTYARD_OTLP_PROXY
+              value: {{ . | quote }}
+            {{- end }}
             - name: SORTYARD_GITHUB_APP_ID
               value: {{ $appId | quote }}
             - name: SORTYARD_GITHUB_APP_KEY_FILE
