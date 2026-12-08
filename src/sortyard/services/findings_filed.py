@@ -7,7 +7,7 @@ outside the item's scope (plan item X1: a review's `noticed`, a verify report's 
 were only recorded on the item, so nobody picked them up. Now a loop beside the observer files
 each one as an open entry of the item's project's backlog, linked to the item and its pull
 request: lane, repository and base the item's, so it can be admitted as it is; the default rank
-(the bottom); the source `finding:<item-id>:<finding key>`.
+(the bottom); the source `finding:<item-id>:<review run>:<how recorded>:<index>`.
 
 Filing is idempotent on (item, review run, index): an item is done once the filer's own ledger
 Event (`findings-filed` of kind `item_findings` and the item's id, by `ACTOR`) is recorded, in
@@ -25,7 +25,8 @@ finding's index in that review's `findings` or `noticed` (as GET /items/{id}/fin
 them), its kind as that path serves it (a blocking kind or none), and the item's pull request;
 its title and outcome are fixed text built from those. An item admitted from such an entry reads
 the finding through the source item's redacted findings path, in the same project only
-(`source_finding`), and its worker gets it in the brief's findings-as-data section.
+(`source_finding`): what that path serves and nothing more, no reviewer-written text, and its
+worker gets it in the brief's findings-as-data section.
 
 The pass is the kernel service's, beside `sortyard.lane.withdrawn`; it is not a counted kernel
 package (SY-DEC-010): it reads the records the kernel keeps and writes the backlog of the API.
@@ -43,7 +44,6 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import redaction
 from sortyard.api import handlers, store
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import store as kstore
@@ -303,19 +303,6 @@ def open_findings(
     return list(found.values()), pull
 
 
-def recorded_at(
-    stays: Iterable[Mapping[str, Any]], run: Any, recorded: Any, index: Any
-) -> Mapping[str, Any] | None:
-    """The finding an item's stays recorded at (review run, how, index), as the reviewer wrote
-    it; None when no record is there."""
-    for each in records(stays):
-        place = (each.get("run"), each.get("recorded"), each.get("index"))
-        if each["op"] == "open" and place == (run, recorded, index):
-            found: Mapping[str, Any] = each["finding"]
-            return found
-    return None
-
-
 def kind_of(finding: Mapping[str, Any]) -> str | None:
     """A finding's kind as the findings path serves it: a blocking kind, or none."""
     kind = finding.get("kind")
@@ -549,11 +536,12 @@ def filed_from(conn: Any, tenant: str, entry: str) -> Mapping[str, Any] | None:
 
 def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] | None]:
     """What an item admitted from an entry the filer made reads of its finding: (tenant, item)
-    to the filer's references and the finding (`served`) at its place in the source item's
-    findings (GET /items/{id}/findings: its round, list, index and kind) with its `text`, the
-    one field of the reviewer's that reaches the worker, through the credential masking every
-    item read applies. The public read serves no finding text and still serves none; the key
-    and file anchor, which can hold a credential no pattern recognises, are never read out.
+    to the filer's references and the finding (`served`) exactly as the source item's redacted
+    findings path serves it (GET /items/{id}/findings: its round, list, index, kind and any
+    answer), and nothing more (runner doctrine R7). No field the reviewer wrote (key, file
+    anchor, text) is read from the stays: a masker leaves a credential in prose ("the password
+    is ...") as it is, so the worker's brief, which goes into its Job's ConfigMap, gets no more
+    of the finding than any reader of the item does.
 
     None for an item not admitted from such an entry (POST /backlog/{id}/admit: the entry
     admitted, not one dropped or open whose id an item took), or one in another project than
@@ -574,7 +562,6 @@ def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] |
                 return None  # the same project only
             with conn.cursor(row_factory=dict_row) as cursor:
                 rows = cursor.execute(handlers.FINDING_RUNS, (tenant, source)).fetchall()
-            stays = stays_of(conn, tenant, source)
         rounds = handlers.finding_rounds(
             [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
         )
@@ -586,11 +573,6 @@ def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] |
                 index = ref.get("index")
                 if type(index) is int and 0 <= index < len(places):  # its place in the list
                     served = {"round": each.get("round"), "list": listed, **places[index]}
-        raw = recorded_at(stays, ref.get("review_run"), ref.get("recorded"), ref.get("index"))
-        text = None if raw is None else raw.get("text")
-        if isinstance(text, str) and text.strip():
-            served = {**(served or {"list": listed, "index": ref.get("index")})}
-            served["text"] = redaction.masked(text)
         keys = ("item_id", "review_run", "recorded", "index", "kind", "pull_request")
         return {**{k: ref.get(k) for k in keys}, "served": served}
 

@@ -15,6 +15,7 @@ one.
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from collections.abc import Callable
 from typing import Any
@@ -221,11 +222,23 @@ def test_case_3_an_admitted_entry_s_finding_reaches_the_brief_only_as_data(
             run = entry["spec"]["finding"]["review_run"]
             (round_,) = [r for r in served["rounds"] if r["sequence"] == run]
             assert "untrusted data" in data and '"item_id": "ITEM-1"' in data
-            # The finding's text, as the reviewer wrote it (credentials masked), is in the data
-            # section, and only there; its key and anchor are not, anywhere in the brief.
-            assert "Something more to change at" in data and INSTRUCTION in data, data
-            assert SECRET not in text and "keep-" not in text and "conf/" not in text
+            # The data section holds the finding exactly as that path serves it, and nothing
+            # more: no key, anchor or text the reviewer wrote (R7) reaches the brief, which
+            # goes into the worker's ConfigMap; not the prose password the masker leaves as is.
+            (rest,) = [line for line in data.splitlines()[1:] if line.strip()][:1]
+            handed = json.loads(rest)
+            place = handed["served"]
+            assert place["list"] == "findings" and place["round"] == round_["round"]
+            assert {k: v for k, v in place.items() if k not in ("round", "list")} == (
+                round_["findings"][place["index"]]
+            ), (place, round_)
             assert f'"review_run": {run}' in data and f'"round": {round_["round"]}' in data
+            leaked = [
+                t
+                for t in (SECRET, "keep-", "conf/", "hunter2", "swordfish", *TEXTS)
+                if t in text or t in str(made)
+            ]
+            assert leaked == [], leaked
             # The spec section holds no reviewer-written text; instruction-shaped text, if
             # anywhere, is in the data section only.
             spec = str(made["spec"])
