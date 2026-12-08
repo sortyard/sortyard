@@ -13,7 +13,7 @@ revocation: a revoked token is refused on every call, a push included (`push_wit
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -24,9 +24,12 @@ from sortyard.kernel.store import Items
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
 from sortyard.lane.jobs import TOKEN_KEY, KubeJobs
 from sortyard.lane.worker import Launcher, job_name
+from tests.api_harness import WS
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, Refused, serving
+from tests.kernel_db import Connect, admitted, database, enter
 from tests.pg import requires_postgres
 from tests.test_lane_worker import TENANT, World, call, result, world
+from tests.worker_harness import LANE
 
 MINT = "apps/create-installation-access-token"
 
@@ -36,12 +39,32 @@ BRANCH = "sortyard/ITEM-1"
 
 @dataclass
 class Stays:
-    """The item's open stay, as the kernel's records say: its dispatch (None: none open)."""
+    """The item's open stay, as the kernel's records say: its dispatch (None: none open). The
+    workflow moves an item (`close`) only when no one holds its row (`Items.holding_open`)."""
 
     open: dict[str, int | None] = field(default_factory=dict)
+    row: threading.Lock = field(default_factory=threading.Lock)
 
     def __call__(self, tenant: str, item: str, dispatch: int) -> bool:
         return self.open.get(item) == dispatch
+
+    @contextmanager
+    def holding(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
+        with self.row:
+            yield self(tenant, item, dispatch)
+
+    def close(self, item: str, then: Callable[[], None] = lambda: None) -> threading.Thread:
+        """The workflow closes the item's stay, in its own transaction (a thread), and `then`
+        records what it saw as it closed."""
+
+        def move() -> None:
+            with self.row:
+                self.open[item] = None
+                then()
+
+        moving = threading.Thread(target=move)
+        moving.start()
+        return moving
 
 
 @dataclass
@@ -64,6 +87,7 @@ class Yard:
             choose=w.choose,
             revoke=self.port.revoke,
             current=self.stays,
+            holding=self.stays.holding,
         )
 
     def dispatch(self, launcher: Launcher, state: str, number: int, **over: object) -> None:
@@ -195,46 +219,51 @@ def test_refreshing_the_token_of_a_job_of_a_closed_stay_mints_nothing() -> None:
         assert len(y.fake.minted()) == minted + 1 and y.token_of(3) != held
 
 
-def test_a_token_minted_while_the_stay_closes_with_no_later_launch_is_refused() -> None:
-    """refreshing the token of a Job of a closed stay mints nothing: a stay the workflow closes
-    while its Job's token is minted, with no later dispatch, leaves the pod no live new token"""
+@pytest.mark.parametrize("during", ["mint", "write"])
+def test_a_stay_closing_during_a_refresh_closes_after_it_and_nothing_is_minted_after(
+    during: str,
+) -> None:
+    """refreshing the token of a Job of a closed stay mints nothing: the workflow closing the
+    stay (with no later dispatch) while its Job's token is minted or written closes it only once
+    the new token is in the pod's secret, and no token is minted after it closed"""
     with yard() as y:
         launcher = y.launcher()
         y.dispatch(launcher, "fixing", 3)
         held = y.token_of(3)
         y.w.now += y.w.config.token_age
+        seen: dict[str, object] = {}
+        closing: list[threading.Thread] = []
 
-        def at_mint(seen: object) -> None:
-            if getattr(seen, "operation", "") == MINT:
-                y.stays.open["ITEM-1"] = None  # the workflow closes the stay; nothing launched
+        def closed() -> None:
+            seen.update(secret=y.token_of(3), minted=len(y.fake.minted()))
 
-        y.fake.arriving = at_mint
-        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
-        y.fake.arriving = None
-        assert y.token_of(3) == held  # the new token never reached the pod's secret
-        fresh = [token for token in y.fake.minted() if token != held]
-        assert len(fresh) == 1 and refused(fresh[0], y) == 401
+        def at_mint(arrived: object) -> None:
+            if getattr(arrived, "operation", "") == MINT and not closing:
+                closing.append(y.stays.close("ITEM-1", closed))
 
-
-def test_a_token_written_as_the_stay_closes_is_refused_before_the_pod_pushes() -> None:
-    """refreshing the token of a Job of a closed stay mints nothing: a token written to the
-    pod's secret as the workflow closes the stay is refused by GitHub"""
-    with yard() as y:
-        launcher = y.launcher()
-        y.dispatch(launcher, "fixing", 3)
-        held = y.token_of(3)
-        y.w.now += y.w.config.token_age
         jobs = launcher._jobs
         write = jobs.refresh_secret
 
-        def closing(name: str, token: str, stamp: str) -> None:
+        def writing(name: str, token: str, stamp: str) -> None:
+            if not closing:
+                closing.append(y.stays.close("ITEM-1", closed))
             write(name, token, stamp)
-            y.stays.open["ITEM-1"] = None  # closed while the secret was written
 
-        jobs.refresh_secret = closing  # type: ignore[method-assign]
+        if during == "mint":
+            y.fake.arriving = at_mint
+        else:
+            jobs.refresh_secret = writing  # type: ignore[method-assign]
         assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
-        written = y.token_of(3)
-        assert written != held and refused(written, y) == 401
+        y.fake.arriving = None
+        closing[0].join(timeout=30)
+        assert not closing[0].is_alive() and y.stays.open["ITEM-1"] is None
+        # It closed once the new token was written, and nothing was minted after.
+        assert seen["secret"] == y.token_of(3) != held
+        assert seen["minted"] == len(y.fake.minted())
+        # A later refresh of the closed stay's Job mints nothing.
+        y.w.now += 10 * y.w.config.token_age
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        assert seen["minted"] == len(y.fake.minted())
 
 
 def test_a_late_owner_call_of_a_closed_stay_makes_no_job_and_mints_no_token() -> None:
@@ -319,3 +348,38 @@ def test_the_kernels_item_lock_holds_a_second_launcher_of_the_item_until_the_fir
             pass  # another item's lock is not held
     waiting.join(timeout=10)
     assert entered.is_set()
+
+
+@pytest.fixture
+def connect() -> Iterator[Connect]:
+    yield from database()
+
+
+@requires_postgres
+def test_the_kernel_moves_an_item_only_once_a_refresh_holding_its_stay_open_is_done(
+    connect: Connect,
+) -> None:
+    """refreshing the token of a Job of a closed stay mints nothing: the refresh holds the stay
+    open in the kernel's records (`Items.holding_open`, the item's row), so the workflow's move
+    of the item out of the stay waits until the new token is written, and a stay that has
+    closed is not open to a later refresh"""
+    admitted(connect, {LANE.name: LANE}, "R", lane=LANE.name)
+    enter(connect, "R", "admitted")
+    fixing = enter(connect, "R", "fixing")
+    items = Items(connect)
+    moved = threading.Event()
+
+    def move() -> None:
+        enter(connect, "R", "reviewing")  # the workflow's record step: the stay closes
+        moved.set()
+
+    with items.holding_open(WS, "R", fixing) as open_:
+        assert open_
+        moving = threading.Thread(target=move)
+        moving.start()
+        assert not moved.wait(0.5)  # held off while the refresh holds the stay open
+        assert items.stay_open(WS, "R", fixing)
+    moving.join(timeout=10)
+    assert moved.is_set() and not items.stay_open(WS, "R", fixing)
+    with items.holding_open(WS, "R", fixing) as open_:
+        assert not open_

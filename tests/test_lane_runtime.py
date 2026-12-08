@@ -1418,6 +1418,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
             reviewed_commit=None,
             stay_open=None,
             serial=None,
+            holding_open=None,
         ),
     )
     with github_world() as w:
@@ -1512,6 +1513,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
             reviewed_commit=None,
             stay_open=None,
             serial=None,
+            holding_open=None,
         ),
     )
     status: list[bool | None] = [True]  # the CI provider is down throughout

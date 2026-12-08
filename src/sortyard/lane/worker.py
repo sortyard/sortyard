@@ -33,7 +33,9 @@ Job, whatever its mounted secret still says, is refused by GitHub when it pushes
 stay: SY-DEC-040 P11, plan item X2). A revocation that fails fails the launch before anything is
 deleted or made, and the engine retries it, so no later Job runs while an earlier token is live.
 A Job that has ended has its tokens revoked as its secret is deleted, and a token is never
-minted again for a Job whose stay is closed (`current`). Launches and observations of one item
+minted again for a Job whose stay is closed (`current`): a refresh holds the stay open
+(`holding`, the item's row in the kernel) until its token is written, so the workflow closes it
+only after. Launches and observations of one item
 hold the item's lock (`serial`, the kernel's advisory lock), and a dispatch whose stay has closed
 makes no Job: no token is minted or written between a later stay's sweep and its Job.
 
@@ -972,6 +974,7 @@ class Launcher:
         revoke: Callable[[str], None] | None = None,
         current: Callable[[str, str, int], bool] | None = None,
         serial: Callable[[str, str], AbstractContextManager[Any]] | None = None,
+        holding: Callable[[str, str, int], AbstractContextManager[bool]] | None = None,
         traced: JobRecorder | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
@@ -982,6 +985,10 @@ class Launcher:
         # Whether the stay of (tenant, item, dispatch) is still the item's open one. None: every
         # stay observed is taken as open.
         self._current = current
+        # Whether that stay is open, holding it open while the block runs (the kernel locks the
+        # item's row, so the workflow closes the stay only after the block). None: `current`,
+        # unheld (no kernel behind the launcher).
+        self._holding = holding
         # Holds the item's lock for one launch or observation, across processes (the kernel's
         # advisory lock): a token is minted for a Job, a Job made, and an item's earlier Jobs
         # swept one at a time, so none lands between a later stay's sweep and its Job. None: a
@@ -1257,20 +1264,25 @@ class Launcher:
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str
     ) -> None:
-        """Replace the token of the running Job `name` of an open stay. The workflow closes a
-        stay without the item's lock (with no later launch, say): a stay that closed while the
-        token was minted has it revoked unwritten, and one that closed while it was written has
-        it revoked at once, so no token minted across the closing is left live for the pod. A
-        failed revocation raises (the observation fails; a later launch's sweep revokes every
-        token the secret holds)."""
-        token = self._mint(tenant, item, state)[1]()
-        if self._closed(tenant, item, dispatch):
-            if self._revoke is not None:
-                self._revoke(token)  # it never reaches the pod
+        """Replace the token of the running Job `name` of an open stay. The stay is held open
+        from the check until the new token is in the Job's secret: the workflow closes it (with
+        or without a later launch) only after that, so no token is minted for a closed stay or
+        handed across its closing; a later launch's sweep revokes the one written."""
+        with self._held(tenant, item, dispatch) as open_:
+            if not open_:
+                return  # closed: nothing is minted
+            token = self._mint(tenant, item, state)[1]()
+            self._jobs.refresh_secret(name, token, stamp)
+
+    @contextmanager
+    def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
+        """Whether the stay of `dispatch` is open, held open while the block runs when the
+        kernel can hold it."""
+        if self._holding is None:
+            yield not self._closed(tenant, item, dispatch)
             return
-        self._jobs.refresh_secret(name, token, stamp)
-        if self._closed(tenant, item, dispatch) and self._revoke is not None:
-            self._revoke(token)  # closed while it was written: refused before the pod pushes
+        with self._holding(tenant, item, dispatch) as open_:
+            yield open_
 
     def current(self, first: str) -> str:
         """The dispatch's Job that runs now, or ran last: `first`, or its last failover."""

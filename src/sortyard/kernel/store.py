@@ -231,6 +231,23 @@ class Items:
         return row is not None
 
     @contextmanager
+    def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[bool]:
+        """Whether the stay of `dispatch` is the item's open one (as `stay_open`), with the
+        item's row share-locked while the block runs: the workflow moves the item (an UPDATE of
+        its row) only once the block is done, so the stay cannot close inside it. A token the
+        block mints and hands to the stay's Job is handed while the stay is open, never across
+        its closing (SY-DEC-040 P11, plan item X2)."""
+        with self._connect() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT i.state_kind = ANY(%s) AND r.dispatch IS NOT DISTINCT FROM %s"
+                " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+                "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+                " WHERE i.workspace_id = %s AND i.id = %s FOR SHARE OF i",
+                (list(OPEN_KINDS), dispatch, tenant, item),
+            ).fetchone()
+            yield bool(row and row[0])
+
+    @contextmanager
     def serial(self, tenant: str, item: str) -> Iterator[None]:
         """Hold the item's lock (a session advisory lock) while the block runs: the lane's
         launches and observations of one item's worker Jobs run one at a time, in every process
