@@ -103,9 +103,11 @@ def _call(what: Callable[[], Any]) -> Any:
         raise _unavailable(f"the credential store failed: {error}") from None
 
 
-def _shared_write(req: Request) -> None:
+def shared_write(req: Request) -> None:
     """A signed-in person (a session) writes a workspace-shared credential by their workspace
-    role (SY-DEC-028 (2).4): an owner or admin, never role=member or a viewer (403 `role`)."""
+    role (SY-DEC-028 (2).4): an owner or admin, never role=member or a viewer (403 `role`).
+    A subscription sign-in writes one too (sortyard.api.subscriptions): each of its operations
+    asks the same."""
     if not req.principal.token_id.startswith(principals.SESSION_ID_PREFIX):
         return
     member = principals.member(req.conn, req.workspace_id, str(req.actor.get("id", "")))
@@ -193,7 +195,7 @@ def list_credentials(req: Request) -> Reply:
 
 @handles("setCredential")
 def set_credential(req: Request) -> Reply:
-    _shared_write(req)
+    shared_write(req)
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
@@ -214,12 +216,20 @@ def set_credential(req: Request) -> Reply:
     # rollback after the write must not leave the value with no workspace's row over it.
     if req.connect is None:
         raise ApiError(503, "Service Unavailable", "no database to commit to", "database")
-    credential_precedence.claim_shared(req.connect, req.workspace_id, slot)
+    seen = _call(lambda: credentials.describe(slot)).get("revision") or None
+    credential_precedence.claim_shared(req.connect, req.workspace_id, slot, seen)
     credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
-    existed = bool(_call(lambda: credentials.describe(slot))["set"])
+    described = _call(lambda: credentials.describe(slot))
+    existed = bool(described["set"])
     # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
-    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=existed)
+    credential_precedence.check_shared_slot(
+        req.conn,
+        req.workspace_id,
+        slot,
+        stored=existed,
+        revision=described.get("revision") or None,
+    )
     if not existed and not credential_precedence.claimed(req.conn, req.workspace_id, slot):
         # Dropped in between (a sync found nothing stored there, or a removal): no new value
         # is written that no committed row says is the workspace's. (A value already stored is
@@ -257,7 +267,7 @@ def remove_credential(req: Request) -> Reply:
             " an API key (byok) is an admin's to remove",
             "role",
         )
-    _shared_write(req)
+    shared_write(req)
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
@@ -267,10 +277,14 @@ def remove_credential(req: Request) -> Reply:
     _serialize(req, slot)
     # A personal credential's slot, or another workspace's, is not found here, whether a value
     # is stored there or not: the answer is the one an empty slot gets.
-    if credential_precedence.foreign_slot(req.conn, req.workspace_id, slot) is not None:
+    described = _call(lambda: credentials.describe(slot))
+    revision = described.get("revision") or None
+    if credential_precedence.foreign_slot(req.conn, req.workspace_id, slot, revision) is not None:
         raise store.not_found("credential", slot)
-    if not _call(lambda: credentials.describe(slot))["set"]:
+    if not described["set"]:
         raise store.not_found("credential", slot)
+    # A sign-in that may still write there keeps the slot until it has ended.
+    credential_precedence.check_no_sign_in(req.conn, slot)
     store.record(
         req.conn,
         req.workspace_id,

@@ -19701,6 +19701,16 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "description": "A sign-in of this credential is pending (reason `sign_in_pending`): its writer may still write the slot. Cancel the sign-in or poll it to its end, then remove the credential. Nothing was removed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
           },

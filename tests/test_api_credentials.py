@@ -351,10 +351,11 @@ def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api
     reads = len([e for e in api.cluster.exchanges if e.method == "GET"])
     r = api.ws("PUT", "/credentials/byos/codex/kept", "admin", {"files": {"auth.json": "{}"}})
     assert r.status == 201 and r.body["updated_at"] and r.body["status"] is None
-    # One look before the write (is it set?), none after it.
+    # Two looks before the write (whose write it holds, before the slot is claimed; whether it
+    # is set, under the slot's lock), none after it.
     exchanges = api.cluster.exchanges
     assert exchanges[-1].method == "PATCH"
-    assert len([e for e in exchanges if e.method == "GET"]) == reads + 1
+    assert len([e for e in exchanges if e.method == "GET"]) == reads + 2
     labels = api.cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]
     labels["labels"][STATUS + "kept"] = "expired"  # as a keeper reports it
     assert names(api, "byos/codex")["kept"]["status"] == "expired"

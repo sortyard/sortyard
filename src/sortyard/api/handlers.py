@@ -66,7 +66,7 @@ from sortyard.kernel.store import (
     stay_log,
 )
 from sortyard.models import schema
-from sortyard.secrets import CredentialStore
+from sortyard.secrets import CredentialStore, slots
 from sortyard.telemetry import item_trace_id
 
 SignalItem = Callable[[str, str, Any], None]
@@ -1666,6 +1666,11 @@ def redacted(detail: Any) -> Any:
     run = detail.get("stage_run") if isinstance(detail, dict) else None
     if isinstance(shown, dict) and isinstance(run, dict):
         shown["stage_run"] = {key: _masked(value) for key, value in run.items()}
+        # Why a run stopped is the item's readers' to see; a personal credential's id in it
+        # (a personal pin that stopped the stage) is not, whoever's run it is.
+        reason = shown["stage_run"].get("credential_detail")
+        if isinstance(reason, str):
+            shown["stage_run"]["credential_detail"] = slots.withhold_personal(reason)
     return shown
 
 

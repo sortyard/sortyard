@@ -74,7 +74,11 @@ class StoreCredentialPool:
             with self._connect() as conn, conn.transaction():
                 lock_for_read(conn)  # read again under the lock: no write lands in between
                 stored = self._stored(kinds)
-                slots = [f"{kind}/{name}" for kind, found in stored.items() for name in found]
+                slots = {
+                    f"{kind}/{name}": entry
+                    for kind, found in stored.items()
+                    for name, entry in found.items()
+                }
                 foreign = foreign_slots(conn, self._workspace, slots)
         for kind, found in stored.items():  # the kinds' order, then `default`, then by name
             # A personal credential is used only on its owner's behalf (SY-DEC-028 (3).6): a

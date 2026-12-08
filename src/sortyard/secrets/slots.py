@@ -143,6 +143,18 @@ def personal_name(workspace_id: str, owner_id: str, name: str) -> str:
     return stored
 
 
+#: A personal credential's id (`<source>/<provider>/<personal_name>`), or its store name alone,
+#: quoted or not, in a text.
+_PERSONAL_IN_TEXT = re.compile(r"'?\b(?:[a-z]+/[a-z0-9-]+/)?p-[0-9a-f]{8}-[a-z0-9-]*'?")
+
+
+def withhold_personal(text: str) -> str:
+    """``text`` with every personal credential's id in it replaced by "a personal credential":
+    a personal credential's id is its owner's alone (SY-DEC-028 (3)), and a text that names
+    one (why a pin of it stopped a stage) may be read by anyone who reads the item."""
+    return _PERSONAL_IN_TEXT.sub("a personal credential", text)
+
+
 def is_reserved(name: str) -> bool:
     """Whether a store name has a personal credential's shape: a new shared credential may
     not take it."""

@@ -260,6 +260,55 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
 
 
 @requires_postgres
+def test_a_credential_being_signed_in_again_is_not_removed_under_the_jobs_write(
+    api: Api,
+) -> None:
+    """A rotation by sign-in: while its flow is pending, its Job may still write the store, so
+    removing the credential is refused (409 sign_in_pending) and its registry row stays,
+    keeping the slot the workspace's through the Job's write; once the flow has ended (the
+    write found, or cancelled) the credential is removed."""
+    cluster = cluster_of(api)
+    slot, path = "byos/claude/rotated", "/credentials/byos/claude/rotated"
+
+    def awaiting_code() -> tuple[str, threading.Thread, list[Any]]:
+        started = api.ws("POST", START, "admin", {"name": "rotated"})
+        assert started.status == 201, started.body
+        flow = started.body["flow_id"]
+        launcher(cluster).pass_once()
+        thread, ended = run_job(cluster, flow, "rotated")
+        until(lambda: poll(api, flow).get("authorize_url"))
+        return flow, thread, ended
+
+    def signed_in(flow: str, thread: threading.Thread, ended: list[Any]) -> None:
+        assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+        thread.join(timeout=30)
+        assert ended == [0]
+        assert poll(api, flow)["state"] == "complete"
+        assert _registered(api, slot) == [("workspace", False)]
+        launcher(cluster).pass_once()
+
+    signed_in(*awaiting_code())
+    for ending in ("complete", "cancel"):
+        flow, thread, ended = awaiting_code()
+        # Its Job may still write: the credential stays, and so does its registry row.
+        refused = api.ws("DELETE", path, "admin")
+        assert refused.status == 409, refused.body
+        assert refused.body["reason_code"] == "sign_in_pending", refused.body
+        assert _registered(api, slot) == [("workspace", False)]
+        if ending == "complete":
+            signed_in(flow, thread, ended)
+            continue
+        assert api.ws("DELETE", f"{START}/{flow}", "admin").status == 200
+        thread.join(timeout=30)
+        assert ended == [1]
+        launcher(cluster).pass_once()
+        # Ended: its Job writes nothing more, and the credential is removed.
+        assert api.ws("DELETE", path, "admin").status == 204
+        assert _registered(api, slot) == []
+        assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+
+
+@requires_postgres
 def test_a_cancelled_flows_job_writes_nothing_more(api: Api) -> None:
     cluster = cluster_of(api)
     started = api.ws("POST", START, "admin", {"name": "late"})

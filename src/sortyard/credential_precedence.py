@@ -97,7 +97,14 @@ from sortyard.api import store
 from sortyard.api.store import Conn
 from sortyard.principals import ActingIdentity, Member, Resource, can
 from sortyard.secrets import CredentialStore, CredentialStoreError
-from sortyard.secrets.slots import NAME, default_name, is_reserved, keys_of, personal_name
+from sortyard.secrets.slots import (
+    NAME,
+    default_name,
+    is_reserved,
+    keys_of,
+    personal_name,
+    withhold_personal,
+)
 
 WORKSPACE, PERSONAL = "workspace", "personal"
 SCOPES = (WORKSPACE, PERSONAL)
@@ -237,30 +244,32 @@ def _pin(
     stored: frozenset[str] | None,
 ) -> Resolution:
     found = lookup.get(pin)
+    # The detail is read by anyone who reads the item: a personal credential's id stays out.
+    shown = withhold_personal(repr(pin))
     if found is None:
-        return _stop(step, PIN_MISSING, f"no credential {pin!r}")
+        return _stop(step, PIN_MISSING, f"no credential {shown}")
     if found.workspace_id != binding.workspace_id:
-        return _stop(step, PIN_UNAUTHORIZED, f"{pin!r} is another workspace's credential")
+        return _stop(step, PIN_UNAUTHORIZED, f"{shown} is another workspace's credential")
     # Revoked (its owner was removed from the workspace) whoever it was personal to: no one
     # may use it again, and the reason says so.
     if found.revoked_at is not None:
-        return _stop(step, PIN_REVOKED, f"{pin!r} is revoked")
+        return _stop(step, PIN_REVOKED, f"{shown} is revoked")
     if found.scope == PERSONAL and found.owner_id != binding.principal_id:
-        return _stop(step, PIN_UNAUTHORIZED, f"{pin!r} is another principal's credential")
+        return _stop(step, PIN_UNAUTHORIZED, f"{shown} is another principal's credential")
     allowed = _may_start(member, identity, binding, project_id)
     if not allowed:
         return _stop(
             step, PIN_UNAUTHORIZED, f"the bound principal may not use it: {allowed.detail}"
         )
     if found.pending or (stored is not None and found.id not in stored):
-        return _stop(step, PIN_MISSING, f"nothing is stored for credential {pin!r}")
+        return _stop(step, PIN_MISSING, f"nothing is stored for credential {shown}")
     if found.expires_at is not None and found.expires_at <= now:
-        return _stop(step, PIN_EXPIRED, f"{pin!r} expired")
+        return _stop(step, PIN_EXPIRED, f"{shown} expired")
     if found.provider != provider:
         return _stop(
             step,
             PIN_WRONG_PROVIDER,
-            f"{pin!r} is a {found.provider} credential; the stage runs on {provider}",
+            f"{shown} is a {found.provider} credential; the stage runs on {provider}",
         )
     return Resolution(step, found)
 
@@ -572,7 +581,7 @@ def _slot_held(
     if (
         before is None
         and scope == WORKSPACE
-        and unregistered_foreign(conn, actor.workspace_id, [slot])
+        and unregistered_foreign(conn, actor.workspace_id, _listed(secrets, slot))
     ):
         raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
     store_kind, _, stored_name = slot.rpartition("/")
@@ -580,6 +589,13 @@ def _slot_held(
         # Stored outside the registry: a shared credential under a name of this shape.
         raise store.conflict(f"{slot!r} holds another credential", "credential_slot")
     return before
+
+
+def _listed(secrets: CredentialStore, slot: str) -> dict[str, Any]:
+    """``slot`` with the store's entry of it (its write's `revision`), when one is set."""
+    store_kind, _, name = slot.rpartition("/")
+    found = [e for e in secrets.list(store_kind) if e.get("name") == name and e.get("set")]
+    return {slot: found[0] if found else None}
 
 
 def _set_in(secrets: CredentialStore, store_kind: str, name: str) -> bool:
@@ -625,6 +641,30 @@ def remove_credential(
     return found
 
 
+#: The one refusal of a removal while a sign-in may still write the slot.
+SIGNING_IN = (
+    "{slot!r} is being signed in: a sign-in that may still write it is running; cancel it or"
+    " poll it to its end, then remove the credential"
+)
+
+
+def check_no_sign_in(conn: Conn, slot: str) -> None:
+    """Refuse removing the credential at ``slot`` while a sign-in flow for it is pending (409
+    `sign_in_pending`): its writer (a Claude sign-in's Job, which writes the store directly, in
+    no transaction of the API's) may still write there, and the slot's registry row is what
+    keeps that write the workspace's. A flow ends only once its write can no longer land (the
+    channel cancelled, or the write found), so the slot is kept reserved through the write.
+    Under the slot's lock. One answer whoever's flow it is."""
+    store_kind, _, name = slot.rpartition("/")
+    live = conn.execute(
+        "SELECT 1 FROM sortyard.sign_in_flow WHERE state = 'pending'"
+        " AND 'byos/' || provider || '/' || name = %s LIMIT 1",
+        [f"{store_kind}/{name}"],
+    ).fetchone()
+    if live is not None:
+        raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
+
+
 def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:
     """Revoke a removed member's personal credentials in the workspace (principals.remove_member
     calls it in its own transaction). Answers how many."""
@@ -649,7 +689,7 @@ def personal_slots(conn: Conn) -> frozenset[str]:
 
 
 def foreign_slots(
-    conn: Conn, workspace_id: str | None, stored: Iterable[str] = ()
+    conn: Conn, workspace_id: str | None, stored: Iterable[str] | Mapping[str, Any] = ()
 ) -> frozenset[str]:
     """The store slots that are not ``workspace_id``'s shared credentials to list, use or
     register: every personal credential's, every one registered as another workspace's (a
@@ -665,14 +705,36 @@ def foreign_slots(
     return frozenset(r[0] for r in rows) | unregistered_foreign(conn, workspace_id, stored)
 
 
-def recorded_writers(conn: Conn, slots: Iterable[str]) -> dict[str, str]:
+#: Slots with what the store reports of each one's last write: its `revision` (a sign-in's flow
+#: id), or None. A bare iterable of slots knows no revision.
+Revisions = Mapping[str, str | None]
+
+
+def revisions_of(slots: Iterable[str] | Mapping[str, Any]) -> dict[str, str | None]:
+    """``slots`` as a slot -> revision mapping (`Revisions`): a mapping's values are kept when
+    they are revisions or store entries (their ``revision``); bare slots have none."""
+    if not isinstance(slots, Mapping):
+        return dict.fromkeys(slots)
+    found: dict[str, str | None] = {}
+    for slot, value in slots.items():
+        if isinstance(value, Mapping):
+            value = value.get("revision")
+        found[slot] = value if isinstance(value, str) and value else None
+    return found
+
+
+def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> dict[str, str]:
     """Of ``slots`` the registry has no row for (a value stored before the registry, migration
     0029), the workspace that last wrote each, by the newest record of it: an add, rotation or
     removal in the audit log (`credential` entries: every workspace's credential API and
-    sign-in wrote one) or a sign-in flow started for it that did not fail. A slot with no
-    record, or whose newest record is its removal, is absent. On a tie the record of the
-    workspace that sorts last wins."""
-    candidates = sorted(set(slots))
+    sign-in wrote one), or the sign-in flow whose write the store holds there: the store's
+    revision of the slot's last write (``slots`` as `Revisions`) is that flow's id. A flow is
+    no record of a write by itself: a pending, expired or cancelled one wrote nothing, and one
+    whose write was written over since is not the last writer. A slot with no record, or whose
+    newest record is its removal, is absent. On a tie the record of the workspace that sorts
+    last wins."""
+    revisions = revisions_of(slots)
+    candidates = sorted(revisions)
     if not candidates:
         return {}
     rows = conn.execute(
@@ -682,18 +744,19 @@ def recorded_writers(conn: Conn, slots: Iterable[str]) -> dict[str, str]:
         " FROM sortyard.audit_log a WHERE a.doc -> 'object' ->> 'kind' = 'credential'"
         " AND a.doc -> 'object' ->> 'id' = ANY(%s)"
         " UNION ALL"
-        " SELECT 'byos/' || f.provider || '/' || f.name, f.workspace_id, f.created_at, true"
-        " FROM sortyard.sign_in_flow f WHERE f.state <> 'failed'"
-        " AND 'byos/' || f.provider || '/' || f.name = ANY(%s)"
+        " SELECT s.slot, f.workspace_id, f.created_at, true"
+        " FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
+        " JOIN sortyard.sign_in_flow f ON f.flow_id = s.revision"
+        " AND 'byos/' || f.provider || '/' || f.name = s.slot"
         ") r WHERE NOT EXISTS (SELECT 1 FROM sortyard.model_credential c WHERE c.id = r.slot)"
         " ORDER BY r.slot, r.at DESC, r.workspace_id DESC",
-        [candidates, candidates],
+        [candidates, candidates, [revisions[slot] for slot in candidates]],
     ).fetchall()
     return {r[0]: r[1] for r in rows if r[2]}
 
 
 def unregistered_foreign(
-    conn: Conn, workspace_id: str | None, slots: Iterable[str]
+    conn: Conn, workspace_id: str | None, slots: Iterable[str] | Mapping[str, Any]
 ) -> frozenset[str]:
     """Of ``slots``, those the registry has no row for that another workspace last wrote
     (`recorded_writers`): a value stored before the registry by the credential API of a
@@ -704,7 +767,9 @@ def unregistered_foreign(
     )
 
 
-def foreign_slot(conn: Conn, workspace_id: str, slot: str) -> str | None:
+def foreign_slot(
+    conn: Conn, workspace_id: str, slot: str, revision: str | None = None
+) -> str | None:
     """Why ``slot`` is not ``workspace_id``'s to write or remove as a shared credential: it is
     registered as a personal credential, or as another workspace's (a backing store reused
     after the credential workspace changed); None when it is not. One answer for each: which
@@ -712,7 +777,7 @@ def foreign_slot(conn: Conn, workspace_id: str, slot: str) -> str | None:
     row = conn.execute(
         "SELECT scope, workspace_id FROM sortyard.model_credential WHERE id = %s", [slot]
     ).fetchone()
-    if row is None and not unregistered_foreign(conn, workspace_id, [slot]):
+    if row is None and not unregistered_foreign(conn, workspace_id, {slot: revision}):
         return None
     if row is not None and (row[0] == WORKSPACE and row[1] == workspace_id):
         return None
@@ -726,15 +791,18 @@ NOT_SHARED = (
 )
 
 
-def check_shared_slot(conn: Conn, workspace_id: str, slot: str, *, stored: bool) -> None:
+def check_shared_slot(
+    conn: Conn, workspace_id: str, slot: str, *, stored: bool, revision: str | None = None
+) -> None:
     """Refuse a workspace operation (the credential API, a subscription sign-in) on ``slot``
     when the registry holds it as a personal credential or as another workspace's, or, for a
     slot the registry does not hold and nothing is ``stored`` at, when its name has the shape
     reserved for personal ones: one refusal for each (`NOT_SHARED`), so it never tells whose a
     slot is or whether a personal value is stored there. A shared credential stored under such
     a name before the reservation (unregistered, or registered as the workspace's) stays the
-    workspace's to rotate and remove."""
-    if foreign_slot(conn, workspace_id, slot) is not None:
+    workspace's to rotate and remove. ``revision`` is the store's of the value stored there
+    (`recorded_writers`)."""
+    if foreign_slot(conn, workspace_id, slot, revision) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
     registered = get_credential(conn, slot) is not None
     if not registered and not stored and is_reserved(slot.rpartition("/")[2]):
@@ -766,7 +834,7 @@ def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
     return _credential(row)
 
 
-def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
+def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | None = None) -> None:
     """Reserve ``slot`` for the workspace-shared credential a sign-in will write there (a
     Claude sign-in's Job, or a Codex sign-in's poll, writes the store after the flow was
     started, in a transaction of its own): registered as the
@@ -775,7 +843,8 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
     workspace changed) registers it in between and has its value written over. A slot the
     registry holds as another's is refused (`NOT_SHARED`); one already the workspace's is kept as
     it is. `sync_shared` keeps a reservation while a sign-in of its name is on record, and drops
-    it after. Under the registry lock (shared) and the slot's, until the transaction ends."""
+    it after. Under the registry lock (shared) and the slot's, until the transaction ends.
+    ``revision`` is the store's of the value stored there (`recorded_writers`)."""
     store_kind, _, name = slot.rpartition("/")
     if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name):
         raise store.unprocessable(f"{slot!r} is no workspace credential slot", "credential_slot")
@@ -784,7 +853,7 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
     # One another workspace last wrote, unregistered (stored before the registry), is not
     # reserved over: its value would be written over.
-    if foreign_slot(conn, workspace_id, slot) is not None:
+    if foreign_slot(conn, workspace_id, slot, revision) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
     conn.execute(
         "INSERT INTO sortyard.model_credential"
@@ -792,11 +861,13 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
         " VALUES (%s, %s, 'workspace', NULL, %s, %s, %s, %s, true) ON CONFLICT DO NOTHING",
         [slot, workspace_id, provider, kind, name, slot],
     )
-    if foreign_slot(conn, workspace_id, slot) is not None:
+    if foreign_slot(conn, workspace_id, slot, revision) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
 
 
-def claim_shared(connect: Callable[[], Conn], workspace_id: str, slot: str) -> None:
+def claim_shared(
+    connect: Callable[[], Conn], workspace_id: str, slot: str, revision: str | None = None
+) -> None:
     """Commit ``slot`` as the workspace's, ``pending``, on a connection of its own, before the
     caller's transaction writes a new shared value there: a value published to the store
     while its owning row is still uncommitted would, on a rollback after the write, be left
@@ -806,7 +877,8 @@ def claim_shared(connect: Callable[[], Conn], workspace_id: str, slot: str) -> N
     checks refuse what is not the workspace's. A rollback leaves the pending row, unusable;
     `sync_shared` makes it the workspace's credential when a value is stored there, and drops it
     when none is. The caller checks, under its own locks, that the claim still stands
-    (`claimed`). Call it before the caller's transaction takes the registry or slot lock."""
+    (`claimed`). Call it before the caller's transaction takes the registry or slot lock.
+    ``revision`` is the store's of the value stored there (`recorded_writers`)."""
     store_kind, _, name = slot.rpartition("/")
     if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name) or is_reserved(name):
         return
@@ -814,7 +886,7 @@ def claim_shared(connect: Callable[[], Conn], workspace_id: str, slot: str) -> N
     with connect() as other, other.transaction():
         lock_for_write(other)
         other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
-        if unregistered_foreign(other, workspace_id, [slot]):
+        if unregistered_foreign(other, workspace_id, {slot: revision}):
             return  # another workspace last wrote it: the caller's checks refuse it
         other.execute(
             "INSERT INTO sortyard.model_credential"
@@ -843,11 +915,18 @@ def forget_shared(conn: Conn, workspace_id: str, slot: str) -> None:
 
 def stored_slots(secrets: CredentialStore) -> frozenset[str]:
     """Every slot the store holds a value at."""
-    return frozenset(
-        f"{store_kind}/{entry['name']}"
-        for store_kind in OF_STORE_KIND
-        for entry in secrets.list(store_kind)
-        if entry.get("set")
+    return frozenset(stored_revisions(secrets))
+
+
+def stored_revisions(secrets: CredentialStore) -> dict[str, str | None]:
+    """Every slot the store holds a value at, with the revision of its last write (`Revisions`)."""
+    return revisions_of(
+        {
+            f"{store_kind}/{entry['name']}": entry
+            for store_kind in OF_STORE_KIND
+            for entry in secrets.list(store_kind)
+            if entry.get("set")
+        }
     )
 
 
@@ -866,12 +945,13 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
     with conn.transaction():
         lock_for_read(conn)
         taken = foreign_slots(conn, workspace_id)
-        stored = sorted(slot for slot in stored_slots(secrets) if slot not in taken)
+        revisions = stored_revisions(secrets)
+        stored = sorted(slot for slot in revisions if slot not in taken)
         # A value stored before the registry (migration 0029) is the workspace's only when the
         # newest record of it says this workspace wrote it (or there is none): one another
         # workspace's credential API wrote, the credential workspace since changed, is
         # registered as that workspace's, never adopted.
-        writers = recorded_writers(conn, stored)
+        writers = recorded_writers(conn, {slot: revisions[slot] for slot in stored})
         found = []
         for slot in stored:
             writer = writers.get(slot, workspace_id)

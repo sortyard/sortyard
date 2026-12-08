@@ -426,20 +426,26 @@ def join(conn: psycopg.Connection[Any], subject: str, role: str, ws: str = WS) -
 class FakeSecrets:
     def __init__(self) -> None:
         self.values: dict[str, dict[str, bytes]] = {}
+        self.revisions: dict[str, str] = {}
 
     def list(self, kind: str) -> list[dict[str, Any]]:
         return [
             {"name": slot.rpartition("/")[2], "set": True}
+            | ({"revision": self.revisions[slot]} if slot in self.revisions else {})
             for slot in sorted(self.values)
             if slot.rpartition("/")[0] == kind
         ]
 
     def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
         self.values[slot] = files
+        self.revisions.pop(slot, None)
+        if revision:
+            self.revisions[slot] = revision
         return {"set": True}
 
     def remove(self, slot: str) -> None:
         self.values.pop(slot, None)
+        self.revisions.pop(slot, None)
 
 
 class refused:
@@ -1459,7 +1465,8 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
     secrets = FakeSecrets()
     for slot in (theirs, ours, plain, gone):
         secrets.put(slot, {"ANTHROPIC_API_KEY": b"x"})
-    secrets.put(signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"})
+    # The store holds that sign-in's write: its revision is the flow's id.
+    secrets.put(signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, revision="f-legacy")
 
     @contextlib.contextmanager
     def connect() -> Iterator[psycopg.Connection[Any]]:
@@ -1476,12 +1483,12 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
 
     # Before any sync: not run on, not this workspace's to write or reserve.
     assert pool() == sorted([ours, plain, gone])
-    assert cp.foreign_slots(conn, WS, [theirs, ours, plain, gone, signed]) == {theirs, signed}
+    assert cp.foreign_slots(conn, WS, cp.stored_revisions(secrets)) == {theirs, signed}  # type: ignore[arg-type]
     for slot in (theirs, signed):
         with refused("credential_slot"):
-            cp.check_shared_slot(conn, WS, slot, stored=True)
+            cp.check_shared_slot(conn, WS, slot, stored=True, revision=secrets.revisions.get(slot))
     with refused("credential_slot"):
-        cp.reserve_shared(conn, WS, signed)
+        cp.reserve_shared(conn, WS, signed, "f-legacy")
     assert cp.get_credential(conn, signed) is None
     # The sync adopts what this workspace wrote (or what nothing says another did), and
     # registers the rest as the workspace's that wrote it.
@@ -1496,6 +1503,51 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
 
 
 # --- the fixes of the tenth review of this entry ------------------------------------------
+
+
+@requires_postgres
+def test_a_sign_in_flow_that_wrote_nothing_does_not_take_a_value_stored_before_the_registry(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A sign-in flow is a record of a write only when the store holds that flow's write (the
+    store's revision of the slot is the flow's id). A newer flow of another workspace for the
+    same name that wrote nothing (pending, expired, cancelled) or whose write was written over
+    since does not take the value this workspace's credential API wrote: the sync adopts it as
+    this workspace's, the listings and the pool keep it, and the other workspace may not
+    reserve it."""
+    from sortyard.api.store import audit
+
+    join(conn, "olga", "owner", OTHER_WS)
+    join(conn, "owen", "owner")
+    slots = {state: f"byos/claude/ours-{state}" for state in ("pending", "expired", "failed")}
+    over = "byos/claude/ours-over"  # their sign-in wrote it, then ours wrote over it
+    secrets = FakeSecrets()
+    for slot in [*slots.values(), over]:
+        audit(conn, WS, SYSTEM, "create", "credential", slot, None, None)
+        secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"})
+    # Then another workspace's sign-ins of the same names, newer than our write.
+    later = "now() + interval '1 minute'"
+    for state, slot in [*slots.items(), ("complete", over)]:
+        ended = "NULL" if state == "pending" else later
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            f" expires_at, created_at, ended_at, created_by) VALUES (%s, %s, 'claude', %s, %s,"
+            f" {later}, {later}, {ended}, %s)",
+            [OTHER_WS, f"theirs-{state}", slot.rpartition("/")[2], state, Jsonb(SYSTEM)],
+        )
+    ours = sorted([*slots.values(), over])
+    # What the store lists of each (its write's revision, when one was named).
+    stored = {f"byos/claude/{e['name']}": e for e in secrets.list("byos/claude")}
+    assert cp.foreign_slots(conn, WS, stored) == frozenset()
+    assert cp.foreign_slots(conn, OTHER_WS, stored) == set(ours)
+    for slot in ours:
+        cp.check_shared_slot(conn, WS, slot, stored=True)
+        with refused("credential_slot"):
+            cp.reserve_shared(conn, OTHER_WS, slot)
+    assert cp.sync_shared(conn, WS, secrets) == ours  # type: ignore[arg-type]
+    for slot in ours:
+        found = cp.get_credential(conn, slot)
+        assert found is not None and (found.workspace_id, found.scope) == (WS, "workspace")
 
 
 @requires_postgres
@@ -1833,6 +1885,44 @@ def test_case_3_an_unusable_pin_stops_the_stage_with_its_reason_and_never_falls_
 
 
 @requires_postgres
+def test_a_personal_pin_that_stops_a_stage_is_not_named_to_the_items_readers(
+    tmp_path: Any,
+) -> None:
+    """Alice pins her own personal Codex key on her item; its build runs on Claude, so the pin
+    stops it (pin_wrong_provider). Bob reads the item's runs: the reason is there, and what the
+    run lacks, but not Alice's personal credential's id, which is hers alone; nor in Alice's
+    read, which every reader of the item gets."""
+    folk: People = {}
+
+    def flow(w: Any) -> list[str]:
+        folk.update(_people(w, ("olivia", "owner"), ("alice", "member"), ("bob", "member")))
+        alice, alice_t = folk["alice"]
+        folk["pin"] = (_personal(w, alice, alice_t, "codex", "key"), "")
+        item = _admit(w, alice_t, "CP3-OWN")
+        _setting(w, alice_t, f"/items/{item}/credential-settings", folk["pin"][0])
+        return [item]
+
+    def check(w: Any) -> None:
+        pinned = folk["pin"][0]
+        assert is_reserved(pinned.rpartition("/")[2])
+        for subject in ("bob", "alice"):
+            got = _as(w, folk[subject][1], "GET", "/items/CP3-OWN/runs")
+            assert got.status == 200, got.body
+            assert pinned not in str(got.body), subject
+            assert pinned.rpartition("/")[2] not in str(got.body), subject
+            run = _first(w, folk[subject][1], "CP3-OWN")
+            assert (run["credential_id"], run["credential_scope"]) == (None, None)
+            assert (run["credential_step"], run["credential_reason"]) == (
+                "item_pin",
+                "pin_wrong_provider",
+            )
+            assert "personal credential" in run["credential_detail"], run
+            assert "claude" in run["credential_detail"], run
+
+    _flow(tmp_path, [flow], check)
+
+
+@requires_postgres
 def test_case_4_no_fall_through_to_another_principals_or_workspaces_credential(
     tmp_path: Any,
 ) -> None:
@@ -1975,6 +2065,24 @@ def test_case_7_rights_through_the_api_and_no_value_read_back(tmp_path: Any) -> 
                 assert _as(w, token, "PUT", path, files).status == 403, role
                 assert _as(w, token, "PUT", kept, files).status == 403, role
                 assert _as(w, token, "DELETE", kept).status == 403, role
+        # A subscription sign-in writes a shared credential too: role=member and a viewer are
+        # refused each of its steps, an owner or admin is not (refused or not on its own terms).
+        for subject, role in roles:
+            token = folk[subject][1]
+            for provider in ("claude", "codex"):
+                start = f"/credentials/byos/{provider}/sign-in"
+                steps = [
+                    _as(w, token, "POST", start, {"name": f"signed-{subject}"}),
+                    _as(w, token, "GET", f"{start}/{provider}-0"),
+                    _as(w, token, "DELETE", f"{start}/{provider}-0"),
+                ]
+                if provider == "claude":
+                    steps.append(_as(w, token, "POST", f"{start}/claude-0", {"code": "a-code"}))
+                for got in steps:
+                    if role in ("owner", "admin"):
+                        assert got.status != 403, (role, provider, got.body)
+                    else:
+                        assert got.status == 403, (role, provider, got.status, got.body)
         # One's own personal credential.
         for subject, role in roles:
             pid, token = folk[subject]

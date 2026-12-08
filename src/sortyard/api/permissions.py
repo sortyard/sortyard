@@ -196,7 +196,9 @@ _OPERATIONS = [
     ),
     # Subscriptions (Settings > Subscriptions; owner intents I96, I106): each subscription
     # credential's state, and the Claude Code and Codex sign-ins. A workspace-wide admin or
-    # operator signs a subscription in (SY-DEC-033); a project-confined token is refused.
+    # operator signs a subscription in (SY-DEC-033); a project-confined token is refused. A
+    # sign-in writes a workspace-shared credential: a session of role=member is refused it, as
+    # setCredential (SY-DEC-028 (2).4; the handlers check the workspace role).
     _op("listSubscriptions", "GET", "/subscriptions", "admin operator viewer"),
     _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin operator"),
     _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin operator"),
