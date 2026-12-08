@@ -1607,3 +1607,48 @@ def test_a_withdrawn_items_job_still_running_past_the_limit_is_collected_before_
             assert "job_collection_pending" in escalated["facts"]
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_withdrawn_items_jobs_not_listed_past_the_limit_are_collected_before_the_item_ends(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 (collect before delete; no path gives up after a time limit): R is withdrawn mid-fix
+    while the cluster refuses to list or read its Jobs, so nothing of them is collected. Past
+    `CLEANUP_ESCALATE_AFTER` its record step escalates once but does not give up: the workflow
+    does not complete and the Job stays, until the Jobs are read again; then the Job is
+    collected and deleted and the item's end completes."""
+    monkeypatch.setattr(runtime, "UNREAD_FIRST_AFTER", 1.0)
+    monkeypatch.setattr(runtime, "CLEANUP_ESCALATE_AFTER", 2.0)
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.held, w.red_once = {"R:fix"}, {"R"}
+            assert w.admit("R").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: fix_launched(w, "R"), "R mid-fix")
+                (job,) = left_in_cluster(w, "R")["job"]
+                w.cluster.refuse[("GET", "job")] = 500
+                assert withdraw(w, "R") == 202
+                await drive(w, service, lambda: bool(escalations(w, "R")), "R escalated")
+                for _ in range(3):
+                    await service.run_pass()
+                    await w.turn()
+                assert job in left_in_cluster(w, "R")["job"]  # kept: not collected
+                recorded = await w.engine.recorded(workflow_id(WS, "R"))
+                assert recorded is None or recorded.status != "completed"
+                del w.cluster.refuse[("GET", "job")]
+                await until(
+                    lambda: w.engine.recorded(workflow_id(WS, "R")),
+                    lambda done: done.status == "completed",
+                    "the workflow of R ended",
+                )
+            finally:
+                await service.kill()
+            assert left_in_cluster(w, "R")["job"] == []
+            (escalated,) = escalations(w, "R")
+            assert "job_collection_pending" in escalated["facts"]
+            assert "job_cleanup_refused" not in escalated["facts"]
+
+    asyncio.run(scenario())

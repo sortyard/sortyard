@@ -32,8 +32,9 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs, already collected, are left to whoever answers it
-  (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet is never left: the
-  step is retried until it is (escalated once past the limit too).
+  (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet, or a sweep that
+  failed before it collected them (its Jobs not listed), is never left: the step is retried
+  until it is (escalated once past the limit too).
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -124,7 +125,7 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
-from sortyard.lane.jobs import Jobs, JobsError
+from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -541,18 +542,25 @@ def build(
         # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
         # the one rule every deletion takes): one whose results are not collected yet (still
         # running, or not read) is kept, its token revoked, and the step is retried until it is
-        # collected, past the limit too (escalated once then). Only a delete the cluster refuses
-        # of a Job already collected is escalated once and no longer retried: nothing is lost.
+        # collected, past the limit too (escalated once then), whatever the item's state. Only a
+        # delete the cluster refuses of Jobs all collected already (`DeleteRefused`) is escalated
+        # once and no longer retried: nothing is lost. A sweep that failed otherwise (its Jobs
+        # not listed, a token not revoked) has collected nothing for sure: retried, never left.
         label = worker.item_label(tenant, item)
+        past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         try:
             kept = launcher.collect_all(tenant, item)
-        except JobsError as error:  # past the limit: escalated once, then no longer retried
-            if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+        except DeleteRefused as error:  # past the limit: escalated once, then no longer retried
+            if not past:
                 raise
             return ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+        except JobsError as error:  # not collected: retried until it is, escalated once past it
+            if past:
+                ledger.escalate(transition, {"job_collection_pending": str(error), "jobs": label})
+            raise
         if kept:
             pending = f"Jobs kept until their containers' results are collected: {kept}"
-            if waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+            if past:
                 ledger.escalate(transition, {"job_collection_pending": pending, "jobs": label})
             raise JobsError(pending)
         if not done:  # last when GitHub was not read, so that a retried step stores its read

@@ -78,6 +78,12 @@ class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
 
 
+class DeleteRefused(JobsError):
+    """The cluster refused to delete Jobs whose every result was collected already
+    (`Launcher.sweep`): nothing of them is lost if they are left, unlike any other `JobsError`
+    of a sweep (a listing, a revoke or a read that failed), after which collection is not done."""
+
+
 @dataclass(frozen=True)
 class JobStatus:
     """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, the

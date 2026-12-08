@@ -847,7 +847,7 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
         )
         hand.start()
         while hand.is_alive():
-            entry._carry(kept, key)
+            entry._carry(brief, kept, key)
             time.sleep(0.02)
         entry._USED.clear()
     finally:
@@ -856,6 +856,9 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
         else:
             os.environ[entry.RESULT_ENV] = before
     assert handed.get("seal"), "the agent was not let start"
+    # The workspace, which the agent can write, held only a keyed request, never the record:
+    # push alone wrote it, on its own message.
+    assert "credential_id" not in (kept / entry.STARTED).read_text()
     (kept / entry.STARTED).unlink()
     agent = json.dumps({"outcome": "agent-ended", "status": "0"})
     return agent, (kept / "push.json").read_text()
@@ -1030,7 +1033,7 @@ def test_case_4a_an_agent_whose_record_push_never_carried_does_not_start(tmp_pat
             os.environ[entry.RESULT_ENV] = str(tmp_path / "push.json")
             try:
                 entry._USED.clear()
-                entry._carry(tmp_path, key)  # push came late: carried, then taken back
+                entry._carry(brief, tmp_path, key)  # push came late: carried, then taken back
                 assert not entry._USED
             finally:
                 entry._USED.clear()

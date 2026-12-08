@@ -123,6 +123,7 @@ from sortyard.lane.jobs import (
     RUNNING,
     SUCCEEDED,
     TOKEN_KEY,
+    DeleteRefused,
     Jobs,
     JobsError,
     JobStatus,
@@ -1812,16 +1813,21 @@ class Launcher:
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
-        kept = []
+        kept, refused = [], []
         for job in earlier:
             try:
                 final = self._collect(tenant, item, job)
             except JobsError:  # not read: not collected, so kept and read again
                 final = False
-            if final:
-                self._jobs.delete(job)
-            else:
+            if not final:
                 kept.append(job)
+                continue
+            try:
+                self._jobs.delete(job)
+            except JobsError as error:  # collected already: the others are swept all the same
+                refused.append(f"{job}: {error}")
+        if refused and not kept:  # every result collected: only the deletes are left
+            raise DeleteRefused("; ".join(refused))
         return kept
 
     def collect_all(self, tenant: str, item: str) -> list[str]:

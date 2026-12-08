@@ -229,11 +229,12 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # In the workspace: the agent's clone, the sentinel the entry point seals once the agent ended
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
-# In the workspace too: the sealed credential-use record the entry point hands `push` as the
-# agent process starts on the Job's credential (`_hand_over`), push's keyed mark that it carries
-# it on its own termination message, the entry point's keyed mark that the agent's command could
-# not be launched after all, and the most seconds the entry point waits for push's mark.
-STARTED, STARTED_LIMIT, CARRIED, UNSTARTED = "agent-started", 4096, "use-carried", "use-unstarted"
+# In the workspace too, keyed marks only (never the credential-use record, which `push` alone
+# writes, on its own termination message): the entry point's request that push record the use
+# as the agent process starts on the Job's credential (`_hand_over`), push's mark that it did,
+# the entry point's mark that the agent's command could not be launched after all, and the
+# most seconds the entry point waits for push's mark.
+STARTED, CARRIED, UNSTARTED = "agent-started", "use-carried", "use-unstarted"
 CARRY_SECONDS = 120.0
 # In the workspace too, for a fix: what each earlier round changed, until `agent` takes it; the
 # most commit subjects and diffstat lines shown of one round, and the characters of a subject.
@@ -1102,8 +1103,9 @@ def _hand_over(brief: Mapping[str, Any], work: pathlib.Path, key: str, wait: flo
     """The single point a credential use is recorded (SY-DEC-028 (4).1): the agent process is
     about to start with the Job's credential (seal checked). The record (the Job attempt, the
     credential id and the scope captured at selection, the run) is sealed under the attempt's
-    start key and handed to `push`, which checks the seal, writes it at once as its own
-    termination message (which the agent cannot write) and answers with a keyed mark
+    start key by `push`, from its own brief, on the entry point's keyed request (`STARTED`:
+    the workspace never holds the record), and written only as `push`'s own termination
+    message (a container the agent cannot write at any time); push answers with a keyed mark
     (`CARRIED`). Only then is the agent's program executed: nothing the agent runs can take the
     record back, for it is in `push`'s message before the agent runs. Not carried within
     `wait` seconds: `WorkerError`, and the agent does not start. Answers the record's seal, or
@@ -1112,7 +1114,7 @@ def _hand_over(brief: Mapping[str, Any], work: pathlib.Path, key: str, wait: flo
     if record is None:
         return None
     seal = use_seal(key, record)
-    _put(work / STARTED, json.dumps({**record, "seal": seal}))
+    _put(work / STARTED, _mark(key, "starting", seal))  # a keyed request: no record
     until = time.monotonic() + wait
     while not _marked(work, CARRIED, key, "carried", seal):
         if time.monotonic() > until:  # carried late or never: taken back all the same
@@ -1122,32 +1124,27 @@ def _hand_over(brief: Mapping[str, Any], work: pathlib.Path, key: str, wait: flo
     return seal
 
 
-def _start_record(work: pathlib.Path, key: str) -> dict[str, Any] | None:
-    """The credential-use record the agent's entry point sealed in the workspace, when its seal
-    checks under `key`; None otherwise (none, unreadable, or not sealed with the key)."""
-    try:
-        with os.fdopen(
-            os.open(work / STARTED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
-        ) as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                return None
-            said = json.loads(file.read(STARTED_LIMIT))
-    except (OSError, ValueError, RecursionError):
+def _requested(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> dict[str, Any] | None:
+    """The credential-use record `push` makes, from its own brief and under the start key, when
+    the workspace holds the entry point's keyed request for it (`_hand_over`); None otherwise
+    (no request, one not made with the key, or a Job on no stored credential). The workspace
+    holds only that mark, never the record: the record is written by `push` alone."""
+    record = _use_record(brief)
+    if record is None:
         return None
-    if not isinstance(said, dict) or not isinstance(said.get("seal"), str):
+    seal = use_seal(key, record)
+    if not _marked(work, STARTED, key, "starting", seal):
         return None
-    if not hmac.compare_digest(said["seal"].encode(), use_seal(key, said).encode()):
-        return None
-    return said
+    return {**record, "seal": seal}
 
 
-def _carry(work: pathlib.Path, key: str) -> None:
-    """`push` takes the sealed credential-use record, once, writes it at once as its own
-    termination message (which the agent cannot write), so it stands though `push` is killed
-    before its result, and then marks it carried, which lets the agent start. A record the
+def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
+    """`push` makes the sealed credential-use record (`_requested`), once, and writes it at once
+    as its own termination message (which the agent cannot write), so it stands though `push`
+    is killed before its result, and then marks it carried, which lets the agent start. A record the
     entry point then marks unstarted (its command could not be launched) is taken back: no
     agent code ran, and nothing but the key's holder can write that mark."""
-    if not _USED and (found := _start_record(work, key)) is not None:
+    if not _USED and (found := _requested(brief, work, key)) is not None:
         _USED.update(found)
         _termination().write_text(_fit({"outcome": "agent-started", "used": found}))
         _put(work / CARRIED, _mark(key, "carried", found["seal"]))
@@ -1231,15 +1228,17 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, dict[str, int]]:
+def _sealed(
+    brief: Mapping[str, Any], work: pathlib.Path, key: str
+) -> tuple[str, str, dict[str, int]]:
     """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
     entry point of the agent container sealed them. Anything else at that path is
     `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
-        _carry(work, key)  # the agent's start, carried as soon as it is there
+        _carry(brief, work, key)  # the agent's start, carried as soon as it is there
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
-    _carry(work, key)
+    _carry(brief, work, key)
     try:
         # Not through a link, and never blocking on what was put there.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
@@ -1427,7 +1426,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
     agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
-    status, answer, stats = _sealed(work, str(record["key"]))
+    status, answer, stats = _sealed(brief, work, str(record["key"]))
     try:
         result = _report(brief, work, state, record, status, answer)
     except WorkerError as error:
