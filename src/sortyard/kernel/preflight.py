@@ -435,8 +435,9 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
 
 PLANNER_OWNER = "dependency-planner"
 PLANNING_STATE = "planning"
-# What a person may answer a need the item's dependency set does not know (D3, P9): add it to
-# the set (the item waits on a gap item for the set's resolver), re-scope the item, or let it
+# What a person may answer a need the lane file does not declare (D3, P9): add it to the lane
+# file (the item waits on a gap item naming that lane-file change, for the lane's resolver;
+# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, or let it
 # proceed without the need. The shipped table lists them for the cause `unknown-need`.
 UNKNOWN_NEED = "unknown-need"
 UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed")
@@ -465,13 +466,13 @@ class Planner(Preflight):
 
     The planning stage comes before the queue: the item holds no lane slot while it is planned
     or waits (the shipped table gives `planning` and `waiting` `slot = "release"`). It resolves
-    the item's needs (the dependency set's defaults, the needs the item declares, and the needs
+    the item's needs (the lane file's defaults, the needs the item declares, and the needs
     it was found to lack in earlier work: the needs of the gap items it was linked to) and its
     prerequisites (the items it is blocked by that have not merged), and answers:
 
-    - `unknown-need`, when the set does not know a need: one decision naming every such need,
-      with the options add-to-set, re-scope and proceed; nothing is probed;
-    - `gap`, when a probe failed: a gap item for the set's resolver, as the preflight opens one,
+    - `unknown-need`, when the lane file does not declare a need: one decision naming every
+      such need, with the options add-to-set, re-scope and proceed; nothing is probed;
+    - `gap`, when a probe failed: a gap item for the lane's resolver, as the preflight opens one,
       and the item waits on that named need;
     - `prerequisite`, when every probe passed and some item it must follow has not merged: it
       queues, and the scheduler releases it when they merge;
@@ -525,7 +526,7 @@ class Planner(Preflight):
                         "needs": unknown,
                         "options": list(UNKNOWN_OPTIONS),
                         "resolver": task.lane.resolver,
-                        "finding": f"the dependency set does not know {', '.join(unknown)}",
+                        "finding": f"the lane file does not declare {', '.join(unknown)}",
                     },
                 }
             task = TaskNeeds(task.lane, tuple(texts))
@@ -541,7 +542,7 @@ class Planner(Preflight):
     def wait(self, call: Payload) -> Payload | None:
         """The need, as the preflight's; and a wait entered with a need no planning opened a gap
         item for (`found_needs`: found during the work, or added to the set by a person's answer)
-        first opens or joins the gap item for each, for the set's resolver."""
+        first opens or joins the gap item for each, for the lane's resolver."""
         detail = call.get("detail")
         found = found_needs(detail)
         if found and call.get("action") != OPEN_GAP_ACTION:

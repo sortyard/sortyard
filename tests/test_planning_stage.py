@@ -1,10 +1,11 @@
 """Acceptance (plan item G3, I116's stage, P9): the planning stage comes before the slot.
 
 Before an item takes a lane slot, the shipped table's `planning` state (owner
-`dependency-planner`, `sortyard.kernel.preflight.Planner`) resolves its needs (the dependency
-set's defaults, what the item declares, what earlier work found it lacks) and its prerequisite
-items, then lets it queue, holds it on a named need with a gap item for the set's resolver, or
-asks a person about a need the set does not know.
+`dependency-planner`, `sortyard.kernel.preflight.Planner`) resolves its needs (the lane file's
+defaults, what the item declares, what earlier work found it lacks) and its prerequisite items,
+then lets it queue, holds it on a named need with a gap item for the lane's resolver, or asks a
+person about a need the lane file does not declare. An item admitted under the table with
+preflight keeps it (replayed from the code of its day).
 
 The workflow, the shipped table, the planner, the gap registry and the engine are real (the
 engine's test server, on its test clock). The probes and the item's needs and prerequisites are
@@ -23,7 +24,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sortyard.engine import Engine, Registry
-from sortyard.engine.testing import time_skipping_engine
+from sortyard.engine.testing import local_engine, time_skipping_engine
+from sortyard.kernel import item as current_item
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import KINDS, Lane, Need
 from sortyard.kernel.item import (
@@ -35,6 +37,7 @@ from sortyard.kernel.item import (
     workflow_id,
 )
 from sortyard.kernel.preflight import (
+    CHECKER_OWNER,
     PLANNER_OWNER,
     UNKNOWN_NEED,
     UNKNOWN_OPTIONS,
@@ -43,8 +46,9 @@ from sortyard.kernel.preflight import (
     TaskNeeds,
     close_gap,
 )
-from sortyard.kernel.states import shipped
+from sortyard.kernel.states import load, shipped
 from sortyard.lane.worker import MISSING, outcome_of
+from tests import item_v9_preflight
 from tests.gap_registry import InMemoryGapRegistry
 from tests.pg import requires_postgres
 from tests.test_preflight import DEFAULTS, DENIED, LANE, OK, SECRET, TENANT, until
@@ -250,52 +254,115 @@ def test_an_item_whose_prerequisite_has_not_merged_queues_behind_it_and_is_relea
     assert world.unscripted == []
 
 
-def test_a_need_the_set_does_not_know_produces_one_decision_with_the_options_add_to_set_re_scope_or_proceed() -> (  # noqa: E501
+UNKNOWN = ["secret:NOT_IN_THE_SET", "service:not-in-the-set"]
+
+
+async def asked_unknown(k: Kernel, item: str) -> Mapping[str, Any]:
+    """Start `item` with needs the lane file does not declare; the one decision it is asked."""
+    await k.start(item, *UNKNOWN)
+    await k.idle_in(item, "escalated")
+    # One decision: the table never answers it itself, so a person is asked.
+    (question,) = k.world.questions
+    assert (question["state"], question["outcome"]) == ("planning", UNKNOWN_NEED)
+    assert question["detail"]["needs"] == UNKNOWN
+    assert question["detail"]["options"] == list(UNKNOWN_OPTIONS)
+    assert question["detail"]["finding"] == f"the lane file does not declare {', '.join(UNKNOWN)}"
+    cause = policies.cause_of(question)
+    assert policies.offered(shipped().state("decision").answers, cause) == UNKNOWN_OPTIONS
+    assert k.world.probed == [] and k.gaps.all() == ()
+    return question
+
+
+async def answer(k: Kernel, item: str, given: str, reason: str) -> None:
+    """A person's answer, as requestItemChange sends a checked one (D3)."""
+    request = {
+        "id": "r1",
+        "answer": given,
+        "reason": reason,
+        "by": {"role": "operator"},
+        "via": policies.CHECKED,
+    }
+    await k.engine.signal(
+        workflow_id(TENANT, item), INPUT_SIGNAL, {"kind": "request", "request": request}
+    )
+
+
+def test_a_need_the_lane_file_does_not_declare_produces_one_decision_and_add_to_set_files_a_gap_item_for_the_lane_file_change() -> (  # noqa: E501
     None
 ):
-    """A need the set does not know produces one decision with the options add-to-set,
-    re-scope or proceed; nothing is probed, and a person's answer is checked against them."""
+    """A need the lane file does not declare produces one decision with the options
+    add-to-set, re-scope and proceed; nothing is probed. add-to-set adopts nothing (dependency
+    sets come from the lane file only, audit S2): the item waits, holding no slot, on a gap item
+    per need naming the lane-file change, for the lane's resolver."""
     world = World()
-    unknown = ["secret:NOT_IN_THE_SET", "service:not-in-the-set"]
 
     async def scenario() -> None:
         async with kernel(world) as k:
-            await k.start("ITEM-3", *unknown)
-            await k.idle_in("ITEM-3", "escalated")
-            # One decision: the table never answers it itself, so a person is asked.
-            (question,) = world.questions[:1]
-            assert (question["state"], question["outcome"]) == ("planning", UNKNOWN_NEED)
-            assert question["detail"]["needs"] == unknown
-            assert question["detail"]["options"] == list(UNKNOWN_OPTIONS)
-            cause = policies.cause_of(question)
-            assert policies.offered(shipped().state("decision").answers, cause) == UNKNOWN_OPTIONS
-            assert world.probed == [] and k.gaps.all() == ()
-            # add-to-set: the item waits, holding no slot, on a gap item per need for the set's
-            # resolver; closed, it is planned again.
-            # As requestItemChange sends a checked answer (D3).
-            request = {
-                "id": "r1",
-                "answer": "add-to-set",
-                "reason": "the set should have them",
-                "by": {"role": "operator"},
-                "via": policies.CHECKED,
-            }
-            await k.engine.signal(
-                workflow_id(TENANT, "ITEM-3"),
-                INPUT_SIGNAL,
-                {"kind": "request", "request": request},
-            )
+            await asked_unknown(k, "ITEM-3")
+            await answer(k, "ITEM-3", "add-to-set", "the lane should declare them")
             await k.idle_in("ITEM-3", "waiting")
-            assert sorted(g.need for g in k.gaps.all()) == sorted(unknown)
-            assert all(g.resolver == "platform" for g in k.gaps.all())
+            gaps = k.gaps.all()
+            assert sorted(g.need for g in gaps) == sorted(UNKNOWN)
+            for gap in gaps:
+                assert gap.resolver == LANE.resolver and gap.items == ("ITEM-3",)
+                assert f"change the lane capability file of {LANE.name} to declare" in gap.output
+                assert "nothing is adopted" in gap.output
+            waiting = world.entered("ITEM-3", "waiting")[0]
+            assert waiting["releases"] is True
+            # Nothing was adopted: the item's needs are still read from the same lane file.
+            assert "secret:NOT_IN_THE_SET" not in {n.text for n in LANE.defaults}
 
     asyncio.run(scenario())
     assert world.states("ITEM-3") == ["planning", "decision", "escalated", "decision", "waiting"]
     assert len(world.questions) == 2  # the planner's, and the person's answer to it
+    assert world.dispatches("ITEM-3", "admitted") == 0
     assert world.unscripted == []
     asked = {"cause": "request", "request": {}}
-    for answer in UNKNOWN_OPTIONS:  # each is granted to an operator by the shipped policy
-        assert policies.grants(policies.shipped(), asked, answer, "operator")
+    for option in UNKNOWN_OPTIONS:  # each is granted to an operator by the shipped policy
+        assert policies.grants(policies.shipped(), asked, option, "operator")
+
+
+def test_a_need_the_lane_file_does_not_declare_answered_proceed_queues_the_item_without_it() -> (
+    None
+):
+    """proceed: the item queues for a slot without the need (nothing is probed, no gap item),
+    and is built and merged."""
+    world = World()
+
+    async def scenario() -> Any:
+        async with kernel(world) as k:
+            await asked_unknown(k, "ITEM-5")
+            await answer(k, "ITEM-5", "proceed", "it does not need them")
+            result = await k.result("ITEM-5")
+            assert k.gaps.all() == ()
+            return result
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert world.states("ITEM-5") == ["planning", "decision", "escalated", "decision", *TO_MERGED]
+    assert world.probed == [] and world.unscripted == []
+    assert world.entered("ITEM-5", "admitted")[0]["from_state"] == "decision"
+    assert world.dispatches("ITEM-5", "admitted") == 1  # it took a slot only then
+
+
+def test_a_need_the_lane_file_does_not_declare_answered_re_scope_builds_with_the_persons_words_after_the_queue() -> (  # noqa: E501
+    None
+):
+    """re-scope: a person's words for the work go to the build (the item had no review), and
+    it takes a slot through the queue first, as it holds none while planned."""
+    world = World()
+
+    async def scenario() -> Any:
+        async with kernel(world) as k:
+            await asked_unknown(k, "ITEM-6")
+            await answer(k, "ITEM-6", "re-scope", "drop the cluster part")
+            return await k.result("ITEM-6")
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert world.states("ITEM-6") == ["planning", "decision", "escalated", "decision", *TO_MERGED]
+    (build,) = [c for c in world.calls if c["item"] == "ITEM-6" and c["state"] == "building"]
+    assert build["detail"]["direction"] == "drop the cluster part"
+    assert world.dispatches("ITEM-6", "admitted") == 1  # the queue granted the slot
+    assert world.probed == [] and world.unscripted == []
 
 
 def test_a_need_found_during_a_build_returns_the_item_to_the_same_wait() -> None:
@@ -382,3 +449,86 @@ def test_end_to_end_an_item_queues_behind_its_prerequisite_and_is_released_when_
             assert items.index("B") > max(i for i, item in enumerate(items) if item == "A")
 
     asyncio.run(scenario())
+
+
+#: The shipped table before this change, with preflight (as an item admitted under it carries it).
+PREFLIGHT_TABLE = load(
+    (pathlib.Path(__file__).parent / "item_states_v9_preflight.toml").read_text()
+)
+
+
+@asynccontextmanager
+async def serving(engine: Engine, world: World, gaps: InMemoryGapRegistry, code: Any) -> Any:
+    """A worker running the item workflow of `code`, with every owner of the preflight table and
+    of the shipped one, as the lane runtime registers them (the preflight's checker included)."""
+    tables = (PREFLIGHT_TABLE, shipped())
+    owners: dict[str, Owner] = {
+        s.owner: world.owner for t in tables for s in t.states.values() if s.owner is not None
+    }
+    planner = Planner(
+        prerequisites=world.prerequisites,
+        lookup=world.lookup,
+        probes=dict.fromkeys(KINDS, world.probe),
+        gaps=gaps,
+    )
+    owners.update({**planner.owners(), CHECKER_OWNER: planner.check})
+    registry = Registry()
+    code.register(registry, owners=owners, decide=world.decide, record=world.record)
+    worker = asyncio.create_task(engine.run_worker(registry))
+    try:
+        yield
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+def test_an_item_admitted_under_a_table_with_preflight_replays_and_runs_through_preflight_unchanged() -> (  # noqa: E501
+    None
+):
+    """Replay: an item admitted before this change, on the table with preflight and the code of
+    its day (`tests/item_v9_preflight.py`), waits on a failing probe's gap item. The current code
+    takes it over: its history replays without a defect, and it goes on through preflight (no
+    planning stage) as it would have, to merged."""
+    assert "preflight" in PREFLIGHT_TABLE.states and "planning" not in PREFLIGHT_TABLE.states
+    world = World()
+    world.findings[SECRET] = DENIED
+    world.tasks["OLD"] = (SECRET,)
+    gaps = InMemoryGapRegistry()
+
+    async def scenario() -> Any:
+        async with local_engine() as local:
+            engine = local.engine
+            identifier = workflow_id(TENANT, "OLD")
+            async with serving(engine, world, gaps, item_v9_preflight):
+                await start_item(engine, "OLD", tenant=TENANT, table=PREFLIGHT_TABLE)
+                await until(
+                    lambda: asyncio.sleep(0, (world.states("OLD"), gaps.all())),
+                    lambda seen: seen[0][-1:] == ["waiting"] and len(seen[1]) == 1,
+                    "OLD waiting on its gap item",
+                )
+            # The current code takes the item from here, replaying what the old code recorded.
+            async with serving(engine, world, gaps, current_item):
+                world.findings[SECRET] = OK
+                (gap,) = gaps.all()
+                await close_gap(engine, gaps, gap.id)
+                return await until(
+                    lambda: engine.recorded(identifier),
+                    lambda r: r.status != "running" or r.defect is not None,
+                    "the workflow to end or fail its replay",
+                )
+
+    ended = asyncio.run(scenario())
+    assert (ended.status, ended.defect) == ("completed", None)
+    assert world.states("OLD") == [
+        "admitted",
+        "preflight",
+        "waiting",
+        "preflight",
+        "building",
+        "checking",
+        "reviewing",
+        "merging",
+        "merged",
+    ]
+    assert world.probed.count(SECRET) == 2
+    assert world.unscripted == [] and world.questions == []

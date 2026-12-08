@@ -5,16 +5,18 @@
 # works, with the proof that the change works made locally in the worker.
 #
 #   planning            before the item takes a slot (G3, I116's stage, plan P9; it replaces
-#                       preflight): the dependency planner resolves its needs (the dependency
-#                       set's defaults, the needs it declares, and those earlier work found it
+#                       preflight): the dependency planner resolves its needs (the lane
+#                       file's defaults, the needs it declares, and those earlier work found it
 #                       lacks) and its prerequisite items. Every probe passed: it queues
 #                       (admitted), behind any prerequisite that has not merged, which the
 #                       scheduler releases when it merges. A probe failed: it waits on that named
-#                       need, with a gap item for the set's resolver, holding no slot, and is
-#                       planned again when the gap item closes. A need the set does not know: one
-#                       decision, which the table never answers itself, with the answers
-#                       add-to-set (it waits on a gap item for the resolver), re-scope or
-#                       proceed (it queues without it). The agent read of the spec is off
+#                       need, with a gap item for the lane's resolver, holding no slot, and is
+#                       planned again when the gap item closes. A need the lane file does not
+#                       declare: one decision, which the table never answers itself, with the
+#                       answers add-to-set (it waits on a gap item naming the lane-file change
+#                       for the lane's resolver; nothing is adopted, S2), re-scope (the build is
+#                       given a person's words) or proceed (it queues without the need). The
+#                       agent read of the spec is off
 #                       (SY-DEC-040 question 7) and not built: a project adds it as an owner.
 #                       A build or a fix that finds a need missing answers missing-dependency
 #                       and goes to the same wait. The waits give the slot back (slot =

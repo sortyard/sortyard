@@ -227,7 +227,7 @@ def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
             finally:
                 await service.kill()
             assert w.path("ITEM-1") == [
-                *HAPPY[:5],
+                *PLANNED[:5],
                 "fixing",
                 "checking-after-fix",
                 "merging",

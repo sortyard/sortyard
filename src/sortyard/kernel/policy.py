@@ -37,7 +37,9 @@ GRAVE, OTHER = ("security", "data-loss"), "other"
 #: The answers that close the findings of an unresolved question, and the ones that send the item
 #: to a fix with a person's words.
 CLOSING = ("waive", "defer", "accept-out-of-scope")
-#: A need the dependency set does not know, added to it (G3): the item waits on its gap item.
+#: A need the lane file does not declare, to be added to it (G3): the item waits on a gap item
+#: naming the lane-file change, for the lane's resolver. Nothing is adopted: dependency sets come
+#: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
 ADD_TO_SET = "add-to-set"
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
 #: The answer that starts the item's branch again from its base.
@@ -126,11 +128,15 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
     was: Mapping[str, Any] = _mapping(asked.get("detail"))
-    if answer == ADD_TO_SET:  # the needs the set did not know: a gap item each, for its resolver
+    if answer == ADD_TO_SET:  # the needs the lane file did not declare: a gap item each
         needs = [n for n in was.get("needs") or [was.get("need")] if isinstance(n, str)]
         if not needs:
             return None
-        why = f"a person answered add-to-set: add {', '.join(needs)} to the dependency set"
+        lane = was.get("lane") if isinstance(was.get("lane"), str) else "the item's lane"
+        why = (
+            f"a person answered add-to-set: change the lane capability file of {lane} to declare"
+            f" {', '.join(needs)} (a lane-file change for the lane's resolver; nothing is adopted)"
+        )
         return {
             "answered": {"answer": answer, "request": request.get("id")},
             "need": needs[0],
