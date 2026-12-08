@@ -39,6 +39,12 @@ runner-pool = "example-runners"
 # The tests and the replica admit items of their own projects on this lane, so it names none.
 # projects = ["example"]
 
+# Optional: the only base branches the lane's items may name (an item's base defaults to main).
+# Admission refuses an item on any other base (undeclared-base): merging into another branch
+# could start that branch's own workflows, on runners the lane's runner-pool does not choose.
+# Left out, as here, an item may name any base. Given, it lists at least one branch, each once.
+# bases = ["main"]
+
 # Optional: how many of the lane's items may be out of the queue at once (dispatched and not
 # yet merged, a wait on a need included). Left out, one.
 slots = 2
@@ -62,10 +68,19 @@ ci = "registry.example/lanes/example-ci@sha256:0123456789abcdef0123456789abcdef0
 # files there; the probe for the repository exercises that too. checks names the checks a pull
 # request there must pass before review and merge: left out, the base branch's required checks
 # (and when it requires none, every check that runs); an empty list, the repository runs none.
+# proof gives the commands that prove a build or a fix works (T1): the worker itself, never the
+# model, runs them in a fresh checkout of the head it pushes, in a container of the Job that holds
+# no secret and cannot see the agent's workspace, and
+# records each one's exit status and the end of its output (masked). tests runs the tests;
+# system starts the changed system and exercises it. Both must exit 0, or the build or fix is
+# unproven and a person decides. seconds bounds the two together (900 when left out). The
+# proof is local: never point it at a deployed environment. A repository without proof has
+# every build of a workflow that asks for proof unproven.
 [[repositories]]
 name = "example/app"
 workflow-files = true
 checks = ["test"]
+proof = { tests = "python -m pytest -q", system = "./scripts/smoke.sh", seconds = 600 }
 
 [[repositories]]
 name = "example/charts"

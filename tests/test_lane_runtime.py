@@ -110,7 +110,13 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
                 for r in w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
                 if r["state"] == "checking"
             ]
-            assert [p["what"] for p in built[0]["detail"]["proof"]] == ["tests", "system"]
+            # The worker ran the lane's proof commands (T1) on the head it pushed: served as
+            # what ran, its exit status and that head; never what it printed.
+            proof = built[0]["detail"]["proof"]
+            assert [p["what"] for p in proof] == ["tests", "system"]
+            assert [p["exit"] for p in proof] == [0, 0]
+            assert {p["head"] for p in proof} == {built[0]["detail"]["head"]}
+            assert all("output" not in p for p in proof)
             assert len(job_creates(w)) == 2
             # The runtime opened the pull request, once, with the item's title and a body
             # naming the item, and it was merged once at the commit the review read.
@@ -197,6 +203,54 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
                 if entered == "merged":
                     holding.discard(item)
             assert sorted(dispatched) == sorted(items)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Trust T2, end to end on the shipped table: the review finds what is missing, the fix
+    commits it, the checks pass; the merge adapter reads from the item's record that the head is
+    not the commit the review saw, so the fix's diff goes to a review of its own (told the
+    reviewed commit), and only the commit that review approved is merged."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add fix.txt")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: all_merged(w, 1), "ITEM-1 merged")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1") == [
+                *HAPPY[:5],
+                "fixing",
+                "checking-after-fix",
+                "merging",
+                "reviewing",
+                "merging",
+                "merged",
+            ]
+            reviews = [brief for brief in w.ran if brief["mode"] == "review"]
+            assert len(reviews) == 2
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            first_verdict = next(r for r in runs if r["from_state"] == "reviewing")
+            built_head = first_verdict["detail"]["head"]
+            fix_head = next(r for r in runs if r["state"] == "checking-after-fix")["detail"]["head"]
+            assert built_head != fix_head
+            # The second review was told the commit the first one saw, and to review the diff.
+            assert reviews[1]["since"] == built_head
+            assert f"git diff {built_head} HEAD" in reviews[1]["text"]
+            assert "since" not in reviews[0]
+            # The merge recorded the commit its review saw: the fix's head, not the build's.
+            merged = next(r for r in runs if r["state"] == "merged")
+            assert merged["detail"]["reviewed"] == fix_head
+            (pull,) = w.repo.pulls
+            assert pull.merged and pull.merges == 1
 
     asyncio.run(scenario())
 
@@ -823,7 +877,9 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
                 "outcome",
                 "stuck",
             )
-            assert question["detail"]["reason"] == "the same finding came back after a fix"
+            # A stuck fixer's reason is what a worker wrote: withheld from the timeline as from
+            # every item read (audit of 2026-12-07, S1: one redaction).
+            assert "reason" not in question["detail"]
             answers = [
                 (e["facts"]["decision"]["answer"], e["facts"]["decision"]["source"])
                 for e in w.timeline("E")
@@ -1370,7 +1426,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         runtime,
         "Items",
         lambda connect: SimpleNamespace(
-            spec=lambda t, i: spec, record_probe=None, reviewed_head=None
+            spec=lambda t, i: spec, record_probe=None, reviewed_head=None, reviewed_commit=None
         ),
     )
     with github_world() as w:
@@ -1459,7 +1515,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         runtime,
         "Items",
         lambda connect: SimpleNamespace(
-            spec=lambda t, i: spec, record_probe=None, reviewed_head=None
+            spec=lambda t, i: spec, record_probe=None, reviewed_head=None, reviewed_commit=None
         ),
     )
     status: list[bool | None] = [True]  # the CI provider is down throughout

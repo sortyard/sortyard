@@ -16456,7 +16456,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The one way an item enters the workflow kernel (HARNESS-V3 section 3.5, step 4). The item is checked before anything is created: its spec states an outcome and names at least one acceptance test, its lane is known, takes items of its project (a lane that names projects takes items of those alone: `unknown-lane-project`) and declares its repository and every need, every blocked_by link resolves to an item of this workspace, and its risk tier is one the state table has limits for. An item that fails is refused with every reason (`reasons`) and nothing is created. Otherwise the item, its links and its spec are stored and its workflow is started; the scheduler dispatches it when everything it is blocked by is merged and its lane has a free slot. Admitting the same id again with the same content changes nothing and answers 200; with other content it is refused (409), since a spec is written once. An id that was withdrawn is refused (422, `ended-item`): the work is admitted again under a new id, naming the withdrawn one in `replaces` so that what it blocked follows the new id.",
+        "description": "The one way an item enters the workflow kernel (HARNESS-V3 section 3.5, step 4). The item is checked before anything is created: its spec states an outcome and names at least one acceptance test, its lane is known, takes items of its project (a lane that names projects takes items of those alone: `unknown-lane-project`) and on its base (a lane that lists bases takes items on those alone: `undeclared-base`; a lane that lists none takes any base) and declares its repository and every need, every blocked_by link resolves to an item of this workspace, and its risk tier is one the state table has limits for. An item that fails is refused with every reason (`reasons`) and nothing is created. Otherwise the item, its links and its spec are stored and its workflow is started; the scheduler dispatches it when everything it is blocked by is merged and its lane has a free slot. Admitting the same id again with the same content changes nothing and answers 200; with other content it is refused (409), since a spec is written once. An id that was withdrawn is refused (422, `ended-item`): the work is admitted again under a new id, naming the withdrawn one in `replaces` so that what it blocked follows the new id.",
         "requestBody": {
           "required": true,
           "content": {
@@ -16682,7 +16682,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way.",
+        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with, served as listItemRuns serves a stay's: what a check printed (a red check's output, the base's, an unrelated-failure decision's check and fixer logs) and what a worker wrote are withheld, and credential-shaped text is masked; `question` is read from the stored detail. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16959,7 +16959,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Every transition of the item's workflow as a ledger Event: the state left, the state entered, the owner, the limit and the typed reason. `facts.lifecycle.kind` is the harness.lifecycle.v1 kind of the transition, or null where that format has none.",
+        "description": "Every transition of the item's workflow as a ledger Event: the state left, the state entered, the owner, the limit and the typed reason. `facts.lifecycle.kind` is the harness.lifecycle.v1 kind of the transition, or null where that format has none. Each Event's `detail` (a decision's question detail among them) is redacted, and credential-shaped text elsewhere in it is masked. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17060,7 +17060,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Every stay of the item in a state (sortyard.item_run), in sequence order: the state, its owner, limit and typed reason, the state left and the cause, when it was entered and left, the dispatch and attempt of the work, the action, the deadline, and `detail` as the lane runtime recorded it on the stay (`pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them). `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. A caller confined to a project reads only that project's items.",
+        "description": "Every stay of the item in a state (sortyard.item_run), in sequence order: the state, its owner, limit and typed reason, the state left and the cause, when it was entered and left, the dispatch and attempt of the work, the action, the deadline, and `detail` as the lane runtime recorded it on the stay (`pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them). `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17264,7 +17264,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items.",
+        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18408,7 +18408,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. On an item whose state table lists the answers a person may give (D3; the shipped one-pass table does), the request is checked before it is sent, and an answer the workflow would not apply is refused, never accepted and dropped: the answer must be one the item's open question lists for its cause (getItem `question`: unproven, unresolved, no-change, stuck, no-progress, limit, unanswered, or request when no question is open), else 422 (`answer`, with `cause` and `answers`); and the decision policy must grant it to the token's role, else 403 (`decision_policy`, naming in `roles` the role it takes: an operator's waiver of a security or data-loss finding takes an admin). The answers are continue, choose, direct, waive, defer, accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait (and recheck for an item in work). change-spec brings `spec`, re-scope `scope` and relink `blocked_by`, each written as the item's next input version (as amendItem writes one) before the request is sent; the item goes to fixing on its branch (relink goes on where it was asked), and only restart sends it to a build that starts the branch again. waive, defer and accept-out-of-scope close the findings of an unresolved fix and send the item on to its checks and merge; defer also admits a follow-up item carrying them (`follow_up`), linked to wait for this one. On an item whose table lists no answers, accepted means only that the engine has the signal: an answer the item's decision state does not have is not granted. The request is written to the audit log.",
+        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. On an item whose state table lists the answers a person may give (D3; the shipped one-pass table does), the request is checked before it is sent, and an answer the workflow would not apply is refused, never accepted and dropped: the answer must be one the item's open question lists for its cause (getItem `question`: unproven, unresolved, no-change, stuck, no-progress, limit, unanswered, or request when no question is open), else 422 (`answer`, with `cause` and `answers`); and the decision policy must grant it to the token's role, else 403 (`decision_policy`, naming in `roles` the role it takes: an answer of an operator's that would close a security or data-loss finding (waive, defer or accept-out-of-scope) takes an admin). The answers are continue, choose, direct, waive, defer, accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait (and recheck for an item in work). change-spec brings `spec`, re-scope `scope` and relink `blocked_by`, each written as the item's next input version (as amendItem writes one) before the request is sent; the item goes to fixing on its branch (relink goes on where it was asked), and only restart sends it to a build that starts the branch again. waive, defer and accept-out-of-scope close the findings of an unresolved fix and send the item on to its checks and merge; defer also admits a follow-up item carrying them (`follow_up`), linked to wait for this one. On an item whose table lists no answers, accepted means only that the engine has the signal: an answer the item's decision state does not have is not granted. The request is written to the audit log.",
         "requestBody": {
           "required": true,
           "content": {
@@ -21293,8 +21293,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21375,8 +21374,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21446,8 +21444,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21531,7 +21528,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
         "security": [
           {
             "operatorSession": [
@@ -21550,7 +21547,7 @@
         ],
         "x-sortyard-idempotency": {
           "replay": "returns-existing",
-          "key": "the scope (kind and project_id), the text, the adopter and the reason, compared with the scope's latest version",
+          "key": "the scope (kind and project_id), the text or follow, the adopter and the reason, compared with the scope's latest version",
           "status": "200"
         },
         "requestBody": {
@@ -21560,12 +21557,12 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": [
-                  "text"
-                ],
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
+                  },
+                  "follow": {
+                    "$ref": "workflow.schema.json#/properties/follow"
                   },
                   "project_id": {
                     "$ref": "workflow.schema.json#/properties/project_id"
@@ -21573,7 +21570,19 @@
                   "reason": {
                     "$ref": "workflow.schema.json#/properties/reason"
                   }
-                }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "text"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "follow"
+                    ]
+                  }
+                ]
               }
             }
           }
@@ -21630,8 +21639,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         },
@@ -21720,8 +21728,7 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           }
         }
@@ -21766,7 +21773,7 @@
                 ],
                 "properties": {
                   "text": {
-                    "$ref": "workflow.schema.json#/properties/text"
+                    "$ref": "workflow.schema.json#/$defs/text"
                   }
                 }
               }
@@ -22643,7 +22650,7 @@
       "Definition": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A definition of the registry (SY-DEC-040): the item state table, the decision policy or the dependency set (`dependency-set`, plan item G1: the lane file's defaults, repositories, secrets, services and check-limit; its default's text is empty, the item's lane file being its set), as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
+        "description": "A definition of the registry (SY-DEC-040): the item state table or the decision policy, as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
         "required": [
           "kind",
           "scope",
@@ -22652,15 +22659,16 @@
           "text",
           "adopted_by",
           "adopted_at",
-          "reason"
+          "reason",
+          "follow",
+          "followed_by"
         ],
         "properties": {
           "kind": {
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy",
-              "dependency-set"
+              "decision-policy"
             ]
           },
           "scope": {
@@ -22686,7 +22694,7 @@
           },
           "text": {
             "type": "string",
-            "description": "The TOML text, as adopted (for a default, the image's file byte for byte)."
+            "description": "The TOML text, as adopted (for a default, the image's file byte for byte). Empty on a version that follows the default."
           },
           "adopted_by": {
             "type": [
@@ -22707,6 +22715,75 @@
               "string",
               "null"
             ]
+          },
+          "follow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              null
+            ],
+            "description": "On a version that holds no text (`text` empty): what its scope follows, `default` (sy-definitions-follow-default). Null otherwise."
+          },
+          "followed_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "On the image's definition as a scope resolves to it (getEffectiveDefinition): the version that chose to follow the default, with who adopted it, when and why; null when no version did (nothing adopted) and on every other definition.",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "scope",
+              "project_id",
+              "version",
+              "adopted_by",
+              "adopted_at",
+              "reason"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "workspace"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "adopted_by": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "adopted_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       },
@@ -22715,7 +22792,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null) is the lane file itself; absent for an item admitted before dependency sets.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other.",
         "additionalProperties": false,
         "required": [
           "state-table",

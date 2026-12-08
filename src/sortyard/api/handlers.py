@@ -25,7 +25,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import definitions, models
+from sortyard import definitions, models, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
@@ -34,7 +34,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, asks, ledger, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
-from sortyard.kernel.capabilities import CapabilityError, Lane
+from sortyard.kernel.capabilities import Lane, branch_name
 from sortyard.kernel.item import INPUT_SIGNAL, NEED, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import (
     StateTable,
@@ -1372,42 +1372,8 @@ _ITEM_RUNS = (
 )
 
 
-MASK = "***"
-# Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
-# `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
-# A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
-# run of name or token characters starts only where the run starts (the lookbehinds) and does not
-# give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
-_CREDENTIAL_TEXT = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
-    r"|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
-)
-_CREDENTIAL_PAIR = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
-    r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+[\"']?)"
-    r"(?!\*\*\*)([^\s\"',;&]++)"
-)
-# A key naming a credential: its value is masked whatever it is.
-_CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
-
-
-def _masked(value: Any) -> Any:
-    """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
-    if isinstance(value, str):
-        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
-    if isinstance(value, dict):
-        return {
-            key: MASK if _CREDENTIAL_KEY.search(str(key)) and value[key] else _masked(value[key])
-            for key in value
-        }
-    if isinstance(value, list):
-        return [_masked(inner) for inner in value]
-    return value
+MASK = redaction.MASK
+_masked = redaction.masked
 
 
 # Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
@@ -1416,7 +1382,9 @@ def _masked(value: Any) -> Any:
 # withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
 # reviewer runs the branch's code, so what either writes can repeat any credential those
 # printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
-# required check or the branch's code put in it.
+# required check or the branch's code put in it. The raw logs a decision or a red-on-base wait
+# carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
+# withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
 PRINTED = frozenset(
     {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
 )
@@ -1440,6 +1408,22 @@ BITS = re.compile(r"[01]*")
 COUNTS = frozenset({"dropped", "noticed_dropped"})
 
 
+def _closed(value: Any) -> Any:
+    """What a person's answer closed (D3: `{"answer", "findings", "follow_up"}`), in the shapes
+    the kernel writes it: the answer and the follow-up as text, the findings as their places."""
+    if not isinstance(value, dict):
+        return {}
+    shown: dict[str, Any] = {}
+    if isinstance(value.get("answer"), str):
+        shown["answer"] = value["answer"]
+    places = value.get("findings")
+    if isinstance(places, list):
+        shown["findings"] = [n for n in places if isinstance(n, int) and not isinstance(n, bool)]
+    if isinstance(value.get("follow_up"), str):
+        shown["follow_up"] = value["follow_up"]
+    return shown
+
+
 def _kept(key: str, inner: Any) -> bool:
     """Whether `inner`, a detail's entry under `key`, is shown at all."""
     if key in PRINTED:
@@ -1457,7 +1441,9 @@ def _shown(value: Any) -> Any:
     the CI adapter writes, and verify counts not in the worker's shapes."""
     if isinstance(value, dict):
         return {
-            key: _found(inner)
+            key: _closed(inner)
+            if key == "closed"
+            else _found(inner)
             if key in FOUND
             else _finding(inner)
             if key == "finding"
@@ -1496,7 +1482,7 @@ def _finding(value: Any) -> Any:
 # as they are in a detail that does not say (an older stay's, a fix history's round).
 CHECKS_CONFIGURED = "checks_configured"  # sortyard.lane.github.CHECKS_CONFIGURED
 CHECKS_FAILED = "checks failed: "  # sortyard.lane.github.CHECKS_FAILED
-NAMES = frozenset({"failed", "checks"})
+NAMES = frozenset({"failed", "checks", "base_failed"})
 NAMES_WITHHELD = CHECKS_FAILED + "names withheld (reported by GitHub, not configured)"
 
 
@@ -1522,11 +1508,30 @@ def _named(value: Any) -> Any:
 NOTICED = frozenset({"noticed", "outside"})
 
 
+_HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _proof_entry(entry: Any) -> dict[str, Any] | None:
+    """One proof entry as served: its kind and command (masked), and, as the worker ran it
+    (T1), its exit status and the head it ran on. What the command printed stays on the record."""
+    if not isinstance(entry, dict):
+        return None
+    shown: dict[str, Any] = {
+        k: _masked(entry[k]) for k in ("what", "command") if isinstance(entry.get(k), str)
+    }
+    if type(entry.get("exit")) is int:
+        shown["exit"] = entry["exit"]
+    if isinstance(entry.get("head"), str) and _HEAD.fullmatch(entry["head"]):
+        shown["head"] = entry["head"]
+    return shown
+
+
 def _evidence(value: Any) -> Any:
     """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
     (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
-    `what` and `command` (masked), a fix's `answers` as their `codes`, the findings noticed
-    outside the scope as their blocking kinds; anything else under those keys is withheld.
+    `what` and `command` (masked) and the worker's `exit` and `head` (T1), a fix's `answers` as
+    their `codes`, the findings noticed outside the scope as their blocking kinds; anything
+    else under those keys is withheld.
     What a command printed and what a fixer wrote can repeat a credential, and are kept on the
     item's record, not served. An amendment's inputs are not evidence: the
     timeline serves amendment events as recorded (`_served`)."""
@@ -1537,11 +1542,8 @@ def _evidence(value: Any) -> Any:
     shown: dict[str, Any] = {}
     for key, inner in value.items():
         if key == "proof":
-            shown[key] = [
-                {k: _masked(p[k]) for k in ("what", "command") if isinstance(p.get(k), str)}
-                for p in (inner if isinstance(inner, list) else [])
-                if isinstance(p, dict)
-            ]
+            shown[key] = [_proof_entry(p) for p in (inner if isinstance(inner, list) else [])]
+            shown[key] = [p for p in shown[key] if p is not None]
         elif key in NOTICED:  # findings outside the scope (X1): by blocking kind, as `FOUND`
             shown[key] = _found(inner)
         elif key == "answers":
@@ -1553,30 +1555,54 @@ def _evidence(value: Any) -> Any:
     return shown
 
 
+def redacted(detail: Any) -> Any:
+    """A stored detail as every item read serves it: getItem, getItemTimeline, listItemRuns and
+    getItemFindings (audit of 2026-12-07, S1: one function, so no read serves less redacted
+    text than another). Worker evidence is cut to what may be served (`_evidence`); what a
+    check printed or a worker wrote is withheld at any depth (`_shown`: PRINTED, findings by
+    blocking kind, a `finding` not in the CI adapter's form); check names not configured are
+    withheld (`_named`); and every credential-shaped string left is masked (`_masked`)."""
+    return _masked(_named(_shown(_evidence(detail))))
+
+
+# The Events whose facts are a person's inputs (an amendment, and an answer's new input version:
+# spec, scope, links), previous and new, as given: masked, never cut as workflow evidence.
+_INPUT_EVENTS = frozenset({"amend", "answer"})
+
+
+def _questions(facts: dict[str, Any]) -> dict[str, Any]:
+    """A transition's facts with the detail of the question it carries `redacted`: a decision
+    (and a request) carries the stay it came from, a red one's failed checks' raw output and an
+    unrelated-failure decision's check and fixer logs among it."""
+    shown = dict(facts)
+    for key in ("decision", "request"):
+        held = shown.get(key)
+        if not isinstance(held, dict):
+            continue
+        question = held.get("question")
+        if isinstance(question, dict) and "detail" in question:
+            shown[key] = {**held, "question": {**question, "detail": redacted(question["detail"])}}
+    question = shown.get("question")
+    if isinstance(question, dict) and "detail" in question:
+        shown["question"] = {**question, "detail": redacted(question["detail"])}
+    return shown
+
+
 def _served(entry: Any) -> Any:
-    """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
-    whole; any other with its worker evidence cut (`_evidence`), and its decision's question
-    detail served as listItemRuns serves a stay's (`_questioned`)."""
+    """A timeline entry as served (audit S1). An Event of a person's inputs (an amendment, an
+    answer's input version) is served as recorded, credential-shaped text masked. An escalation
+    carries the stay's whole detail as its facts (sortyard.lane.runtime): its facts are
+    `redacted`, as the stay's detail is in every read. Any other has its worker evidence cut and
+    the detail of the question it carries `redacted`; credential-shaped text left is masked."""
     transition = entry.get("transition") if isinstance(entry, dict) else None
-    if isinstance(transition, dict) and transition.get("name") == "amend":
-        return entry
-    return _questioned(_evidence(entry))
-
-
-def _questioned(entry: Any) -> Any:
-    """`entry` (a timeline Event) with its decision's question detail as a stay's detail is
-    served: a decision carries the stay it came from, a red one's failed checks' raw output and
-    a fixer's reason among it (an unrelated-failure decision carries both, sy-red-on-base), which
-    may repeat any credential a check printed, so it is withheld as listItemRuns withholds it."""
-    facts = entry.get("facts") if isinstance(entry, dict) else None
-    decision = facts.get("decision") if isinstance(facts, dict) else None
-    question = decision.get("question") if isinstance(decision, dict) else None
-    if not isinstance(question, dict) or "detail" not in question:
-        return entry
-    assert isinstance(facts, dict) and isinstance(decision, dict)
-    shown = _masked(_named(_shown(question["detail"])))
-    question = {**question, "detail": shown}
-    return {**entry, "facts": {**facts, "decision": {**decision, "question": question}}}
+    name = transition.get("name") if isinstance(transition, dict) else None
+    if not isinstance(entry, dict) or name in _INPUT_EVENTS:
+        return _masked(entry)
+    facts = entry.get("facts")
+    if isinstance(facts, dict):
+        facts = redacted(facts) if name == "escalation" else _questions(_evidence(facts))
+        entry = {**entry, "facts": facts}
+    return _masked(entry)
 
 
 def _when(value: datetime | None) -> str | None:
@@ -1595,7 +1621,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(_evidence(row["detail"] or {})))),
+            "detail": redacted(row["detail"] or {}),
         }
         for row in rows
     ]
@@ -1767,7 +1793,9 @@ def get_item_findings(req: Request) -> Reply:
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
-    rounds = finding_rounds(rows)
+    # Read through the one redaction every item read uses (audit S1): the rounds are built
+    # from what listItemRuns would serve of each stay, never from more.
+    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
     known = [r["open"] for r in rounds if r["open"] is not None]
     return Reply(
         200,
@@ -1966,13 +1994,18 @@ def get_item(req: Request) -> Reply:
             (req.workspace_id, item_id),
         ).fetchone()
         pinned = held[0] if held is not None else None
+    # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
+    # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
+    # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
+    # `question` is read from the stored detail.
     return Reply(
         200,
         {
             **found,
+            **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
             "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
-            "detail": _evidence(found["detail"] or {}),
+            "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )
@@ -2157,6 +2190,7 @@ def request_item_change(req: Request) -> Reply:
     brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
+    grave_floor(req, item_id, row, answer)
     if offered_by:  # D3: the item's table lists the answers its questions take
         request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
@@ -2200,6 +2234,27 @@ def request_item_change(req: Request) -> Reply:
     return Reply(202, reply)
 
 
+def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str) -> None:
+    """Refuse (403) an answer that would close a security or data-loss finding of the item's open
+    question unless the sender is an admin (audit of 2026-12-07, S4): whatever policy the item
+    pinned and whether or not its table lists answers, so an item admitted under an earlier
+    policy or table is held to it too. A pinned policy may restrict further; it is asked after."""
+    if answer not in policies.CLOSING or req.principal.role == "admin":
+        return
+    question = open_question(row["detail"])
+    closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+    kind = gravest(closes)
+    if kind in policies.GRAVE:
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"the answer {answer} would close a {kind} finding: it takes the role admin"
+            f" (the role {req.principal.role} may not close one)",
+            "decision_policy",
+            {"answer": answer, "role": req.principal.role, "roles": ["admin"]},
+        )
+
+
 def answer_checked(
     req: Request,
     item_id: str,
@@ -2238,8 +2293,8 @@ def answer_checked(
     # only such a request.
     carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
     closes: list[Doc] = []
-    if answer in policies.CLOSING and question is not None:
-        closes = closed_findings(req.conn, req.workspace_id, item_id, question)
+    if answer in policies.CLOSING:  # no open question closes nothing: no grave kind
+        closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
     elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
@@ -2628,6 +2683,8 @@ def admission_request(body: Doc) -> AdmissionRequest:
         raise unprocessable("scope must be an object or null")
     for key, default in _ADMIT_OPTIONAL.items():
         text[key] = body.get(key, default)
+        if key == "base":  # admission judges it: a malformed base is its 422 (malformed-base)
+            continue
         if text[key] is not None and not (isinstance(text[key], str) and text[key]):
             raise unprocessable(f"{key} must be a non-empty string")
     lists = {key: body.get(key, []) for key in _ADMIT_LISTS}
@@ -2687,7 +2744,7 @@ def pin_for(
         raise ApiError(
             422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
         )
-    lane = lane_for(req, asked, found[definitions.DEPENDENCY_SET])
+    lane = req.kernel.lanes.get(asked.lane)  # the lane file: a dependency set's only source
     table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
     pinned = admission.Pinned(
         {kind: definition.ref() for kind, definition in found.items()},
@@ -2695,26 +2752,6 @@ def pin_for(
         dict(found[definitions.DECISION_POLICY].record),
     )
     return table, pinned, True
-
-
-def lane_for(
-    req: Request, asked: admission.Admission, dependencies: definitions.Definition | None
-) -> Lane | None:
-    """The item's lane as it runs: its lane file, with the dependency set the item's project
-    resolves to in place of the file's own dependencies (plan item G1); none adopted, the file.
-    None for a lane this deployment does not run (admission refuses it)."""
-    assert req.kernel is not None
-    lane = req.kernel.lanes.get(asked.lane)
-    if lane is None or dependencies is None:
-        return lane
-    try:
-        return definitions.lane_of(lane, dependencies)
-    except CapabilityError as error:
-        reason = f"definition: {dependencies.kind} {dependencies.scope} version "
-        reason += f"{dependencies.version}: {error}"
-        raise ApiError(
-            422, "Unprocessable Content", reason, "admission", {"reasons": [reason]}
-        ) from None
 
 
 def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
@@ -2733,6 +2770,12 @@ def checking_limit(
     between the table's limit and the ceiling; else the table's own."""
     if lane is not None and lane.check_limit is not None:
         return with_checking_limit(table, lane.check_limit)
+    # A base admission refuses (not a branch name, or one the lane excludes) has no history to
+    # read: admission answers 422 with its reasons, never the lookup an error (#229 review).
+    if not branch_name(asked.base) or (
+        lane is not None and lane.bases and asked.base not in lane.bases
+    ):
+        return table
     # Only the checks the base wants count: the lane's configured ones, else those the base
     # branch's latest heads ran (what the CI adapter kept, by base and head).
     repository = lane.repositories.get(asked.repository) if lane is not None else None
@@ -2774,18 +2817,6 @@ def admit_under(
     """The kernel's admission, its refusals as the API answers them."""
     assert req.kernel is not None
     lanes: Mapping[str, Lane] = req.kernel.lanes
-    ref = (pinned.definitions if pinned is not None else {}).get(definitions.DEPENDENCY_SET)
-    if ref is not None and ref.get("version") is not None:  # checked against its adopted set
-        adopted = definitions.version(
-            req.conn,
-            req.workspace_id,
-            definitions.DEPENDENCY_SET,
-            ref["version"],
-            ref["project_id"],
-        )
-        lane = lane_for(req, asked, adopted)
-        if lane is not None:
-            lanes = {**lanes, lane.name: lane}
     try:
         return admission.admit(req.conn, lanes, asked, table, pinned)
     except admission.Different as different:
@@ -2852,11 +2883,17 @@ def admit(
     created = admit_under(req, asked, table, pinned)
     if created and fresh:
         keep_pin(req, asked, table, pinned)
+    # An identical retry of an item on a base its lane no longer takes is answered as admitted,
+    # and starts nothing: a workflow that runs goes on, one that is gone is not started again
+    # on an excluded base (#229 review).
+    lane = req.kernel.lanes.get(asked.lane)
+    excluded = lane is not None and bool(lane.bases) and asked.base not in lane.bases
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
         started_on = table if table is not None else shipped()
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
+        if created or not excluded:
+            req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
     except ValueError:  # started by an earlier admission of the same item
         if created and fresh:  # one that pinned nothing: it runs on what the release before gave
             req.conn.execute("ROLLBACK TO SAVEPOINT admission")

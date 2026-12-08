@@ -2,16 +2,16 @@
 
 A machine check before anything is created: the id can be part of a branch name, the project
 (and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test, the lane is known, names the item's project if it names any, and declares the
-item's repository and every need, every blocked_by link resolves to an item of the same tenant,
-and the risk tier is one the state table has limits for. `check` gives every reason an item
-fails, not the first. `admit` writes the item, its links and its spec in the caller's
-transaction, or nothing: a refused item leaves no row. Admitting an id again with the same
-content changes nothing; with other content it is refused, since a spec is written once; so is
-an id that was withdrawn. An item admitted with `replaces` (an item that ended without merging,
-whose work it takes up) is what the items blocked by that one wait on from then on: their links
-move to it, in the same transaction, unless that would make it wait on itself
-(SY-V3-ESCALATION-FREES-SLOT).
+acceptance test, the lane is known, names the item's project and base branch if it names any
+(`projects`, `bases`), and declares the item's repository and every need, every blocked_by link
+resolves to an item of the same tenant, and the risk tier is one the state table has limits for.
+`check` gives every reason an item fails, not the first. `admit` writes the item, its links and
+its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
+again with the same content changes nothing; with other content it is refused, since a spec is
+written once; so is an id that was withdrawn. An item admitted with `replaces` (an item that
+ended without merging, whose work it takes up) is what the items blocked by that one wait on
+from then on: their links move to it, in the same transaction, unless that would make it wait on
+itself (SY-V3-ESCALATION-FREES-SLOT).
 
 Starting the item's workflow is the caller's next step (`sortyard.kernel.item.start_item`),
 inside the same transaction, so an item is never stored without one being started.
@@ -26,6 +26,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel import capabilities
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
@@ -140,6 +141,8 @@ def check(
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can."""
     reasons: list[str] = []
+    if not capabilities.branch_name(asked.base):  # a NUL, a space, `..`: no branch git takes
+        reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
     if not ref_safe(asked.item):
         reasons.append(f"unsafe-id: sortyard/{asked.item} is not a branch name git accepts")
     for kind, wanted in (("project", asked.project), ("milestone", asked.milestone)):
@@ -163,6 +166,11 @@ def check(
             reasons.append(
                 f"unknown-lane-project: lane {asked.lane!r} takes no item of project "
                 f"{asked.project!r} (its projects: {list(lane.projects)})"
+            )
+        if lane.bases and asked.base not in lane.bases:
+            reasons.append(
+                f"undeclared-base: lane {asked.lane!r} takes no item on base {asked.base!r}"
+                f" (its bases: {list(lane.bases)})"
             )
         if asked.scope is not None:
             reasons.extend(scopes.reasons(asked.scope, list(lane.repositories)))

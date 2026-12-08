@@ -62,9 +62,20 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RED_ON_BASE, RUNNING, Payload
+from sortyard.kernel.item import (
+    BASE_LOG,
+    LIMIT_STATUS,
+    OUTPUT_UNAVAILABLE,
+    RED_ON_BASE,
+    RUNNING,
+    UNREVIEWED,
+    Payload,
+    logged,
+)
 from sortyard.kernel.preflight import ProbeResult
 
+# The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
+GITHUB_COMMITTER = "noreply@github.com"
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
@@ -213,6 +224,11 @@ class GitHub(Protocol):
 
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         """The parent commits of a commit, in order."""
+
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        """Whether GitHub itself made and signed the commit, as it does the merge of a branch
+        update (`update_branch`): committed by GitHub and verified. A merge a worker pushed is
+        not, whatever it says (trust T2)."""
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
@@ -427,6 +443,16 @@ class HttpGitHub:
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         path = f"/repos/{repository}/git/commits/{sha}"
         return self._read(lambda r: tuple(str(p["sha"]) for p in r["parents"]), "GET", path, token)
+
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        path = f"/repos/{repository}/git/commits/{sha}"
+
+        def shape(reply: Any) -> bool:
+            committer = reply.get("committer") or {}
+            verified = (reply.get("verification") or {}).get("verified") is True
+            return verified and committer.get("email") == GITHUB_COMMITTER
+
+        return bool(self._read(shape, "GET", path, token))
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         path = f"/repos/{repository}/compare/{branch}...{sha}"
@@ -787,7 +813,7 @@ class CiAdapter(_Adapter):
             "base": target.base,
             "base_head": base,
             "base_failed": list(names),
-            "base_output": said,
+            BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
 
@@ -863,9 +889,13 @@ class MergeAdapter(_Adapter):
         *,
         method: str = "squash",
         count: Count = lambda call, key, head, said: None,
+        reviewed_of: Callable[[str, str], str | None] | None = None,
     ) -> None:
         super().__init__(port, target_of)
         self._method, self._count = method, count
+        # The commit the item's last review gave its verdict on, read from the item's record
+        # (trust T2), not from the stay: after a fix the stay's head is the fix's, not reviewed.
+        self._reviewed_of = reviewed_of
 
     def _update(self, call: Payload, token: Token, repository: str, pull: Pull) -> bool:
         """A branch update, with the refusal count reset when it is requested: a response
@@ -876,9 +906,13 @@ class MergeAdapter(_Adapter):
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
 
-    def _reviewed(self, token: Token, repository: str, pull: Pull, reviewed: Any) -> bool:
+    def _reviewed(
+        self, token: Token, repository: str, pull: Pull, reviewed: Any, signed: bool = False
+    ) -> bool:
         """Whether the head is the reviewed commit, or the reviewed commit with only merges of
-        the base branch on top: a moved base does not ask for another review (3.6)."""
+        the base branch on top: a moved base does not ask for another review (3.6). `signed`
+        (trust T2): only merges GitHub made, a branch update's, count as merges of the base; a
+        merge a worker pushed can hold any change, and is reviewed."""
         sha = pull.head
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
@@ -888,6 +922,8 @@ class MergeAdapter(_Adapter):
                 return False
             if not self._port.on_branch(token, repository, pull.base, parents[1]):
                 return False
+            if signed and not self._port.made_by_github(token, repository, sha):
+                return False
             sha = parents[0]
         return bool(sha == reviewed)
 
@@ -896,11 +932,23 @@ class MergeAdapter(_Adapter):
     ) -> Observation:
         repository = target.repository
         stay = call.get("detail") or {}
-        reviewed = stay.get("head")
+        # A table whose merging takes `unreviewed` (T2) merges only the commit its last review
+        # saw, or that commit with merges of the base alone on top; anything else is reviewed
+        # again, for its own diff. An older table goes on reading the stay's head, as before.
+        takes = stay.get("outcomes")
+        checked = isinstance(takes, list) and UNREVIEWED in takes and self._reviewed_of is not None
+        if checked:
+            assert self._reviewed_of is not None
+            reviewed = self._reviewed_of(str(call["tenant"]), str(call["item"]))
+        else:
+            reviewed = stay.get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if not self._reviewed(token, repository, pull, reviewed):
+        if not self._reviewed(token, repository, pull, reviewed, signed=checked):
+            if checked:
+                since = {"since": reviewed} if isinstance(reviewed, str) else {}
+                return Observation(UNREVIEWED, {**seen, **since})
             return Observation("moved", seen)
         if pull.mergeable is False:
             return self._stuck(f"merge conflict with {pull.base}", **seen)

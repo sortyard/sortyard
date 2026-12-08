@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import pathlib
 import time
@@ -46,7 +47,6 @@ from sortyard.lane.worker import (
     CHOSEN,
     LIMIT_ENV,
     MIN_RUN,
-    PROOF_RULE,
     PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
@@ -65,6 +65,7 @@ from sortyard.lane.worker import (
     manifest,
     outcome_of,
     probes,
+    proof_rule,
     stored_wait,
 )
 from tests.fake_jobs import FakeCluster
@@ -112,6 +113,7 @@ class World:
     stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     pool: CredentialPool | None = None
     reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
+    verdicts: dict[str, str] = field(default_factory=dict)  # last verdict's commit (T2)
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -132,6 +134,7 @@ class World:
             choose=self.choose,
             credentials=self.pool,
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
+            reviewed_commit=lambda tenant, item: self.verdicts.get(item),
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -2053,10 +2056,10 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
 
 def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per_finding() -> None:
     """SY-DEC-043: the stay's detail names the outcomes its state takes. A build whose state
-    takes unproven is told to prove the change locally (never in a deployed environment); a fix
-    whose state takes replied is handed the findings' keys and kinds and told to answer each.
-    A stay that names no outcomes (an older table) is briefed as before; the names are not
-    shown to the agent."""
+    takes unproven gets its repository's declared proof commands to be run by the worker (T1),
+    and is told so (never a deployed environment); a fix whose state takes replied is handed
+    the findings' keys and kinds and told to answer each. A stay that names no outcomes (an
+    older table) is briefed as before; the names are not shown to the agent."""
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
     fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
@@ -2075,22 +2078,210 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
             json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
             for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
         )
-    assert proven["proof"] is True and PROOF_RULE in proven["text"]
-    assert "Never use a deployed environment" in proven["text"]
-    assert "proof" not in plain and PROOF_RULE not in plain["text"]
+    # walwarden/app declares no proof commands: asked for proof, it cannot be proven.
+    assert proven["proof"] is True and "proof_run" not in proven
+    assert proof_rule(None, "walwarden/app") in proven["text"]
+    assert "never a deployed environment" in proven["text"]
+    assert "proof" not in plain and "proof" not in plain["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
     assert "answers" not in old and ANSWER_RULE not in old["text"]
 
 
+def test_a_build_or_fix_asked_for_proof_carries_the_repositorys_declared_commands() -> None:
+    """T1: the worker, not the model, runs the proof. A build or a fix whose state takes
+    unproven, on a repository whose lane file declares proof commands, carries them in the brief
+    (`proof_run`) for the entry point, and the agent is given the proof's seconds less; a state
+    that does not take unproven gets neither."""
+    takes = ["built", "fixed", "no-change", "replied", "unproven"]
+    with world() as w:
+        launcher = w.launcher()
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 1, {"outcomes": takes}),
+            ("ITEM-2", "fixing-checks", 2, {"head": HEAD, "finding": "x", "outcomes": takes}),
+            ("ITEM-3", "building", 3, {"outcomes": ["built", "no-change"]}),
+            ("ITEM-4", "reviewing", 4, {"head": HEAD, "outcomes": takes}),
+        ):
+            w.repositories[item] = "walwarden/infra"
+            launcher.launch(call(item, state, dispatch, detail=detail, limit_seconds=3600))
+        build, fix, plain, review = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
+        )
+    declared = {"tests": "./test.sh", "system": "./smoke.sh", "seconds": 600}
+    for made in (build, fix):
+        assert made["proof"] is True and made["proof_run"] == declared
+        assert made["agent_seconds"] == agent_seconds(3600) - 600
+        assert "`./test.sh`" in made["text"] and "`./smoke.sh`" in made["text"]
+        assert "the worker itself proves the change" in made["text"]
+    for made in (plain, review):
+        assert "proof_run" not in made and "proof" not in made
+        assert made["agent_seconds"] == agent_seconds(3600)
+    # A stay too short for the declared proof: it gets half the agent's seconds at most.
+    with world() as w:
+        w.repositories["ITEM-5"] = "walwarden/infra"
+        short = call("ITEM-5", "building", 5, detail={"outcomes": takes}, limit_seconds=900)
+        w.launcher().launch(short)
+        made = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-5", 5))["data"][BRIEF_KEY]
+        )
+    half = agent_seconds(900) // 2
+    assert (
+        made["proof_run"]["seconds"] == half and made["agent_seconds"] == agent_seconds(900) - half
+    )
+    assert f"within {half} seconds" in made["text"]
+
+
+def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -> None:
+    """T1, the kernel's side, whatever worker image reports: on a stay that takes unproven, a
+    built, fixed or replied moves on only with a proof of both kinds, each with exit 0 on the
+    result's head. A model-printed proof (no exit status), a red exit, a proof of another head
+    or of one kind alone is unproven; a fix's answers are kept with it."""
+
+    def run(exit_tests: Any = 0, exit_system: Any = 0, head: str = HEAD) -> list[dict[str, Any]]:
+        return [
+            {"what": "tests", "command": "t", "digest": "d", "exit": exit_tests, "head": head},
+            {"what": "system", "command": "s", "digest": "d", "exit": exit_system, "head": head},
+        ]
+
+    printed = [
+        {"what": "tests", "command": "pytest -q", "output": "12 passed"},
+        {"what": "system", "command": "curl", "output": "200 ok"},
+    ]
+    building = {"outcomes": ["built", "no-change", "unproven"]}
+    for proof in (printed, run(1), run(0, 2), run(head="1" * 40), run()[:1], run("0"), run(True)):
+        got = outcome_of("building", result("built", proof=proof), 0.0, building)
+        assert got is not None and got["outcome"] == "unproven", proof
+    got = outcome_of("building", result("built", proof=run()), 0.0, building)
+    assert got is not None and got["outcome"] == "built"
+    fixing: dict[str, Any] = {
+        "outcomes": ["fixed", "replied", "unproven", "unresolved"],
+        "head": "0" * 40,
+        "findings": [{"key": "naming", "text": "t"}],
+    }
+    said = {"codes": "f"}
+    red = outcome_of("fixing", result("fixed", answers=said, proof=run(1)), 0.0, fixing)
+    assert red is not None and red["outcome"] == "unproven"
+    assert red["detail"]["answers"] == {"codes": "f"}
+    green = outcome_of("fixing", result("fixed", answers=said, proof=run()), 0.0, fixing)
+    assert green is not None and green["outcome"] == "fixed"
+    checks = {"outcomes": ["fixed", "no-change", "unproven"]}
+    got = outcome_of("fixing-checks", result("fixed", proof=printed), 0.0, checks)
+    assert got is not None and got["outcome"] == "unproven"
+    # A state that does not take unproven (an older table) is judged as before.
+    got = outcome_of("fixing-checks", result("fixed"), 0.0, {"outcomes": ["fixed"]})
+    assert got is not None and got["outcome"] == "fixed"
+
+
+def test_a_job_that_proves_runs_the_proof_in_a_container_with_no_secret_and_no_workspace() -> None:
+    """T1: the proof runs in a container of its own: no lane secret, no stored credential, not
+    the agent's workspace or the token; it shares only the handoff with the agent and `push`,
+    and its keys volume with `clone`. A Job that does not prove has no such container."""
+    takes = ["built", "no-change", "unproven"]
+    with world() as w:
+        launcher = w.launcher()
+        for item, repository in (("ITEM-1", "walwarden/infra"), ("ITEM-2", "walwarden/app")):
+            w.repositories[item] = repository
+            launcher.launch(call(item, "building", 1, detail={"outcomes": takes}))
+        proving = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
+        plain = w.cluster.get("job", job_name(TENANT, "ITEM-2", 1))["spec"]["template"]["spec"]
+    containers = {c["name"]: c for c in proving["containers"]}
+    assert list(containers) == ["agent", "proof", "push"]
+    proof = containers["proof"]
+    assert not any("valueFrom" in env for env in proof["env"])
+    assert {m["name"] for m in proof["volumeMounts"]} == {
+        "brief",
+        "handoff",
+        "proofkeys",
+        "proofwork",
+    }
+    mounts = {c["name"]: {m["name"] for m in c["volumeMounts"]} for c in proving["containers"]}
+    assert "handoff" in mounts["agent"] and "proofkeys" not in mounts["agent"]
+    assert {"proofkeys"} <= {m["name"] for m in proving["initContainers"][0]["volumeMounts"]}
+    assert [c["name"] for c in plain["containers"]] == ["agent", "push"]
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
+    """T1: the launcher gives the kernel the commands the lane declares; a proof entry of any
+    other command (or a repository that declares none) is unproven, whatever its exits."""
+    proof = [
+        {
+            "what": "tests",
+            "command": "./test.sh",
+            "digest": sha("./test.sh"),
+            "exit": 0,
+            "head": HEAD,
+        },
+        {
+            "what": "system",
+            "command": "./smoke.sh",
+            "digest": sha("./smoke.sh"),
+            "exit": 0,
+            "head": HEAD,
+        },
+    ]
+    stay = {"outcomes": ["built", "unproven"]}
+    declared = {"tests": "./test.sh", "system": "./smoke.sh"}
+    message = result("built", proof=proof)
+    assert outcome_of("building", message, 0.0, stay, declared)["outcome"] == "built"  # type: ignore[index]
+    other = {**declared, "tests": "true"}
+    assert outcome_of("building", message, 0.0, stay, other)["outcome"] == "unproven"  # type: ignore[index]
+    assert outcome_of("building", message, 0.0, stay, {})["outcome"] == "unproven"  # type: ignore[index]
+    # A declared command longer than what an entry keeps of it: the whole command's digest, so
+    # an entry whose kept start matches but which ran another command is unproven.
+    whole = "./test.sh " + "x" * 300
+    cut = [{**proof[0], "command": whole[:200], "digest": sha(whole[:200])}, proof[1]]
+    longer = {**declared, "tests": whole}
+    got = outcome_of("building", result("built", proof=cut), 0.0, stay, longer)
+    assert got is not None and got["outcome"] == "unproven"
+    ran = [{**proof[0], "command": whole[:200], "digest": sha(whole)}, proof[1]]
+    got = outcome_of("building", result("built", proof=ran), 0.0, stay, longer)
+    assert got is not None and got["outcome"] == "built"
+    # A model-printed entry (no exit), a malformed one, or one kind twice is no proof at all.
+    printed = [{"what": "tests", "command": "pytest", "output": "ok"}]
+    twice = [proof[0], proof[0]]
+    odd = [{**proof[0], "what": ["tests"]}, proof[1]]
+    for bad in (printed, twice, odd, {"what": "tests"}, "green"):
+        got = outcome_of("building", result("built", proof=bad), 0.0, stay, declared)
+        assert got is not None and got["outcome"] == "unproven", bad
+        assert got["detail"]["proof"] == [], bad
+
+
+def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_launched() -> None:
+    """Trust T2: a review launched after the item's last verdict (an unreviewed merge, or the
+    branch moving during that review and checks again) is told the commit that verdict saw,
+    read from the item's record, and reviews only the diff since; with no verdict yet, or a
+    verdict on this very head, it is the full review."""
+    with world() as w:
+        launcher = w.launcher()
+        w.verdicts["ITEM-2"] = "a" * 40
+        w.verdicts["ITEM-3"] = HEAD
+        for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3)):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", n, detail={"head": HEAD, "recorded": None}))
+        first, again, same = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3))
+        )
+    assert "since" not in first and "since" not in same
+    assert again["since"] == "a" * 40 and f"git diff {'a' * 40} HEAD" in again["text"]
+
+
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
     that takes unproven a bare built is unproven, and on one that takes replied a fix without
     answers leaves every finding to a person."""
-    proof = [{"what": "tests", "command": "pytest -q", "output": "3 passed"}]
+    proof = [
+        {"what": kind, "command": "x", "digest": "d", "exit": 0, "head": HEAD, "output": "ok"}
+        for kind in ("tests", "system")
+    ]
     building = {"outcomes": ["built", "unproven"]}
-    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t"}]
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
     fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}
     assert outcome_of("building", result("built"), 0.0, building) == {
         "outcome": "unproven",
@@ -2099,9 +2290,60 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     built = outcome_of("building", result("built", proof=proof), 0.0, building)
     assert built is not None and built["outcome"] == "built" and built["detail"]["proof"] == proof
     assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
+    # A fix without answers leaves every finding unanswered: each is a person's (audit S3).
     bare = outcome_of("fixing", result("fixed"), 0.0, fixing)
-    assert bare == {"outcome": "unresolved", "detail": {"head": HEAD, "unresolved": [0, 1]}}
-    answers = {"codes": "s,d", "reasons": {"0": "already so", "1": "no"}}
+    assert bare == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
+    }
+    plain = {**fixing, "findings": findings[:1], "head": HEAD}
+    assert outcome_of("fixing", result("no-change"), 0.0, plain) == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-"}, "unresolved": [0]},
+    }
+    # An older image's result is judged again the same way: unanswered or unsettled blocking
+    # findings are a person's; with every finding answered and the blocker fixed, it goes on.
+    legacy = result("unresolved", answers={"codes": "d,f"}, unresolved=[0])
+    assert outcome_of("fixing", legacy, 0.0, {**fixing, "head": "0" * 40}) == {
+        "outcome": "fixed",
+        "detail": {"head": HEAD, "answers": {"codes": "d,f"}},
+    }
+    legacy = result("unresolved", answers={"codes": "f,d"}, unresolved=[1])
+    assert outcome_of("fixing", legacy, 0.0, fixing)["detail"]["unresolved"] == [1]  # type: ignore[index]
+    # Prose in place of the codes is no answer.
+    prose = result("replied", answers={"codes": "see the log"})
+    judged = outcome_of("fixing", prose, 0.0, fixing)
+    assert judged == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
+    }
+    # Each code is judged for its finding: `u` answers a failing check, never a review finding,
+    # and a conflict names another finding handed in. Any other is no answer.
+    for codes, unresolved in (("u,f", [0]), ("c7,f", [0]), ("c0,f", [0]), ("c1,f", [])):
+        judged = outcome_of("fixing", result("replied", answers={"codes": codes}), 0.0, fixing)
+        assert judged is not None
+        assert judged["detail"].get("unresolved", []) == unresolved, codes
+        assert judged["outcome"] == ("unresolved" if unresolved else "replied"), codes
+    answers = {"codes": "s,s", "reasons": {"0": "already so", "1": "so too"}}
     got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
     assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
     assert outcome_of("fixing", result("fixed"), 0.0, {})["outcome"] == "fixed"  # type: ignore[index]
+
+
+def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> None:
+    """An older worker image tags findings by its own list; the stay's table (level 9
+    `blocking`) decides which other kinds block, so a kind it does not list is no person's. A
+    security or data-loss finding keeps its kind whatever the table lists: no scope sets it
+    aside (audit of 2026-12-07, S3)."""
+    found = [
+        {"key": "a", "text": "t", "kind": "data-loss"},
+        {"key": "b", "text": "t", "kind": "security"},
+        {"key": "c", "text": "t", "kind": "performance"},
+    ]
+    stay = {"recorded": None, "blocking": ["security"]}
+    got = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, stay)
+    assert got is not None
+    assert got["detail"]["findings"] == [found[0], found[1], {"key": "c", "text": "t"}]
+    # A stay that does not say (before level 9) keeps the worker's tags.
+    old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
+    assert old is not None and old["detail"]["findings"] == found

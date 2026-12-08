@@ -316,7 +316,36 @@ EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
+# The head to merge is not the commit the item's last review saw, nor that commit with only merges
+# of the base on top (trust T2): the commits since go to a review of their own diff.
+UNREVIEWED = "unreviewed"
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
+# The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
+# the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
+# and the base's output a red-on-base wait records. Each is stored nested under an `output` key
+# (`{"check_log": {"output": ...}}`), which every release's listItemRuns filter withholds at any
+# depth, so a rollback to an earlier release (to fee0fc9, the floor) serves none of it. Records
+# 358f800 wrote hold them flat under the older keys, which `log_of` reads as well.
+CHECK_LOG, FIXER_LOG, BASE_LOG = "check_log", "fixer_log", "base_log"
+FLAT_LOGS = {CHECK_LOG: "check_output", FIXER_LOG: "fixer_output", BASE_LOG: "base_output"}
+
+
+def logged(output: Any) -> dict[str, Any]:
+    """A raw log as a detail stores it: under an `output` key (sy-ci-logs-withheld)."""
+    return {"output": output}
+
+
+def log_of(detail: Any, key: str) -> Any:
+    """The raw log `detail` holds under `key` (`CHECK_LOG`, `FIXER_LOG`, `BASE_LOG`), nested as
+    `logged` writes it or flat under the key 358f800 wrote; None when it holds none."""
+    if not isinstance(detail, Mapping):
+        return None
+    held = detail.get(key)
+    if isinstance(held, Mapping) and "output" in held:
+        return held["output"]
+    return detail.get(FLAT_LOGS[key])
+
+
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 RUNNING = "running"  # its answer when a run is in progress: not late (a `running` table)
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
@@ -589,6 +618,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             sent = {**detail, "blocking": list(rules.review[state.name])}
         # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
         offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
+        offers = offers or UNREVIEWED in state.next  # the merge adapter checks the review (T2)
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
@@ -868,6 +898,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == UNREVIEWED:
+                # Commits the last review did not see (T2): the next review is one of their diff
+                # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
+                # verify round of the earlier findings; its findings are the record from here.
+                recorded = None
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
                 # cause is output-unavailable, which the table puts to a person whatever a
@@ -890,8 +925,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     {
                         **carried,
                         **outcome[1],
-                        "check_output": detail.get("output"),
-                        "fixer_output": dict(outcome[1]),
+                        CHECK_LOG: logged(detail.get("output")),
+                        FIXER_LOG: logged(dict(outcome[1])),
                     },
                 )
             if state.queue and then:  # granted: on to the work the decision held

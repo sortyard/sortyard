@@ -20,10 +20,12 @@
 #                       and goes to the same wait. The waits give the slot back (slot =
 #                       "release"); the CI provider's outage is its own wait (waiting-on-ci),
 #                       which keeps the slot and goes back to the checks.
-#   building            the executor ends with local proof made in the worker: the project's
-#                       tests, and the changed system started and exercised (Postgres 16 and
-#                       helm are there, docker is not), each as {what, command, output};
-#                       recorded on the item. No proof: unproven, a person decides.
+#   building            the executor ends with local proof made in the worker: the worker
+#                       itself (never the model) runs the repository's declared proof commands,
+#                       its tests and the changed system started and exercised (Postgres 16 and
+#                       helm are there, docker is not), in a fresh checkout of the head it
+#                       pushes, and records each as {what, command, exit, head, output}. Both
+#                       must exit 0 on that head (T1). Otherwise: unproven, a person decides.
 #   checking            CI. Green: the one full review. Red: fixing-checks, a fix that must
 #                       commit (no-change: a person decides), then checking again; the review
 #                       is never skipped.
@@ -31,7 +33,9 @@
 #   fixing              one fix round. The fixer answers every finding: fixed (committed this
 #                       round), already-fixed or stale (with the code that does it), disagree
 #                       (why), conflicts-with (the other finding). A commit is fixed, answers
-#                       alone are replied; both go to checking-after-fix. A finding without a
+#                       alone are replied; both go to checking-after-fix, each only with the
+#                       worker's proof green on its head as a build's (T1), else unproven, a
+#                       person decides (fixing-checks too). A finding without a
 #                       valid answer, or a security or data-loss finding not fixed, already fixed
 #                       or stale, is unresolved: a person decides. Every other answer is recorded
 #                       on the item and does not block.
@@ -54,7 +58,13 @@
 #                       a fixer may answer a failing check unrelated-failure (with why): nothing
 #                       is pushed, and one decision, which the table never answers itself, carries
 #                       both outputs, the failed checks' and the fixer's (sy-red-on-base).
-#   merging             conflict: fixing; moved (the branch was brought up to date): CI after the
+#   merging             only the commit the item's last review gave its verdict on is merged,
+#                       or that commit with merges of the base alone on top (trust T2; the
+#                       merge adapter reads it from the item's record, and the merge records
+#                       it). Anything else is unreviewed: back to reviewing, for the diff since
+#                       that commit only, a full verdict (approved: merging; findings: one fix
+#                       round). One review per new diff, never a verify round. conflict: fixing;
+#                       moved (an older table's: the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
@@ -341,7 +351,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", unproven = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -349,14 +359,14 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking", no-change = "decision", unproven = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix" }
+next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", unreviewed = "reviewing" }
 
 # A wait on a named need: a failed probe's (its gap item), one found during the work
 # (missing-dependency), one a person added to the set, or model capacity. It holds no slot; it

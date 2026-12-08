@@ -12,6 +12,12 @@ A project's definition of a kind resolves to the project's latest version, else 
 else the image's file, which is returned byte for byte. Nothing is copied into the database
 until someone adopts a version.
 
+A version may hold no text and say instead that its scope follows the default
+(sy-definitions-follow-default, `follow = "default"`): a scope whose latest version says so
+resolves to the image's file as it is at that time, so a release's new default reaches it with
+no adoption, and an admission pins the default's record as for any version. A project that
+follows the default gets the image's file, not the workspace's version.
+
 The item workflow (`sortyard.kernel.item`) interprets a table at the rules level it was written
 for (the table's `version`) and keys some of its rules on the state names checking, reviewing
 and fixing. Until those rules are in the table, a table that drops or re-owns one of those
@@ -22,6 +28,7 @@ held to by `item.register`).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
@@ -42,12 +49,20 @@ from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
-#: repositories, secrets, services and check-limit, adopted per workspace or project. Its default
-#: is the item's lane file itself (an empty record): nothing changes until a set is adopted.
+#: repositories, secrets, services and check-limit. The lane's capability file is its only source
+#: (audit of 2026-12-07, S2): a set is never adopted, through the API or otherwise, and every
+#: item pins the default, the lane file itself (an empty record). A row a release before stored
+#: is never read.
 DEPENDENCY_SET = "dependency-set"
-#: Every kind the registry stores, the API serves and admission pins.
-KINDS = (STATE_TABLE, DECISION_POLICY, DEPENDENCY_SET)
-ALL_KINDS = KINDS
+#: The kinds the registry API serves and a scope adopts.
+KINDS = (STATE_TABLE, DECISION_POLICY)
+#: Every kind admission pins: a dependency set always as the default (the lane file).
+ALL_KINDS = (*KINDS, DEPENDENCY_SET)
+#: Why a dependency set is refused adoption.
+LANE_FILE_ONLY = (
+    "a dependency set is not adopted: the lane's capability file is its only source"
+    " (audit of 2026-12-07, S2)"
+)
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
 #: The rules levels a stored table is admitted from: every level the workflow reads.
@@ -81,6 +96,12 @@ def adoptable() -> tuple[int, ...]:
 NAME = "item"
 #: The ledger and audit object kind of an adoption.
 OBJECT_KIND = "workflow"
+#: What a version that holds no text may follow instead: the image's default.
+FOLLOW_DEFAULT = "default"
+FOLLOWS = (FOLLOW_DEFAULT,)
+#: The kinds a scope can follow the default of: the table and the policy. The image's dependency
+#: set is no set at all (the lane's file), which no stored text says to an earlier release.
+FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
 
 
 class Refused(ValueError):
@@ -105,6 +126,10 @@ class Definition:
     adopted_by: Mapping[str, Any] | None = None
     adopted_at: datetime | None = None
     reason: str | None = None
+    #: On a stored version that holds no text: what its scope follows (`"default"`).
+    follow: str | None = None
+    #: On a resolved default: the stored version whose scope chose to follow it, if one did.
+    via: Definition | None = None
 
     def ref(self) -> Doc:
         """Which definition this is: kind, scope, project and version."""
@@ -116,14 +141,28 @@ class Definition:
         }
 
     def doc(self) -> Doc:
-        at = self.adopted_at
         return {
             **self.ref(),
             "text": self.text,
             "adopted_by": dict(self.adopted_by) if self.adopted_by is not None else None,
-            "adopted_at": at.astimezone(UTC).isoformat().replace("+00:00", "Z") if at else None,
+            "adopted_at": _when(self.adopted_at),
             "reason": self.reason,
+            "follow": self.follow,
+            "followed_by": (
+                {
+                    **self.via.ref(),
+                    "adopted_by": dict(self.via.adopted_by) if self.via.adopted_by else None,
+                    "adopted_at": _when(self.via.adopted_at),
+                    "reason": self.via.reason,
+                }
+                if self.via is not None
+                else None
+            ),
         }
+
+
+def _when(at: datetime | None) -> str | None:
+    return at.astimezone(UTC).isoformat().replace("+00:00", "Z") if at else None
 
 
 def _image_table() -> states.StateTable:
@@ -327,23 +366,41 @@ def definition_id(kind: str, workspace: str, project: str | None) -> str:
     return f"{kind}/project/{project}" if project is not None else f"{kind}/workspace/{workspace}"
 
 
+def _stored(kind: str, text: str, record: Doc, follow: str | None) -> Doc:
+    """What a version's row keeps of its text. A version that follows the default keeps, beside
+    `follow`, the default's text and record as they are when it is adopted: a release before
+    follow (an older replica in a rollout, or after a rollback) ignores `follow` and reads the
+    row as a copy of that default, which it admits under, rather than an empty text it refuses.
+    This release resolves such a version to the default as it is now and never reads the copy."""
+    if follow is None:
+        return {"text": text, "record": record}
+    now = default(kind)
+    return {"text": now.text, "record": dict(now.record), "follow": follow}
+
+
 def _definition(row: Mapping[str, Any]) -> Definition:
     doc = row["doc"]
     project = doc.get("project_id")
+    follows = doc.get("follow") is not None
     return Definition(
         doc["kind"],
         "project" if project is not None else "workspace",
         project,
         int(doc["version"]),
-        doc["text"],
-        doc["record"],
+        # A version that follows the default holds no text of its own: what its row keeps under
+        # text and record is the copy an earlier release reads (see `_adopt`), not this one's.
+        "" if follows else doc["text"],
+        {} if follows else doc["record"],
         doc["adopted_by"],
         row["recorded_at"],
         doc.get("reason"),
+        doc.get("follow"),
     )
 
 
 def _rows(conn: Conn, workspace: str, kind: str, project: str | None, tail: str, *args: Any) -> Any:
+    if kind == DEPENDENCY_SET:  # never read: the lane file is the only source (audit S2)
+        return []
     with conn.cursor(row_factory=dict_row) as cursor:
         ident = definition_id(kind, workspace, project)
         return cursor.execute(_COLUMNS + tail, (workspace, ident, *args)).fetchall()
@@ -369,41 +426,66 @@ def latest(conn: Conn, workspace: str, kind: str, project: str | None = None) ->
 
 def resolve(conn: Conn, workspace: str, kind: str, project: str | None) -> Definition:
     """The definition of `kind` that applies to `project`: the project's latest version, else
-    the workspace's, else the image's."""
-    if project is not None:
-        found = latest(conn, workspace, kind, project)
-        if found is not None:
-            return found
-    return latest(conn, workspace, kind) or default(kind)
+    the workspace's, else the image's. A latest version that follows the default resolves to
+    the image's (as it is now), which names that version as `via`. A dependency set is always
+    the default: the lane file (S2)."""
+    if kind == DEPENDENCY_SET:
+        return default(kind)
+    found = latest(conn, workspace, kind, project) if project is not None else None
+    if found is None:
+        found = latest(conn, workspace, kind)
+    if found is None:
+        return default(kind)
+    if found.follow == FOLLOW_DEFAULT:
+        return dataclasses.replace(default(kind), via=found)
+    return found
 
 
 def adopt(
     conn: Conn,
     workspace: str,
     kind: str,
-    text: str,
+    text: str | None,
     *,
     actor: Doc,
     project: str | None = None,
     reason: str | None = None,
+    follow: str | None = None,
 ) -> tuple[Definition, bool]:
-    """Adopt `text` as the next version of `kind` in a scope. Returns the version and whether it
-    was made: the same text, adopter and reason as the scope's latest version make none and
-    return that one, so a repeated request adopts once; any other adoption is a version of its
-    own. Refused (and nothing written) when the text breaks a rule.
+    """Adopt `text` as the next version of `kind` in a scope, or, with `follow="default"` and
+    no text, a version that says the scope follows the image's default. Returns the version and
+    whether it was made: the same text (or follow), adopter and reason as the scope's latest
+    version make none and return that one, so a repeated request adopts once; any other
+    adoption is a version of its own. Refused (and nothing written) when the text breaks a rule.
 
     The row, the audit entry and the ledger Event are written together or not at all.
     The caller has checked that `project`, when given, is a project of `workspace`."""
-    errors, record = check(kind, text)
-    if errors:
-        raise Refused(errors)
-    assert record is not None
+    if kind == DEPENDENCY_SET:
+        raise Refused([LANE_FILE_ONLY])
+    if follow is not None:
+        if kind not in ALL_KINDS:
+            raise ValueError(f"kind is one of {list(ALL_KINDS)}")
+        if follow not in FOLLOWS or text is not None:
+            raise Refused(
+                [f"follow is one of {list(FOLLOWS)}, and a version that follows holds no text"]
+            )
+        if kind not in FOLLOWABLE:
+            raise Refused([f"a {kind} does not follow the default: {list(FOLLOWABLE)} do"])
+        text, record = "", {}
+    else:
+        if text is None:
+            raise Refused(["a version holds a text or follows the default"])
+        errors, checked = check(kind, text)
+        if errors:
+            raise Refused(errors)
+        assert checked is not None
+        record = checked
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
-        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
     with conn.transaction():
-        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
 
 
 def _adopt(
@@ -415,6 +497,7 @@ def _adopt(
     actor: Doc,
     project: str | None,
     reason: str | None,
+    follow: str | None = None,
 ) -> tuple[Definition, bool]:
     ident = definition_id(kind, workspace, project)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
@@ -422,6 +505,7 @@ def _adopt(
     if (
         current is not None
         and current.text == text
+        and current.follow == follow
         and current.adopted_by == dict(actor)
         and current.reason == reason
     ):
@@ -435,8 +519,7 @@ def _adopt(
         "kind": kind,
         "name": NAME,
         **({"project_id": project} if project is not None else {}),
-        "text": text,
-        "record": record,
+        **_stored(kind, text, record, follow),
         "adopted_by": dict(actor),
         **({"reason": reason} if reason else {}),
     }
@@ -457,9 +540,9 @@ def _adopt(
         action="create",
         transition="adopt",
         before=None,
-        after=adopted.ref(),
+        after=(after := {**adopted.ref(), **({"follow": follow} if follow is not None else {})}),
         reason=reason,
-        facts=adopted.ref(),
+        facts=after,
     )
     return adopted, True
 
@@ -473,10 +556,3 @@ def table_of(definition: Definition) -> states.StateTable:
 def policy_of(definition: Definition) -> policy.Policy:
     assert definition.kind == DECISION_POLICY
     return policy.from_record(definition.record)
-
-
-def lane_of(lane: capabilities.Lane, definition: Definition) -> capabilities.Lane:
-    """The lane an item runs on under a dependency-set definition: the lane file, its
-    dependencies replaced by an adopted set's (the default's empty record replaces nothing)."""
-    assert definition.kind == DEPENDENCY_SET
-    return capabilities.with_set(lane, definition.record)

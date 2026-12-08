@@ -55,6 +55,36 @@ _UNNAMED = frozenset({WORKER_IMAGE, RUNNER_POOL})
 _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
+# A branch name a lane's bases may list: one `git check-ref-format --branch` takes. Any other
+# character is allowed, non-ASCII ones too; git refuses control characters, space, ~ ^ : ? * [ \,
+# `..`, `@{`, a component that is empty, starts with `.` or ends with `.lock`, a name that
+# ends with `.`, and a branch that starts with `-` or is HEAD. `@` alone is a branch git takes
+# (`git check-ref-format --branch @`, refs/heads/@).
+_REF_REFUSED = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
+
+
+def branch_name(name: object) -> bool:
+    """Whether `name` is a branch name git takes (`git check-ref-format --branch`): text that
+    is valid UTF-8 (no unpaired surrogate) and passes git's rules. Anything else (None, a
+    number) is not."""
+    if not isinstance(name, str):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return _branch(name)
+
+
+def _branch(name: str) -> bool:
+    if name == "HEAD" or name.startswith("-") or name.endswith("."):
+        return False
+    parts = name.split("/")
+    return not _REF_REFUSED.search(name) and all(
+        part and not part.startswith(".") and not part.endswith(".lock") for part in parts
+    )
+
+
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 # A data need names an absolute path, no `..` part, no empty part: the probe has no clone, and
 # the agent runs in one, so a relative path would be read from two places.
@@ -64,10 +94,10 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}
+    | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
-    "repositories": frozenset({"name", "workflow-files", "checks"}),
+    "repositories": frozenset({"name", "workflow-files", "checks", "proof"}),
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
@@ -139,6 +169,74 @@ class Repository:
     name: str
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
+    #: The commands that prove a change works (T1), which the worker, not the model, runs in the
+    #: sandbox on the commit it pushes; None when the repository declares none.
+    proof: Proof | None = None
+
+
+@dataclass(frozen=True)
+class Proof:
+    """A repository's proof commands (T1): `tests` runs its tests, `system` starts the changed
+    system and exercises it (a smoke). Each is one shell command (`sh -c`), run by the worker in
+    a fresh checkout of the head it pushes, inside the lane's worker; `seconds` bounds the two
+    together. Never a deployed environment: the proof is local (owner intent I118)."""
+
+    tests: str
+    system: str
+    seconds: int = 900
+
+
+#: The proof's limit in seconds when the file gives none, and the most it may give.
+PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
+PROOF_KINDS = ("tests", "system")
+
+
+def proven(proof: Any, head: str) -> bool:
+    """Whether `proof` (a worker result's `proof`, as the worker records it) shows that the
+    worker ran each proof command on `head` and that each exited 0 (T1). A proof a model printed
+    carries no exit status and no head of the worker's: it is never proof."""
+    if not isinstance(proof, list) or not proof:
+        return False
+    kinds = set()
+    for entry in proof:
+        if not isinstance(entry, Mapping):
+            return False
+        code, what = entry.get("exit"), entry.get("what")
+        if type(code) is not int or code != 0 or entry.get("head") != head:
+            return False
+        if not isinstance(what, str) or what in kinds:  # one entry of each kind
+            return False
+        kinds.add(what)
+    return kinds >= set(PROOF_KINDS)
+
+
+def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
+    """One `[[repositories]]` entry of a lane file (or a dependency set) as a `Repository`."""
+    workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
+    if not isinstance(workflow_files, bool):
+        raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
+    checks = entry.get("checks")
+    if checks is not None and not (
+        isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
+    ):
+        raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
+    proof, raw = None, entry.get("proof")
+    if raw is not None:
+        if not isinstance(raw, Mapping) or set(raw) - {*PROOF_KINDS, "seconds"}:
+            why = "proof is a table of tests, system (commands) and seconds"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        commands = [raw.get(kind) for kind in PROOF_KINDS]
+        if not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in commands):
+            why = "proof gives both tests and system, each a command"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        seconds = raw.get("seconds", PROOF_SECONDS)
+        if type(seconds) is not int or not 0 < seconds <= PROOF_MAX_SECONDS:
+            why = f"proof seconds is a whole number from 1 to {PROOF_MAX_SECONDS}"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
+    return Repository(
+        entry["name"], workflow_files, None if checks is None else tuple(checks), proof
+    )
 
 
 @dataclass(frozen=True)
@@ -160,6 +258,8 @@ class Lane:
     version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
+    #: The only base branches its items may name (SY-LANE-BASE-ALLOWLIST); none named, any.
+    bases: tuple[str, ...] = ()
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -285,17 +385,7 @@ def load(text: str) -> Lane:
             raise _fail("no-optional-credentials", lane, f"secret {secret['name']!r} {why}")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", lane):
-        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
-        if not isinstance(workflow_files, bool):
-            raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
-        checks = entry.get("checks")
-        if checks is not None and not (
-            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
-        ):
-            raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
-        repositories[entry["name"]] = Repository(
-            entry["name"], workflow_files, None if checks is None else tuple(checks)
-        )
+        repositories[entry["name"]] = _repository(entry, lane)
     slots = raw.get("slots", 1)
     if type(slots) is not int or slots < 1:
         raise _fail("malformed-file", lane, f"slots must be a whole number above 0, not {slots!r}")
@@ -304,6 +394,10 @@ def load(text: str) -> Lane:
     ids = [p if isinstance(p, str) else "" for p in projects] if isinstance(projects, list) else []
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
+    bases = raw.get("bases", ())  # when given, distinct branch names, at least one
+    names = [b if isinstance(b, str) else "" for b in bases] if isinstance(bases, list) else []
+    if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
+        raise _fail("malformed-file", lane, f"bases must be distinct branch names: {bases!r}")
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -324,6 +418,7 @@ def load(text: str) -> Lane:
         version=1,
         slots=slots,
         projects=tuple(projects),
+        bases=tuple(bases),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
@@ -392,17 +487,7 @@ def load_set(raw: Mapping[str, Any]) -> DependencySet:
             raise _fail("no-optional-credentials", _SET, f"secret {secret['name']!r} {why}")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", _SET):
-        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
-        if not isinstance(workflow_files, bool):
-            raise _fail("malformed-file", _SET, f"{where}: workflow-files is a boolean")
-        checks = entry.get("checks")
-        if checks is not None and not (
-            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
-        ):
-            raise _fail("malformed-file", _SET, f"{where}: checks is a list of names")
-        repositories[entry["name"]] = Repository(
-            entry["name"], workflow_files, None if checks is None else tuple(checks)
-        )
+        repositories[entry["name"]] = _repository(entry, _SET)
     services = tuple(entry["name"] for entry in _entries(raw, "services", _SET))
     named = {REPOSITORY: repositories, SECRET: [s["name"] for s in secrets], SERVICE: services}
     defaults = raw.get("defaults", [])

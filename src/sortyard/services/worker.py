@@ -62,6 +62,13 @@ GitHub token:
   review pinned to a head (the brief's `head`) whose branch has moved past it by the time the
   agent ends reports `moved`, not its verdict: the verdict would be for a stale commit.
 
+A Job whose brief asks for proof and carries the repository's proof commands (`proof_run`, T1)
+runs a fourth step, `sortyard-worker proof`, in a container with no secret and no view of the
+workspace: the agent container's entry point hands it the committed head as a sealed bundle
+once the agent has ended, it runs each command in a fresh checkout of that head, and `push`
+reads its sealed result (`_with_proof`): built, fixed or replied only when both exited 0 on the
+pushed head, else unproven. What the agent says of a proof is not read.
+
 What anything the agent command starts cannot do (SY-DEC-012 in DECISIONS.md): write the
 sentinel or the answer. It runs as the entry point's user and can write every file of the
 workspace, so the sentinel is not trusted for being a file there: it is trusted for the
@@ -139,7 +146,9 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from sortyard import redaction
 from sortyard.kernel import scope as scopes
+from sortyard.kernel.capabilities import PROOF_KINDS, PROOF_SECONDS, proven
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -285,7 +294,8 @@ def _verdict(
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    found = _ordered([_finding(f, TEXT_LIMIT, blocking) for f in findings], scope, repository)
+    found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
+    found = _ordered(found, scope, repository, blocking)
     kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
     result: dict[str, Any] = {
         "outcome": "findings",
@@ -301,9 +311,11 @@ def _verdict(
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
     inside = [f for f in found if _inside(f, scope, repository)]
-    left = sum("kind" in f for f in inside) - sum("kind" in f for f in kept if f in inside)
+    left = sum(_blocks(f, blocking) for f in inside)
+    left -= sum(_blocks(f, blocking) for f in kept if f in inside)
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
-        more = f"{left + ('kind' in kept[-1])} more {' or '.join(blocking)} findings did not fit"
+        count = left + _blocks(kept[-1], blocking)
+        more = f"{count} more {' or '.join(blocking)} findings did not fit"
         kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
@@ -323,14 +335,16 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
-    `limit` characters, and its kind when that is one that blocks a verify round."""
+    `limit` characters, and its kind when that is one that blocks a verify round, or a security
+    or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": text.strip()[:limit]}
-    if isinstance(finding, Mapping) and finding.get("kind") in blocking:
+    kind = finding.get("kind") if isinstance(finding, Mapping) else None
+    if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
@@ -344,12 +358,22 @@ def _inside(finding: Mapping[str, Any], scope: Mapping[str, Any] | None, reposit
     return scope is None or scopes.inside(scope, repository, finding)
 
 
+def _blocks(finding: Mapping[str, Any], blocking: Sequence[str]) -> bool:
+    """Whether a packed finding is of a kind that blocks the item's review (its table's)."""
+    return finding.get("kind") in blocking
+
+
 def _ordered(
-    found: list[dict[str, str]], scope: Mapping[str, Any] | None, repository: str
+    found: list[dict[str, str]],
+    scope: Mapping[str, Any] | None,
+    repository: str,
+    blocking: Sequence[str],
 ) -> list[dict[str, str]]:
     """`found` in the order it is packed: inside the scope before outside it, and in each the
     blocking ones before the others."""
-    return sorted(found, key=lambda f: (not _inside(f, scope, repository), "kind" not in f))
+    return sorted(
+        found, key=lambda f: (not _inside(f, scope, repository), not _blocks(f, blocking))
+    )
 
 
 def _bytes(finding: Mapping[str, Any]) -> int:
@@ -405,7 +429,8 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    found = _ordered([_finding(f, TEXT_LIMIT, blocking_kinds) for f in new], scope, repository)
+    found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
+    found = _ordered(found, scope, repository, blocking_kinds)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
@@ -415,7 +440,7 @@ def _verified(
             break
         room -= _bytes(finding)
         placed.append(finding)
-    blocking = [f for f in found if "kind" in f and _inside(f, scope, repository)]
+    blocking = [f for f in found if _blocks(f, blocking_kinds) and _inside(f, scope, repository)]
     left = sum(f not in placed for f in blocking)
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
     if left:
@@ -470,6 +495,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         except WorkerError:
             with contextlib.suppress(WorkerError):
                 git("fetch", "--quiet", "--no-tags", url, since, cwd=origin, url=url)
+        if not isinstance(brief.get("recorded"), list):  # a review of the diff since (T2)
+            try:  # its baseline is what it reviews against: without it, no review
+                git("cat-file", "-e", f"{since}^{{commit}}", cwd=origin)
+            except WorkerError as error:
+                raise WorkerError(f"the reviewed commit {since} cannot be read") from error
     # No hard links: the agent must not hold the bare clone's own object files.
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
@@ -498,6 +528,17 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         _put(work / CHANGES, _continued(brief, origin, base, seen))
     key = secrets.token_hex(32)
     record = {"before": before, "seen": seen, "key": key, "continued": continued}
+    record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
+    # A Job that proves (T1): the agent seals its hand-off with one key, and the proof container
+    # its result with another, which `push` reads here; the proof container's copies are in a
+    # volume only it and this container mount.
+    keys = os.environ.get(PROOF_KEYS_ENV)
+    if keys and brief.get("proof") and isinstance(brief.get("proof_run"), Mapping):
+        hand_key, proof_key = secrets.token_hex(32), secrets.token_hex(32)
+        record["proof_key"] = proof_key
+        _put(pathlib.Path(keys) / "hand", hand_key)
+        _put(pathlib.Path(keys) / "proof", proof_key)
+        _put(work / HAND_KEY, hand_key)
     (state / RECORD).write_text(json.dumps(record))
     _put(work / KEY, key)
     return {"outcome": "cloned", "head": before}
@@ -866,6 +907,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
     key = (work / KEY).read_text()
     (work / KEY).unlink()
+    handoff = _handoff_dir()
+    hand_key = ""
+    with contextlib.suppress(FileNotFoundError):  # the key the bundle is sealed with (T1)
+        hand_key = (work / HAND_KEY).read_text()
+        (work / HAND_KEY).unlink()
     limit, grace = _budget(brief, work)
     changes = ""
     with contextlib.suppress(FileNotFoundError):  # a fix's earlier rounds, which `clone` read
@@ -888,9 +934,281 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
+        # The proof is the worker's (T1), run in the `proof` container, which holds no secret
+        # and never sees this workspace: once the agent and all it started are gone, the
+        # committed head goes to it as a bundle, sealed with a key the agent could not read.
+        if handoff is not None and hand_key:
+            _hand_off(work, handoff, hand_key, status)
         sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
+
+
+# The proof the worker runs (T1), in its own container (`proof`): no secret, no lane variable,
+# no view of the agent's workspace. The agent container's entry point hands it the committed head
+# as a git bundle in the `handoff` volume, sealed with a key `clone` gave both (the agent could not
+# read it); the proof seals its result with another key `clone` gave it and `push`.
+HANDOFF_ENV, PROOF_KEYS_ENV, PROOF_WORK_ENV = (
+    "SORTYARD_HANDOFF",
+    "SORTYARD_PROOF_KEYS",
+    "SORTYARD_PROOF_WORK",
+)
+HAND_KEY, BUNDLE, READY, PROVED = "hand-key", "head.bundle", "ready", "proof.json"
+# The seconds before the Job's deadline from which `push` no longer waits for the proof: what it
+# keeps to push the work all the same (half the launcher's PUSH_MARGIN).
+PROOF_PUSH_SECONDS = 150
+# The end of each command's output that is kept (characters, masked with the one redaction of S1
+# before it is cut), the bytes held of it as it runs, the exit status given a command stopped when
+# the proof's seconds ran out (as timeout(1) gives it) or one that could not be run.
+PROOF_TAIL, PROOF_READ, PROOF_TIMEOUT, PROOF_UNRUN = 1500, 1 << 16, 124, 127
+# The only variables a proof command gets: never the agent's (its model credentials, a lane
+# secret), only what a shell needs, and a home and temporary directory of its own.
+PROOF_ENV = ("PATH", "LANG", "LC_ALL", "TZ")
+
+
+def _handoff_dir() -> pathlib.Path | None:
+    handoff = os.environ.get(HANDOFF_ENV)
+    return pathlib.Path(handoff) if handoff else None
+
+
+def _wipe(directory: pathlib.Path) -> bool:
+    """Empty `directory` of whatever is in it, links not followed, directories made writable
+    first (what a command left read-only); whether it is empty after."""
+    for entry in list(directory.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            with contextlib.suppress(OSError):
+                os.chmod(entry, stat.S_IRWXU)  # before it is walked: one left unreadable
+            for root, dirs, _ in os.walk(entry):
+                for name in [root, *(os.path.join(root, d) for d in dirs)]:
+                    with contextlib.suppress(OSError):
+                        if not os.path.islink(name):
+                            os.chmod(name, stat.S_IRWXU)
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                entry.unlink()
+    return not any(directory.iterdir())
+
+
+def _hand_off(work: pathlib.Path, handoff: pathlib.Path, hand_key: str, status: str) -> None:
+    """Give the proof container the agent's committed head (T1): the handoff volume is emptied
+    of whatever the agent put there, then holds the bundle of the head and `ready`, sealed with
+    `hand_key`. A run that did not end with status 0 hands nothing: `ready` says so."""
+    _wipe(handoff)
+    said: dict[str, Any] = {"status": status, "head": "", "bundle": ""}
+    if status == "0" and hand_key:
+        try:
+            head = git("rev-parse", "--verify", "HEAD^{commit}", cwd=work / CLONE_DIR)
+            git("bundle", "create", "--quiet", str(handoff / BUNDLE), "HEAD", cwd=work / CLONE_DIR)
+            data = (handoff / BUNDLE).read_bytes()
+            said.update(head=head, bundle=hashlib.sha256(data).hexdigest())
+        except (WorkerError, OSError) as error:
+            said["status"] = f"no bundle: {redaction.masked(str(error))[:200]}"
+    said["seal"] = _mac(hand_key, said)
+    _put(handoff / READY, json.dumps(said))
+
+
+def _mac(key: str, said: Mapping[str, Any]) -> str:
+    body = json.dumps({k: v for k, v in said.items() if k != "seal"}, sort_keys=True).encode()
+    return hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
+
+
+def _sealed_by(key: str, said: Any) -> bool:
+    return (
+        bool(key)
+        and isinstance(said, Mapping)
+        and isinstance(said.get("seal"), str)
+        and hmac.compare_digest(str(said["seal"]).encode(), _mac(key, said).encode())
+    )
+
+
+def _read_json(path: pathlib.Path) -> Any:
+    """A JSON file read without following a link or blocking on what was put there; None for
+    anything else."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            return json.loads(file.read(SENTINEL_LIMIT))
+    except (OSError, ValueError):
+        return None
+
+
+def _unrun(kind: str, spec: Mapping[str, Any], why: str, head: str = "") -> dict[str, Any]:
+    """A proof entry for a command that did not run: never green."""
+    command = str(spec.get(kind) or "")[:PROOF_COMMAND]
+    output = redaction.masked(why)[-PROOF_TAIL:]
+    return {"what": kind, "command": command, "exit": PROOF_UNRUN, "head": head, "output": output}
+
+
+def prove(brief: Mapping[str, Any]) -> dict[str, Any]:
+    """`sortyard-worker proof` (T1): wait for the head the agent container hands off, then run
+    each of the repository's proof commands in a fresh checkout of that head of its own, and
+    seal the result for `push`. Before any command runs, its keys are taken out of their files
+    and the handoff is emptied, so nothing a command runs can read a key, the bundle or what the
+    agent left; the entry point is not dumpable and runs commands with no-new-privileges."""
+    given = brief.get("proof_run")
+    spec: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
+    keys = pathlib.Path(os.environ[PROOF_KEYS_ENV])
+    handoff, scratch = _handoff_dir(), pathlib.Path(os.environ[PROOF_WORK_ENV])
+    assert handoff is not None
+    hand_key, proof_key = (keys / "hand").read_text(), (keys / "proof").read_text()
+    _wipe(keys)
+    libc = ctypes.CDLL(None, use_errno=True)
+    for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
+        if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
+            raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
+    while not _sealed_by(hand_key, ready := _read_json(handoff / READY)):
+        time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
+    proof: list[dict[str, Any]] = []
+    head = str(ready.get("head") or "")
+    if ready.get("status") == "0" and head:  # else nothing to prove: `push` fails it anyway
+        proof = _proof_of(spec, handoff, scratch, scratch / "head.git", head, ready)
+    result = {"proof": proof, "head": head}
+    _put(handoff / PROVED, json.dumps({**result, "seal": _mac(proof_key, result)}))
+    return {"outcome": "proved", "head": head, "kinds": [p["what"] for p in proof]}
+
+
+def _proof_of(
+    spec: Mapping[str, Any],
+    handoff: pathlib.Path,
+    scratch: pathlib.Path,
+    origin: pathlib.Path,
+    head: str,
+    ready: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """The proof of the handed-off head; a failure of the proof itself is unproven, sealed all
+    the same, so `push` never waits on a proof that will not come."""
+    try:
+        data = (handoff / BUNDLE).read_bytes()  # held here: each command's checkout is made anew
+        if hashlib.sha256(data).hexdigest() != ready.get("bundle"):
+            raise WorkerError("the handed-off bundle is not the one sealed")
+        return _run_proof(spec, data, handoff, scratch, head)
+    except Exception as error:  # the proof failed itself: unproven, never a lost result
+        why = f"not run: {type(error).__name__}: {error}"
+        return [_unrun(kind, spec, why, head) for kind in PROOF_KINDS]
+
+
+def _checkout(data: bytes, place: pathlib.Path, head: str) -> None:
+    """A checkout of `head` at `place`, made from the bundle's bytes alone."""
+    origin = place / "head.git"
+    origin.mkdir(parents=True)
+    git("init", "--quiet", "--bare", ".", cwd=origin)
+    (place / BUNDLE).write_bytes(data)
+    git("fetch", "--quiet", "--no-tags", str(place / BUNDLE), "HEAD", cwd=origin)
+    if git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin) != head:
+        raise WorkerError("the bundle's head is not the one sealed")
+    git("update-ref", "refs/heads/proven", head, cwd=origin)
+    git("clone", "--quiet", "--no-hardlinks", "--no-checkout", str(origin), str(place / "tree"),
+        cwd=place)  # fmt: skip
+    git("checkout", "--quiet", "--detach", head, cwd=place / "tree")
+    shutil.rmtree(origin)
+    (place / BUNDLE).unlink()
+
+
+def _run_proof(
+    spec: Mapping[str, Any], data: bytes, handoff: pathlib.Path, scratch: pathlib.Path, head: str
+) -> list[dict[str, Any]]:
+    """Each proof command in a checkout of `head` made for it alone from the bundle held in
+    memory, after the handoff and this container's directory are emptied (one command, or what
+    the agent put in the handoff, cannot change what the next runs on), with a home and
+    temporary directory of its own and only `PROOF_ENV` of this environment, within the proof's
+    seconds together."""
+    seconds = spec.get("seconds")
+    seconds = seconds if type(seconds) is int and seconds > 0 else PROOF_SECONDS
+    until = time.monotonic() + seconds
+    proof = []
+    for kind in PROOF_KINDS:
+        command = spec.get(kind)
+        if not isinstance(command, str) or not command.strip():
+            proof.append(_unrun(kind, spec, "the lane declares no command for it", head))
+            continue
+        if not (_wipe(handoff) and _wipe(scratch)):
+            proof.append(_unrun(kind, spec, "what was left before it could not be cleared", head))
+            continue
+        place = scratch / kind
+        try:
+            _checkout(data, place, head)
+        except (WorkerError, OSError) as error:
+            proof.append(_unrun(kind, spec, f"no checkout: {error}", head))
+            continue
+        home = place / "home"
+        (home / "tmp").mkdir(parents=True)
+        env = {name: os.environ[name] for name in PROOF_ENV if name in os.environ}
+        env.update(HOME=str(home), TMPDIR=str(home / "tmp"))
+        code, output = _proof_run(command, place / "tree", env, _left(until))
+        tail = redaction.masked(output)[-PROOF_TAIL:]  # masked whole, then cut (S1)
+        entry = {"what": kind, "command": command[:PROOF_COMMAND], "exit": code, "head": head}
+        entry["digest"] = hashlib.sha256(command.encode()).hexdigest()  # the whole command
+        proof.append({**entry, "output": tail})
+    return proof
+
+
+def _proof_run(
+    command: str, cwd: pathlib.Path, env: dict[str, str], limit: float | None
+) -> tuple[int, str]:
+    """Run one proof command (`sh -c`) to its exit or `limit`: its exit status (128 + N for
+    signal N, `PROOF_TIMEOUT` when stopped at the limit) and what it printed, standard error
+    included (its last `PROOF_READ` bytes). Every process it left is killed before the next one
+    runs."""
+    kept = bytearray()
+    try:
+        child = subprocess.Popen(
+            ["sh", "-c", command],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except OSError as error:
+        return PROOF_UNRUN, f"could not be run: {error}"
+
+    def read() -> None:
+        assert child.stdout is not None
+        while chunk := os.read(child.stdout.fileno(), PROOF_READ):
+            kept.extend(chunk)
+            del kept[: max(0, len(kept) - PROOF_READ)]
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    code: int | None
+    try:
+        code = child.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        code = None
+    _kill_descendants()  # what it left (a server the smoke started) holds the output open
+    child.wait()
+    reader.join(timeout=REAP_SECONDS)
+    text = kept.decode(errors="replace")
+    if code is None:
+        return PROOF_TIMEOUT, text + "\n[stopped: the proof ran out of its seconds]"
+    return (128 - code if code < 0 else code), text
+
+
+def _proved(brief: Mapping[str, Any], record: Mapping[str, Any]) -> list[Any]:
+    """The proof the `proof` container sealed (T1), waited for until the time kept to push
+    (`PROOF_PUSH_SECONDS` before the Job's deadline, counted from when `clone` began); anything
+    else at that path is passed over (the real one replaces it). None by then: a proof that did
+    not come, unproven, so committed work is still pushed and a person decides."""
+    handoff = _handoff_dir()
+    given = brief.get("proof_run")
+    spec: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
+    if handoff is None:
+        return [_unrun(kind, spec, "the Job has no handoff volume") for kind in PROOF_KINDS]
+    deadline = brief.get("limit_seconds")
+    began = record.get("began")
+    stop = None
+    if type(deadline) is int and isinstance(began, int | float):
+        stop = float(began) + deadline - PROOF_PUSH_SECONDS
+    while stop is None or time.time() < stop:
+        said = _read_json(handoff / PROVED)
+        good = isinstance(said, Mapping) and isinstance(said.get("proof"), list)
+        if good and _sealed_by(str(record["proof_key"]), said):
+            return list(said["proof"])
+        time.sleep(POLL_SECONDS)
+    return [_unrun(kind, spec, "the proof container gave no sealed result in time")
+            for kind in PROOF_KINDS]  # fmt: skip
 
 
 def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
@@ -945,7 +1263,6 @@ ANSWERS = {
 }
 SETTLED = ("fixed", "already-fixed", "stale")
 UNRELATED = "unrelated-failure"
-PROOF_KINDS = ("tests", "system")  # a build's proof shows both: the tests, and the system run
 PROOF_COMMAND = 200  # characters of a proof's command kept on the result
 
 
@@ -962,40 +1279,31 @@ def _said(answer: str, key: str) -> Any:
     return None
 
 
-def _proof(answer: str) -> list[dict[str, str]]:
-    """A build's local proof (SY-DEC-043): what it ran and what that printed, at least one of
-    each kind in PROOF_KINDS, every entry with its output. Empty when the proof falls short."""
-    given = _said(answer, "proof")
-    if not isinstance(given, list):
-        return []
-    proof = []
-    for entry in given:
-        if not isinstance(entry, Mapping) or entry.get("what") not in PROOF_KINDS:
-            return []
-        command, output = entry.get("command"), entry.get("output")
-        if not (isinstance(command, str) and command.strip()):
-            return []
-        if not (isinstance(output, str) and output.strip()):
-            return []
-        proof.append(
-            {"what": entry["what"], "command": command.strip()[:PROOF_COMMAND], "output": output}
-        )
-    return proof if {p["what"] for p in proof} == set(PROOF_KINDS) else []
-
-
-def _bounded_proof(result: dict[str, Any]) -> dict[str, Any]:
-    """`result` with its proof cut to fit the termination message: one entry of each kind
-    kept first, then outputs cut, each to at least its first line's start."""
-    proof = result["proof"]
-    firsts = [next(p for p in proof if p["what"] == kind) for kind in PROOF_KINDS]
-    result["proof"] = firsts + [p for p in proof if p not in firsts]
-    while len(json.dumps(result).encode()) > RESULT_BUDGET and len(result["proof"]) > 2:
-        result["proof"].pop()
+def _with_proof(
+    brief: Mapping[str, Any], result: dict[str, Any], proof: list[Any] | None
+) -> dict[str, Any]:
+    """`result` of a build or a fix its brief asked for proof (T1), with the proof the worker
+    ran: built, fixed or replied only when each command exited 0 on the result's head, else
+    unproven (a person decides). What the agent's answer says of a proof is not read. Cut to
+    fit the termination message: outputs first, from their start, then a fix's reasons."""
+    if not brief.get("proof"):
+        return result
+    result = {**result, "proof": [dict(p) for p in proof or [] if isinstance(p, Mapping)]}
+    if result["outcome"] in ("built", "fixed", "replied") and not proven(proof, result["head"]):
+        result["outcome"] = "unproven"
     while len(json.dumps(result).encode()) > RESULT_BUDGET:
-        longest = max(result["proof"], key=lambda p: len(p["output"]))
-        if len(longest["output"]) <= 40:
+        longest = max(result["proof"], key=lambda p: len(str(p.get("output", ""))), default=None)
+        reasons = (result.get("answers") or {}).get("reasons") or {}
+        if longest is not None and len(str(longest.get("output", ""))) > 0:
+            text = str(longest["output"])
+            longest["output"] = text[len(text) - len(text) * 3 // 4 :] if len(text) > 8 else ""
+        elif reasons:
+            n = max(reasons, key=lambda k: len(reasons[k]))
+            reasons[n] = reasons[n][: len(reasons[n]) // 2]
+            if not reasons[n]:
+                del reasons[n]
+        else:
             break
-        longest["output"] = longest["output"][: len(longest["output"]) * 3 // 4]
     return result
 
 
@@ -1006,9 +1314,11 @@ def _fixed_result(
 
     Every finding handed in needs a valid answer: `fixed` only with a commit this round,
     `already-fixed` and `stale` with a reason (the code that does it), `disagree` with a reason,
-    `conflicts-with` naming another finding handed in and why. A finding without one, or of a
-    blocking kind answered other than fixed, already fixed or stale, is unresolved: a person
-    sees it. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
+    `conflicts-with` naming another finding handed in and why. A finding without one (recorded
+    "-"), or of a blocking kind (security, data loss) answered other than fixed, already fixed
+    or stale, is unresolved: a person sees it (the audit of 2026-12-07 reverted #224's rule
+    that let an unanswered finding pass). Otherwise a commit is fixed, and answers alone are
+    replied. The answers ride on the
     result by index in the brief's order (`answers.codes`, "c<n>" naming the other finding),
     their reasons beside them, cut to fit the termination message."""
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
@@ -1024,14 +1334,20 @@ def _fixed_result(
         kind, reason = said.get("answer"), said.get("reason")
         reason = reason.strip() if isinstance(reason, str) else ""
         other = said.get("with")
-        valid = kind in ANSWERS and (
-            (kind == "fixed" and committed)
-            or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
-            or (kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n])
+        valid = (
+            isinstance(kind, str)
+            and kind in ANSWERS
+            and (
+                (kind == "fixed" and committed)
+                or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
+                or (
+                    kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n]
+                )
+            )
         )
         if not valid:
             codes.append("-")
-            unresolved.append(n)
+            unresolved.append(n)  # an unanswered finding goes to a person (audit S3)
             continue
         code = ANSWERS[str(kind)] + (
             str(keys.index(str(other))) if kind == "conflicts-with" else ""
@@ -1091,6 +1407,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     record = json.loads((state / RECORD).read_text())
     status, answer = _sealed(work, str(record["key"]))
+    # The proof the proof container ran (T1), once the agent ended well: only for a brief that
+    # asks for it and a Job that runs it (`clone` gave it a key).
+    proof: list[Any] | None = None
+    if status == "0" and record.get("proof_key") and mode in ("build", "fix"):
+        proof = _proved(brief, record)
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
@@ -1131,7 +1452,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         # fits, as a review's findings are: cut by characters alone it can still outgrow
         # the termination message once escaped, and Kubernetes would cut the message
         # itself, losing the result whole.
-        result = {"outcome": "stuck", "head": before, "reason": reason}
+        result = _with_proof(brief, {"outcome": "stuck", "head": before, "reason": reason}, proof)
         while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
             result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
         return result
@@ -1145,12 +1466,12 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if record.get("continued"):  # the earlier work it continued is the build: on the remote
             if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [before]:
                 raise WorkerError(f"the remote branch {branch} moved since the build began")
-            return _built(brief, answer, before)
+            return _with_proof(brief, {"outcome": "built", "head": before}, proof)
         if mode == "fix" and (answered := _fixed_result(brief, answer, before, False)):
-            return answered
+            return _with_proof(brief, answered, proof)
         if mode == "fix" and (unrelated := _unrelated_result(brief, answer, before)):
-            return unrelated
-        return {"outcome": "no-change", "head": before}
+            return _with_proof(brief, unrelated, proof)
+        return _with_proof(brief, {"outcome": "no-change", "head": before}, proof)
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
     if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
@@ -1160,26 +1481,13 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
         )
     if mode == "build":
-        return _built(brief, answer, head)
+        return _with_proof(brief, {"outcome": "built", "head": head}, proof)
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return unrelated
-    return _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-
-
-def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
-    """A build's result: built, or when its brief asked for local proof (SY-DEC-043) and the
-    answer gives none (or too little), unproven; the proof is carried, cut to fit."""
-    if not brief.get("proof"):
-        return {"outcome": "built", "head": head}
-    proof = _proof(answer)
-    if not proof:
-        return {"outcome": "unproven", "head": head}
-    result = _bounded_proof({"outcome": "built", "head": head, "proof": proof})
-    if len(json.dumps(result).encode()) > RESULT_BUDGET:
-        return {"outcome": "unproven", "head": head}
-    return result
+        return _with_proof(brief, unrelated, proof)
+    fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
+    return _with_proof(brief, fixed, proof)
 
 
 PROBE_OUTPUT = 160  # characters of one need's output
@@ -1242,8 +1550,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = args[:1]
     result: dict[str, Any]
     try:
-        if step not in (["clone"], ["agent"], ["push"], ["probe"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push|probe")
+        if step not in (["clone"], ["agent"], ["push"], ["probe"], ["proof"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|proof|push|probe")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
         if step == ["probe"]:
             if brief.get("mode") != "probe":
@@ -1253,6 +1561,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
             result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
+        elif step == ["proof"]:
+            result = prove(brief)
         else:
             run = clone if step == ["clone"] else push
             result = run(
@@ -1273,7 +1583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     text = json.dumps(result, separators=(",", ":"))
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
-    return 1 if result["outcome"] == FAILED and step != ["agent"] else 0
+    return 1 if result["outcome"] == FAILED and step not in (["agent"], ["proof"]) else 0
 
 
 if __name__ == "__main__":
