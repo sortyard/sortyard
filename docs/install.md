@@ -21,6 +21,7 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs (and their pods' logs, which it keeps masked) | `kernel.*` |
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
+| Traces (optional) | Sent by the kernel to an OTLP/HTTP collector you run (SigNoz) | `observability.otlpEndpoint` |
 
 Every object is namespaced; nothing is cluster-wide.
 
@@ -266,6 +267,29 @@ sortyard logs <item> --dispatch 3
 
 An item that stopped (getItem's `stop`) links to the log of the dispatch it stopped from
 (`stop.log`).
+
+### Traces
+
+The kernel sends one trace per item to an OTLP/HTTP collector, SigNoz's ingest for example, when
+`observability.otlpEndpoint` names it (the kernel's `OTEL_EXPORTER_OTLP_ENDPOINT`; spans go to
+`<endpoint>/v1/traces` in OTLP's JSON encoding). Empty, the default, tracing is off:
+
+```sh
+helm upgrade sortyard charts/sortyard -n sortyard --reuse-values \
+  --set observability.otlpEndpoint=https://signoz.ts.noncelogic.com
+```
+
+The trace's root span is the item's workflow; under it, one span per stay (preflight, the build,
+CI, the review, the merge, any fix or decision); under a build, fix or review, its worker Job's
+span, with the workflow and table version, the item's kind and risk tier, the provider, model,
+effort and time limits the Job ran with, what the agent reported of its run (turns, tool calls,
+compactions, tokens; see "What an agent command may rely on" in the README for the stats file)
+and how it ended. Attributes hold names, numbers and flags only: never log text, prompts,
+findings or credentials. getItem's `trace_id` is the item's trace id (the same whether or not
+tracing is on), and each worker Job prints it as the first line of its log. A collector that is
+down or refuses costs only spans: they are sent from a bounded queue in the background, and the
+kernel logs the failure and goes on. The kernel also reads `OTEL_EXPORTER_OTLP_HEADERS`
+(`key=value,key=value`) for a collector that needs an ingestion key; the chart does not set it.
 
 ## Smoke test
 

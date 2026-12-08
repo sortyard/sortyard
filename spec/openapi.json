@@ -16713,7 +16713,8 @@
                     "detail",
                     "workflow_id",
                     "definitions",
-                    "stop"
+                    "stop",
+                    "trace_id"
                   ],
                   "properties": {
                     "id": {
@@ -16855,6 +16856,11 @@
                     },
                     "workflow_id": {
                       "type": "string"
+                    },
+                    "trace_id": {
+                      "description": "The item's trace (owner intent I123, the traces addendum): the W3C trace id of every span the kernel sends for it to the deployment's OTLP collector (chart `observability.otlpEndpoint`), fixed by the workspace and the item (the first 16 bytes of a SHA-256), so it is the same before, during and after its work. Each of its worker Jobs prints it as the first line of its log. With no collector set, no span is sent, and the id is shown all the same.",
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{32}$"
                     },
                     "definitions": {
                       "$ref": "#/components/schemas/ItemDefinitions"

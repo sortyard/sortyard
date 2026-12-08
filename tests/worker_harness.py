@@ -55,6 +55,11 @@ AGENT = r"""
 import json, os, pathlib, re, subprocess, sys
 
 seen, action = pathlib.Path(sys.argv[1]), sys.argv[2]
+if action.startswith("stats:"):
+    # stats:<json>|<action>: report this run's stats (I123, traces) where the worker says, then
+    # do the action.
+    said, action = action[len("stats:"):].split("|", 1)
+    pathlib.Path(os.environ["SORTYARD_STATS_FILE"]).write_text(said)
 
 
 def git(*args):

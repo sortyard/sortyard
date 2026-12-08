@@ -60,6 +60,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel import scope as scopes
+from sortyard.kernel import trace_ids
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,
@@ -434,6 +435,12 @@ def brief(
         "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
         "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
+        # The item's trace and this Job's span in it (I123, traces): the Job prints them in its
+        # log, and the agent may parent spans of its own on them (TRACEPARENT).
+        "trace": {
+            "trace_id": trace_ids.trace_id(str(call["tenant"]), item),
+            "span_id": trace_ids.span_id(str(call["tenant"]), item, "job", int(call["dispatch"])),
+        },
     }
     lines = [
         f"Item {item} in repository {work.repository}.",
@@ -984,6 +991,8 @@ class Launcher:
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+            if effort:  # shown on the Job's span (I123, traces), never relied on
+                made["effort"] = str(effort)
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
                 if credential := self._credential(provider, made["kinds"]):
@@ -1143,6 +1152,10 @@ class Launcher:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
 
+    def current(self, first: str) -> str:
+        """The dispatch's Job that runs now, or ran last: `first`, or its last failover."""
+        return self._current(first)
+
     def _current(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""
         name = first
@@ -1225,6 +1238,11 @@ def _left(deadline: Any, now: float) -> float | None:
 def _kept(job: Mapping[str, Any]) -> dict[str, Any]:
     """What a Job was made to run: argv, secrets, provider and model."""
     return dict(json.loads(job["metadata"].get("annotations", {}).get(CHOSEN, "{}")))
+
+
+def made_with(job: Mapping[str, Any]) -> dict[str, Any]:
+    """What the Job was made to run (its record): argv, secrets, provider, model, effort."""
+    return _kept(job)
 
 
 def _http_status(url: str, timeout: float) -> int:

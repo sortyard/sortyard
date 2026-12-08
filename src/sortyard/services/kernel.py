@@ -39,6 +39,11 @@ optional credentials.
   SORTYARD_KUBE_CA_FILE                       file is required and the CA file is for https.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
+  OTEL_EXPORTER_OTLP_ENDPOINT                 an OTLP/HTTP collector (SigNoz): each item's
+                                              trace goes to <it>/v1/traces (sortyard.telemetry;
+                                              chart observability.otlpEndpoint). Unset: none
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT          the traces URL in full, instead
+  OTEL_EXPORTER_OTLP_HEADERS                  headers sent with each export (k=v,k=v)
 
 The worker configuration file says how workers run in this deployment
 (`sortyard.lane.worker.WorkerConfig`):
@@ -85,7 +90,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import redaction
+from sortyard import redaction, telemetry
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -105,6 +110,7 @@ from sortyard.services.credential_pool import StoreCredentialPool
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
+SERVICE = "sortyard-kernel"  # the service.name of its spans
 
 # Seconds one request of the log collector to the cluster may take (I123).
 LOG_TIMEOUT = 5.0
@@ -195,6 +201,10 @@ class Settings:
     # The credential store the API writes (SORTYARD_CREDENTIAL_STORE): Jobs run on its
     # credentials only when it is the kubernetes store, whose Secrets a Job references.
     credential_store: str = "kubernetes"
+    # Where each item's trace is sent (OTEL_EXPORTER_OTLP_*: sortyard.telemetry), and the headers
+    # sent with it (which may hold a collector's key); no endpoint: tracing is off.
+    otlp_endpoint: str | None = None
+    otlp_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -254,6 +264,8 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
+            otlp_endpoint=telemetry.endpoint_of(env),
+            otlp_headers=telemetry.headers_of(env),
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:
@@ -333,9 +345,9 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
 
 
-def assemble(settings: Settings) -> Runtime:
+def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
-    cluster. Nothing is contacted here."""
+    cluster, each item's trace sent through `tracer` when given. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
     return build(
@@ -353,6 +365,7 @@ def assemble(settings: Settings) -> Runtime:
         choose=chosen(settings.conninfo),
         policy=settings.decisions,
         ci_outage=github_actions_outage,
+        tracer=tracer,
     )
 
 
@@ -365,7 +378,12 @@ async def serve(
 ) -> int:
     """Run the worker, the observer loop and the log collector's loop (paced by
     `collect_sleep`) until `stop` is set (0) or one of them ends (1)."""
-    runtime = assemble(settings)
+    tracer = (
+        telemetry.Tracer(SERVICE, settings.otlp_endpoint, headers=settings.otlp_headers)
+        if settings.otlp_endpoint
+        else None
+    )
+    runtime = assemble(settings, tracer)
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
@@ -398,6 +416,8 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
+        if tracer is not None:  # the spans queued so far, sent before the process stops
+            await asyncio.to_thread(tracer.close)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:

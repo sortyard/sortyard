@@ -66,6 +66,7 @@ from sortyard.kernel.store import (
 )
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
+from sortyard.telemetry import item_trace_id
 
 SignalItem = Callable[[str, str, Any], None]
 
@@ -2073,6 +2074,7 @@ def get_item(req: Request) -> Reply:
             "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
             "stop": stop,
+            "trace_id": item_trace_id(req.workspace_id, item_id),  # its spans' (I123, traces)
         },
     )
 
