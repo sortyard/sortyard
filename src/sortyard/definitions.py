@@ -606,6 +606,7 @@ def _causes(table: states.StateTable, rules: policy.Policy) -> set[str]:
     stops a round of none, and a request answered with the on-repeat answer (by the table's
     default or a policy rule), whose question is asked again as a limit."""
     deciding = {s.name for s in table.states.values() if s.decision}
+    fixes, _ = _fix_targets(table)
     found: set[str] = set()
     for state in table.states.values():
         default = state.default
@@ -613,6 +614,11 @@ def _causes(table: states.StateTable, rules: policy.Policy) -> set[str]:
             if default is not None and default.on_repeat is not None:
                 answers = {default.answer, *(r.get("answer") for r in rules.rules)}
                 found |= {"limit"} if default.on_repeat in answers else set()
+            # A decision entered by a decision's answer (straight, or through `@fix` to a
+            # review's fix that is one) is asked as a limit: its move's cause is the decision.
+            for target in state.next.values():
+                again = target in deciding or (target == states.FIX and bool(fixes & deciding))
+                found |= {"limit"} if again else set()
             continue
         for outcome, target in state.next.items():
             if target in deciding:
@@ -623,6 +629,18 @@ def _causes(table: states.StateTable, rules: policy.Policy) -> set[str]:
     if item.rules_of(table).progress:
         found.add(item.NO_PROGRESS)
     return found
+
+
+def _fix_targets(table: states.StateTable) -> tuple[set[str], bool]:
+    """The states `@fix` can send an item to (`item.fix_state`): a review's fix and the build;
+    and whether, with no build, it can also go to a question's state as `@asked` does."""
+    fixes = (table.state(name).next.get("findings") for name in item.rules_of(table).review)
+    found = {fix for fix in fixes if fix is not None and fix in table.states}
+    build = next(
+        (s.name for s in table.states.values() if s.owner == item.EXECUTOR and "built" in s.next),
+        None,
+    )
+    return (found | {build}, False) if build is not None else (found, True)
 
 
 def _keeps(
@@ -649,26 +667,33 @@ def _occurring(
     the decision was asked (`need`), so any cause but request (and request too on a version 1
     table, whose policy answers record none); a decision's other answers record none or keep
     the question the item held when it was asked (an answer that brings no detail of its own
-    keeps the item's), so any cause; any other way in (the initial state, a work state's move
-    or default) records none, so request alone. A back
-    answer (@origin, @asked, @fix) returns to a stay as it was and adds no cause. None: the
-    table has no way in, and every cause is checked."""
+    keeps the item's), so any cause; a back answer (@asked, @fix) that can resolve to `name`
+    likewise (`@origin` returns a stay as it was and adds none); any other way in (the initial
+    state, a work state's move or default) records none, so request alone. None: the table
+    has no way in, and every cause is checked."""
     asked, plain = False, name == table.initial
+    # A back answer can return the item to `name`: @asked to the state of the question an
+    # escalation recorded, which the item then holds open (any work state can be one); @fix to
+    # a review's fix or the build, as a plain answer, else as @asked. @origin returns the item
+    # to the stay the decision came from, with the detail it had there: no cause it lacked.
+    here = table.state(name)
+    work = not (here.decision or here.terminal or here.queue)
+    fixes, fix_asks = _fix_targets(table)
     for state in table.states.values():
         default = state.default
         if state.decision and default is not None:
             for answer, target in state.next.items():
-                if target != name:
-                    continue
-                if answer == default.on_repeat:
+                if answer == default.on_repeat and target == name:
                     asked = True
                     plain = plain or table.version < 2
-                else:
+                elif target == name or (target == states.FIX and name in fixes):
                     # An answer with no detail of its own (wait, resume, a table's or policy's
                     # answer) keeps the item's: the question it was asked with goes on with it.
                     # One that brings its own (a checked restart) records none (`_keeps`).
                     asked = asked or _keeps(table, rules, state, answer)
                     plain = True
+                elif work and (target == states.ASKED or (target == states.FIX and fix_asks)):
+                    asked = asked or _keeps(table, rules, state, answer)
         elif name in state.next.values() or (default is not None and default.to == name):
             plain = True
     if not (asked or plain):

@@ -441,10 +441,14 @@ def test_a_question_offered_no_answer_or_carried_into_a_person_state_is_asked(ap
 
 
 #: The shipped table with a second person-owned state, held, that restart alone leads to: a
-#: checked restart builds from the base and records no question, so held is asked only requests.
+#: checked restart builds from the base and records no question. Its timeout escalates, and a
+#: relink (@asked) from escalated returns the item to held with that question still open.
 RESTART_HELD = WAIT_HELD.replace('wait = "held"', 'wait = "waiting"', 1).replace(
     'restart = "building"', 'restart = "held"', 1
 )
+#: The same with the shipped @asked answers sent to @origin: held is asked only requests.
+RESTART_HELD_ORIGIN = RESTART_HELD.replace('"@asked"', '"@origin"')
+UNRESOLVED_ANSWERS = next(line for line in TABLE.splitlines() if line.startswith("unresolved = ["))
 LIMIT_ANSWERS = next(line for line in TABLE.splitlines() if line.startswith("limit = ["))
 #: The shipped table in which no limit, owner failure or unread output comes to the decision:
 #: every cause a question there can have is listed, and the limit's fallback is not.
@@ -466,13 +470,23 @@ def test_only_a_cause_that_can_reach_the_person_state_is_asked(api: Api) -> None
     to the decision again, with no limit answers, is refused naming escalated."""
     proj = with_project(api, "proj-ask-8")
     assert RESTART_HELD.count('"held"') >= 1 and 'wait = "waiting"' in RESTART_HELD
+    assert '"@asked"' in RESTART_HELD and '"@asked"' not in RESTART_HELD_ORIGIN
     only_admin = asked_by("admin", state="escalated") + (
         '\n[[rules]]\nstate = "held"\ncause = "request"\nrequest = "recheck"\nrole = "admin"\n'
         'answer = "recheck"\nreverse = "Wait again."\n'
     )
     r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": only_admin, "project_id": proj})
     assert r.status == 201, r.body
+    held = rows(api)
+    # A relink from escalated (@asked) brings back to held the question its timeout put, which
+    # recheck does not answer: nobody on the route could move the item there.
     r = api.ws("POST", f"{BASE}/versions", "admin", {"text": RESTART_HELD, "project_id": proj})
+    refused_naming(r, "held")
+    assert "cause unanswered" in str(r.body)
+    assert rows(api) == held
+    r = api.ws(
+        "POST", f"{BASE}/versions", "admin", {"text": RESTART_HELD_ORIGIN, "project_id": proj}
+    )
     assert r.status == 201, r.body
     assert "\nlimit = [" not in NO_LIMIT and 'then = "decision"' not in NO_LIMIT
     r = api.ws("POST", f"{BASE}/versions", "admin", {"text": NO_LIMIT, "project_id": proj})
@@ -480,6 +494,24 @@ def test_only_a_cause_that_can_reach_the_person_state_is_asked(api: Api) -> None
     held = rows(api)
     limited = NO_LIMIT.replace('output-unavailable = "waiting"', 'output-unavailable = "decision"')
     r = api.ws("POST", f"{BASE}/versions", "admin", {"text": limited, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause limit" in str(r.body)
+    assert rows(api) == held
+
+
+@requires_postgres
+def test_a_decision_its_fix_answer_decides_again_is_asked_as_a_limit(api: Api) -> None:
+    """A table whose review's findings come to the decision, which @fix (direct) answers by
+    deciding again: that question is asked as a limit, and escalated with it, so a table that
+    offers no limit answers is refused naming escalated, and nothing is stored."""
+    proj = with_project(api, "proj-ask-9")
+    findings = UNRESOLVED_ANSWERS.replace("unresolved = ", "findings = ", 1)
+    refound = NO_LIMIT.replace('findings = "fixing"', 'findings = "decision"', 1).replace(
+        "answered = [", findings + "\nanswered = [", 1
+    )
+    assert 'findings = "decision"' in refound and findings in refound
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": refound, "project_id": proj})
     refused_naming(r, "escalated")
     assert "cause limit" in str(r.body)
     assert rows(api) == held
