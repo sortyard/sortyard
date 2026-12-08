@@ -81,7 +81,7 @@ from sortyard.kernel.item import (
     log_of,
 )
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
-from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
+from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -492,12 +492,19 @@ def brief(
                 for f in detail["findings"]
                 if isinstance(f, Mapping) and f.get("key")
             ]
+        conflicted = str(detail.get("finding", "")).startswith(CONFLICTED)
         lines += [
             ANSWER_RULE + "\nThe findings:"
             if answering
             else "Fix each finding listed in findings, and nothing else; if one is not caused by "
             "this change, say so for that finding and fix the others:"
             if detail.get("findings")
+            else f"The pull request conflicts with its base, which moved: merge origin/{work.base} "
+            "(this clone has it) into the work branch, resolve each conflict so both this "
+            "change and the base's changes hold, run the tests, and commit the merge (a merge, "
+            "not a rebase; change nothing else). The worker pushes it, and the pushed head "
+            "starts CI. The finding:"
+            if conflicted
             else "Fix this finding and nothing else; if the change does not cause it, commit "
             "nothing" + (", unless it says no check ran:" if no_run else ":"),
             json.dumps(detail, indent=2, sort_keys=True),
