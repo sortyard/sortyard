@@ -79,12 +79,15 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         assert jobs.launch(job("sy-one-2"), brief="{}", token=mint, stamp="100") is True
         jobs.delete_earlier("one", 2)
         assert jobs.status("sy-one-1") is None
-        cluster.finish("sy-one-2", '{"outcome":"built"}')
-        assert jobs.status("sy-one-2") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
+        cluster.finish("sy-one-2", '{"outcome":"built"}', exits={"agent": 3})
+        # Each container's exit status is read with the result's message (fail-fast).
+        exits = {"agent": 3, "push": 0}
+        assert jobs.status("sy-one-2") == JobStatus(FAILED, '{"outcome":"built"}', exits)
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        assert jobs.status("sy-one-1") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
+        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0})
+        assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
