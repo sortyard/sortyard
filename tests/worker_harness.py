@@ -192,6 +192,18 @@ elif action == "review":
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "Missing fix.txt", "text": "The change does not add fix.txt."},
             {"key": "style", "text": "Second finding."}]}))
+elif action == "review-rule":
+    # A full review finds a change that breaks a doctrine rule and names it; the review of
+    # the fix's diff approves once fix.txt is there.
+    handed = brief()
+    if "fix-diff-review" in handed.get("text", "") and pathlib.Path("fix.txt").exists():
+        print(json.dumps({"verdict": "approve", "checked": ["fix.txt is added"],
+                          "evidence": ["ls: fix.txt"]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "drops-work", "rule": "R5", "kind": "data-loss",
+             "text": "A stuck round's commits are not pushed."},
+            {"key": "naming", "rule": "not a rule", "text": "A name could be clearer."}]}))
 elif action in ("review-nitpick", "review-reraise"):
     # A reviewer that is never done: every review gives findings. review-nitpick finds something
     # new in each diff (a key of the head it read); review-reraise raises its first finding again.

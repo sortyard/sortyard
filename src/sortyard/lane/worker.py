@@ -234,6 +234,29 @@ FIX_STEPS = (
 )
 
 
+# The runner doctrine (the lead, 12-08 3:05 PM ET): standing rules, numbered R1..Rn, lifted
+# out of one-off answers to held reviews. Every build, fix and review is given them; the spec's
+# "Holds:" line names those the item must hold; a review names the rule a finding breaks, so
+# its findings meet a fixed target and converge.
+# How the doctrine stands to the rest of the brief: the criteria the code under change is
+# judged by, never an instruction that overrides this round's (a restart from the base, say).
+DOCTRINE_PLACE = (
+    " The rules are criteria for the code this item changes. Where one seems to conflict with "
+    "the spec, the scope or this brief's instructions for this round, follow the brief and the "
+    "spec, and say in your answer which rule and why."
+)
+DOCTRINE_SAID = {
+    BUILD: "The runner doctrine follows: standing rules for this pipeline. The change must "
+    'hold the rules the spec\'s "Holds:" line names, and break none of the others.',
+    FIX: "The runner doctrine follows: standing rules for this pipeline. A finding that names "
+    "a rule is fixed when that rule holds everywhere it applies in this change, not only at "
+    'the place the finding names; break none of the others, and hold those the spec\'s "Holds:" '
+    "line names.",
+    REVIEW: "The runner doctrine follows: standing rules for this pipeline. A finding that "
+    'breaks one of these rules names it: give that finding "rule": "R<n>". A finding '
+    "outside them is judged against the spec alone and has no rule.",
+}
+
 # What a full review checks of the change's tests (owner intent I123): the evidence the item's
 # outcome holds is a test in CI, and only a test of the stated user flow shows it.
 USER_FLOW_REVIEW = (
@@ -514,7 +537,8 @@ class WorkerConfig:
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
     call names no limit, `ttl` is how long a finished Job is kept, and `token_age` is how old
-    a running Job's token may get before `observe` replaces it.
+    a running Job's token may get before `observe` replaces it. `doctrine` is the text of the
+    standing rules (R1..Rn) every build, fix and review brief carries.
     """
 
     agents: Mapping[str, Sequence[str]]
@@ -526,6 +550,9 @@ class WorkerConfig:
     deadline: int = 7200
     ttl: int = 86400
     token_age: int = 1800
+    # Standing rules every build, fix and review is told (the runner doctrine, R1..Rn: the lead,
+    # 12-08 3:05 PM ET); a review names the rule a finding breaks. Empty: none is told.
+    doctrine: str = ""
 
     def __post_init__(self) -> None:
         have = {m for m, a in self.agents.items() if a}
@@ -654,6 +681,8 @@ def brief(
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
+    if config.doctrine.strip() and mode in (BUILD, FIX, REVIEW):
+        lines += [DOCTRINE_SAID[mode] + DOCTRINE_PLACE, config.doctrine.strip()]
     own = named_checks(work.spec)  # the spec's own user-flow check (lead decision 12-08)
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
         steps = BUILD_STEPS if mode == BUILD else FIX_STEPS
