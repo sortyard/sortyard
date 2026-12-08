@@ -158,6 +158,7 @@ from typing import Any
 
 from sortyard import telemetry
 from sortyard.kernel import scope as scopes
+from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -177,6 +178,30 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
+# A finding's text in a review's whole result (printed to the Job's log, not the message).
+WHOLE_TEXT_LIMIT = 20000
+# The line of the Job's log that carries a review's whole result (every finding); the
+# termination message names its digest (`full`) when the packed result is not the whole one.
+FULL_MARKER = "sortyard-worker: full result "
+
+
+def canonical(result: Any) -> str:
+    """The one serialization a whole result is printed in and digested over."""
+    return json.dumps(result, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def full_digest(result: Any) -> str:
+    return hashlib.sha256(canonical(result).encode()).hexdigest()
+
+
+def full_line(result: Any) -> str:
+    """The whole result as its log line carries it: standard base64 of the canonical JSON, with
+    no padding. The kept log is masked (sortyard.redaction); base64 has none of the characters
+    a pattern there needs (`_`, `-`, `.`, `:`, `=`, space), so the line is kept as printed and a
+    finding that names a credential is not masked out of it."""
+    return base64.b64encode(canonical(result).encode()).decode().rstrip("=")
+
+
 # The shortest a finding's text is cut to before any finding is dropped from a full review's
 # result (its key, kind and anchor say the rest).
 TEXT_FLOOR = 80
@@ -329,6 +354,8 @@ def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict
     """`result` with the agent's `stats`, when there are some and they fit its budget."""
     if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         return result
+    if isinstance(result, Whole):  # the whole result stays beside it, for `main` to print
+        return Whole({**result, "stats": dict(stats)}, result.whole)
     return {**result, "stats": dict(stats)}
 
 
@@ -384,15 +411,28 @@ def _verdict(
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
     found = _ordered(found, scope, repository, blocking)
     kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
+    # The whole result's findings: the same, in the same order, with texts up to WHOLE_TEXT_LIMIT
+    # (the review's own words, not cut to fit a message), credential-shaped text masked.
+    every = [_finding(f, WHOLE_TEXT_LIMIT, blocking) for f in findings]
+    every = _unique(_ordered(every, scope, repository, blocking), ())
+    # The whole result, every finding with its text up to TEXT_LIMIT, before any packing (the
+    # lead, 12-08 10:52 AM ET: no finding is dropped silently, at any count). It is printed to
+    # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
+    # packed result and the whole one's digest, and the kernel reads the whole one back.
+    whole = {"outcome": "findings", "head": head, "finding": every[0]["key"], "findings": every}
+    whole = masked(whole)
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
     }
+    # Room for the digest, kept from the start: it is added below when anything was cut.
+    digest = {"sha256": full_digest(whole), "findings": len(whole["findings"])}
+    room = len(json.dumps({"full": digest}).encode())
 
     def fits() -> bool:
-        return len(json.dumps(result).encode()) <= RESULT_BUDGET
+        return len(json.dumps(result).encode()) + room <= RESULT_BUDGET
 
     # Every finding is to reach the one fix round (the lead, 12-08 10:40 AM ET: sortyard#267's
     # first review gave eight findings and the four not of a blocking kind were dropped here,
@@ -418,7 +458,18 @@ def _verdict(
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
-    return result
+    if masked(result["findings"]) == whole["findings"] and result["finding"] == whole["finding"]:
+        return result  # nothing was cut: the termination message is the whole result
+    return Whole({**result, "full": digest}, whole)
+
+
+class Whole(dict):  # type: ignore[type-arg]
+    """A packed review result that names its whole one (`full`), with the whole one beside it
+    (`whole`), for `main` to print to the Job's log; as JSON it is the packed result alone."""
+
+    def __init__(self, packed: Mapping[str, Any], whole: Mapping[str, Any]) -> None:
+        super().__init__(packed)
+        self.whole = dict(whole)
 
 
 def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
@@ -1253,7 +1304,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
-    return _with_stats({**result, "ran": True}, stats)
+    ran = {**result, "ran": True}
+    if isinstance(result, Whole):  # a review's whole result stays beside it, for `main` to print
+        ran = Whole(ran, result.whole)
+    return _with_stats(ran, stats)
 
 
 def _report(
@@ -1508,6 +1562,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(error, "ran", False):
             result["ran"] = True  # failed, but its agent ran on the Job's credential
         result = _with_stats(result, getattr(error, "stats", None))
+    if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
+        print(FULL_MARKER + full_line(result.whole), flush=True)
     text = _fit(result)
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)

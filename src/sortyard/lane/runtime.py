@@ -102,6 +102,7 @@ from sortyard.kernel.store import (
     PgGapRegistry,
     merged_of,
     pins_ready,
+    read_log,
 )
 from sortyard.lane import worker
 from sortyard.lane.github import (
@@ -120,7 +121,7 @@ from sortyard.lane.github import (
     base_green,
     branch_of,
 )
-from sortyard.lane.joblog import LogCollector, Mask
+from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
@@ -297,6 +298,7 @@ def build(
         traced=None if tracer is None else JobTraces(connect),
         used=credential_use,
         acted=worker_acts,
+        full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
     )
     merged = merged_states(table)
 
@@ -601,5 +603,29 @@ def build(
         )
     )
     exporter = None if tracer is None else TraceExporter(tracer, connect)
+
+    def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]] | None:
+        """A dispatch's log lines (container, text), for a review's whole result: the kept log,
+        brought up to the Job's end first; without a collector (no mask), the Job's pod log."""
+        if collector is not None:
+            JobLogs(connect).open(tenant, item, dispatch)  # as a collector pass opens it
+            collector.collect(tenant, item, dispatch, stay_open=True)
+            lines: list[tuple[str, str]] = []
+            after = 0
+            with connect() as conn:
+                while page := read_log(conn, tenant, item, dispatch, after).lines:
+                    lines += [(str(line["container"]), str(line["text"])) for line in page]
+                    after = int(page[-1]["seq"])
+            return lines
+        read = (log_jobs or jobs).logs(job, {}, READ_CAP)
+        if read is None:
+            return None
+        # A pod log line is led by its RFC 3339 time and a space.
+        return [
+            (step, line.split(" ", 1)[1] if " " in line else line)
+            for step, text in read.items()
+            for line in text.splitlines()
+        ]
+
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

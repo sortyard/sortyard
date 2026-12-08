@@ -327,6 +327,9 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+# A review whose whole result (every finding) could not be read back from the Job's kept log
+# (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
+RESULT_UNREADABLE = "result-unreadable"
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 # The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
 # the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
@@ -1023,6 +1026,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
                 here["left_detail"] = {**fault, "waiting": fault.get("reason")}
                 move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
+            if outcome[0] == RESULT_UNREADABLE:
+                # A review whose whole result could not be read from the kept log: the review
+                # stay's run closes naming the cause, a fault of the pipeline; the table puts it
+                # to a person. Only a table that takes the outcome brings it.
+                unread = str(outcome[1].get("reason") or "the whole result could not be read")
+                here["left_detail"] = {"reason": unread, "fault": "pipeline", "waiting": unread}
+                move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == UNRELATED and state.owner == EXECUTOR:
                 # A fixer answered the failing check unrelated-failure (sy-red-on-base): no fix
                 # is tried; one decision carries both outputs, the failed checks' (this stay's
