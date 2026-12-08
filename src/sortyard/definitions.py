@@ -539,14 +539,36 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
-        if kind in FOLLOWABLE:
-            _someone_to_ask(conn, workspace, kind, record, project)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
-        return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+        return _checked_adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
     with conn.transaction():
-        return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+        return _checked_adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+
+
+def _checked_adopt(
+    conn: Conn,
+    workspace: str,
+    kind: str,
+    text: str,
+    record: dict[str, Any],
+    actor: Doc,
+    project: str | None,
+    reason: str | None,
+    follow: str | None,
+) -> tuple[Definition, bool]:
+    """`_adopt`, a table or policy (of any scope of the workspace) under one workspace lock
+    taken before it is checked against the definitions it pairs with: two adoptions that pass
+    alone but not together (a table and a policy, a workspace's and a project's) cannot both
+    be checked against what the other replaces; the second waits, then sees the first."""
+    if kind in FOLLOWABLE:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions-paired:{workspace}",)
+        )
+        if follow is None:
+            _someone_to_ask(conn, workspace, kind, record, project)
+    return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
 
 
 def _someone_to_ask(
@@ -568,11 +590,22 @@ def _someone_to_ask(
         if kind == STATE_TABLE:
             found = nobody_to_answer(states.from_record(record), policy_of(paired))
         else:
-            found = nobody_to_answer(table_of(paired), policy.from_record(record))
+            found = nobody_to_answer(_as_authored(paired), policy.from_record(record))
         if found is not None:
             where = f"project {scope!r}" if scope is not None else f"workspace {workspace!r}"
             which = "decision policy" if kind == STATE_TABLE else "state table"
             raise Refused([f"{found}, with the {which} {where} resolves"], NOBODY_TO_ANSWER)
+
+
+def _as_authored(definition: Definition) -> states.StateTable:
+    """The table a definition holds in the order its text was written: a stored record is
+    JSONB, whose keys are not in the authored order, so the refusal would name another state
+    or cause first than the table's own order does."""
+    if definition.text:
+        errors, record = check(STATE_TABLE, definition.text, READ)
+        if not errors and record is not None:
+            return states.from_record(record)
+    return table_of(definition)
 
 
 def _adopt(

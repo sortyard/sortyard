@@ -12,15 +12,19 @@ definitions API (POST .../versions), as a caller adopts.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import tomllib
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import psycopg
 import pytest
 
+from sortyard import definitions
 from sortyard.api import handlers
 from sortyard.kernel import policy, states
-from tests.api_harness import Api, FakeStarts, running_api
+from tests.api_harness import WS, Api, FakeStarts, running_api
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
@@ -51,6 +55,8 @@ ADMIN_ONLY = policy_text(lambda r: r.get("role") != "operator")
 NOTHING = "version = 1\nrules = []\n"
 #: The shipped table, unanswered answered by recheck alone (which the shipped policy grants).
 RECHECK = TABLE.replace(UNANSWERED, 'unanswered = ["recheck"]')
+#: The shipped policy with every rule for recheck removed.
+NO_RECHECK = policy_text(lambda r: "recheck" not in {r.get("request"), r.get("answer")})
 
 
 @pytest.fixture
@@ -132,8 +138,17 @@ def test_case_4_closing_answers_never_count(api: Api) -> None:
 
 @requires_postgres
 def test_case_5_origin_and_asked_answers_never_count(api: Api) -> None:
-    refused(api, TABLES, TABLE.replace(UNANSWERED, 'unanswered = ["continue"]'), "unanswered")
-    refused(api, TABLES, TABLE.replace(UNANSWERED, 'unanswered = ["resume"]'), "unanswered")
+    # Both granted to operator in the scope (continue by the shipped policy, resume by a rule
+    # added to it), neither counts: @asked and @origin may lead back to escalated.
+    granted = POLICY + (
+        '\n[[rules]]\ncause = "request"\nrequest = "resume"\nrole = "operator"\n'
+        'answer = "resume"\nreverse = "Send another answer."\n'
+    )
+    adopt(api, POLICIES, {"text": granted})
+    for answer in ("continue", "resume"):
+        offered = TABLE.replace(UNANSWERED, f'unanswered = ["{answer}", "withdraw"]')
+        adopt(api, TABLES, {"text": offered}, "proj-a")  # with withdraw it is answerable
+        refused(api, TABLES, TABLE.replace(UNANSWERED, f'unanswered = ["{answer}"]'), "unanswered")
 
 
 @requires_postgres
@@ -196,3 +211,53 @@ def test_case_9_each_adoption_is_checked_against_its_scope_and_inheriting_projec
     # And a workspace table against the projects that inherit the workspace's table: proj-a and
     # proj-b hold their own (not checked), so only the workspace's policy judges it.
     refused(api, TABLES, TABLE, "unanswered")
+
+
+@requires_postgres
+def test_case_9_a_workspace_table_is_refused_for_an_inheriting_projects_policy(api: Api) -> None:
+    # proj-a inherits the workspace's table (recheck answers unanswered) and holds a policy
+    # without wait or withdraw; the workspace keeps the shipped policy.
+    adopt(api, TABLES, {"text": RECHECK})
+    adopt(api, POLICIES, {"text": NO_WAIT}, "proj-a")
+    # The shipped table passes against the workspace's policy, but not against proj-a's.
+    body = refused(api, TABLES, TABLE, "unanswered")
+    assert "'proj-a'" in body["detail"], body
+    # Once proj-a holds a table of its own, it no longer inherits, and the table adopts.
+    adopt(api, TABLES, {"text": RECHECK}, "proj-a")
+    adopt(api, TABLES, {"text": TABLE})
+
+
+@requires_postgres
+def test_a_policy_is_checked_against_a_stored_table_in_its_authored_order(api: Api) -> None:
+    # The shipped table adopted as a text: the refusal names its first cause, as authored.
+    adopt(api, TABLES, {"text": TABLE}, "proj-a")
+    first = next(iter(tomllib.loads(TABLE)["states"]["decision"]["answers"]))
+    assert first == "unproven"
+    refused(api, POLICIES, NOTHING, first, "proj-a")
+
+
+@requires_postgres
+def test_a_table_and_a_policy_adopted_at_once_cannot_both_pass(api: Api) -> None:
+    # Each alone passes against the shipped other; together unanswered has nobody to answer.
+    # The table's adoption is open (not yet committed) when the policy's request comes in: the
+    # request waits for it, then is judged against it.
+    replies: list[Any] = []
+    with psycopg.connect(api.conninfo) as conn:
+        definitions.adopt(
+            conn, WS, definitions.STATE_TABLE, RECHECK, actor={"kind": "operator", "id": "op-a"}
+        )
+        request = threading.Thread(
+            target=lambda: replies.append(
+                api.ws("POST", f"{POLICIES}/versions", "admin", {"text": NO_RECHECK})
+            )
+        )
+        request.start()
+        time.sleep(1.0)
+        assert not replies, replies[0].body  # it waits for the table's adoption
+        conn.commit()
+    request.join(10)
+    assert len(replies) == 1
+    assert replies[0].status == 422 and replies[0].body["reason_code"] == NOBODY, replies[0].body
+    assert versions(api, POLICIES) == []
+    assert len(versions(api, TABLES)) == 1
+    assert "'unanswered'" in replies[0].body["detail"], replies[0].body
