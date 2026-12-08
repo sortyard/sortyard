@@ -1539,10 +1539,22 @@ def test_the_agent_is_given_its_real_deadline_in_its_environment_and_after_the_b
     agent = seen(tmp_path)
     given = agent["env"]["SORTYARD_DEADLINE"]
     deadline = datetime.strptime(given, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    assert start + timedelta(seconds=3200) < deadline <= datetime.now(UTC) + timedelta(seconds=3300)
+    # Before the worker's stop (now + the seconds left) by the estate agent's minute, never later.
+    assert start + timedelta(seconds=3140) < deadline <= datetime.now(UTC) + timedelta(seconds=3240)
     last = agent["stdin"].rstrip().splitlines()[-1]
     assert last.startswith(f"Your deadline: {given} (UTC; also in SORTYARD_DEADLINE)"), last
-    assert "`date -u`" in last and "never estimate" in last
+    assert "`date -u`" in last and "never estimate" in last and "work committed" in last
+    # A review is told to end with its answer, never to commit; no limit: no deadline at all,
+    # nor one inherited from the worker's own environment.
+    review = brief(bare, "review", agent_command(tmp_path, "say:x"), agent_seconds=600)
+    run_worker(tmp_path / "job-r", review)
+    told = seen(tmp_path)["stdin"].rstrip().splitlines()[-1]
+    assert told.startswith("Your deadline: ") and "committed" not in told, told
+    os.environ["SORTYARD_DEADLINE"] = "2000-01-01T00:00:00Z"
+    try:
+        assert "SORTYARD_DEADLINE" not in entry._agent_env({"mode": "build"})
+    finally:
+        del os.environ["SORTYARD_DEADLINE"]
 
 
 def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(

@@ -326,6 +326,7 @@ def _agent_env(
     Job's span."""
     limit = _agent_seconds(brief)
     env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    env.pop(DEADLINE_ENV, None)  # only the deadline this worker sets, never one it inherited
     if deadline is not None:
         env[DEADLINE_ENV] = deadline
     if work is not None:
@@ -1058,24 +1059,37 @@ def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None,
     return max(0.0, seconds - (time.time() - began)), grace
 
 
+# How long before the worker stops the agent command its published deadline falls (at most half the
+# time it has): the estate agent stops Claude Code a minute before its own budget, from its own
+# start, and the clone took some of the worker's; the deadline is never later than either stop.
+DEADLINE_MARGIN = 60.0
+
+
 def _deadline(limit: float | None) -> str | None:
-    """When the agent command is stopped, in UTC to the second (`YYYY-MM-DDTHH:MM:SSZ`), from the
-    seconds it has left now; None when it has no limit."""
+    """The time the agent must have ended by, in UTC to the second (`YYYY-MM-DDTHH:MM:SSZ`): the
+    worker's stop (the seconds it has left now) less `DEADLINE_MARGIN`, never earlier than half
+    the time; None when it has no limit. Rounded down, so it is never later than meant."""
     if limit is None:
         return None
-    at = datetime.now(UTC) + timedelta(seconds=limit)
+    left = max(limit / 2, limit - DEADLINE_MARGIN)
+    at = datetime.now(UTC) + timedelta(seconds=left)
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _deadline_said(deadline: str | None) -> str:
-    """The line after the brief text that gives the agent its deadline; none without one."""
+def _deadline_said(deadline: str | None, mode: object = None) -> str:
+    """The line after the brief text that gives the agent its deadline; none without one. Only a
+    build or a fix is told to commit: a review changes nothing."""
     if deadline is None:
         return ""
+    end = (
+        "end, with your work committed, before it."
+        if mode in ("build", "fix")
+        else "end, with your answer given, before it."
+    )
     return (
-        f"\nYour deadline: {deadline} (UTC; also in {DEADLINE_ENV}). You are stopped then. "
-        "Check the time with `date -u` against it whenever you plan the next step, and never "
-        "estimate how much time you have left: end, with your work committed, a few minutes "
-        "before it.\n"
+        f"\nYour deadline: {deadline} (UTC; also in {DEADLINE_ENV}). You are stopped at it or "
+        "soon after. Check the time with `date -u` against it whenever you plan the next step, and "
+        f"never estimate how much time you have left: {end}\n"
     )
 
 
@@ -1106,7 +1120,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
-        text = str(brief.get("text") or "") + changes + _deadline_said(deadline)
+        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
         status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
     except OSError as error:
