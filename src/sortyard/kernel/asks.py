@@ -1,18 +1,23 @@
 """The open asks: every item a person must answer, who is asked and how much waits on it.
 
-SY-DEC-040's I117 amendment, P4: every ask has an addressee, and what holds the most work is
-asked first. An item asks while it is in a state its table gives the person owner (escalated),
-from the start of that stay (a stay a request interrupted and resumed is the same ask); an
-item waiting on its lane's model capacity asks once the lane runtime escalated it to the
-operator, while that wait lasts; an ended item asks once its Job cleanup was refused past its
-limit (the lane runtime escalates it, and nothing on the item answers it). Those two open when
-their escalation was appended. It names who is asked, from SY-DEC-028's workspace roles
-in `ROUTE`'s order: the workspace's operator first, and once the ask has gone unanswered for
-`REROUTE` the next role (admin) as well. It carries its held count, how many items of its
-project not ended wait on it through blocked_by links, transitively (through any project's
-items), and their ids (`held`): what an ask shows is read in the scope of its project, which
-the list's caller is admitted to. The list of a project's open asks is ranked by that count,
-most first, then by how long each has waited.
+SY-DEC-040's I117 amendment, P4: every ask has an addressee, and what holds the most work is asked
+first. An item asks while it is in a state its table gives the person owner (escalated), from the
+start of that stay (a stay a request interrupted and resumed is the same ask); an item waiting on
+its lane's model capacity asks once the lane runtime escalated it to the operator, while that wait
+lasts; an ended item asks once its Job cleanup was refused past its limit (the lane runtime
+escalates it, and nothing on the item answers it). Those two open when their escalation was
+appended. A queued item one of whose own blocked_by items ended withdrawn asks too (cause
+`blocker-withdrawn`, naming those blockers), from when the first of them ended: only a merge clears
+a link (sortyard.kernel.scheduler), so it would wait for ever, and a person relinks it (its inputs,
+or a replacement admitted) or withdraws it, which closes the ask. A blocker ended withdrawn is
+terminal and not in a merged state of its own pinned table (else the image's), as the scheduler
+reads merged; only a direct blocker counts, so what waits on a withdrawn item through another one
+waits on that one's ask. It names who is asked, from SY-DEC-028's workspace roles in `ROUTE`'s
+order: the workspace's operator first, and once the ask has gone unanswered for `REROUTE` the next
+role (admin) as well. It carries its held count, how many items of its project not ended wait on it
+through blocked_by links, transitively (through any project's items), and their ids (`held`): what
+an ask shows is read in the scope of its project, which the list's caller is admitted to. The list
+of a project's open asks is ranked by that count, most first, then by how long each has waited.
 
 Delivery to a channel is not here (SY-DEC-034's notifier); until it ships the API's list is the
 ask. Nothing here is read by the item workflow, so running workflows replay unchanged.
@@ -27,7 +32,11 @@ from psycopg.rows import dict_row
 
 from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
 from sortyard.kernel.preflight import CAPACITY_NEED
-from sortyard.kernel.store import Conn
+from sortyard.kernel.states import merged_states
+from sortyard.kernel.store import Conn, pins_ready
+
+#: The cause of the ask of a queued item whose blocker ended withdrawn.
+BLOCKER_WITHDRAWN = "blocker-withdrawn"
 
 #: Who is asked, in order (SY-DEC-028's workspace roles).
 ROUTE = ("operator", "admin")
@@ -105,6 +114,10 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 # - an ended item whose Job cleanup was refused past its limit (the lane runtime's escalation,
 #   which nothing later answers on the item): opened when that escalation was appended, which
 #   is past the cleanup's grace, not when the item ended (the date the Event carries).
+# - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
+#   when the first of them ended; it names them (`blockers`).
+# Each row carries its cause (`kind`: only the blocker ask has one of its own; the others' is
+# their question's) and the withdrawn blockers (none but for the blocker ask).
 _OPEN = (
     "SELECT i.id, i.title, i.state, i.reason,"
     "       COALESCE((SELECT o.entered_at FROM sortyard.item_run AS r JOIN sortyard.item_run AS o"
@@ -115,13 +128,15 @@ _OPEN = (
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id) AS held_ids,"
     "       (SELECT r.detail FROM sortyard.item_run AS r"
     "         WHERE (r.workspace_id, r.item_id, r.sequence)"
-    "             = (i.workspace_id, i.id, i.sequence)) AS detail"
+    "             = (i.workspace_id, i.id, i.sequence)) AS detail,"
+    "       NULL::text AS kind, ARRAY[]::text[] AS blockers"
     " FROM sortyard.item AS i"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s AND i.owner = %(person)s"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
-    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       NULL::text, ARRAY[]::text[]"
     " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " JOIN sortyard.event AS e"
@@ -133,14 +148,35 @@ _OPEN = (
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
-    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       NULL::text, ARRAY[]::text[]"
     " FROM sortyard.item AS i JOIN sortyard.event AS e"
     "   ON (e.workspace_id, e.object_kind, e.object_id) = (i.workspace_id, 'item', i.id)"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
     "   AND i.state_kind = 'terminal' AND e.transition = 'escalation'"
     "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
     " GROUP BY i.workspace_id, i.id, i.project_id"
+    " UNION ALL "
+    "SELECT i.id, i.title, i.state, i.reason, min(b.entered_at),"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       %(withdrawn)s, array_agg(b.id ORDER BY b.id)"
+    " FROM sortyard.item AS i JOIN sortyard.item_link AS l"
+    "   ON (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
+    " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+    " LEFT JOIN sortyard.item_spec AS bs"
+    "   ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
+    "   AND i.state_kind = 'queue' AND b.state_kind = 'terminal'"
+    "   AND NOT COALESCE(b.state = ANY({merged}), false)"
+    " GROUP BY i.workspace_id, i.id, i.project_id"
 )
+
+
+def _open(pinned: bool) -> str:
+    """The open asks' query; a blocker's merged states are its pinned table's when items pin
+    them, else the image's (as the scheduler reads them)."""
+    merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
+    return _OPEN.replace("{merged}", merged)
 
 
 def open_asks(
@@ -156,8 +192,10 @@ def open_asks(
             "project": project,
             "person": PERSON_OWNER,
             "capacity": CAPACITY_NEED,
+            "merged": merged_states(),
+            "withdrawn": BLOCKER_WITHDRAWN,
         }
-        rows = cursor.execute(_OPEN, values).fetchall()
+        rows = cursor.execute(_open(pins_ready(conn)), values).fetchall()
     assert now is not None
     asks = [
         {
@@ -170,6 +208,9 @@ def open_asks(
             "asked": [to] if (to := resolver_of(row["detail"])) else asked(row["opened"], now),
             "held": len(row["held_ids"]),
             "held_ids": list(row["held_ids"]),
+            "blockers": list(row["blockers"]),
+            # The blocker ask's own cause; None for the others, whose cause is their question's.
+            "cause": row["kind"],
         }
         for row in rows
     ]

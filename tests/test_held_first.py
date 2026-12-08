@@ -137,9 +137,15 @@ def test_an_escalated_blocker_shows_its_held_items_and_the_asks_are_ranked_by_th
     # An ended item waits on nothing, and what waits only through it is not counted.
     for state in ("preflight", "withdrawn"):
         enter(connect, "C", state)
+    # E, queued behind the withdrawn C, now asks too (cause blocker-withdrawn), holding nothing.
     with connect() as conn:
-        (first, _) = open_asks(conn, WS, PROJECT)
+        (first, _, behind) = open_asks(conn, WS, PROJECT)
     assert (first["item_id"], first["held"], first["held_ids"]) == ("A", 2, ["B", "D"])
+    assert (behind["item_id"], behind["cause"], behind["blockers"]) == (
+        "E",
+        "blocker-withdrawn",
+        ["C"],
+    )
 
     # The escalation Event names who is asked and what waits behind the item.
     with connect() as conn:
