@@ -496,3 +496,236 @@ def _reports_of(w: Any, item: str) -> int:
             [WS, item],
         ).fetchone()
     return int(row[0]) if row else 0
+
+
+SLOT = "byok/anthropic/team"
+
+
+def _lane(connect: Any) -> Any:
+    """The lane's launcher on the strict Kubernetes fake and the credential store, with the
+    kernel's recorders on the database, as the kernel's runtime builds it; Alice owns the
+    workspace and the build run of ITEM-1's dispatches 1 and 2 is bound to her directly. A
+    stored key is the Job's credential. Yields (world, launcher, alice, the stay of dispatch
+    ``n``)."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    from psycopg.types.json import Jsonb
+
+    from sortyard import credential_precedence as cp
+    from tests.api_harness import INSTALLATION
+    from tests.test_lane_worker import TENANT, call, stored_world
+
+    @contextlib.contextmanager
+    def lane() -> Any:
+        with stored_world(connect) as (w, store):
+            with connect() as conn:
+                ws = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+                conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
+                alice = p.ensure_principal(conn, "https://idp.example", "alice")
+                p._make_owner(conn, TENANT, alice)
+                for dispatch in (1, 2):
+                    cp.bind_run(
+                        conn,
+                        workspace_id=TENANT,
+                        item_id="ITEM-1",
+                        stage="build",
+                        principal_id=alice,
+                        acting_identity_id=None,
+                        action="start",
+                        run_id=cp.run_id_of(TENANT, "ITEM-1", "build", dispatch),
+                    )
+            store.put(SLOT, {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"})
+            w.stored["build"] = ("claude", "opus", None)
+            launcher = w.launcher()
+            launcher._acted = cp.worker_acts(connect)
+            launcher._used = cp.credential_uses(connect)
+            deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+
+            def stay(n: int) -> Any:
+                return call("ITEM-1", "building", n) | {
+                    "limit_seconds": 3600.0,
+                    "deadline": deadline,
+                }
+
+            yield w, launcher, alice, stay
+
+    return lane()
+
+
+def _started(w: Any, dispatch: int) -> str:
+    """The termination message the Job's agent container writes as its agent process starts:
+    the worker's own `_started`, from the brief the Job was published with."""
+    import os
+    import tempfile
+
+    from sortyard.lane.worker import BRIEF_KEY, job_name
+    from sortyard.services import worker as entry
+    from tests.test_lane_worker import TENANT
+
+    brief = json.loads(
+        w.cluster.get("configmap", job_name(TENANT, "ITEM-1", dispatch))["data"][BRIEF_KEY]
+    )
+    with tempfile.TemporaryDirectory() as kept:
+        path = os.path.join(kept, "termination-log")
+        before = os.environ.get(entry.RESULT_ENV)
+        os.environ[entry.RESULT_ENV] = path
+        try:
+            entry._USED.clear()
+            entry._started(brief)
+            entry._USED.clear()
+        finally:
+            if before is None:
+                os.environ.pop(entry.RESULT_ENV)
+            else:
+                os.environ[entry.RESULT_ENV] = before
+        with open(path) as said:
+            return said.read()
+
+
+def _lane_uses(connect: Any, dispatch: int) -> list[dict[str, Any]]:
+    from sortyard import credential_precedence as cp
+    from tests.test_lane_worker import TENANT
+
+    return _audited(connect, TENANT, cp.run_id_of(TENANT, "ITEM-1", "build", dispatch), ("use",))
+
+
+@requires_postgres
+def test_case_4_the_scope_recorded_is_the_one_captured_at_selection() -> None:
+    """CASE 4: the use records the credential id and the scope captured when the Job's
+    credential was selected, both parties and the run; the slot deleted and claimed again as
+    a personal one while the Job runs does not change the scope recorded."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            from sortyard.lane.worker import job_name
+
+            assert launcher.launch(stay(1)) is None
+            agent = _started(w, 1)
+            # While the Job runs, the slot is claimed again as Alice's personal credential.
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.model_credential (id, workspace_id, scope, owner_id,"
+                    " provider, kind, name, slot) VALUES (%s, %s, 'personal', %s, 'claude',"
+                    " 'key', 'team', %s)",
+                    [SLOT, TENANT, alice, SLOT],
+                )
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("built", pushed=None), messages={"agent": agent})
+            assert launcher.observe(stay(1)) is not None
+            (use,) = _lane_uses(connect, 1)
+            named = {"credential_id": SLOT, "credential_scope": "workspace"}
+            assert {k: use["after"][k] for k in named} == named
+            assert {k: use["event"]["facts"][k] for k in named} == named
+            run = use["run_id"]
+            both = (WORKER, _principal(alice), None, run)
+            assert _parties(use) == both and _parties(use["event"]) == both
+            assert (use["after"]["attempt"], use["after"]["job"]) == (0, name)
+            assert "sk-STORED-VALUE" not in json.dumps(use)
+
+
+@requires_postgres
+def test_case_4a_no_start_no_use(tmp_path: Any) -> None:
+    """CASE 4a: a Pod that never starts, and an agent step whose seal check refuses the
+    credential, record no credential use (a command that cannot be launched: the test above
+    through the API)."""
+    import os
+
+    from sortyard.lane.worker import BRIEF_KEY, job_name
+    from sortyard.services import worker as entry
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            # The pod never started: the Job failed at its deadline with no pod.
+            assert launcher.launch(stay(1)) is None
+            w.cluster.fail(job_name(TENANT, "ITEM-1", 1))
+            assert launcher.observe(stay(1)) is not None
+            assert _lane_uses(connect, 1) == []
+            # The seal check refuses the credential: the worker's agent step writes no record.
+            assert launcher.launch(stay(2)) is None
+            name = job_name(TENANT, "ITEM-1", 2)
+            brief = w.cluster.get("configmap", name)["data"][BRIEF_KEY]
+            assert json.loads(brief)["credential_use"]["credential_id"] == SLOT
+            (tmp_path / "brief.json").write_text(brief)
+            (tmp_path / "work").mkdir()
+            saved = dict(os.environ)
+            os.environ.update(
+                {
+                    entry.BRIEF_ENV: str(tmp_path / "brief.json"),
+                    entry.WORK_ENV: str(tmp_path / "work"),
+                    entry.RESULT_ENV: str(tmp_path / "agent.json"),
+                    entry.SEAL_ENV: "the-write-chosen",
+                    entry.SEALED_ENV: "another-write",
+                }
+            )
+            try:
+                assert entry.main(["agent"]) == 0
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+            agent = (tmp_path / "agent.json").read_text()
+            assert json.loads(agent)["outcome"] == "failed" and "used" not in agent
+            w.cluster.finish(
+                name, result("failed", reason="no agent"), exit_code=1, messages={"agent": agent}
+            )
+            assert launcher.observe(stay(2)) is not None
+            assert _lane_uses(connect, 2) == []
+
+
+@requires_postgres
+def test_case_4b_an_agent_that_started_records_its_use_though_push_never_wrote() -> None:
+    """CASE 4b: the agent started, then the push container was killed before writing its
+    result: exactly one credential-use record for that attempt, however often it is seen."""
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, "", exit_code=137, messages={"agent": _started(w, 1)})
+            assert launcher.observe(stay(1)) is not None
+            assert launcher.observe(stay(1)) is not None  # seen again: still one
+            (use,) = _lane_uses(connect, 1)
+            assert _parties(use)[:3] == (WORKER, _principal(alice), None)
+            assert use["after"]["credential_id"] == SLOT and use["after"]["attempt"] == 0
+
+
+@requires_postgres
+def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_deleting_it() -> None:
+    """CASE 4c: an earlier Job whose containers have ended, though its Job-level condition has
+    not been set (it still reads as running), is collected by the later dispatch that replaces
+    it: its push and report from push's result and its credential use from its agent's record,
+    before the Job is deleted."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(
+                name,
+                result("built", pushed=HEAD),
+                messages={"agent": _started(w, 1)},
+                condition=False,
+            )
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is None  # the earlier Job is gone
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            did = sorted(
+                _audited(connect, TENANT, run, ("push", "report")), key=lambda d: d["action"]
+            )
+            assert [d["action"] for d in did] == ["push", "report"]
+            assert did[0]["after"]["head"] == HEAD
+            (use,) = _lane_uses(connect, 1)
+            both = (WORKER, _principal(alice), None, run)
+            for entry in [*did, use]:
+                assert _parties(entry) == both and _parties(entry["event"]) == both
