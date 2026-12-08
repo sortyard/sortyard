@@ -1955,6 +1955,8 @@ def test_long_proof_and_many_answers_still_fit_the_termination_message(
     }
     built = proved(tmp_path, "long", "commit:a.txt", long)
     assert built["outcome"] == "built"
+    # Whole, as push writes it, within the share the kubelet keeps in a four-container Job.
+    assert len(json.dumps(built, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 3072
     # The end of each output is what is kept: where a failure says what failed.
     assert built["proof"][0]["output"].endswith("END\n")
     assert built["proof"][1]["output"].endswith("TAIL\n")
@@ -1985,3 +1987,64 @@ def test_a_full_review_whose_blocking_findings_do_not_fit_carries_one_that_block
     assert result["dropped"] > 0
     assert result["findings"][-1]["key"] == "more-blocking-findings"
     assert result["findings"][-1]["kind"] == "security"
+
+
+def test_a_long_command_still_leaves_a_proven_build_that_parses(tmp_path: pathlib.Path) -> None:
+    """#237 review 1: commands whose preview is long once escaped (emoji) are cut on the written
+    result too; the exit statuses, heads and digests are kept, so the build stays proven."""
+    emoji = "\U0001f600" * 196
+    run: dict[str, Any] = {"tests": f"echo '{emoji}'", "system": f"echo '{emoji}'", "seconds": 60}
+    built = proved(tmp_path, "emoji", "commit:a.txt", run)
+    assert built["outcome"] == "built"
+    assert [(p["what"], p["exit"]) for p in built["proof"]] == [("tests", 0), ("system", 0)]
+    assert all(p["digest"] == sha256(str(run[p["what"]])) for p in built["proof"])
+
+
+def sha256(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_every_written_result_parses_within_the_budget() -> None:
+    """#237 review 2 to 4: whatever a shape's own packing missed (a failure's escaped reason,
+    fix answers beside a proof, a blocking list a table repeats), what is written parses and is
+    within the budget; a result whose structure alone is over is written as failed, with its
+    size, never cut by the kubelet."""
+    failed = json.loads(entry._fit({"outcome": "failed", "reason": "☃\n" * 500}))
+    assert failed["outcome"] == "failed"
+    proof = [
+        {
+            "what": w,
+            "command": "\U0001f600" * 200,
+            "exit": 0,
+            "head": "f" * 40,
+            "digest": "d" * 64,
+            "output": "x" * 1500,
+        }
+        for w in ("tests", "system")
+    ]
+    codes = ",".join("f-"[n % 2] for n in range(56))
+    fixed: dict[str, Any] = {
+        "outcome": "fixed",
+        "head": "f" * 40,
+        "answers": {
+            "codes": codes,
+            "reasons": {str(n): "☃" * 300 for n in range(20)},
+        },
+        "proof": proof,
+    }
+    kept = json.loads(text := entry._fit(fixed))
+    assert len(text.encode()) <= entry.RESULT_BUDGET
+    assert kept["outcome"] == "fixed" and kept["answers"]["codes"] == codes
+    assert [p["exit"] for p in kept["proof"]] == [0, 0] and kept["proof"][0]["digest"] == "d" * 64
+    found = [{"key": f"k{n}", "text": "x" * 500, "kind": "security"} for n in range(30)]
+    answer = json.dumps({"verdict": "findings", "findings": found})
+    review = entry._verdict(answer, "f" * 64, blocking=["security"] * 330)
+    assert len(entry._fit(review).encode()) <= entry.RESULT_BUDGET
+    assert json.loads(entry._fit(review))["outcome"] == "findings"
+    over = {"outcome": "fixed", "head": "f" * 40, "answers": {"codes": "f," * 2000}}
+    said = json.loads(entry._fit(over))
+    assert said["outcome"] == "failed" and "does not fit" in said["reason"]
+    for text in (entry._fit(over), entry._fit(failed)):
+        assert len(text.encode()) <= entry.RESULT_BUDGET

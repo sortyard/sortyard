@@ -2184,6 +2184,26 @@ def test_a_job_that_proves_runs_the_proof_in_a_container_with_no_secret_and_no_w
     assert [c["name"] for c in plain["containers"]] == ["agent", "push"]
 
 
+def test_every_result_fits_the_termination_message_share_of_the_largest_job() -> None:
+    """The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB
+    across the pod's containers, init containers included, shared equally. A result cut there
+    does not parse, so the observer gets no outcome and the stay waits out its limit (seen live
+    on the sortyard lane with T1: push's result cut at 3072 bytes in the four-container Job).
+    The worker's budget is within the share of the Job with the most containers."""
+    from sortyard.services import worker as entry
+
+    with world() as w:
+        w.repositories["ITEM-1"] = "walwarden/infra"
+        w.launcher().launch(
+            call("ITEM-1", "building", 1, detail={"outcomes": ["built", "no-change", "unproven"]})
+        )
+        pod = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
+    count = len(pod["initContainers"]) + len(pod["containers"])
+    assert count == 4
+    share = min(entry.TERMINATION_MOST, entry.TERMINATION_TOTAL // count)
+    assert share == 3072 and share > entry.RESULT_BUDGET
+
+
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 

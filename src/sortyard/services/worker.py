@@ -106,10 +106,12 @@ configuration or in a remote URL. It is read from its file when it is used, so a
 launcher refreshed is the one that pushes. Its value is cut from every message. git runs
 without the host's or the user's configuration.
 
-The termination message is capped at 4096 bytes by Kubernetes, so the result is kept compact:
-each finding's text is cut to 600 characters, trailing findings are dropped (and counted in
-`dropped`), and the leading finding's text is cut further until the result is under 3500
-bytes. A verify result is under 3500 bytes by construction (`_verified`).
+The termination message is capped by Kubernetes at 4096 bytes, and at 12 KiB across the pod's
+containers shared equally (3072 bytes for push in a Job that proves, which has four), so the
+result is kept compact: each finding's text is cut to 600 characters, trailing findings are
+dropped (and counted in `dropped`), the proof's outputs are cut, and the leading finding's text
+is cut further until the result is under `RESULT_BUDGET` (2900) bytes. A verify result is under
+it by construction (`_verified`).
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -155,7 +157,13 @@ WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
-TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB across
+# all of a pod's containers, init containers included, shared equally: a Job that proves (T1)
+# has four (clone, agent, proof, push), so push keeps 3072 bytes, and a result cut there does not
+# parse (the observer then gets no outcome and the stay waits out its limit). The budget is under
+# the smallest share, so every result parses whatever the Job's shape.
+TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
+TEXT_LIMIT, RESULT_BUDGET = 600, 2900
 # The most bytes (as JSON) of a finding's repository or file anchor kept on the result: a
 # longer one is left out, never cut (a cut path could leave an allowed path), and the finding
 # is then judged inside the scope.
@@ -315,7 +323,7 @@ def _verdict(
     left -= sum(_blocks(f, blocking) for f in kept if f in inside)
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
         count = left + _blocks(kept[-1], blocking)
-        more = f"{count} more {' or '.join(blocking)} findings did not fit"
+        more = f"{count} more {' or '.join(dict.fromkeys(blocking))[:200]} findings did not fit"
         kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
@@ -445,7 +453,8 @@ def _verified(
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
     if left:
         result["dropped"] = left
-        named = " or ".join(blocking_kinds)  # the item's own blocking kinds, not always security
+        # the item's own blocking kinds, not always security; a table may repeat one
+        named = " or ".join(dict.fromkeys(blocking_kinds))[:200]
         more = f"{left} more {named} findings did not fit"
         placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
     result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
@@ -1491,7 +1500,7 @@ def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
     could come from a secret); `credential:VARIABLE` when the variable is set and not empty
     (its value is never read into the result, only whether it is there); `data:PATH` when the
     absolute path exists and can be read. Each need gets `passed` and `output`, what was found.
-    The result stays within `RESULT_BUDGET` bytes, under the 4096 the kubelet keeps of a
+    The result stays within `RESULT_BUDGET` bytes, under what the kubelet keeps of a
     termination message, so that it is never cut into what does not parse: outputs are cut,
     and a need that does not fit is left out (the lane reports it unreported, a gap).
     """
@@ -1529,6 +1538,59 @@ def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
 
 def _size(result: Mapping[str, Any]) -> int:
     return len(json.dumps(result, separators=(",", ":")).encode())
+
+
+# What `_fit` may cut of a result: text written for people, never an outcome, a head, an exit
+# status, a digest, a kind, a key or a count.
+PROSE = frozenset({"output", "command", "reason", "text"})
+
+
+def _prose(value: Any) -> list[tuple[Any, Any]]:
+    """Every (container, key) under `value` that holds text `_fit` may cut: the PROSE keys, and
+    the values of a fix's `reasons`."""
+    found: list[tuple[Any, Any]] = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if isinstance(inner, str) and key in PROSE:
+                found.append((value, key))
+            elif key == "reasons" and isinstance(inner, dict):
+                found += [(inner, k) for k, v in inner.items() if isinstance(v, str)]
+            else:
+                found += _prose(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            found += _prose(inner)
+    return found
+
+
+def _fit(result: dict[str, Any]) -> str:
+    """`result` as the termination message: compact JSON within `RESULT_BUDGET` bytes, so the
+    kubelet never cuts it into what does not parse. Each shape is packed to fit already; this is
+    the last guard, for what a shape's packing did not count (a long command, escaped
+    characters, a failure's reason). The longest text is cut first (an output keeps its end,
+    where a failure says what failed; any other text its start) until it fits. What still does
+    not fit (a result whose structure alone is over the budget) is reported as failed, with its
+    size: the observer gives no outcome for it, the same as for a message cut short, but it is
+    said."""
+    result = json.loads(json.dumps(result))  # a copy of plain JSON, cut in place below
+    while _size(result) > RESULT_BUDGET:
+        places = [(holder, key) for holder, key in _prose(result) if holder[key]]
+        if not places:
+            break
+        holder, key = max(places, key=lambda place: len(place[0][place[1]].encode()))
+        text = holder[key]
+        keep = len(text) // 2
+        holder[key] = text[len(text) - keep :] if key == "output" and keep else text[:keep]
+    if _size(result) <= RESULT_BUDGET:
+        return json.dumps(result, separators=(",", ":"))
+    size = _size(result)
+    return json.dumps(
+        {
+            "outcome": FAILED,
+            "reason": f"the result does not fit the termination message ({size} bytes)",
+        },
+        separators=(",", ":"),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1570,10 +1632,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait
                 _put(pathlib.Path(os.environ[WORK_ENV]) / SENTINEL, "no agent")
         result = {"outcome": FAILED, "reason": reason}
-    text = json.dumps(result, separators=(",", ":"))
+    text = _fit(result)
     print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
-    return 1 if result["outcome"] == FAILED and step not in (["agent"], ["proof"]) else 0
+    failed = json.loads(text)["outcome"] == FAILED
+    return 1 if failed and step not in (["agent"], ["proof"]) else 0
 
 
 if __name__ == "__main__":
