@@ -34,7 +34,7 @@ def _entries(w: World, state: str | None = None) -> list[dict[str, Any]]:
     return [e for e in reply.body["items"] if e["source"].startswith("finding:")]
 
 
-async def _merged(w: World, item: str, review_world: Callable[[World], None] | None = None) -> None:
+async def _merged(w: World, item: str) -> None:
     admitted = w.admit(item, needs=["secret:MODEL_API_KEY"], title="Add feature")
     assert admitted.status == 201, admitted.body
     service = Service(w)
@@ -77,7 +77,11 @@ def test_an_unanswered_fix_diff_finding_is_filed_once_and_can_be_admitted(
             pull = w.repo.pull_of(branch_of("ITEM-1"))
             assert entry["project_id"] == "proj-a" and entry["state"] == "open"
             assert entry["source"] == "finding:ITEM-1:keep-me"
-            assert (entry["lane"], entry["repository"], entry["base"]) == ("walwarden", REPO, "main")
+            assert (entry["lane"], entry["repository"], entry["base"]) == (
+                "walwarden",
+                REPO,
+                "main",
+            )
             spec = entry["spec"]
             assert "Something more to change at" in spec["outcome"]  # its full text
             assert "Kind: " in spec["outcome"]  # as recorded: none here
@@ -192,11 +196,11 @@ def test_a_withdrawn_item_with_findings_noticed_files_nothing(tmp_path: pathlib.
             finally:
                 await service.kill()
             with w.connect() as conn:
-                (noticed,) = conn.execute(
+                row = conn.execute(
                     "SELECT count(*) FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
                     " AND detail @? 'strict $.noticed[0]'"
                 ).fetchone()
-            assert noticed >= 1  # recorded on the item
+            assert row is not None and row[0] >= 1  # recorded on the item
             await asyncio.to_thread(kernel.finding_filer(w.settings()).run_pass)
             assert _entries(w) == []
 

@@ -68,7 +68,9 @@ _STAYS = (
     "SELECT state, from_state, detail FROM sortyard.item_run"
     " WHERE (workspace_id, item_id) = (%s, %s) ORDER BY sequence"
 )
-_SPEC = "SELECT lane, repository, base FROM sortyard.item_spec WHERE (workspace_id, item_id) = (%s, %s)"
+_SPEC = (
+    "SELECT lane, repository, base FROM sortyard.item_spec WHERE (workspace_id, item_id) = (%s, %s)"
+)
 _INSERT = (
     "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
     " repository, base, rank, source, created_hash)"
@@ -176,7 +178,9 @@ class FindingFiler:
         """File the item's open findings, all in one transaction; how many entries were new."""
         with self._connect() as conn:
             columns = ("state", "from_state", "detail")
-            stays = [dict(zip(columns, row, strict=True)) for row in conn.execute(_STAYS, (tenant, item))]
+            stays = [
+                dict(zip(columns, row, strict=True)) for row in conn.execute(_STAYS, (tenant, item))
+            ]
             findings, number = open_findings(stays)
             spec_row = conn.execute(_SPEC, (tenant, item)).fetchone()
             if not findings or spec_row is None:
@@ -194,7 +198,9 @@ class FindingFiler:
             rank = (bottom or 0.0) + RANK_STEP
             filed = 0
             for finding in findings:
-                if self._insert(conn, tenant, item, project, finding, url, rank, (lane, repository, base)):
+                if self._insert(
+                    conn, tenant, item, project, finding, url, rank, (lane, repository, base)
+                ):
                     filed += 1
                     rank += RANK_STEP
             return filed
@@ -246,7 +252,7 @@ class FindingFiler:
         first = text.splitlines()[0] if text.strip() else key
         title = f"Review finding of {item}: {first}"[:TITLE_LIMIT]
         source = f"finding:{item}:{key}"
-        asked = {
+        asked: dict[str, Any] = {
             "project_id": project,
             "source": source,
             "blocked_by": [],
