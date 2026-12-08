@@ -324,9 +324,7 @@ def test_a_credential_removed_while_it_is_signed_in_again_stays_removed(api: Api
     failed = poll(api, flow)
     assert failed["state"] == "failed" and "refused" in failed["reason"], failed
     assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
-    assert f"rotated.sortyard-staged" not in (
-        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
-    )
+    assert "rotated.sortyard-staged" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
 
 
 @requires_postgres

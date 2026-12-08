@@ -1896,8 +1896,11 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     lane = replace(
         LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN", "LLM_KEY")
     )
-    # DEPLOY_TOKEN's Secret is declared to hold no model credential; LLM_KEY's is not.
-    config = WorkerConfig(agents=AGENTS, plain=frozenset({"deploy-token"}))
+    # DEPLOY_TOKEN reads no model credential and passes with no declaration; LLM_KEY is an
+    # alias of an API key (its mapping reads one), so it is left off.
+    config = WorkerConfig(
+        agents=AGENTS, secrets={"LLM_KEY": ("deployment-shared", "ANTHROPIC_API_KEY")}
+    )
     key = {
         "slot": "byok/anthropic/default",
         "secret": "sortyard-credential-byok-anthropic",

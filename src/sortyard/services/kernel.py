@@ -141,7 +141,7 @@ _WORKER_KEYS = {
     "providers",
     "doctrine",
 }
-_WORKER_KEYS |= {"services", "no-model-credential"}
+_WORKER_KEYS |= {"services"}
 # The runner doctrine's text is put in every brief (a ConfigMap holds a brief: 1 MiB at most):
 # bounded by the bytes it takes there, escaped as JSON, not by its characters.
 DOCTRINE_LIMIT = 32_000
@@ -175,10 +175,6 @@ def worker_config(text: str) -> WorkerConfig:
                 )
             options["doctrine"] = raw["doctrine"]
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
-        # The sources declared to hold no model credential (`WorkerConfig.plain`).
-        plain = raw.get("no-model-credential", [])
-        if not isinstance(plain, list) or not all(isinstance(x, str) and x for x in plain):
-            raise ValueError("no-model-credential is a list of Secret names or <secret>/<key>")
         for name, template in providers.items():  # kinds the store knows, file kinds placed
             for kind in template.credentials:
                 if kind not in KINDS:
@@ -194,7 +190,6 @@ def worker_config(text: str) -> WorkerConfig:
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
-            plain=frozenset(plain),
             **options,
         )
     except (ValueError, KeyError, TypeError) as error:

@@ -605,10 +605,6 @@ class WorkerConfig:
     deadline: int = 7200
     ttl: int = 86400
     token_age: int = 1800
-    # The sources the deployment declares hold no model credential: a Secret's name (every key
-    # of it) or `<secret>/<key>`. Of the lane's and the template's entries, only those reading
-    # one of them reach the agent of a Job given a model credential (`may_pass`).
-    plain: frozenset[str] = frozenset()
     # Standing rules every build, fix and review is told (the runner doctrine, R1..Rn: the lead,
     # 12-08 3:05 PM ET); a review names the rule a finding breaks. Empty: none is told.
     doctrine: str = ""
@@ -666,51 +662,23 @@ def known_model_source(config: WorkerConfig, secret: str, key: str | None = None
 
 def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
-    model credential: the one rule, an allowlist on what the entry reads, never on what it is
-    called. It passes only when it reads a source the deployment declares holds no model
-    credential (`WorkerConfig.plain`: a whole Secret, or one Secret's key) that is no known
-    model credential source (`known_model_source`), under a name no model credential has. A
-    whole Secret declared plain that is known to hold a model credential under some key (a
-    mapping reads one from it) is declared for none of its keys: only a `<secret>/<key>`
-    declaration passes one of them, and an import of it never passes. Every other entry (an
-    alias of an API key under a Secret and key of any naming, an import of a Secret not
-    declared whole, a ConfigMap import, a plain value under a model credential's name) is left
-    off: what an undeclared Secret holds is not known here, so it may be one."""
-
-    def whole(secret: str) -> bool:
-        return secret in config.plain and not known_model_source(config, secret)
-
+    model credential (R1): the one rule, on what the entry reads, never on what it is called
+    alone. An entry that reads a model credential source (`known_model_source`: a Secret of
+    the credential store, the `models` Secret, or a Secret and key a model credential name is
+    read from here, under any alias) is left off, and so is an entry under a model
+    credential's name, whatever it reads. An import (envFrom) never passes: it gives every key
+    its Secret holds when the pod starts, keys nobody here sees (one may be an API key, under
+    any name). Every other entry passes as the lane configures it, with no declaration: one
+    that reads no Secret (a plain value, trace settings), or a Secret and key no model
+    credential is read from (the deploy token)."""
     if "secretRef" in entry or "configMapRef" in entry:
-        # An import (envFrom) passes every key the Secret holds when the pod starts, keys
-        # nobody here can see (a whole-Secret declaration does not name them; one may be an
-        # API key): never as a whole. Its keys declared one by one pass as `env` entries
-        # (`imported`), each by this rule.
         return False
     if str(entry.get("name", "")) in MODEL_NAMES:
         return False
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
-        return "valueFrom" not in entry  # a plain value; any other source is not known
-    secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-    declared = whole(secret) or f"{secret}/{key}" in config.plain
-    return declared and not known_model_source(config, secret, key)
-
-
-def imported(config: WorkerConfig, secret: str) -> list[dict[str, Any]]:
-    """What an import (envFrom) of `secret` gives the agent of a Job given a model credential:
-    each key of it declared to hold none (`<secret>/<key>` in `WorkerConfig.plain`), as the
-    `env` entry an import would make of it, kept only when `may_pass` passes it."""
-    entries = [
-        {"name": key, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in sorted(config.plain)
-        for name, _, key in [declared.partition("/")]
-        if name == secret and key and ENV_NAME.fullmatch(key)
-    ]
-    return [e for e in entries if may_pass(config, e)]
-
-
-#: A key an import makes a variable of (the API server skips the others).
-ENV_NAME = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
+        return True  # a plain value, or a field or ConfigMap reference: no Secret read
+    return not known_model_source(config, str(ref.get("name", "")), str(ref.get("key", "")))
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -1063,12 +1031,11 @@ def manifest(
     )
     for mount in mounted:
         mount["readOnly"] = True
-    # One rule, at the one place the agent's environment is assembled: with a model credential
-    # chosen (the stage run's resolved one, or the pool's: every stored kind is one), a lane or
-    # template entry (env or envFrom) reaches the agent only when it reads a source declared to
-    # hold no model credential (`may_pass`), whatever it is called, and an import only by its
-    # keys declared one by one (`imported`): never whole; the chosen one is added
-    # after. Without one, every entry is given as declared, but the variable a stored
+    # One rule, at the one place the agent's environment is assembled (R1): with a model
+    # credential chosen (the stage run's resolved one, or the pool's: every stored kind is
+    # one), every lane or template entry (env or envFrom) that reads a model credential source
+    # is dropped (`may_pass`: by Secret reference, aliases and imports too), and the chosen one
+    # is added after. Without one, every entry is given as declared, but the variable a stored
     # credential of no model kind is given as.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
     model = bool(credential) and (
@@ -1084,15 +1051,7 @@ def manifest(
         {"secretRef": {"name": str(secret)}}
         for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
     ]
-    lane_secrets = [e for e in declared if not model or may_pass(config, e)]
-    if model:  # an import passes only its keys declared one by one (`imported`)
-        given = {e["name"] for e in lane_secrets}
-        for entry in imports:
-            for key in imported(config, entry["secretRef"]["name"]):
-                if key["name"] not in given:  # `env` wins over an import, as in a pod
-                    lane_secrets.append(key)
-                    given.add(key["name"])
-    lane_secrets += stored
+    lane_secrets = [e for e in declared if not model or may_pass(config, e)] + stored
     env_from = [e for e in imports if not model or may_pass(config, e)]
     credential_volume = [
         {

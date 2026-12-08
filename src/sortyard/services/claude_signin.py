@@ -225,7 +225,7 @@ class ApiChannel:
             "job-ended": None,
             "ended": None,
         }
-        # Free once the last flow is over and its Job can no longer write (`may_write`).
+        # Free once the last flow is over and its Job no longer runs it (`may_write`).
         free = lambda n: not n.get("flow") or (n.get("state") in IDLE and not may_write(n))  # noqa: E731
         return self._swap(free, notes, {CODE_KEY: None})
 
