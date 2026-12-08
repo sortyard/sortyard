@@ -238,12 +238,22 @@ def named_checks(spec: Mapping[str, Any]) -> list[str]:
     ]
 
 
-def _named_steps(checks: Sequence[str]) -> str:
-    return (
-        "The spec names its user-flow acceptance test, which the repository already has: "
+def _named_steps(mode: str, checks: Sequence[str]) -> str:
+    """The build's or the fix's four steps when the spec names its own user-flow check: step 3
+    runs that check instead of writing an acceptance test (I123's step for any other spec)."""
+    named = (
+        "the spec names it, and the repository already has it: "
         + ", ".join(checks)
-        + ". Run it here against your change; it is the item's acceptance test, so add no "
-        "other test for it."
+        + ". Run it here against your change and make it pass; add no other test for it."
+    )
+    first = "Build what the spec asks." if mode == BUILD else "Fix what the findings ask."
+    return (
+        f"Work in four steps. 1. {first} 2. Test: "
+        + LOCAL_TESTS
+        + " 3. Run the item's acceptance test: "
+        + named
+        + " 4. "
+        + PUSH
     )
 
 
@@ -571,9 +581,8 @@ def brief(
     ]
     own = named_checks(work.spec)  # the spec's own user-flow check (lead decision 12-08)
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
-        lines.append(BUILD_STEPS if mode == BUILD else FIX_STEPS)
-        if own:
-            lines.append(_named_steps(own))
+        steps = BUILD_STEPS if mode == BUILD else FIX_STEPS
+        lines.append(_named_steps(mode, own) if own else steps)
     if mode in (BUILD, FIX) and MISSING in takes:  # G3: a need found only during the work
         made["missing"] = True
         lines.append(MISSING_RULE)
