@@ -235,7 +235,9 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 
         # The agent's container has no way to the per-job secret: no volume of it, no variable
         # from it or naming its path, and not the state volume the other two share.
-        assert set(mounts(agent)) == {"brief", "work"}
+        # Beside the brief and the workspace: the seal volume clone hands the key through, and
+        # its own scratch on a read-only root (R10).
+        assert set(mounts(agent)) == {"brief", "work", "seal", "tmp", "var-tmp"}
         assert not set(mounts(agent)) & token_volumes
         assert TOKEN_FILE_ENV not in env(agent) and STATE_ENV not in env(agent)
         said = json.dumps(agent)
@@ -258,6 +260,9 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
                 "work": mounts(agent)["work"],
                 "github": TOKEN_DIR,
                 "state": STATE_DIR,
+                # clone hands the sealing key to the agent and to push, in memory (R10).
+                **({"seal": mounts(agent)["seal"]} if trusted is clone else {}),
+                "verify": "/var/run/sortyard/verify",
             }
             assert env(trusted)[TOKEN_FILE_ENV]["value"] == f"{TOKEN_DIR}/{TOKEN_KEY}"
             assert env(trusted)[STATE_ENV]["value"] == STATE_DIR
@@ -2382,3 +2387,43 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch
         assert offered["seal"] == generation == seal_now()
         # Another write than the one listed is not sealed for it.
         assert store.seal("byok/anthropic/team", "not-this-write") is None
+
+
+def test_the_agent_runs_non_root_on_a_read_only_root_with_the_key_in_memory() -> None:
+    """R10 (runner doctrine): the agent container runs as a non-root user on a read-only root
+    filesystem with no privilege escalation, its scratch (/tmp, /var/tmp) on volumes of its own;
+    the sealing key passes from clone to agent through a memory-backed volume push never mounts."""
+    from sortyard.lane.worker import SEAL_DIR, manifest
+
+    made = manifest(
+        "j", LANE, WorkerConfig(agents=AGENTS), 60, chosen={"agent": ["claude"], "secrets": []}
+    )
+    pod = made["spec"]["template"]["spec"]
+    by_name = {c["name"]: c for c in [*pod["initContainers"], *pod["containers"]]}
+    agent, clone, push = by_name["agent"], by_name["clone"], by_name["push"]
+    assert agent["securityContext"] == {
+        "runAsNonRoot": True,
+        "readOnlyRootFilesystem": True,
+        "allowPrivilegeEscalation": False,
+    }
+    mounts = {m["mountPath"]: m["name"] for m in agent["volumeMounts"]}
+    assert (
+        mounts["/tmp"] == "tmp" and mounts["/var/tmp"] == "var-tmp" and mounts[SEAL_DIR] == "seal"
+    )
+    assert SEAL_DIR in {m["mountPath"] for m in clone["volumeMounts"]}
+    assert SEAL_DIR not in {m["mountPath"] for m in push["volumeMounts"]}
+    # push's own copy of the key, in memory too, never mounted in the agent container.
+    assert "verify" in {m["name"] for m in push["volumeMounts"]}
+    assert "verify" not in {m["name"] for m in agent["volumeMounts"]}
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["seal"]["emptyDir"]["medium"] == "Memory"
+    assert volumes["verify"]["emptyDir"]["medium"] == "Memory"
+    # The probe Job runs on the same read-only root with the same scratch.
+    from sortyard.lane.worker import probe_manifest
+
+    probe = probe_manifest("p", LANE, WorkerConfig(agents=AGENTS), {})
+    (probed,) = probe["spec"]["template"]["spec"]["containers"]
+    assert probed["securityContext"]["readOnlyRootFilesystem"] is True
+    assert {"/tmp", "/var/tmp"} <= {m["mountPath"] for m in probed["volumeMounts"]}
+    for made_env in (agent, clone):
+        assert {"name": "SORTYARD_SEAL_DIR", "value": SEAL_DIR} in made_env["env"]
