@@ -304,3 +304,52 @@ def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> No
     held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
     assert held is not None and held["outcome"] == "unrunnable"
     assert held["detail"]["findings"] == [{"key": "token-in-log", "text": "u", "kind": "security"}]
+
+
+@requires_postgres
+def test_a_persons_continue_on_a_stuck_fix_hands_the_next_fix_its_findings_whole(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Seen on 12-08 (sy-two-party-audit-run-binding-2): a fix answered stuck, a person answered
+    continue, and the next fix got only the person's words, not the findings the stuck fix was
+    handed. Now a person's answer to a stuck fix goes on with those findings, whole, which the
+    next fix answers by key under the class rule."""
+
+    def fixes(w: World) -> list[dict[str, Any]]:
+        return [b for b in w.ran if b["mode"] == "fix"]
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "stuck-until-answered:fix.txt",
+            "review": "review-introduce-security",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the stuck fix")
+                stuck = w.path("ITEM-1")
+                assert stuck[-1] == "escalated" and stuck.count("fixing") == 1, stuck
+                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+                assert item["question"]["cause"] == "stuck", item["question"]
+                said = "Go on: change the one thing the review asks."
+                sent = {"answer": "continue", "reason": said}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: len(fixes(w)) == 2, "the continued fix")
+            finally:
+                await service.kill()
+            first, again = fixes(w)
+            handed = first["finding"]["findings"]
+            assert [f["key"] for f in handed] == ["keep-me"], first["finding"]
+            # The continued fix gets the same findings, whole, beside the person's words.
+            assert again["finding"]["findings"] == handed, again["finding"]
+            assert [a["key"] for a in again["answers"]] == ["keep-me"], again
+            text = again["text"]
+            assert "Something to change." in text and said in text
+            assert "fix its cause, not only that instance" in text
+            assert "Fix this finding and nothing else" not in text
+
+    asyncio.run(scenario())

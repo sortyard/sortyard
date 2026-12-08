@@ -158,6 +158,15 @@ elif action.startswith("fix-or-stuck:"):
     else:
         commit(action.split(":", 1)[1])
         answer_the_brief()
+elif action.startswith("stuck-until-answered:"):
+    # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
+    # then it commits a repair and answers the findings it was handed.
+    handed = brief()
+    if not (handed.get("finding") or {}).get("answered"):
+        print(json.dumps({"outcome": "stuck", "reason": "cannot tell how to fix it"}))
+    else:
+        commit(action.split(":", 1)[1])
+        answer_the_brief()
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")
