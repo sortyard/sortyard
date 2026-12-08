@@ -343,6 +343,21 @@ ANSWER_RULE = (
     "the item."
 )
 
+# What a fix of review findings is told besides (the lead, 12-08 12:20 PM ET): a finding names
+# one instance of a problem, and a fix of that instance alone came back narrower from the review
+# of the fix twice that day (sy-credential-precedence-followup, sy-two-party-audit-run-binding):
+# the fix is asked for the cause, every instance of it, and a test of the class.
+CLASS_RULE = (
+    "A finding names one instance of a problem; fix its cause, not only that instance. Before "
+    "changing code, look for every other place in this change, and in the code it calls, where "
+    "the same problem can happen (another name, alias, mapping or reference that reaches the "
+    "same thing; another entry point or caller; another failure or early-exit branch), and fix "
+    "all of them in this round. Prefer one rule that covers the class (an allowlist of what may "
+    "pass, a check at the single place every path goes through) over a check per case. The "
+    "acceptance test covers the class: the case the finding names and each other one you found. "
+    "In your answer for the finding, name the other instances you found, or say there are none."
+)
+
 # A failing check's fix whose stay takes `unrelated-failure` (sy-red-on-base, plan C3): the fixer
 # may answer that the check's failure is not this change's, instead of fixing it.
 UNRELATED_RULE = (
@@ -665,6 +680,13 @@ def brief(
                 if isinstance(f, Mapping) and f.get("key")
             ]
         conflicted = str(detail.get("finding", "")).startswith(CONFLICTED)
+        direction = detail.get("direction")
+        if isinstance(direction, str) and direction:  # a person's words for this fix (D3)
+            lines += [
+                "A person's direction for this fix; follow it within the spec, for the findings "
+                "listed below:",
+                json.dumps(direction),
+            ]
         lines += [
             ANSWER_RULE + "\nThe findings:"
             if answering
@@ -681,6 +703,8 @@ def brief(
             "nothing" + (", unless it says no check ran:" if no_run else ":"),
             json.dumps(detail, indent=2, sort_keys=True),
         ]
+        if detail.get("findings"):  # a review's findings: the cause and its class, not one case
+            lines.append(CLASS_RULE)
         # Failed checks reach the brief by name, with the failed steps and tests CI's log names.
         if detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED):
             lines.append(
