@@ -1861,8 +1861,12 @@ def test_every_finding_of_a_full_review_reaches_the_fix_when_their_texts_can_be_
     assert all(len(f["text"]) >= entry.TEXT_FLOOR for f in result["findings"])
     assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
     # Past what even the shortest texts hold, findings are dropped, the blocking ones kept first.
-    many = [{**found[n % 8], "key": f"many-{n}", "kind": found[n % 8]["kind"]} for n in range(60)]
+    # The ordinary ones come first in the answer, so packing in answer order would keep them.
+    ordinary = [{**found[4], "key": f"other-{n}", "kind": "other"} for n in range(30)]
+    grave = [{**found[0], "key": f"grave-{n}", "kind": "security"} for n in range(30)]
+    many = [*ordinary, *grave]
     packed = entry._verdict(json.dumps({"verdict": "findings", "findings": many}), "a" * 40)
     assert packed["dropped"] > 0
     assert len(json.dumps(packed).encode()) <= entry.RESULT_BUDGET
-    assert packed["findings"][0].get("kind") == "security"
+    kinds = [f.get("kind") for f in packed["findings"]]
+    assert kinds[0] == "security" and "other" not in kinds  # 30 grave ones fill the room first
