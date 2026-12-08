@@ -310,9 +310,9 @@ def test_an_unchecked_table_counts_the_answer_the_policy_gives(api: Api) -> None
     assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
 
 
-def test_an_answer_counts_only_when_every_decision_state_offers_and_applies_it() -> None:
-    # The API reads the first decision state of the stored (JSONB) record and the workflow the
-    # first of its payload (sorted keys): with two they may differ, so each pair is checked.
+def test_an_answer_counts_when_the_api_offers_it_and_the_workflow_applies_it() -> None:
+    # The API reads the first decision state of the stored (JSONB) record (the shorter key
+    # first) and the workflow the first of its payload (sorted keys): only that pair is checked.
     table = states.shipped()
     decision = table.states["decision"]
     d = dataclasses.replace(decision, name="d", answers={"request": ("restart",)})
@@ -328,6 +328,12 @@ def test_an_answer_counts_only_when_every_decision_state_offers_and_applies_it()
     bare = dataclasses.replace(decision, next=lacking)
     pair = dataclasses.replace(table, states={**table.states, "decision": bare, "z": z})
     assert definitions.answerable(pair, withdraw) == ["escalated"]
+    # `decision` offering only restart does not matter: the API never offers from it here, and
+    # the workflow applies withdraw there, moving the item on.
+    offers_restart = dataclasses.replace(decision, answers={"request": ("restart",)})
+    used = dataclasses.replace(table, states={**table.states, "decision": offers_restart, "z": z})
+    assert definitions.answerable(used, withdraw) == []
+    assert definitions.answerable(used, restart) == ["escalated"]
 
 
 @requires_postgres

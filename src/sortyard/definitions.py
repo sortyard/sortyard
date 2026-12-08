@@ -499,15 +499,18 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     answer counts only when it moves the item: not one to @origin, which returns a request to the
     stay it interrupted, nor one to the state itself.
 
-    Which decision state the API reads (the first of the stored JSONB record) and which the
-    workflow applies a request at (the first of the table as its payload hands it over, whose
-    keys are sorted) can differ when the table has more than one, so each pair of them is
-    checked: an answer the one offers must move the item at the other."""
-    deciding = [s for s in table.states.values() if s.decision]
+    The API offers the answers of the decision state the stored record puts first (JSONB key
+    order: the shorter key first, then by bytes) and the workflow applies a request at the first
+    of the table as its payload hands it over (keys sorted): with more than one decision state
+    these can differ, so an answer counts when the API's state offers it and the workflow's
+    state moves the item with it."""
+    deciding = [n for n, s in table.states.items() if s.decision]
     if not deciding:
         return [n for n, s in table.states.items() if s.owner == item.PERSON_OWNER]
+    offering = table.states[min(deciding, key=_jsonb_key)]
+    applying = table.states[min(deciding)]
 
-    def answered(offering: states.State, applying: states.State, at: str, role: str) -> bool:
+    def answered(at: str, role: str) -> bool:
         def moves(answer: str | None) -> bool:
             # @origin sends a request back to the stay it interrupted: the item stays there.
             target = applying.next.get(answer) if answer is not None else None
@@ -531,13 +534,14 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     return [
         name
         for name, state in table.states.items()
-        if state.owner == item.PERSON_OWNER
-        and not all(
-            any(answered(offering, applying, name, role) for role in asks.ROUTE)
-            for offering in deciding
-            for applying in deciding
-        )
+        if state.owner == item.PERSON_OWNER and not any(answered(name, role) for role in asks.ROUTE)
     ]
+
+
+def _jsonb_key(name: str) -> tuple[int, bytes]:
+    """The order JSONB keeps an object's keys in: by length in bytes, then bytewise."""
+    raw = name.encode()
+    return len(raw), raw
 
 
 def _nobody(names: list[str], where: str) -> list[str]:
