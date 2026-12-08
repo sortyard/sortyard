@@ -158,7 +158,7 @@ def adopt_definition_version(req: Request) -> Reply:
             422,
             "Unprocessable Content",
             str(refused),
-            "definition",
+            refused.code,
             {"errors": refused.errors},
         ) from None
     return Reply(201 if made else 200, adopted.doc())

@@ -43,7 +43,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import capabilities, item, policy, states
+from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import MODES
 
@@ -105,11 +105,70 @@ FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
 
 
 class Refused(ValueError):
-    """The text cannot be adopted. `errors` names every rule found broken."""
+    """The text cannot be adopted. `errors` names every rule found broken; `code` is the
+    refusal's reason code (`definition`, or `nobody-to-answer`)."""
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str], code: str = "definition") -> None:
         super().__init__("; ".join(errors))
         self.errors = errors
+        self.code = code
+
+
+#: The reason code of an adoption refused because a person-owned state would have a question
+#: cause nobody on the ask route can answer out of it (plan item D2, P4).
+NOBODY_TO_ANSWER = "nobody-to-answer"
+#: Where a decision answer goes that may lead back to the state asked from: never counted.
+_RETURNING = ("@origin", "@asked")
+#: Where an answer goes that resolves to fixing or building: counted.
+_FIX = "@fix"
+
+
+def nobody_to_answer(table: states.StateTable, decided: policy.Policy) -> str | None:
+    """The first person-owned state, decision state and cause (in table order) for which no
+    answer counts, described; None when every one has one (the static check of
+    sy-adopt-someone-to-ask: plan items D2, P4).
+
+    An answer counts when it is not a closing one (its grant depends on the findings' kinds),
+    its next is `@fix` or a named state that is not person-owned (not `@origin` or `@asked`,
+    which may return to the state asked from), and the policy grants it to a role of the ask
+    route (`asks.ROUTE`) for a request of kind other. A table whose decision states list no
+    answers (before D3) is not checked."""
+    persons = [s for s in table.states.values() if s.owner == item.PERSON_OWNER]
+    deciders = [s for s in table.states.values() if s.decision and s.answers]
+    for person in persons:
+        question = {"state": person.name, "cause": "request", "request": {"kind": policy.OTHER}}
+        for decider in deciders:
+            for cause, offered in decider.answers.items():
+                if any(_counts(table, decided, question, decider, a) for a in offered):
+                    continue
+                return (
+                    f"state {person.name!r} is owned by a person, and nobody on the ask route "
+                    f"({', '.join(asks.ROUTE)}) can answer its question of cause {cause!r} "
+                    f"(decision state {decider.name!r}) so that the item leaves it: no answer "
+                    f"listed for {cause!r} is granted to {' or '.join(asks.ROUTE)} by the "
+                    "decision policy and leads to a state not owned by a person (closing "
+                    "answers, @origin and @asked never count)"
+                )
+    return None
+
+
+def _counts(
+    table: states.StateTable,
+    decided: policy.Policy,
+    question: Mapping[str, Any],
+    decider: states.State,
+    answer: str,
+) -> bool:
+    if answer in policy.CLOSING:
+        return False
+    to = decider.next.get(answer)
+    if not isinstance(to, str) or to in _RETURNING:
+        return False
+    if to != _FIX:
+        target = table.states.get(to)
+        if target is None or target.owner == item.PERSON_OWNER:
+            return False
+    return any(policy.grants(decided, question, answer, role) for role in asks.ROUTE)
 
 
 @dataclass(frozen=True)
@@ -480,12 +539,40 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
+        if kind in FOLLOWABLE:
+            _someone_to_ask(conn, workspace, kind, record, project)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
         return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
     with conn.transaction():
         return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+
+
+def _someone_to_ask(
+    conn: Conn, workspace: str, kind: str, record: Mapping[str, Any], project: str | None
+) -> None:
+    """Refuse (`nobody-to-answer`) a table or policy that, with the scope's resolved other
+    definition, leaves a person-owned state with a cause nobody on the ask route can answer;
+    a workspace's adoption also with that of each of its projects that inherits `kind`."""
+    other = DECISION_POLICY if kind == STATE_TABLE else STATE_TABLE
+    scopes: list[str | None] = [project]
+    if project is None:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(
+                "SELECT id FROM sortyard.project WHERE workspace_id = %s ORDER BY id", (workspace,)
+            ).fetchall()
+        scopes += [r["id"] for r in rows if latest(conn, workspace, kind, r["id"]) is None]
+    for scope in scopes:
+        paired = resolve(conn, workspace, other, scope)
+        if kind == STATE_TABLE:
+            found = nobody_to_answer(states.from_record(record), policy_of(paired))
+        else:
+            found = nobody_to_answer(table_of(paired), policy.from_record(record))
+        if found is not None:
+            where = f"project {scope!r}" if scope is not None else f"workspace {workspace!r}"
+            which = "decision policy" if kind == STATE_TABLE else "state table"
+            raise Refused([f"{found}, with the {which} {where} resolves"], NOBODY_TO_ANSWER)
 
 
 def _adopt(
