@@ -62,15 +62,12 @@ from typing import Any, Protocol
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
-    PROOF_KINDS,
     REPOSITORY,
     SECRET,
     SERVICE,
     WORKER_IMAGE,
     Lane,
     Need,
-    Proof,
-    proven,
 )
 from sortyard.kernel.item import (
     BLOCKING,
@@ -109,30 +106,17 @@ MODES: Mapping[str, str] = {
     "reviewing": REVIEW,
 }
 OUTCOMES: Mapping[str, frozenset[str]] = {
-    "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
+    "building": frozenset({"built", "no-change", CAPACITY}),
     "fixing": frozenset(
-        {"fixed", "replied", "unresolved", "no-change", "stuck", "unproven", UNRELATED, CAPACITY}
+        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY}
     ),
-    "fixing-checks": frozenset({"fixed", "no-change", "stuck", "unproven", UNRELATED, CAPACITY}),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
-# A Job that proves (T1): the `proof` container, where the agent's head is handed to it and its
-# result to `push`, where `clone` leaves its keys, and its own directory.
-PROOF = "proof"
-HANDOFF_DIR, PROOF_KEYS_DIR, PROOF_WORK_DIR = (
-    "/var/run/sortyard/handoff",
-    "/var/run/sortyard/proofkeys",
-    "/proof",
-)
-HANDOFF_ENV, PROOF_KEYS_ENV, PROOF_WORK_ENV = (
-    "SORTYARD_HANDOFF",
-    "SORTYARD_PROOF_KEYS",
-    "SORTYARD_PROOF_WORK",
-)
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
@@ -149,29 +133,15 @@ MIN_RUN = 120
 UNRUNNABLE, PINNED = "unrunnable", 1024
 
 
-# The one-pass workflow (SY-DEC-043, owner intent I118): a build proves its change locally, and a
-# fix answers every finding. Each ends the agent's answer with one JSON line the entry point
-# reads (`sortyard.services.worker`).
-def proof_rule(proof: Proof | None, repository: str) -> str:
-    """What a build or a fix whose state asks for proof is told (T1): the worker runs the
-    repository's declared proof commands itself, after the agent ends, on the commit it pushes;
-    nothing the agent writes about a proof is read."""
-    if proof is None:
-        return (
-            f"The repository {repository} declares no proof commands in its lane file, so the "
-            "worker cannot prove this change: it will be unproven and a person decides. Still "
-            "run the project's tests here before you end (never a deployed environment)."
-        )
-    return (
-        "When you end, the worker itself proves the change: in a fresh checkout of the commit "
-        "it pushes (your last commit; anything uncommitted is not in it), it runs the "
-        f"project's tests, `{proof.tests}`, and starts the changed system, `{proof.system}`, "
-        f"within {proof.seconds} seconds together, and records their exit status and output. "
-        "Unless both exit 0 the change is not taken as done, whatever your answer says. Run "
-        "them yourself before you end and fix what fails (for Postgres 16 and helm run "
-        "`estate-ci-services start` first; docker is not available). Never use a deployed "
-        "environment."
-    )
+# The one-pass workflow (SY-DEC-043, owner intent I118): a fix answers every finding, ending the
+# agent's answer with one JSON line the entry point reads (`sortyard.services.worker`).
+# What a build or a fix is told of tests (owner intent I123): the evidence that a change works
+# is the repository's CI on the pull request; the worker proves nothing itself.
+TESTS_RULE = (
+    "Run the project's tests here before you end (never a deployed environment; for Postgres "
+    "16 and helm run `estate-ci-services start` first; docker is not available). That is your "
+    "own practice, not the evidence: the evidence is the repository's CI on the pull request."
+)
 
 
 # What a full review checks of the change's tests (owner intent I123): the evidence the item's
@@ -422,11 +392,6 @@ def brief(
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
     given = detail.pop("outcomes", None)  # the outcomes the stay takes (SY-DEC-043)
     takes = set(map(str, given)) if isinstance(given, list) else set()
-    # A build or a fix its state asks for proof (T1): the worker runs the repository's proof
-    # commands after the agent, within their own seconds, which the agent is not given.
-    proving = mode in (BUILD, FIX) and "unproven" in takes
-    declared = work.lane.repositories.get(work.repository) if proving else None
-    proof = declared.proof if declared is not None else None
     made: dict[str, Any] = {
         "version": 1,
         "mode": mode,
@@ -442,13 +407,6 @@ def brief(
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
         "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
     }
-    if proof is not None:
-        # The proof's seconds come out of the agent's, never more than half of them: a stay too
-        # short for the declared proof still leaves the agent time to work.
-        proving_seconds = min(proof.seconds, made["agent_seconds"] // 2)
-        made["agent_seconds"] -= proving_seconds
-        proof = Proof(proof.tests, proof.system, proving_seconds)
-        made["proof_run"] = {"tests": proof.tests, "system": proof.system, "seconds": proof.seconds}
     lines = [
         f"Item {item} in repository {work.repository}.",
         f"Base branch: {work.base}. Work branch: {made['branch']} (checked out here).",
@@ -463,9 +421,8 @@ def brief(
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
-    if proving:  # the one-pass workflow (SY-DEC-043): proof the worker runs (T1)
-        made["proof"] = True
-        lines.append(proof_rule(proof, work.repository))
+    if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
+        lines.append(TESTS_RULE)
     if mode == BUILD and detail.get("restart") is True:  # a person answered restart (D3)
         made["restart"] = True  # the worker starts the branch again from the base
         lines.append(
@@ -629,7 +586,6 @@ def manifest(
     deadline: int,
     labels: Mapping[str, str] | None = None,
     chosen: Mapping[str, Any] | None = None,
-    proving: bool = False,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -637,12 +593,6 @@ def manifest(
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
     holds neither, and alone gets the lane's declared secrets and its seconds (`LIMIT_ENV`:
     `agent_seconds` of the deadline).
-
-    A Job that proves (T1: its brief carries the repository's proof commands) has a fourth,
-    `proof`: no secret, no lane variable, not the workspace. It gets the agent's committed head
-    from the agent container through `handoff`, and its keys from `clone` through `proofkeys`,
-    and runs the proof in `proofwork`, a volume of its own; `push` reads its sealed result in
-    `handoff`.
     """
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
@@ -702,54 +652,19 @@ def manifest(
             "volumeMounts": [brief, work, *mounts],
         }
 
-    handoff = {"name": "handoff", "mountPath": HANDOFF_DIR}
-    keys = {"name": "proofkeys", "mountPath": PROOF_KEYS_DIR}
-    to_handoff = envs({HANDOFF_ENV: HANDOFF_DIR}) if proving else []
-    key_env = envs({PROOF_KEYS_ENV: PROOF_KEYS_DIR}) if proving else []
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
-    read_handoff = [{**handoff, "readOnly": True}] if proving else []
-    clone = container(CLONE, [*holds_token, *key_env], [*trusted, *([keys] if proving else [])])
-    agent = container(
-        AGENT, [*lane_secrets, limit_env, *to_handoff], [*mounted, *([handoff] if proving else [])]
-    )
-    push = container(RESULT_CONTAINER, [*holds_token, *to_handoff], [*trusted, *read_handoff])
-    proof = {
-        "name": PROOF,
-        "image": lane.worker_image.reference,
-        "command": [*config.command, PROOF],
-        # No lane secret, no stored credential, no workspace: what a proof command can read is
-        # the brief, the committed head it is handed, and a directory of its own.
-        "env": envs(
-            {
-                BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}",
-                HANDOFF_ENV: HANDOFF_DIR,
-                PROOF_KEYS_ENV: PROOF_KEYS_DIR,
-                PROOF_WORK_ENV: PROOF_WORK_DIR,
-            }
-        ),
-        "terminationMessagePath": TERMINATION_LOG,
-        "terminationMessagePolicy": "File",
-        "volumeMounts": [
-            brief,
-            handoff,
-            keys,
-            {"name": "proofwork", "mountPath": PROOF_WORK_DIR},
-        ],
-    }
+    clone = container(CLONE, holds_token, trusted)
+    agent = container(AGENT, [*lane_secrets, limit_env], mounted)
+    push = container(RESULT_CONTAINER, holds_token, trusted)
     pod = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "initContainers": [clone],
-        "containers": [agent, *([proof] if proving else []), push],
+        "containers": [agent, push],
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
             *({"name": n, "emptyDir": {}} for n in ("work", "state")),
-            *(
-                {"name": n, "emptyDir": {}}
-                for n in ("handoff", "proofkeys", "proofwork")
-                if proving
-            ),
             *credential_volume,
         ],
     }
@@ -825,7 +740,6 @@ def outcome_of(
     message: str,
     now: float,
     stay: Any = None,
-    commands: Mapping[str, str] | None = None,
 ) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
@@ -875,17 +789,14 @@ def outcome_of(
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
-    # The one-pass workflow (SY-DEC-043): a build's proof and a fix's answers, as the worker
-    # bounded them, are recorded on the item with the outcome.
-    for key in ("proof", "answers", "unresolved"):
+    # The one-pass workflow (SY-DEC-043): a fix's answers, as the worker bounded them, are
+    # recorded on the item with the outcome.
+    for key in ("answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
-    if "proof" in result:  # only what the worker ran, in its shape: else no proof at all (T1)
-        detail["proof"] = _proof_entries(result.get("proof"))
     outcome = str(result["outcome"])
-    # The stay's contract (SY-DEC-043), whatever worker image ran it: a build its state asks
-    # for proof is built only with proof, and a fix its state asks for answers ends with an
-    # answer per finding, or a person sees what is left.
+    # The stay's contract (SY-DEC-043), whatever worker image ran it: a fix its state asks for
+    # answers ends with an answer per finding, or a person sees what is left.
     takes = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
     takes = set(map(str, takes)) if isinstance(takes, list) else set()
     handed = (stay or {}).get("findings") if isinstance(stay, Mapping) else None
@@ -897,62 +808,7 @@ def outcome_of(
         and outcome in ("fixed", "replied", "unresolved", "no-change")
     ):
         outcome = _answered(outcome, detail, handed, (stay or {}).get("head"))
-    # Proof the worker ran (T1), whatever worker image ran it: a build or a fix its state asks
-    # for proof moves the work on only when both proof commands exited 0 on this very head.
-    # With the repository's declared commands (`commands`, as the launcher reads them from the
-    # lane: {} for none), each entry must also be of the command declared for its kind.
-    if (
-        "unproven" in takes
-        and outcome in PROVEN
-        and not (proven(detail.get("proof"), head) and _declared(detail.get("proof"), commands))
-    ):
-        outcome = "unproven"
     return {"outcome": outcome, "detail": detail}
-
-
-def _proof_entries(proof: Any) -> list[dict[str, Any]]:
-    """A result's proof as the worker writes it (T1): one entry per kind, each with its kind,
-    its command, the whole command's digest, an exit status and a head; anything else is no
-    proof (an empty list), never an error."""
-    if not isinstance(proof, list) or len(proof) != len(PROOF_KINDS):
-        return []
-    kept = []
-    for entry in proof:
-        if not isinstance(entry, Mapping):
-            return []
-        what, code, head = entry.get("what"), entry.get("exit"), entry.get("head")
-        command, digest = entry.get("command"), entry.get("digest")
-        if not (
-            isinstance(what, str)
-            and what in PROOF_KINDS
-            and type(code) is int
-            and isinstance(head, str)
-            and isinstance(command, str)
-            and isinstance(digest, str)
-        ):
-            return []
-        kept.append(dict(entry))
-    return kept if sorted(e["what"] for e in kept) == sorted(PROOF_KINDS) else []
-
-
-def _declared(proof: Any, commands: Mapping[str, str] | None) -> bool:
-    """Whether each proof entry ran the whole command the lane declares for its kind (its
-    digest, T1); every proof is, where the caller names no commands."""
-    if commands is None:
-        return True
-    return isinstance(proof, list) and all(
-        isinstance(p, Mapping)
-        and p.get("what") in commands
-        and p.get("digest") == hashlib.sha256(commands[str(p["what"])].encode()).hexdigest()
-        for p in proof
-    )
-
-
-# The characters of a proof's command the worker keeps on its result (as the entry point cuts it).
-PROOF_COMMAND = 200
-# The outcomes that move a build or a fix on, which a state that asks for proof gives only on
-# proof the worker ran (T1).
-PROVEN = frozenset({"built", "fixed", "replied"})
 
 
 # A fix's answers as the worker writes them (SY-DEC-043): one code per finding handed in.
@@ -1174,7 +1030,6 @@ class Launcher:
             made["limit_seconds"],
             labels,
             chosen,
-            proving="proof_run" in made,
         )
 
         # The brief carries the argv of the Job that is there, whichever call made it.
@@ -1214,15 +1069,9 @@ class Launcher:
         # status): a failed Job's report never moves the item on, whatever it says.
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
-        commands = None
-        if MODES.get(state) in (BUILD, FIX):  # the proof commands the lane declares (T1)
-            work = self._lookup(tenant, item)
-            declared = work.lane.repositories.get(work.repository)
-            proof = declared.proof if declared is not None else None
-            commands = {} if proof is None else {"tests": proof.tests, "system": proof.system}
         reply = None
         if readable:
-            reply = outcome_of(state, status.message, self._clock(), stay.get("detail"), commands)
+            reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
         if reply is None:
             size = len(status.message.encode())
             said = "" if _parses(status.message) else ", not JSON: cut short?"

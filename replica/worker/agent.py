@@ -6,8 +6,7 @@ text on standard input, as it runs any agent command:
     agent.py build|fix [SECONDS]   wait SECONDS (so the replica can stop the kernel while an
                                    item is being built), then commit one file on the work branch;
                                    then answer what the brief asks (SY-DEC-043, the shipped
-                                   one-pass workflow): a build's local proof, from commands it
-                                   ran, and a fix's answer to each finding handed in
+                                   one-pass workflow): a fix's answer to each finding handed in
     agent.py review                answer with an approval, the way a reviewer is asked to
 
 It holds no credential and pushes nothing: the worker's `push` container does that.
@@ -38,20 +37,6 @@ def answers(path: pathlib.Path) -> dict[str, object]:
     named = os.environ.get("SORTYARD_BRIEF")
     asked = json.loads(pathlib.Path(named).read_text()) if named else {}
     said: dict[str, object] = {}
-    if asked.get("proof"):  # the change checked, and the repository's state shown, as run here
-        test = [
-            sys.executable,
-            "-c",
-            f"import pathlib; assert pathlib.Path({str(path)!r}).is_file()",
-        ]
-        said["proof"] = [
-            {"what": "tests", "command": " ".join(test), "output": run(*test) + " (passed)"},
-            {
-                "what": "system",
-                "command": "git log -1 --stat",
-                "output": run("git", "log", "-1", "--stat"),
-            },
-        ]
     if isinstance(asked.get("answers"), list):
         said["answers"] = {
             str(f["key"]): {"answer": "fixed"} for f in asked["answers"] if "key" in f

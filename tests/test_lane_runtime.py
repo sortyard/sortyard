@@ -101,20 +101,8 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
             assert all(probe.passed for probe in probes)
             # One Job per dispatch: the build, then the review. Nothing else was launched.
             assert [brief["mode"] for brief in w.ran] == ["build", "review"]
-            # The shipped workflow asks the build for its local proof, and records it.
-            assert w.ran[0].get("proof")
-            built = [
-                r
-                for r in w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
-                if r["state"] == "checking"
-            ]
-            # The worker ran the lane's proof commands (T1) on the head it pushed: served as
-            # what ran, its exit status and that head; never what it printed.
-            proof = built[0]["detail"]["proof"]
-            assert [p["what"] for p in proof] == ["tests", "system"]
-            assert [p["exit"] for p in proof] == [0, 0]
-            assert {p["head"] for p in proof} == {built[0]["detail"]["head"]}
-            assert all("output" not in p for p in proof)
+            # I123: the build runs no proof of the worker's; the evidence is CI.
+            assert "proof" not in w.ran[0] and "proof_run" not in w.ran[0]
             assert len(job_creates(w)) == 2
             # The runtime opened the pull request, once, with the item's title and a body
             # naming the item, and it was merged once at the commit the review read.

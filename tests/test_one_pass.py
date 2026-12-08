@@ -45,7 +45,8 @@ def test_the_table_passes_the_registrys_checks_at_level_9() -> None:
     into_review = {s.name for s in TABLE.states.values() if "reviewing" in s.next.values()}
     assert into_review == {"checking", "merging"}  # merging: an unreviewed diff (T2)
     assert TABLE.states["checking-after-fix"].next["green"] == "merging"
-    assert TABLE.states["building"].next["unproven"] == "decision"
+    # I123: the evidence is CI; no work state reports unproven.
+    assert not any("unproven" in s.next for s in TABLE.states.values())
 
 
 def test_a_clean_change_is_built_checked_reviewed_once_and_merged() -> None:
@@ -148,11 +149,10 @@ def test_an_unresolved_finding_goes_to_a_person() -> None:
     assert entered_on(fakes, "decision", "unresolved")
 
 
-def test_a_build_without_proof_is_not_built() -> None:
-    fakes = Fakes(script={"building": [{"outcome": "unproven", "detail": {"head": D}}]})
-    states = walk(fakes)
-    assert states[2:4] == ["building", "decision"]
-    assert "unproven" in fakes.calls_for("building")[0]["detail"]["outcomes"]
+def test_a_build_is_built_without_a_proof_of_the_workers_and_checked_by_ci() -> None:
+    """I123: a build's outcomes have no unproven; built goes to CI (checking)."""
+    states = walk(Fakes(script={"checking": [green()]}))
+    assert states[2:4] == ["building", "checking"]
 
 
 def test_a_lanes_check_limit_applies_to_the_checks_after_the_fix_too() -> None:
@@ -174,8 +174,8 @@ def test_a_red_check_before_the_review_is_fixed_then_checked_and_still_reviewed(
     states = walk(fakes)
     assert states[3:] == ["checking", "fixing-checks", "checking", "reviewing", "merging",
                           "merged"]  # fmt: skip
-    # A fix before the review is proven by the worker too (T1): unproven goes to a person.
-    assert "unproven" in fakes.calls_for("fixing-checks")[0]["detail"]["outcomes"]
+    # I123: a fix before the review is checked by CI, like a build; no unproven.
+    assert "unproven" not in fakes.calls_for("fixing-checks")[0]["detail"]["outcomes"]
 
 
 def test_proof_output_and_answer_reasons_are_not_served() -> None:
