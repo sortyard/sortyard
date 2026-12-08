@@ -137,7 +137,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
     assert {("POST", 201), ("POST", 409), ("GET", 200), ("GET", 404)} <= seen
-    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200), ("PATCH", 404)} <= seen
+    # A refresh reads its Secret before it patches it: a gone one is a GET's 404, not a PATCH's.
+    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200)} <= seen
 
 
 def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> None:
