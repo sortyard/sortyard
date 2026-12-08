@@ -37,7 +37,6 @@ name = "walwarden/app"
 [[repositories]]
 name = "walwarden/infra"
 workflow-files = true
-proof = {{ tests = "./test.sh", system = "./smoke.sh", seconds = 600 }}
 
 [[secrets]]
 name = "DEPLOY_TOKEN"
@@ -89,14 +88,9 @@ def brief():
 
 
 def answer_the_brief():
-    # What the one-pass workflow (SY-DEC-043) asks of a build and a fix, answered as a real
-    # agent would on its last line: the local proof, and an answer per finding handed in.
+    # What the one-pass workflow (SY-DEC-043) asks of a fix, answered as a real agent would on
+    # its last line: an answer per finding handed in.
     asked, said = brief(), {}
-    if asked.get("proof"):
-        said["proof"] = [
-            {"what": "tests", "command": "pytest -q", "output": "3 passed"},
-            {"what": "system", "command": "./run.sh", "output": "started; GET /healthz 200"},
-        ]
     if asked.get("answers"):
         said["answers"] = {f["key"]: {"answer": "fixed"} for f in asked["answers"]}
     if said:
@@ -269,26 +263,7 @@ def run_worker(
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
-    # A Job that proves (T1) has the `proof` container, which `push` waits for: run between.
-    proving = bool(brief.get("proof")) and isinstance(brief.get("proof_run"), dict)
-    if proving:
-        for named in ("handoff", "proofkeys", "proofwork"):
-            (root / named).mkdir(exist_ok=True)
-        keys = {"SORTYARD_PROOF_KEYS": str(root / "proofkeys")}
-        handoff = {"SORTYARD_HANDOFF": str(root / "handoff")}
-        trusted, untrusted = {**trusted, **handoff, **keys}, {**untrusted, **handoff}
-    for step in ("clone", "agent", "proof", "push") if proving else ("clone", "agent", "push"):
-        if step == "proof":
-            done = subprocess.run(
-                [sys.executable, "-m", "sortyard.services.worker", "proof"],
-                env=proof_env(root),
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-            assert done.returncode == 0, "the proof container always exits 0"
-            continue
+    for step in ("clone", "agent", "push"):
         done = subprocess.run(
             [sys.executable, "-m", "sortyard.services.worker", step],
             env=untrusted if step == "agent" else trusted,
@@ -309,21 +284,6 @@ def run_worker(
 
 def _block_sigterm() -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-
-
-def proof_env(root: pathlib.Path) -> dict[str, str]:
-    """The `proof` container's environment as the manifest gives it: the brief, the handoff,
-    its keys and its own directory; no lane secret, no workspace, no token."""
-    return {
-        **{k: os.environ[k] for k in ("PATH", "LANG", "PYTHONPATH") if k in os.environ},
-        "SORTYARD_BRIEF": str(root / "brief.json"),
-        "SORTYARD_HANDOFF": str(root / "handoff"),
-        "SORTYARD_PROOF_KEYS": str(root / "proofkeys"),
-        "SORTYARD_PROOF_WORK": str(root / "proofwork"),
-        "SORTYARD_RESULT": str(root / "proof-result.json"),
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
-    }
 
 
 def worker_env(
