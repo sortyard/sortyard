@@ -177,6 +177,14 @@ def _decoded(value: Any) -> str:
         return ""
 
 
+def result_line(message: str) -> str:
+    """Push's result in its termination message: the whole message, or, when its first line is
+    the credential-use record its agent's start made it write (`agent-started`), the last line
+    after it, which push appends its report as and never writes over the record with."""
+    lines = message.split("\n")
+    return lines[-1] if len(lines) > 1 else message
+
+
 def _never_starts(pod: Mapping[str, Any]) -> bool:
     """A pod bound to no node, in no phase past Pending, none of whose containers started."""
     held = pod.get("status") or {}
@@ -383,7 +391,7 @@ class KubeJobs:
                     exits[str(container.get("name"))] = code
                 messages[str(container.get("name"))] = str(terminated.get("message") or "")
                 if container.get("name") == RESULT_CONTAINER:
-                    message = str(terminated.get("message") or "")
+                    message = result_line(str(terminated.get("message") or ""))
         failed = [
             str(c.get("reason") or "")
             for c in (job.get("status") or {}).get("conditions") or ()

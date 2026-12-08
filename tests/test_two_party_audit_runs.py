@@ -579,7 +579,7 @@ def _lane(connect: Any) -> Any:
                 conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
                 alice = p.ensure_principal(conn, "https://idp.example", "alice")
                 p._make_owner(conn, TENANT, alice)
-                for dispatch in (1, 2, 3):
+                for dispatch in (1, 2, 3, 4):
                     cp.bind_run(
                         conn,
                         workspace_id=TENANT,
@@ -631,7 +631,7 @@ def _started(w: Any, dispatch: int) -> str:
 def _with_use(text: str, carried: str) -> str:
     """Push's final result `text`, carrying the use record it carried (`carried`), as push's
     entry point writes it."""
-    return json.dumps({**json.loads(text), "used": json.loads(carried)["used"]})
+    return carried + "\n" + text
 
 
 def _lane_uses(connect: Any, dispatch: int) -> list[dict[str, Any]]:
@@ -820,11 +820,11 @@ def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_
 
 
 def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
-    """The agent container's and push's termination messages once the agent process is about
-    to start: the worker's own `_hand_over` seals the record under the start key `clone` handed
-    on and waits, and push's own `_carry` takes it, its seal checked, onto its message and marks
-    it carried. Then the agent erases the record it could reach (the workspace's copy) and
-    writes its own message: neither takes the use back."""
+    """The agent container's and push's termination messages once the agent process started:
+    the worker's own `_hand_over` connects to push before the agent's program exists, and its
+    `_launched` tells push, keyed, that the program was executed; push's own `_carry` then
+    writes the sealed record on its message. The agent then writes its own message: it takes
+    nothing back."""
     import os
     import threading
     import time
@@ -839,27 +839,27 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
     key = _start_key(w, name)
     before = os.environ.get(entry.RESULT_ENV)
     os.environ[entry.RESULT_ENV] = str(kept / "push.json")
-    handed: dict[str, Any] = {}
     try:
         entry._USED.clear()
         hand = threading.Thread(
-            target=lambda: handed.update(seal=entry._hand_over(brief, kept, key, 30))
+            target=lambda: entry._launched(entry._hand_over(brief, kept, key, 30), key)
         )
         hand.start()
-        while hand.is_alive():
+        until = time.monotonic() + 30
+        while (hand.is_alive() or not entry._USED) and time.monotonic() < until:
             entry._carry(brief, kept, key)
             time.sleep(0.02)
+        hand.join()
+        assert entry._USED, "push wrote no record of the agent's start"
         entry._USED.clear()
     finally:
+        entry._CARRY.pop(str(kept), None)
         if before is None:
             os.environ.pop(entry.RESULT_ENV, None)
         else:
             os.environ[entry.RESULT_ENV] = before
-    assert handed.get("seal"), "the agent was not let start"
-    # The workspace, which the agent can write, held only a keyed request, never the record:
-    # push alone wrote it, on its own message.
-    assert "credential_id" not in (kept / entry.STARTED).read_text()
-    (kept / entry.STARTED).unlink()
+    # The workspace, which the agent can write, never held the record: push alone wrote it.
+    assert not (kept / entry.USE_SOCKET).exists()
     agent = json.dumps({"outcome": "agent-ended", "status": "0"})
     return agent, (kept / "push.json").read_text()
 
@@ -1005,13 +1005,18 @@ def test_case_4c_an_earlier_job_with_an_incomplete_pod_is_kept_and_collected_on_
 
 
 @requires_postgres
-def test_case_4a_an_agent_whose_record_push_never_carried_does_not_start(tmp_path: Any) -> None:
-    """CASE 4a (no start, no use) and the one evidence rule: the agent's entry point hands its
-    sealed start record to push, and executes the agent's program only once push has carried
-    it on its own termination message, which the agent cannot write. Push not there to carry
-    it: the agent never starts, and a record push carries late is taken back by the entry
-    point's keyed mark, so no use is recorded; a mark the agent makes up takes nothing back."""
+def test_case_4a_a_use_is_recorded_only_once_the_agents_program_was_executed(
+    tmp_path: Any,
+) -> None:
+    """CASE 4a (no start, no use) and the one evidence rule: push writes the record only when
+    the entry point, on a connection made before the agent's program existed, tells it keyed
+    that the program was executed. Push not there: the agent never starts. The entry point
+    connected, then stopped before executing it (killed) or the program could not be executed:
+    no word, no record. A connection the agent makes itself, with a mark it makes up: no record.
+    Push's report appended after a real record, cut short by a kill, leaves the record."""
     import os
+    import socket
+    import time
 
     import pytest
 
@@ -1021,37 +1026,79 @@ def test_case_4a_an_agent_whose_record_push_never_carried_does_not_start(tmp_pat
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
 
+    def pushed(brief: Any, work: pathlib.Path, key: str, act: Any) -> str:
+        """Push's message once the entry point (or the agent) did `act` on the socket."""
+        before = os.environ.get(entry.RESULT_ENV)
+        os.environ[entry.RESULT_ENV] = str(work / "push.json")
+        try:
+            entry._USED.clear()
+            entry._carry(brief, work, key)  # push listens
+            act(brief, work, key)
+            until = time.monotonic() + 5
+            while not entry._CARRY[str(work)].get("done") and time.monotonic() < until:
+                entry._carry(brief, work, key)
+                time.sleep(0.02)
+            used = bool(entry._USED)
+        finally:
+            entry._USED.clear()
+            entry._CARRY.pop(str(work), None)
+            if before is None:
+                os.environ.pop(entry.RESULT_ENV, None)
+            else:
+                os.environ[entry.RESULT_ENV] = before
+        path = work / "push.json"
+        assert used == path.exists()
+        return path.read_text() if used else json.dumps({"outcome": "failed", "reason": "x"})
+
+    def unlaunched(brief: Any, work: pathlib.Path, key: str) -> None:
+        entry._unlaunched(entry._hand_over(brief, work, key, 5))
+
+    def launched(brief: Any, work: pathlib.Path, key: str) -> None:
+        entry._launched(entry._hand_over(brief, work, key, 5), key)
+
     for connect in kernel_db.database():
         with _lane(connect) as (w, launcher, _alice, stay):
-            assert launcher.launch(stay(1)) is None
-            name = job_name(TENANT, "ITEM-1", 1)
-            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
-            key = _start_key(w, name)
-            with pytest.raises(entry.WorkerError, match="did not carry"):
-                entry._hand_over(brief, tmp_path, key, 0.3)
-            before = os.environ.get(entry.RESULT_ENV)
-            os.environ[entry.RESULT_ENV] = str(tmp_path / "push.json")
-            try:
-                entry._USED.clear()
-                entry._carry(brief, tmp_path, key)  # push came late: carried, then taken back
-                assert not entry._USED
-            finally:
-                entry._USED.clear()
-                if before is None:
-                    os.environ.pop(entry.RESULT_ENV, None)
-                else:
-                    os.environ[entry.RESULT_ENV] = before
-            late = (tmp_path / "push.json").read_text()
-            assert "used" not in json.loads(late)
-            w.cluster.finish(name, late, exit_code=137)
-            assert launcher.observe(stay(1)) is not None
-            assert _lane_uses(connect, 1) == []
-            # The agent's made-up mark takes back no use push carried for an agent that ran.
-            assert launcher.launch(stay(2)) is None
-            (tmp_path / "2").mkdir()
-            (tmp_path / "2" / entry.UNSTARTED).write_text("0" * 64)
-            _, carried = _carried(w, 2, tmp_path / "2")
-            assert "used" in json.loads(carried)
-            w.cluster.finish(job_name(TENANT, "ITEM-1", 2), carried, exit_code=137)
-            assert launcher.observe(stay(2)) is not None
-            assert len(_lane_uses(connect, 2)) == 1
+            for dispatch in (1, 2, 3, 4):
+                assert launcher.launch(stay(dispatch)) is None
+                name = job_name(TENANT, "ITEM-1", dispatch)
+                brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+                key = _start_key(w, name)
+                work = tmp_path / str(dispatch)
+                work.mkdir()
+                if dispatch == 1:  # push not there: the agent does not start
+                    with pytest.raises(entry.WorkerError, match="did not carry"):
+                        entry._hand_over(brief, work, key, 0.3)
+                    said = json.dumps({"outcome": "failed", "reason": "no push"})
+                elif dispatch == 2:  # connected, then killed (or not executed): no word
+                    said = pushed(
+                        brief,
+                        work,
+                        key,
+                        unlaunched,
+                    )
+                elif dispatch == 3:  # the agent's own connection and made-up mark
+
+                    def forged(brief: Any, work: pathlib.Path, key: str) -> None:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as own:
+                            fd, path = entry._socket_path(work)
+                            try:
+                                own.connect(path)
+                            finally:
+                                os.close(fd)
+                            own.sendall(b"0" * 64 + b"\n")
+
+                    said = pushed(brief, work, key, forged)
+                else:  # executed: recorded, and push's report cut short by a kill keeps it
+                    said = pushed(
+                        brief,
+                        work,
+                        key,
+                        launched,
+                    )
+                    assert "used" in json.loads(said)
+                    said += '\n{"outcome": "pushed", "he'
+                w.cluster.finish(name, said, exit_code=137)
+                assert launcher.observe(stay(dispatch)) is not None
+            for dispatch in (1, 2, 3):
+                assert _lane_uses(connect, dispatch) == []
+            assert len(_lane_uses(connect, 4)) == 1

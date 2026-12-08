@@ -419,7 +419,9 @@ def run_worker(
                 pushing.kill()
             break
     if not stats:
-        result = json.loads(text)
+        from sortyard.lane.jobs import result_line
+
+        result = json.loads(result_line(text))
         if isinstance(result, dict) and {"stats", "ran", "used"} & result.keys():
             kept = {k: v for k, v in result.items() if k not in ("stats", "ran", "used")}
             text = json.dumps(kept, separators=(",", ":"))

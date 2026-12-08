@@ -41,7 +41,7 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable
-from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY
+from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
 from sortyard.lane.worker import START_KEY_ENV
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
@@ -202,7 +202,11 @@ class World:
                 start_key=start_key,
             )
             self.ran.append(brief)
-            if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":
+            if (
+                brief["mode"] == "fix"
+                and status == 0
+                and json.loads(result_line(text))["outcome"] == "fixed"
+            ):
                 self.red_once.discard(brief["item"])  # only a pushed repair clears the red
             head = remote_head(self.bare, brief["branch"])
             if head is not None and self.repo.refs.get(f"refs/heads/{brief['branch']}") != head:

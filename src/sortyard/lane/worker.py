@@ -1322,10 +1322,10 @@ def use_record(
     messages: Mapping[str, str], job: Mapping[str, Any] | None, name: str
 ) -> dict[str, Any] | None:
     """The credential-use record of the Job attempt `name`, as its containers' termination
-    messages carry it (`used`: push's only, which the agent cannot write; push carries what the
-    agent's entry point sealed and handed it before the agent process started on the Job's
-    stored credential, and takes it back only on the entry point's keyed mark that the agent's
-    command could not be launched). Only a record sealed under the attempt's start key
+    messages carry it (`used`, the first line of push's, which the agent cannot write: push
+    writes it once the agent's entry point, on a connection made before the agent's program
+    existed, tells it, keyed, that the program was executed on the Job's stored credential).
+    Only a record sealed under the attempt's start key
     (which the launcher keeps on the Job, and the agent command cannot read), naming this Job
     attempt and the credential it was made with (`job`'s own choice: id and the scope captured
     at selection) is one; None otherwise: no Job, no stored credential, no key, an agent that
@@ -1341,8 +1341,10 @@ def use_record(
         "credential_scope": held.get("scope"),
         "job": name,
     }
-    for container in (RESULT_CONTAINER,):  # never the agent container's: the agent writes it
-        said = _loaded(messages.get(container) or "")
+    # Push's message only, never the agent container's (the agent writes it): its first line,
+    # which push writes once the agent's program was executed, and appends its report after.
+    for line in (messages.get(RESULT_CONTAINER) or "").split("\n")[:1]:
+        said = _loaded(line)
         used = said.get("used") if isinstance(said, Mapping) else None
         if not isinstance(used, Mapping) or not isinstance(used.get("seal"), str):
             continue
@@ -1802,7 +1804,7 @@ class Launcher:
         if self._used is None:
             return
         held = self._jobs.get(name)
-        messages = {**status.messages, RESULT_CONTAINER: status.message}
+        messages = {RESULT_CONTAINER: status.message, **status.messages}  # push's whole
         record = use_record(messages, held, name)
         if record is not None:
             # A Job whose pod never started, whose credential was refused, or whose command
