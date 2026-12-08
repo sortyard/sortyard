@@ -310,6 +310,18 @@ elif action.startswith("hang:"):
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     while True:
         signal.pause()
+elif action.startswith("commit-ignore-term:"):
+    # Commits a file, then runs on past its limit ignoring SIGTERM (installed before anything
+    # else, while SIGTERM is still blocked by run_worker's block_sigterm): the entry point must
+    # kill it after its grace, so its own credential check (exit 124) never runs.
+    import signal
+    import time
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    commit(action.split(":", 1)[1])
+    while True:
+        time.sleep(1)
 elif action.startswith("exit:"):
     # exit:<status>:<last line>: work committed, then the line, then that exit status.
     _, status, line = action.split(":", 2)

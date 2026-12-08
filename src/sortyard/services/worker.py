@@ -242,6 +242,7 @@ ANSWER_LIMIT, SENTINEL_LIMIT, REAP_SECONDS, POLL_SECONDS = 1 << 20, 8 << 20, 20.
 # timeout(1) gives it), and the seconds a command told to stop (SIGTERM) has to commit what it
 # has and exit before it is killed (SY-DEC-037).
 LIMIT_STATUS, STOP_GRACE = "124", 60.0
+FORCED = " (stopped at its limit)"  # the status of a command killed at its limit, after its code
 # In the workspace: when `clone` began (seconds since the epoch), until `agent` takes it.
 CLOCK = "agent-clock"
 PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER, PR_SET_NO_NEW_PRIVS = 4, 36, 38  # <linux/prctl.h>
@@ -1366,6 +1367,15 @@ def _report(
         return _capacity(answer, before)
     # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-037).
     stopped = status == LIMIT_STATUS and mode in ("build", "fix")
+    if status.endswith(FORCED) and mode in ("build", "fix"):
+        # Killed after its grace: the estate agent's credential check (which exit 124 vouches
+        # for) never ran on its commits, and no check outside the agent's reach runs yet (R10),
+        # so they are never pushed: the work is recorded as lost, and why (R5; the lead, 12-08
+        # 4:40 PM ET).
+        raise WorkerError(
+            "the agent command was stopped at its limit by force; its work is lost: the "
+            "credential guard did not run"
+        )
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
     if brief.get("missing") and mode in ("build", "fix") and status == "0":

@@ -1725,6 +1725,26 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
     assert (repo / "work.txt").read_text() == "kept"
 
 
+def test_a_force_stopped_runs_work_is_recorded_lost_with_the_reason(tmp_path: pathlib.Path) -> None:
+    """R5 (runner doctrine; the lead, 12-08 4:40 PM ET): an agent killed after its grace never
+    ran its credential check, and no check outside the agent's reach exists yet (R10), so its
+    commits are not pushed and the result says the work is lost and why."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    made = brief(
+        bare,
+        "build",
+        agent_command(tmp_path, "commit-ignore-term:work.txt"),
+        agent_seconds=5,
+        limit_seconds=7,
+    )
+    _, said = run_worker(tmp_path / "job", made, block_sigterm=True)
+    result = json.loads(said)
+    assert "its work is lost: the credential guard did not run" in result["reason"], result
+    assert result.get("timeout") is True
+    assert remote_head(bare, BRANCH) == before
+
+
 def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:
     """A command that ignores SIGTERM is killed once its grace has passed. It never said its
     work is kept: its status is SIGKILL's, marked as stopped, never 124, so nothing is pushed."""
