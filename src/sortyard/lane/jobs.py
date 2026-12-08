@@ -227,8 +227,21 @@ class KubeJobs:
         phase = _phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
+        # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
+        # succeeded first: the report is read from it.
+        uid = (job.get("metadata") or {}).get("uid")
+        pods = [
+            pod
+            for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name)
+            if uid is None
+            or any(
+                o.get("uid") == uid
+                for o in (pod.get("metadata") or {}).get("ownerReferences") or ()
+            )
+        ]
+        pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
         message, exits = "", {}
-        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+        for pod in pods[:1]:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if not isinstance(terminated, Mapping):
@@ -237,8 +250,6 @@ class KubeJobs:
                     exits[str(container.get("name"))] = code
                 if container.get("name") == RESULT_CONTAINER:
                     message = str(terminated.get("message") or "")
-            if exits:
-                break  # one pod per Job (backoffLimit 0)
         return JobStatus(phase, message, exits)
 
     def _delete(self, path: str) -> None:

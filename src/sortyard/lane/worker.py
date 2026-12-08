@@ -771,6 +771,20 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     return {**reply, "detail": detail}
 
 
+def _verify_report(result: Mapping[str, Any]) -> bool:
+    """Whether a verify report has the shape the workflow judges (`item._verified`): `fixed` a
+    string of 0 and 1, `new` a list of findings (objects), the counts whole numbers or absent."""
+    fixed, new = result.get("fixed"), result.get("new", [])
+    counts = (result.get(key) for key in ("dropped", "noticed_dropped"))
+    return (
+        isinstance(fixed, str)
+        and set(fixed) <= {"0", "1"}
+        and isinstance(new, list)
+        and all(isinstance(finding, Mapping) for finding in new)
+        and all(count is None or type(count) is int for count in counts)
+    )
+
+
 def _ended(reason: str, route: str) -> Payload:
     """The report of a Job that ended with nothing its state can use (`item.ENDED`): `route`
     is "retry" (it succeeded and only its report was lost) or "failure"."""
@@ -811,6 +825,8 @@ def outcome_of(
         return None
     if pin and outcome in VERDICTS and isinstance(pin["recorded"], list) != ("fixed" in result):
         return None
+    if "fixed" in result and not _verify_report(result):
+        return None  # a verify report the workflow could not judge: none
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
@@ -1173,10 +1189,10 @@ class Launcher:
         if status is None:
             return None
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
-        # message is read when push itself exited 0 (another container may have failed the
-        # Job), or, with no exit statuses to read, when the Job succeeded.
+        # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
+        # status): a failed Job's report never moves the item on, whatever it says.
         pushed = status.exits.get(RESULT_CONTAINER)
-        readable = pushed == 0 or (pushed is None and status.phase == SUCCEEDED)
+        readable = status.phase == SUCCEEDED and pushed in (0, None)
         commands = None
         if MODES.get(state) in (BUILD, FIX):  # the proof commands the lane declares (T1)
             work = self._lookup(tenant, item)

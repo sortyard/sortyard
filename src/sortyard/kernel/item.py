@@ -205,8 +205,10 @@ async def send_outcome(
     outcome: str,
     detail: Payload | None = None,
     dispatch: int | None = None,
+    job_ended: bool = False,
 ) -> None:
-    """Report an owner's outcome for the state the item is in.
+    """Report an owner's outcome for the state the item is in. `job_ended`: it was read from a
+    worker Job that has ended, so one the state does not take ends the stay (JOB_ENDED).
 
     An outcome for another state is ignored, and so is one that arrived before the item
     entered the state. Pass the `dispatch` number the owner was called with to have a late
@@ -221,6 +223,7 @@ async def send_outcome(
             "dispatch": dispatch,
             "outcome": outcome,
             "detail": dict(detail or {}),
+            **({JOB_ENDED: True} if job_ended else {}),
         },
     )
 
@@ -356,6 +359,10 @@ REQUESTED = "@request"
 # an observer that knows the work has ended sends it; a history without one
 # replays unchanged.
 ENDED = "@ended"
+# Set on an outcome input read from a Job that has ended: one the state does not take
+# then ends the stay as ENDED (route failure) instead of being passed over until the limit.
+JOB_ENDED = "job_ended"
+FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `then`
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -546,6 +553,9 @@ class _Inputs:
                 outcome = _outcome(received)
                 if outcome is not None and (outcome[0] in state.next or outcome[0] == ENDED):
                     return outcome
+                if outcome is not None and received.get(JOB_ENDED) is True:
+                    why = f"the Job ended with {outcome[0]}, which {state.name} does not take"
+                    return ENDED, {"reason": why, "route": "failure"}
             request = self._new_request(received)
             if request is not None:
                 return REQUESTED, request
@@ -877,6 +887,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             route = outcome[1].get("route")
             ended, outcome = str(outcome[1].get("reason") or "ended")[:500], None
             cause = "limit" if route == "retry" else "owner-failed"
+            if route != "retry":  # the table's failure destination: no retry is spent on it
+                retries_used[state.name] = FAILED_ROUTE
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)

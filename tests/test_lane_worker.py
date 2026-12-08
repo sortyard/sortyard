@@ -593,6 +593,18 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             is None
         )
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
+    # A verify report the workflow could not judge is none (#238 review).
+    pinned = {"recorded": ["k1"], "head": HEAD}
+    for bad in ({"fixed": "1", "new": 1}, {"fixed": 1, "new": []}, {"fixed": "2", "new": []}):
+        assert outcome_of("reviewing", result("approved", **bad), 0.0, pinned) is None
+    assert outcome_of("reviewing", result("approved", fixed="1", new=[]), 0.0, pinned)
+    with world() as w:
+        launcher = w.launcher()
+        review = call("ITEM-1", "reviewing", 6)
+        launcher.launch(review)
+        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"), exits={"agent": 137})
+        said = launcher.observe(review)
+    assert said is not None and said["outcome"] == ENDED and said["detail"]["route"] == "failure"
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
 
@@ -709,9 +721,9 @@ def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None
 
 def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_message() -> None:
     """Owner, 2026-12-08: once a Job has terminated the stay ends at once, read from the Job's
-    status and its containers' exit statuses. A message that is missing or cut: a Job that
-    succeeded is dispatched again (route retry); anything else takes the table's failure route.
-    A readable result is taken when push exited 0, even if another container failed the Job."""
+    status and its containers' exit statuses. A report is read only from a Job that succeeded
+    with push at 0. A message that is missing or cut: a Job that succeeded is dispatched again
+    (route retry); anything else takes the table's failure route."""
     takes = {"outcomes": ["built", "no-change", "unproven", "unrunnable"]}
     with world() as w:
         launcher = w.launcher()
@@ -726,9 +738,9 @@ def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_messag
         assert len(long.encode()) > 3072
         # 1: succeeded, the report cut at the kubelet's 3072-byte share.
         w.cluster.finish(names[0], long)
-        # 2: another container exited 1, push exited 0 with a report: read it.
+        # 2: another container exited 1, push exited 0 with a report: the Job failed.
         w.cluster.finish(names[1], result("unproven"), exits={"proof": 1})
-        # 3: the same, push says built with no proof: never built.
+        # 3: the same, push says built: the Job failed, never built.
         w.cluster.finish(names[2], result("built"), exits={"proof": 1})
         # 4: the Job failed and push's report is cut.
         w.cluster.finish(names[3], long, exits={"proof": 1})
@@ -737,9 +749,8 @@ def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_messag
         said = [launcher.observe(made) for made in stays]
     assert said[0] is not None and said[0]["outcome"] == ENDED
     assert said[0]["detail"]["route"] == "retry" and "cut short" in said[0]["detail"]["reason"]
-    assert said[1] is not None and said[1]["outcome"] == "unproven"
-    assert said[2] is not None and said[2]["outcome"] != "built"
-    for other in said[3:]:
+    # A failed Job's report never moves the item on, even with push at 0 (#238 review).
+    for other in said[1:]:
         assert other is not None and other["outcome"] == ENDED
         assert other["detail"]["route"] == "failure"
 

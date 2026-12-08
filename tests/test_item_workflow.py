@@ -832,33 +832,63 @@ def test_a_wait_on_another_need_still_takes_its_default_when_its_limit_passes() 
 def test_a_terminated_job_ends_the_stay_at_once_by_the_tables_default() -> None:
     """Owner, 2026-12-08: once the work has ended with nothing the state can use (ENDED), the
     stay does not wait out its limit. A lost report (route retry) takes the default at once as
-    the limit would (building: dispatched again); anything else (route failure) takes it as a
-    failed owner. No clock moves: nothing waits for the hour."""
+    the limit would (building: dispatched again); a failure takes the table's failure
+    destination at once, spending no retry. No clock moves: nothing waits for the hour."""
     withdraw = {"answer": "withdraw", "reverse": "admit it again"}
-    fakes = Fakes(script={"building": [SILENT, SILENT]}, decisions=[withdraw])
 
-    async def scenario() -> Any:
+    async def run(first: dict[str, Any], second: dict[str, Any] | None) -> Fakes:
+        fakes = Fakes(script={"building": [SILENT, SILENT]}, decisions=[withdraw])
         async with kernel(fakes) as k:
             identifier = await k.start()
             await k.idle_in(identifier, "building")
-            assert len(fakes.calls_for("building")) == 1
-            lost = {"reason": "push's report was cut", "route": "retry"}
-            await send_outcome(k.engine, identifier, state="building", outcome=ENDED, detail=lost)
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("building")),
-                lambda calls: len(calls) == 2,
-                "the build dispatched again at once",
-            )
-            failed = {"reason": "the Job failed", "route": "failure"}
-            await send_outcome(k.engine, identifier, state="building", outcome=ENDED, detail=failed)
-            return await k.result(identifier)
+            await send_outcome(k.engine, identifier, state="building", outcome=ENDED, detail=first)
+            if second is not None:
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("building")),
+                    lambda calls: len(calls) == 2,
+                    "the build dispatched again at once",
+                )
+                await send_outcome(
+                    k.engine, identifier, state="building", outcome=ENDED, detail=second
+                )
+            assert (await k.result(identifier))["state"] == "withdrawn"
+        return fakes
 
-    assert asyncio.run(scenario())["state"] == "withdrawn"
+    lost = {"reason": "push's report was cut", "route": "retry"}
+    failed = {"reason": "the Job failed", "route": "failure"}
+    fakes = asyncio.run(run(lost, failed))
     ended = [e for e in fakes.events if e.get("from_state") == "building" and e.get("ended")]
     assert [(e["cause"], e["state"], e["ended"]) for e in ended] == [
         ("limit", "building", "push's report was cut"),
         ("owner-failed", "decision", "the Job failed"),
     ]
+    # A failure on the first dispatch goes to the decision at once: no second build.
+    fakes = asyncio.run(run(failed, None))
+    assert len(fakes.calls_for("building")) == 1
+
+
+def test_an_outcome_from_an_ended_job_the_state_does_not_take_ends_the_stay_as_a_failure() -> None:
+    """#238 review: an outcome read from an ended Job (JOB_ENDED on its input) that the pinned
+    table does not take for this state ends the stay as a failure, not at the limit; the same
+    outcome as an ordinary signal is passed over as before."""
+    withdraw = {"answer": "withdraw", "reverse": "admit it again"}
+    fakes = Fakes(script={"building": [SILENT]}, decisions=[withdraw])
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "building")
+            await send_outcome(k.engine, identifier, state="building", outcome="moved")
+            await k.idle_in(identifier, "building")  # passed over: no Job said it ended
+            await send_outcome(
+                k.engine, identifier, state="building", outcome="moved", job_ended=True
+            )
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "withdrawn"
+    (ended,) = [e for e in fakes.events if e.get("ended")]
+    assert ended["cause"] == "owner-failed" and "moved" in ended["ended"]
+    assert len(fakes.calls_for("building")) == 1
 
 
 def test_an_outcome_the_state_does_not_know_waits_out_the_limit_then_gets_the_default() -> None:
