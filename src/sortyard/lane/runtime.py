@@ -223,6 +223,7 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
     )
     preflight = Preflight(

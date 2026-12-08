@@ -272,6 +272,26 @@ class Items:
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
+    def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The findings the item's last review sent to a fix (key, kind, text), as the ledger
+        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        fix-diff-review). Empty when no review sent findings to a fix."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->'findings' FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
+                "   AND r.cause = 'outcome' AND e.doc->'facts'->>'outcome' = 'findings'"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        found = row[0] if row else None
+        return [
+            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+            for f in (found if isinstance(found, list) else [])
+            if isinstance(f, dict) and f.get("key")
+        ]
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

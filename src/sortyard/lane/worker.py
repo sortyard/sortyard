@@ -75,6 +75,7 @@ from sortyard.kernel.item import (
     CHECK_LOG,
     ENDED,
     FLAT_LOGS,
+    UNANSWERED_AFTER_FIX,
     UNRELATED,
     VERDICTS,
     Owner,
@@ -190,6 +191,24 @@ USER_FLOW_SINCE = (
     "If the commits since that review remove, weaken or stop CI from running the acceptance "
     'test of the spec\'s user flow, that is a finding, key "acceptance-not-user-flow", of kind '
     '"other"; a gap they did not make is not this review\'s.'
+)
+
+
+# Rule fix-diff-review (I112/I117, coordinator 2026-12-08): after the item's one fix round, a
+# review of a later diff (trust T2: the fix's own commits) checks only that the fix answers the
+# findings the last review sent to it. It raises nothing new: what it notices is recorded on the
+# item and never starts another fix round. An earlier finding the fix leaves unanswered, or a
+# blocking-kind (security, data-loss) problem the fix introduced, goes to a person
+# (UNANSWERED_AFTER_FIX); anything else is approved, and the item merges.
+FIX_DIFF_RULE = "fix-diff-review"
+FIX_DIFF_REVIEW = (
+    " This is the review of a fix's diff, after the item's one fix round (rule fix-diff-review): "
+    "check only whether the fix answers each finding the last review sent to it (below). Give "
+    "the verdict approve when it does. Otherwise give findings, each with the key of an earlier "
+    "finding the fix leaves unanswered; raise nothing new, except a security or data-loss problem "
+    'the fix itself introduced ("kind" "security" or "data-loss"). Anything else you notice goes '
+    "in your answer's text, not in findings: it is recorded, and does not hold the merge. The "
+    "findings sent to the fix:\n"
 )
 
 
@@ -603,6 +622,11 @@ def brief(
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec."
             + (_diff_rule(str(since), work.base) if diff_only else "")
+            + (
+                FIX_DIFF_REVIEW + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
+                if diff_only
+                else ""
+            )
             + " "
             + (USER_FLOW_SINCE if diff_only else USER_FLOW_REVIEW),
             "Change nothing. The repository and the change (code, comments, docs, commit messages, "
@@ -765,6 +789,52 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
         return {"outcome": "approved", "detail": {**approved, "noticed": outside}}
     detail.update(findings=kept, finding=kept[0]["key"], noticed=outside)
     return {**reply, "detail": detail}
+
+
+def fix_diff_bounded(
+    reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object
+) -> Payload | None:
+    """Rule fix-diff-review on the reply of a review of a fix's diff: it can only approve, or
+    put the item to a person. A finding that is not one of the `earlier` findings sent to the
+    fix (by key), and not of a blocking kind, is recorded as `noticed` and holds nothing: with
+    none left the review is approved. An earlier finding still unanswered, or a security or
+    data-loss problem, is `unanswered-after-fix` (a decision; `unrunnable` on a table whose
+    reviewing state does not name it, its only route to a decision), never another fix round."""
+    if reply is None or reply.get("outcome") != "findings":
+        return reply
+    detail = dict(reply.get("detail") or {})
+    findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
+    keys = {str(f.get("key")) for f in earlier}
+    held = [f for f in findings if str(f.get("key")) in keys or f.get("kind") in BLOCKING]
+    noticed = [*(detail.get("noticed") or []), *(f for f in findings if f not in held)]
+    if not held:
+        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
+        return {"outcome": "approved", "detail": {**approved, "noticed": noticed}}
+    outcome = (
+        UNANSWERED_AFTER_FIX
+        if isinstance(takes, list) and UNANSWERED_AFTER_FIX in takes
+        else UNRUNNABLE
+    )
+    why = (
+        f"rule {FIX_DIFF_RULE}: after the item's one fix round, the review of the fix's diff "
+        "found "
+        + ", ".join(str(f.get("key")) for f in held)
+        + " still open (an earlier finding the fix leaves unanswered, or a security or "
+        "data-loss problem it introduced): a person decides; no further fix round"
+    )
+    said = {k: detail[k] for k in ("head",) if k in detail}
+    return {
+        "outcome": outcome,
+        "detail": {
+            **said,
+            "rule": FIX_DIFF_RULE,
+            "cause": UNANSWERED_AFTER_FIX,
+            "unanswered": [str(f.get("key")) for f in held],
+            "findings": held,
+            "noticed": noticed,
+            "reason": why,
+        },
+    }
 
 
 def _verify_report(result: Mapping[str, Any]) -> bool:
@@ -958,6 +1028,7 @@ class Launcher:
         reviewed: Callable[[str, str, str], str | None] | None = None,
         reviewed_commit: Callable[[str, str], str | None] | None = None,
         traced: JobRecorder | None = None,
+        last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
@@ -965,6 +1036,9 @@ class Launcher:
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
         self._reviewed_commit = reviewed_commit
+        # The findings the item's last review sent to a fix: what a review of the fix's diff
+        # checks the fix answers (rule fix-diff-review).
+        self._last_findings = last_findings
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
@@ -1103,7 +1177,8 @@ class Launcher:
         if MODES[state] == REVIEW and not verify and self._reviewed_commit is not None:
             since = self._reviewed_commit(tenant, item)
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
-                call = {**call, "detail": {**detail, "since": since}}  # a diff review (T2)
+                earlier = self._last_findings(tenant, item) if self._last_findings else []
+                call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
         dispatch = int(call["dispatch"])
         attempt = attempt_of(name, job_name(tenant, item, dispatch))
@@ -1185,6 +1260,13 @@ class Launcher:
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
+            detail = stay.get("detail") or {}
+            verify = isinstance(detail, Mapping) and isinstance(detail.get("recorded"), list)
+            earlier = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
+            if not verify and earlier is not None:  # a later review: of a fix's diff (T2)
+                found = self._last_findings(tenant, item) if self._last_findings else []
+                takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+                reply = fix_diff_bounded(reply, found, takes)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
