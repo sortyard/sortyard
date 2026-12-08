@@ -2389,6 +2389,17 @@ def handed_findings(conn: Conn, tenant: str, item: str) -> list[Any]:
     return list(row[0]) if row is not None and isinstance(row[0], list) else []
 
 
+def stuck_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Any]:
+    """The findings the fix that ended stuck was handed: its own stay's (the item's last stay
+    in the question's state), in their places; none when that stay was handed none."""
+    row = conn.execute(
+        "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND state = %s ORDER BY sequence DESC LIMIT 1",
+        (tenant, item, question.get("state")),
+    ).fetchone()
+    return list(row[0]) if row is not None and isinstance(row[0], list) else []
+
+
 def gravest(findings: Sequence[Doc]) -> str:
     """The gravest kind of `findings` as the decision policy matches it (`kind`)."""
     kinds = [f.get("kind") for f in findings]
@@ -2626,7 +2637,9 @@ def answer_checked(
         # for it (continue, direct, ...) go on with them, never instead of them (12-08: a
         # continue on sy-two-party-audit-run-binding-2 handed the next fix only the words). A
         # re-scope keeps those inside its new scope (X1).
-        handed = handed_findings(req.conn, req.workspace_id, item_id)
+        # Only what the stuck fix itself was handed (its own stay's findings): a fix handed none
+        # (a re-scope left none in scope, say) carries none, never an older round's.
+        handed = stuck_findings(req.conn, req.workspace_id, item_id, question)
         if answer == "re-scope":
             scope = scopes.of(brought.get("scope"), row["repository"])
             handed = [f if scopes.inside(scope, row["repository"], f) else None for f in handed]
