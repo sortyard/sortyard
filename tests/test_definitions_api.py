@@ -12,6 +12,7 @@ permission matrix.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator, Mapping
 
 import pytest
@@ -303,6 +304,23 @@ def test_an_unchecked_table_counts_the_answer_the_policy_gives(api: Api) -> None
     checked = _rule("admin", "withdraw", "withdraw", via="answers")
     r = adopt(api, "decision-policy", {"text": checked, "project_id": "proj-g"})
     assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
+    # An answer to @origin returns the request to the stay it interrupted: escalated again.
+    back = _rule("admin", "try-again", "resume")
+    r = adopt(api, "decision-policy", {"text": back, "project_id": "proj-g"})
+    assert r.status == 422 and "'escalated'" in r.body["detail"], r.body
+
+
+def test_the_decision_state_checked_is_the_one_the_stored_table_puts_first() -> None:
+    # The API and the workflow read the first decision state of the stored (JSONB) record,
+    # where the shorter key comes first, whatever order the text gave.
+    table = states.shipped()
+    decision = table.states["decision"]
+    d = dataclasses.replace(decision, name="d", answers={"request": ("rebuild",)})
+    two = dataclasses.replace(table, states={**table.states, "d": d})
+    withdraw = policy.load(_rule("admin", "withdraw", "withdraw", via="answers"))
+    rebuild = policy.load(_rule("admin", "rebuild", "rebuild", via="answers"))
+    assert definitions.answerable(two, withdraw) == ["escalated"]
+    assert definitions.answerable(two, rebuild) == []
 
 
 @requires_postgres

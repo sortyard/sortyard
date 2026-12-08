@@ -495,10 +495,22 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     that closes findings, the gravest kind of those (security and data-loss only from an admin,
     whom the grave floor alone lets close one), and the policy must give that very answer. On a
     table that lists none (one before D3) the request is unchecked, carrying neither: it names
-    any answer, and the policy's answer counts when the decision state can apply it."""
-    decision = next((s for s in table.states.values() if s.decision), None)
-    if decision is None:
+    any answer, and the policy's answer counts when the decision state can apply it. Either way an
+    answer counts only when it moves the item: not one to @origin, which returns a request to the
+    stay it interrupted, nor one to the state itself. The decision state is the one the stored
+    table puts first (JSONB key order), as the API and the workflow read it."""
+    # The decision state the API and the workflow use is the first of the stored table, whose
+    # record is JSONB: its keys in JSONB order (the shorter first, then by bytes), not the text's.
+    deciding = sorted((n for n, s in table.states.items() if s.decision), key=_jsonb_key)
+    if not deciding:
         return [n for n, s in table.states.items() if s.owner == item.PERSON_OWNER]
+    decision = table.states[deciding[0]]
+
+    def moves(answer: str | None, at: str) -> bool:
+        # @origin sends a request back to the stay it interrupted: the item stays where it was.
+        target = decision.next.get(answer) if answer is not None else None
+        return target is not None and target not in (states.ORIGIN, at)
+
     if decision.answers:
         offered = sorted(
             {a for words in decision.answers.values() for a in words} & set(decision.next)
@@ -510,7 +522,7 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
                 kinds = (policy.OTHER, *grave) if answer in policy.CLOSING else (None,)
                 for kind in kinds:
                     given = policy.decide_request(rules, at, answer, role, policy.CHECKED, kind)
-                    if given == answer:
+                    if given == answer and moves(answer, at):
                         return True
             return False
 
@@ -521,8 +533,7 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
 
         def answered(at: str, role: str) -> bool:
             return any(
-                policy.decide_request(rules, at, word, role, None, None) in decision.next
-                for word in sent
+                moves(policy.decide_request(rules, at, word, role, None, None), at) for word in sent
             )
 
     return [
@@ -530,6 +541,12 @@ def answerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         for name, state in table.states.items()
         if state.owner == item.PERSON_OWNER and not any(answered(name, role) for role in asks.ROUTE)
     ]
+
+
+def _jsonb_key(name: str) -> tuple[int, bytes]:
+    """The order JSONB keeps an object's keys in: by length in bytes, then bytewise."""
+    raw = name.encode()
+    return len(raw), raw
 
 
 def _nobody(names: list[str], where: str) -> list[str]:
