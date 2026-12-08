@@ -52,6 +52,8 @@ from sortyard.lane.worker import (
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    USER_FLOW_REVIEW,
+    USER_FLOW_SINCE,
     CredentialPool,
     Launcher,
     Provider,
@@ -1168,6 +1170,10 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert verify["recorded"] == ["k1", "k2"]
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
+    # I123: the full review confirms the acceptance test exercises the stated user flow.
+    assert USER_FLOW_REVIEW in full["text"] and "acceptance-not-user-flow" in full["text"]
+    assert "CI step that selects it" in full["text"]
+    assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
     assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
@@ -2331,6 +2337,10 @@ def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_lau
         )
     assert "since" not in first and "since" not in same
     assert again["since"] == "a" * 40 and f"git diff {'a' * 40} HEAD" in again["text"]
+    # I123: a full review checks the acceptance test's user flow and CI run; a review of the
+    # commits since asks only about a gap those commits made.
+    assert USER_FLOW_REVIEW in first["text"] and USER_FLOW_SINCE not in first["text"]
+    assert USER_FLOW_SINCE in again["text"] and USER_FLOW_REVIEW not in again["text"]
 
 
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
