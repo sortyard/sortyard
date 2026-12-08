@@ -195,6 +195,48 @@ def test_refreshing_the_token_of_a_job_of_a_closed_stay_mints_nothing() -> None:
         assert len(y.fake.minted()) == minted + 1 and y.token_of(3) != held
 
 
+def test_a_token_minted_while_the_stay_closes_with_no_later_launch_is_refused() -> None:
+    """refreshing the token of a Job of a closed stay mints nothing: a stay the workflow closes
+    while its Job's token is minted, with no later dispatch, leaves the pod no live new token"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        held = y.token_of(3)
+        y.w.now += y.w.config.token_age
+
+        def at_mint(seen: object) -> None:
+            if getattr(seen, "operation", "") == MINT:
+                y.stays.open["ITEM-1"] = None  # the workflow closes the stay; nothing launched
+
+        y.fake.arriving = at_mint
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        y.fake.arriving = None
+        assert y.token_of(3) == held  # the new token never reached the pod's secret
+        fresh = [token for token in y.fake.minted() if token != held]
+        assert len(fresh) == 1 and refused(fresh[0], y) == 401
+
+
+def test_a_token_written_as_the_stay_closes_is_refused_before_the_pod_pushes() -> None:
+    """refreshing the token of a Job of a closed stay mints nothing: a token written to the
+    pod's secret as the workflow closes the stay is refused by GitHub"""
+    with yard() as y:
+        launcher = y.launcher()
+        y.dispatch(launcher, "fixing", 3)
+        held = y.token_of(3)
+        y.w.now += y.w.config.token_age
+        jobs = launcher._jobs
+        write = jobs.refresh_secret
+
+        def closing(name: str, token: str, stamp: str) -> None:
+            write(name, token, stamp)
+            y.stays.open["ITEM-1"] = None  # closed while the secret was written
+
+        jobs.refresh_secret = closing  # type: ignore[method-assign]
+        assert launcher.observe(call("ITEM-1", "fixing", 3)) is None
+        written = y.token_of(3)
+        assert written != held and refused(written, y) == 401
+
+
 def test_a_late_owner_call_of_a_closed_stay_makes_no_job_and_mints_no_token() -> None:
     """a push or API call with the token of an earlier stay's Job is refused by GitHub once a
     later dispatch of the item is launched: an owner call of the earlier dispatch that outlived

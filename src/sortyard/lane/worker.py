@@ -1175,7 +1175,7 @@ class Launcher:
             ):
                 # Under the item's lock: a later stay's launch sweeps the Job's tokens either
                 # after this one is written, or before this check, which then finds it closed.
-                self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
+                self._refresh(name, tenant, item, state, dispatch, str(now))
             return None
         # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
         # pushes with none), then the secret is deleted.
@@ -1207,6 +1207,24 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _refresh(
+        self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str
+    ) -> None:
+        """Replace the token of the running Job `name` of an open stay. The workflow closes a
+        stay without the item's lock (with no later launch, say): a stay that closed while the
+        token was minted has it revoked unwritten, and one that closed while it was written has
+        it revoked at once, so no token minted across the closing is left live for the pod. A
+        failed revocation raises (the observation fails; a later launch's sweep revokes every
+        token the secret holds)."""
+        token = self._mint(tenant, item, state)[1]()
+        if self._closed(tenant, item, dispatch):
+            if self._revoke is not None:
+                self._revoke(token)  # it never reaches the pod
+            return
+        self._jobs.refresh_secret(name, token, stamp)
+        if self._closed(tenant, item, dispatch) and self._revoke is not None:
+            self._revoke(token)  # closed while it was written: refused before the pod pushes
 
     def _handed(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""
