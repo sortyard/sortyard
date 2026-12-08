@@ -1,0 +1,793 @@
+"""Acceptance (sy-credential-precedence-followup): the four findings #267 left open.
+
+- CASE 1: removing a subscription credential while a Claude sign-in Job of its slot can still
+  write (its flow pending, its Job storing, or its flow marked expired by a listing while the
+  Job stores) is refused 409; once the Job can no longer write the removal goes through, and a
+  late write from that Job neither recreates nor overwrites the slot.
+- CASE 2: the store's revision of a slot naming a sign-in flow decides whose the value is,
+  whatever the times of other records: another workspace's later sign-in does not take it.
+- CASE 3: a pending sign-in's device code (or authorize link) is shown only to a caller with
+  the shared-write right: an owner or admin session, not role=member or a viewer.
+- CASE 4: a build, fix or review Job gets the credential its stage's resolution recorded and no
+  other; a stage resolved to none, or to an unusable pin, launches no Job, and the item says
+  why (the reason recorded on the run).
+
+Through the product's entry points: the API over HTTP (bearer tokens and browser sessions),
+the kernel service's launcher and the sign-in Job's code, on the strict Kubernetes, GitHub and
+Codex fakes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from sortyard import principals as p
+from sortyard.api.store import audit
+from sortyard.secrets.kubernetes import SEAL_FILE, KubernetesCredentialStore
+from sortyard.services.claude_signin import CHANNEL, Channel, SignInError, notes_of, swap
+from tests.api_harness import OTHER_WS, WS, Api, running_api
+from tests.pg import requires_postgres
+from tests.test_claude_signin import (
+    CLAUDE_SECRET,
+    KEY,
+    START,
+    _registered,
+    client,
+    cluster_of,
+    launcher,
+    poll,
+    run_job,
+    until,
+)
+
+SYSTEM = {"kind": "system", "id": "test"}
+
+
+@pytest.fixture(scope="module")
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def _stored(api: Api, name: str) -> bytes | None:
+    data = cluster_of(api).get("secret", CLAUDE_SECRET).get("data") or {}
+    if f"{name}.{KEY}" not in data:
+        return None
+    return cluster_of(api).secret_value(CLAUDE_SECRET, f"{name}.{KEY}").encode()
+
+
+def _expire_by_listing(api: Api, flow: str) -> None:
+    """The flow's window passes, and a listing (GET /subscriptions) marks it expired."""
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE sortyard.sign_in_flow SET expires_at = now() - interval '1 minute'"
+            " WHERE flow_id = %s",
+            (flow,),
+        )
+    assert api.ws("GET", "/subscriptions", "admin").status == 200
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT state FROM sortyard.sign_in_flow WHERE flow_id = %s", (flow,)
+        ).fetchone()
+    assert row is not None and row[0] == "expired"
+
+
+def _signed_in(api: Api, name: str) -> None:
+    """A completed Claude sign-in of ``name``: the slot holds the workspace's token."""
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster_of(api)).pass_once()
+    thread, ended = run_job(cluster_of(api), flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]
+    assert poll(api, flow)["state"] == "complete"
+    launcher(cluster_of(api)).pass_once()
+
+
+# --- CASE 1 -----------------------------------------------------------------------------------
+
+
+@requires_postgres
+def test_case_1_removal_is_refused_while_a_signin_job_can_write_and_a_late_write_lands_nowhere(
+    api: Api,
+) -> None:
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    name, path = "rotating", "/credentials/byos/claude/rotating"
+    slot = f"byos/claude/{name}"
+    _signed_in(api, name)
+    assert _registered(api, slot) == [("workspace", False)]
+
+    # A second sign-in of the same name (a rotation). Its Job claims `storing`: from there it
+    # writes the store, and no cancel stops it.
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "storing"})[0]
+    # Pending: refused.
+    refused = api.ws("DELETE", path, "admin")
+    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+    # Its window passes and a listing marks the flow expired, while the Job is still storing:
+    # still refused, and the slot stays the workspace's.
+    _expire_by_listing(api, flow)
+    refused = api.ws("DELETE", path, "admin")
+    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+    assert _registered(api, slot) == [("workspace", False)]
+    # The Job's write lands, and it reports the end: it can no longer write, and the removal
+    # goes through, taking the value with it.
+    store = KubernetesCredentialStore(jobs)
+    store.put(slot, {KEY: b"sk-ant-oat01-rotated"}, revision=flow)
+    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "complete"})[0]
+    launcher(cluster).pass_once()
+    assert api.ws("DELETE", path, "admin").status == 204
+    assert _stored(api, name) is None and _registered(api, slot) == []
+
+    # Again, with a real Job that has not claimed `storing` yet when its flow is marked expired:
+    # the removal stops it, and it never writes.
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    thread, ended = run_job(cluster, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    _expire_by_listing(api, flow)
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "awaiting_code"
+    assert api.ws("DELETE", path, "admin").status == 204
+    thread.join(timeout=30)
+    assert ended == [1]
+    # A late write of that Job: it cannot claim `storing`, so it writes nothing.
+    with pytest.raises(SignInError):
+        Channel(jobs, flow).report("storing", after=("verifying", "awaiting_code"))
+    assert _stored(api, name) is None and _registered(api, slot) == []
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    assert name not in [c["name"] for c in claude["credentials"]]
+    launcher(cluster).pass_once()
+
+
+@requires_postgres
+def test_case_1_a_job_verifying_an_accepted_code_refuses_the_removal(api: Api) -> None:
+    """A sign-in's Job took the person's approval code and is verifying it with Claude: it
+    may claim the write next. Its flow marked expired by a listing, the removal is still
+    refused 409 (the Job is not cancelled under it), and while it stores; once it has ended,
+    the removal goes through."""
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    name, path = "verifying", "/credentials/byos/claude/verifying"
+    slot = f"byos/claude/{name}"
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "verifying"})[0]
+    _expire_by_listing(api, flow)
+    refused = api.ws("DELETE", path, "admin")
+    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "verifying"
+    assert _registered(api, slot) == [("workspace", False)]
+    # The Job claims the write: still refused while it stores.
+    Channel(jobs, flow).report("storing", after=("verifying",))
+    refused = api.ws("DELETE", path, "admin")
+    assert refused.status == 409 and refused.body["reason_code"] == "sign_in_pending", refused.body
+    KubernetesCredentialStore(jobs).put(slot, {KEY: b"sk-ant-oat01-verified"}, revision=flow)
+    assert swap(jobs, lambda n: n.get("flow") == flow, {"state": "complete"})[0]
+    launcher(cluster).pass_once()
+    assert api.ws("DELETE", path, "admin").status == 204
+    assert _stored(api, name) is None and _registered(api, slot) == []
+
+
+# --- CASE 2 -----------------------------------------------------------------------------------
+
+
+@requires_postgres
+def test_case_2_the_flow_the_stores_revision_names_owns_the_value_whatever_the_times(
+    api: Api,
+) -> None:
+    """Workspace B (ws-b) signed in ``legacy`` before this workspace (ws-a) was the credential
+    workspace: its flow started an hour ago and its Job's write is what the store holds (its
+    revision is that flow). An audit entry of ws-a for the name, newer than B's flow's start,
+    does not make the value ws-a's: ws-a's later sign-in of that name is refused, the
+    listing does not show it, and B's value stays as it was."""
+    cluster = cluster_of(api)
+    name, slot = "legacy", "byos/claude/legacy"
+    flow = "claude-b-legacy"
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " reason, expires_at, created_at, ended_at, created_by) VALUES (%s, %s, 'claude',"
+            " %s, 'complete', 'signed in', now() - interval '45 minutes',"
+            " now() - interval '1 hour', now() - interval '40 minutes', %s)",
+            (OTHER_WS, flow, name, Jsonb(SYSTEM)),
+        )
+        # This workspace's record of the name, made while B's Job was still signing in.
+        audit(conn, WS, SYSTEM, "delete", "credential", slot, None, None)
+        audit(conn, WS, SYSTEM, "create", "credential", slot, None, None)
+    KubernetesCredentialStore(client(cluster)).put(
+        slot, {KEY: b"sk-ant-oat01-workspace-b"}, revision=flow
+    )
+    assert _registered(api, slot) == []
+    taken = api.ws("POST", START, "admin", {"name": name})
+    assert taken.status == 422 and taken.body["reason_code"] == "credential_slot", taken.body
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    assert name not in [c["name"] for c in claude["credentials"]]
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT workspace_id FROM sortyard.model_credential WHERE id = %s", (slot,)
+        ).fetchone()
+    assert row is None or row[0] == OTHER_WS
+    assert _stored(api, name) == b"sk-ant-oat01-workspace-b"
+    assert api.ws("DELETE", f"/credentials/{slot}", "admin").status == 404
+
+
+@requires_postgres
+def test_case_2_the_flow_a_stored_revision_names_outlives_the_sweep_of_ended_flows(
+    api: Api,
+) -> None:
+    """Workspace B's sign-in of ``ancient`` ended hours ago; its Job's write is what the store
+    holds. A listing sweeps the flows that ended over an hour ago, but not that one: it is the
+    record of whose the value is, so this workspace's later sign-in of the name is still
+    refused and B's value stays."""
+    cluster = cluster_of(api)
+    name, slot = "ancient", "byos/claude/ancient"
+    flow = "claude-b-ancient"
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " reason, expires_at, created_at, ended_at, created_by) VALUES (%s, %s, 'claude',"
+            " %s, 'complete', 'signed in', now() - interval '4 hours',"
+            " now() - interval '5 hours', now() - interval '3 hours', %s)",
+            (OTHER_WS, flow, name, Jsonb(SYSTEM)),
+        )
+        audit(conn, WS, SYSTEM, "create", "credential", slot, None, None)
+    KubernetesCredentialStore(client(cluster)).put(
+        slot, {KEY: b"sk-ant-oat01-workspace-b-ancient"}, revision=flow
+    )
+    assert api.ws("GET", "/subscriptions", "admin").status == 200  # the sweep runs
+    with psycopg.connect(api.conninfo) as conn:
+        kept = conn.execute(
+            "SELECT workspace_id FROM sortyard.sign_in_flow WHERE flow_id = %s", (flow,)
+        ).fetchone()
+    assert kept == (OTHER_WS,)
+    taken = api.ws("POST", START, "admin", {"name": name})
+    assert taken.status == 422 and taken.body["reason_code"] == "credential_slot", taken.body
+    assert _stored(api, name) == b"sk-ant-oat01-workspace-b-ancient"
+
+
+# --- CASE 3 -----------------------------------------------------------------------------------
+
+
+def _session(api: Api, subject: str, role: str) -> str:
+    """A person of the workspace with ``role``, signed in: their session token."""
+    from tests.test_principals import assertion
+
+    with psycopg.connect(api.conninfo) as conn:
+        pid = p.ensure_principal(conn, "https://idp.test/", subject)
+        p.add_member(conn, WS, pid, role, actor=SYSTEM)
+        session = p.start_session(conn, WS, assertion(subject))
+        conn.commit()
+    return session.token
+
+
+def _as(api: Api, token: str, method: str, rest: str, body: Any = None) -> Any:
+    return api.call(method, f"/v1/workspaces/{WS}{rest}", body=body, token=token)
+
+
+@requires_postgres
+def test_case_3_a_pending_signins_code_is_shown_only_to_the_shared_write_right(
+    api: Api,
+) -> None:
+    tokens = {
+        role: _session(api, f"case3-{role}", role)
+        for role in ("owner", "admin", "member", "viewer")
+    }
+    started = _as(api, tokens["admin"], "POST", "/credentials/byos/codex/sign-in", {"name": "c3"})
+    assert started.status == 201, started.body
+    code = started.body["user_code"]
+    assert code
+    try:
+        for role, token in tokens.items():
+            listed = _as(api, token, "GET", "/subscriptions")
+            assert listed.status == 200, (role, listed.body)
+            text = json.dumps(listed.body)
+            if role in ("owner", "admin"):
+                (pending,) = [f for f in listed.body["pending_sign_ins"] if f["name"] == "c3"]
+                assert pending["user_code"] == code, role
+            else:
+                # The subscriptions, but no pending sign-in and no code: approving it would
+                # install an account as the workspace's shared credential.
+                assert "items" in listed.body, role
+                assert code not in text, role
+                assert not listed.body.get("pending_sign_ins"), role
+                flow = started.body["flow_id"]
+                got = _as(api, token, "GET", f"/credentials/byos/codex/sign-in/{flow}")
+                assert got.status == 403 and code not in json.dumps(got.body), role
+    finally:
+        flow = started.body["flow_id"]
+        _as(api, tokens["admin"], "DELETE", f"/credentials/byos/codex/sign-in/{flow}")
+
+
+# --- CASE 4 -----------------------------------------------------------------------------------
+
+#: The Secrets of the model credential store that are not a credential kind's: the documented
+#: `MODEL_API_KEY: {secret: models, key: api-key}` mapping's, and the lane model keys' own.
+MODEL_STORE = frozenset({"models", "openai-api-key", "anthropic-api-key"})
+
+DISPATCH = r"""
+import os, sys
+python, agent, seen, stage = sys.argv[1:5]
+actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
+os.execv(python, [python, agent, seen + "-" + stage, actions[stage]])
+"""
+
+
+def _worker_config(
+    root: pathlib.Path,
+    cluster_url: str,
+    secrets: dict[str, tuple[str, str]] | None = None,
+    claude_secrets: tuple[str, ...] = (),
+) -> None:
+    """Each stage's provider runs the scripted agent through a template that runs on stored
+    API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031). The lane's
+    MODEL_API_KEY is read from the lane's OpenAI Secret, under its OPENAI_API_KEY key, unless
+    `secrets` maps it (and other names) elsewhere; the Claude template declares
+    `claude_secrets` of its own."""
+    from tests.worker_harness import agent_command
+
+    agent = agent_command(root, "review")  # writes the scripted agent
+    (root / "dispatch.py").write_text(DISPATCH)
+    argv = [sys.executable, str(root / "dispatch.py"), sys.executable, agent[1], agent[2]]
+    declared = {"claude": list(claude_secrets), "codex": []}
+    templates = "".join(
+        f"[providers.{provider}]\nargv = {json.dumps([*argv, '{stage}'])}\n"
+        f'credentials = ["{kind}"]\nsecrets = {json.dumps(declared[provider])}\n'
+        for provider, kind in (("claude", "byok/anthropic"), ("codex", "byok/openai"))
+    )
+    mapped = {"MODEL_API_KEY": ("openai-api-key", "OPENAI_API_KEY"), **(secrets or {})}
+    (root / "worker.toml").write_text(
+        f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
+        f'[services]\ncluster-api = "{cluster_url}/healthz"\n'
+        + "".join(
+            f'[secrets.{name}]\nsecret = "{secret}"\nkey = "{key}"\n'
+            for name, (secret, key) in mapped.items()
+        )
+        + "[agents]\n"
+        + templates
+    )
+
+
+def _strict_pods(
+    monkeypatch: pytest.MonkeyPatch, cluster_box: list[Any], received: dict[Any, Any]
+) -> None:
+    """The fake cluster's pod: its agent container's environment as its manifest says (each
+    Secret reference read from the cluster), then the real worker. The agent's model
+    credentials are asserted here, as the agent would find them: exactly one, and from the
+    credential store's Secrets only (never a lane's or a template's)."""
+    from sortyard.lane import worker as lane_worker
+    from tests import runtime_harness, worker_harness
+
+    every = lane_worker.model_variables(["byok/anthropic", "byok/openai", "byos/claude"])
+    every |= lane_worker.model_variables(["byos/codex"])
+    real_run_worker = worker_harness.run_worker
+
+    def strict_worker(root: pathlib.Path, brief: dict[str, Any], *a: Any, **kw: Any) -> Any:
+        cluster = cluster_box[0]
+        pod = cluster.get("job", root.name)["spec"]["template"]["spec"]
+        (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+        # Every reference that reads a model credential, by the variable's name or by the
+        # Secret key it reads (a lane's MODEL_API_KEY mapped to an OPENAI_API_KEY key is one),
+        # each validated and counted before they are collapsed by name.
+        model_refs: list[tuple[str, dict[str, Any]]] = []
+        for env in agent.get("env", []):
+            ref = (env.get("valueFrom") or {}).get("secretKeyRef")
+            if ref is None:
+                continue
+            secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
+            if (
+                env["name"] in every
+                or key in every
+                # Whatever its name or key: a reference into the model credential store (the
+                # documented `models` Secret, a credential kind's Secret, a model key's Secret).
+                or secret in MODEL_STORE
+                or (secret.startswith("sortyard-credential-") and not key.endswith(SEAL_FILE))
+            ):
+                model_refs.append((env["name"], ref))
+        # A model credential reaches the agent only from the credential store's Secrets, and
+        # only the one resolved.
+        assert all(
+            str(r.get("name", "")).startswith("sortyard-credential-") for _, r in model_refs
+        ), model_refs
+        assert len(model_refs) == 1, (brief["item"], brief["mode"], model_refs)
+        got = {n: cluster.secret_value(r["name"], r["key"]) for n, r in model_refs}
+        received[(brief["item"], brief["mode"])] = got
+        received[("env", brief["item"], brief["mode"])] = [e["name"] for e in agent["env"]]
+        saved = {k: os.environ.get(k) for k in got}
+        os.environ.update(got)
+        try:
+            return real_run_worker(root, brief, *a, **kw)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    monkeypatch.setattr(runtime_harness, "run_worker", strict_worker)
+
+
+def _c4_world(
+    w: Any,
+    tmp_path: pathlib.Path,
+    folk: dict[str, Any],
+    values: dict[str, str],
+    alias: tuple[str, dict[str, tuple[str, str]], tuple[str, ...]] = ("", {}, ()),
+) -> None:
+    """Olivia (owner) and Alice (role=member); review runs on Codex; the workspace's shared
+    Claude and OpenAI keys and Alice's personal Claude key, through the API, and the store the
+    Jobs read (the worker namespace's Secrets) holding the same credentials, each its own
+    value. The lane also declares OPENAI_API_KEY, a lane secret of its own, and its
+    MODEL_API_KEY, which the deployment maps to that Secret's OPENAI_API_KEY key: a Job on a
+    resolved credential gets none of the lane's model credentials, of whatever kind or name."""
+    from sortyard.secrets.slots import keys_of
+    from tests.fake_jobs import add_credential_secrets
+    from tests.runtime_harness import LANE
+    from tests.test_credential_precedence import _people, _personal, _shared
+
+    add_credential_secrets(w.cluster)
+    (w.root / "lanes" / "walwarden.toml").write_text(
+        LANE
+        + '\n[[secrets]]\nname = "OPENAI_API_KEY"\n'
+        + "".join(f'\n[[secrets]]\nname = "{n}"\n' for n in alias[0].split())
+    )
+    w.cluster.add_secret("openai-api-key", {"OPENAI_API_KEY": "the-lanes-openai-value"})
+    w.cluster.add_secret("deploy-token", {"token": "not-a-model-credential"})
+    w.cluster.add_secret("models", {"api-key": "the-models-value", "claude": "the-claude-value"})
+    _worker_config(tmp_path, w.cluster.url, alias[1], alias[2])
+    w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+    folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+    owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
+    config = {"provider": "codex", "model": "gpt-5", "effort": None}
+    got = _as_world(w, owner, "PUT", "/provider-config/review", config)
+    assert got.status == 200, got.body
+    _shared(w, owner, "claude", "key", "team")
+    _shared(w, owner, "codex", "key", "team")
+    mine = _personal(w, alice, alice_t, "claude", "key")
+    values[mine] = "sk-alice-personal-anthropic"
+    folk["mine"] = mine
+    jobs_store = KubernetesCredentialStore(client(w.cluster))
+    for slot, value in values.items():
+        (key,) = keys_of(slot.rpartition("/")[0])
+        jobs_store.put(slot, {key: value.encode()})
+
+
+def _stopped_by_pin(w: Any, token: str, item: str) -> None:
+    """The item pinned to a credential that does not exist: its run says why, and the item
+    reports that reason (its stay's record), never a capacity wait."""
+    from tests.test_credential_precedence import _first
+
+    pinned = _first(w, token, item)
+    assert (pinned["credential_id"], pinned["credential_reason"]) == (None, "pin_missing")
+    got = _as_world(w, token, "GET", f"/items/{item}/runs")
+    assert got.status == 200, got.body
+    # Each time the build stay is answered (a decision may send it back), the same reason.
+    stops = [r for r in got.body["items"] if r["from_state"] == "building"]
+    assert stops, got.body["items"]
+    for stopped in stops:
+        assert stopped["detail"]["unresolved"] == {
+            "stage": "build",
+            "step": "item_pin",
+            "why": "pin_missing",
+        }, stopped
+
+
+def _left_building(w: Any, item: str) -> bool:
+    """The item entered its build stay and has left it, read from one look at its timeline (a
+    look at its state before its timeline could see it still queued, then building)."""
+    path = w.path(item)
+    return "building" in path and path[-1] != "building"
+
+
+@requires_postgres
+def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alice (role=member) holds a personal Claude key; the workspace a shared Claude key and a
+    shared OpenAI key; review runs on Codex; the lane declares an OPENAI_API_KEY of its own.
+    Alice's item builds on her personal key and is reviewed on the shared OpenAI key; Olivia's
+    builds on the shared Claude key; an item pinned to a credential that does not exist makes
+    no Job, and says why. The fake cluster's pod hands each Job what its manifest references,
+    and the fake worker asserts it got exactly one model credential, the resolved one."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _admit, _first, _resolved, _setting
+
+    received: dict[tuple[str, str], dict[str, str]] = {}
+    cluster_box: list[Any] = []
+    _strict_pods(monkeypatch, cluster_box, received)
+    values = {
+        "byok/anthropic/team": "sk-shared-anthropic",
+        "byok/openai/team": "sk-shared-openai",
+    }
+    folk: dict[str, Any] = {}
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            _c4_world(w, tmp_path, folk, values)
+            owner, alice_t = folk["olivia"][1], folk["alice"][1]
+            items = [
+                _admit(w, alice_t, "C4-PERSONAL"),
+                _admit(w, owner, "C4-SHARED"),
+                _admit(w, alice_t, "C4-PINNED"),
+            ]
+            _setting(w, alice_t, "/items/C4-PINNED/credential-settings", "byok/anthropic/gone")
+
+            def done() -> bool:
+                return (
+                    all("reviewing" in w.path(i) for i in items[:2])
+                    and all((i, "review") in received for i in items[:2])
+                    and _left_building(w, "C4-PINNED")
+                )
+
+            service = Service(w)
+            try:
+                await drive(w, service, done, "two items reviewed, the pinned one stopped")
+            finally:
+                await service.kill()
+            folk["runs"] = {
+                (i, s): _first(w, alice_t if i != "C4-SHARED" else owner, i, s)
+                for i in items[:2]
+                for s in ("building", "reviewing")
+            }
+            _stopped_by_pin(w, alice_t, "C4-PINNED")
+
+    asyncio.run(run())
+    mine = folk["mine"]
+    assert received[("C4-PERSONAL", "build")] == {"ANTHROPIC_API_KEY": values[mine]}
+    assert received[("C4-PERSONAL", "review")] == {"OPENAI_API_KEY": values["byok/openai/team"]}
+    assert received[("C4-SHARED", "build")] == {"ANTHROPIC_API_KEY": values["byok/anthropic/team"]}
+    assert received[("C4-SHARED", "review")] == {"OPENAI_API_KEY": values["byok/openai/team"]}
+    # What the runs recorded is what the Jobs got.
+    assert _resolved(folk["runs"][("C4-PERSONAL", "building")])[:2] == (mine, "personal")
+    assert _resolved(folk["runs"][("C4-SHARED", "building")])[:2] == (
+        "byok/anthropic/team",
+        "workspace",
+    )
+    assert not [k for k in received if k[0] == "C4-PINNED"]
+
+
+#: (lane variables, worker secret mapping, Claude template variables): each maps a variable of
+#: a name no model variable has into the model credential store.
+ALIASES = {
+    # The documented mapping (charts/sortyard/values.yaml): MODEL_API_KEY -> models/api-key.
+    "documented-model-api-key": (
+        "DEPLOY_TOKEN",
+        {"MODEL_API_KEY": ("models", "api-key"), "DEPLOY_TOKEN": ("deploy-token", "token")},
+        (),
+    ),
+    # A lane variable that reads the workspace's named OpenAI credential from its kind's Secret.
+    "lane-alias-named-openai": (
+        "TEAM_OPENAI",
+        {"TEAM_OPENAI": ("sortyard-credential-byok-openai", "team.OPENAI_API_KEY")},
+        (),
+    ),
+    # A variable the Claude template itself declares, read from the models Secret.
+    "template-alias": ("", {"CLAUDE_FALLBACK": ("models", "claude")}, ("CLAUDE_FALLBACK",)),
+}
+
+
+@requires_postgres
+@pytest.mark.parametrize("alias", sorted(ALIASES))
+def test_case_4_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the_store(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    """Olivia's item builds on the workspace's shared Claude key, which its run resolved to.
+    The deployment, the lane or the Claude template also gives the agent a variable of another
+    name that reads the model credential store (the documented MODEL_API_KEY -> models/api-key,
+    a lane alias of the named OpenAI credential, a template alias): the Job's manifest carries
+    exactly one model credential reference, the resolved one, and the worker gets it alone."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _admit, _first, _resolved
+
+    received: dict[Any, Any] = {}
+    cluster_box: list[Any] = []
+    _strict_pods(monkeypatch, cluster_box, received)
+    values = {
+        "byok/anthropic/team": "sk-shared-anthropic",
+        "byok/openai/team": "sk-shared-openai",
+    }
+    folk: dict[str, Any] = {}
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            _c4_world(w, tmp_path, folk, values, ALIASES[alias])
+            owner = folk["olivia"][1]
+            item = _admit(w, owner, "C4-ALIAS")
+
+            def done() -> bool:
+                return (item, "build") in received or _left_building(w, item)
+
+            service = Service(w)
+            try:
+                await drive(w, service, done, "the item's build Job ran")
+            finally:
+                await service.kill()
+            folk["run"] = _first(w, owner, item)
+
+    asyncio.run(run())
+    assert _resolved(folk["run"])[:2] == ("byok/anthropic/team", "workspace")
+    assert received[("C4-ALIAS", "build")] == {"ANTHROPIC_API_KEY": values["byok/anthropic/team"]}
+    if "DEPLOY_TOKEN" in ALIASES[alias][0]:  # a lane variable that is no model credential stays
+        assert "DEPLOY_TOKEN" in received[("env", "C4-ALIAS", "build")]
+
+
+@requires_postgres
+def test_case_4_an_exhausted_shared_credential_neither_holds_a_resolved_run_nor_hides_a_pin(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The workspace's shared Claude key is out of capacity for the next hour. Alice's item,
+    whose build resolved to her personal key, builds on it now (no capacity wait for a
+    credential it does not run on); her item pinned to a credential that does not exist stops
+    with the reason its run recorded, not a capacity wait."""
+    import asyncio
+    import datetime as dt
+
+    from sortyard.secrets.capacity import EXHAUST, marker_of
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _admit, _first, _resolved, _setting
+
+    received: dict[tuple[str, str], dict[str, str]] = {}
+    cluster_box: list[Any] = []
+    _strict_pods(monkeypatch, cluster_box, received)
+    values = {
+        "byok/anthropic/team": "sk-shared-anthropic",
+        "byok/openai/team": "sk-shared-openai",
+    }
+    folk: dict[str, Any] = {}
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            _c4_world(w, tmp_path, folk, values)
+            alice_t = folk["alice"][1]
+            team = KubernetesCredentialStore(client(w.cluster)).describe("byok/anthropic/team")
+            until = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+            with psycopg.connect(w.api.conninfo, autocommit=True) as conn:
+                conn.execute(EXHAUST, ["byok/anthropic/team", marker_of(team), until])
+            items = [_admit(w, alice_t, "C4X-PERSONAL"), _admit(w, alice_t, "C4X-PINNED")]
+            _setting(w, alice_t, "/items/C4X-PINNED/credential-settings", "byok/anthropic/gone")
+
+            def done() -> bool:
+                return ("C4X-PERSONAL", "build") in received and _left_building(w, "C4X-PINNED")
+
+            service = Service(w)
+            try:
+                await drive(w, service, done, "the personal build ran, the pinned one stopped")
+            finally:
+                await service.kill()
+            assert _resolved(_first(w, alice_t, items[0]))[:2] == (folk["mine"], "personal")
+            _stopped_by_pin(w, alice_t, "C4X-PINNED")
+
+    asyncio.run(run())
+    assert received[("C4X-PERSONAL", "build")] == {"ANTHROPIC_API_KEY": values[folk["mine"]]}
+    assert not [k for k in received if k[0] == "C4X-PINNED"]
+
+
+def _as_world(w: Any, token: str, method: str, rest: str, body: Any = None) -> Any:
+    return w.api.call(method, f"/v1/workspaces/{WS}{rest}", body=body, token=token)
+
+
+@pytest.fixture
+def conn() -> Iterator[psycopg.Connection[Any]]:
+    from tests.test_credential_precedence import conn as made
+
+    yield from made.__wrapped__()  # type: ignore[attr-defined]
+
+
+@requires_postgres
+def test_case_4_a_slot_reassigned_since_its_run_resolved_is_not_offered_to_the_job(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """The credential a run resolved to is offered to its Job only while the registry still
+    holds its slot as what the run resolved to: the workspace's shared credential, or the
+    run's principal's personal one. Removed and registered again as another workspace's
+    (a reused backing store) between resolution and launch, it is offered to no Job."""
+    import contextlib
+
+    from sortyard.services.credential_pool import StoreCredentialPool
+    from tests.test_credential_precedence import _Listing, join, put
+
+    owner, alice = join(conn, "owen", "owner"), join(conn, "alice", "member")
+    join(conn, "olga", "owner", OTHER_WS)
+    ours, _ = put(conn, owner, scope="workspace", provider="claude", kind="key", name="team")
+    mine, _ = put(conn, alice, scope="personal", provider="claude", kind="key", name="mine")
+
+    @contextlib.contextmanager
+    def connect() -> Iterator[psycopg.Connection[Any]]:
+        yield conn
+
+    pool = StoreCredentialPool(
+        _Listing(["team", mine.id.rpartition("/")[2]]),  # type: ignore[arg-type]
+        connect,  # type: ignore[arg-type]
+        workspace=WS,
+    )
+    shared = {"credential_scope": "workspace", "principal_id": alice.principal_id}
+    personal = {"credential_scope": "personal", "principal_id": alice.principal_id}
+    assert pool.credential(ours.id, WS, shared)[0]["slot"] == ours.id  # type: ignore[index]
+    assert pool.credential(mine.id, WS, personal)[0]["slot"] == mine.id  # type: ignore[index]
+    # Another principal's run never gets Alice's personal credential.
+    other = {"credential_scope": "personal", "principal_id": owner.principal_id}
+    assert pool.credential(mine.id, WS, other) == (None, None)
+    # The shared slot, removed and registered again as another workspace's.
+    conn.execute("DELETE FROM sortyard.model_credential WHERE id = %s", [ours.id])
+    conn.execute(
+        "INSERT INTO sortyard.model_credential (id, workspace_id, scope, owner_id, provider,"
+        " kind, name, slot) VALUES (%s, %s, 'workspace', NULL, 'claude', 'key', 'team', %s)",
+        [ours.id, OTHER_WS, ours.id],
+    )
+    assert pool.credential(ours.id, WS, shared) == (None, None)
+
+
+@requires_postgres
+def test_case_4_where_jobs_cannot_read_the_store_a_resolved_run_launches_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployment whose kernel credential store is not one Jobs read (no credential pool):
+    the build run resolves to the workspace's shared Claude key, which its Job cannot be
+    given, so no Job is made (none on the lane's secrets instead), and the item says why."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import _admit, _first, _people, _resolved, _shared
+
+    received: dict[tuple[str, str], dict[str, str]] = {}
+    cluster_box: list[Any] = []
+    _strict_pods(monkeypatch, cluster_box, received)
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
+            folk = _people(w, ("olivia", "owner"))
+            owner = folk["olivia"][1]
+            _shared(w, owner, "claude", "key", "team")
+            item = _admit(w, owner, "C4-NOPOOL")
+
+            def done() -> bool:
+                return "building" in w.path(item) and w.states().get(item) != "building"
+
+            service = Service(w)
+            try:
+                await drive(w, service, done, "the build stay answered")
+            finally:
+                await service.kill()
+            assert _resolved(_first(w, owner, item))[:2] == ("byok/anthropic/team", "workspace")
+            got = _as_world(w, owner, "GET", f"/items/{item}/runs")
+            stops = [r for r in got.body["items"] if r["from_state"] == "building"]
+            assert stops, got.body["items"]
+            # Answered at once, as a stay that cannot run (its finding is the kernel's, which
+            # an item's read withholds), never as a Job's result.
+            for stopped in stops:
+                assert stopped["state"] == "decision" and "finding" in stopped["detail"], stopped
+            assert not [j for j in w.cluster.objects if j[0] == "job"], "a Job was made"
+
+    asyncio.run(run())
+    assert received == {}

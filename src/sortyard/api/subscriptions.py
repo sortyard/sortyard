@@ -132,17 +132,29 @@ _CLEARED = (
 )
 
 
-def _expire_lapsed(req: Request) -> None:
-    """End the flows whose window has passed, and delete those that ended over an hour ago."""
+def _expire_lapsed(req: Request, store_: CredentialStore) -> None:
+    """End the flows whose window has passed, and delete those that ended over an hour ago,
+    but a flow whose write the store still holds (the store's revision of its slot is the
+    flow's id): that flow is the record of whose the value is (`credential_precedence.
+    recorded_writers`), and without it a value stored before the registry would be taken for
+    the workspace's with the newest audit entry. When the store does not answer, none is
+    deleted (the next sweep tries again)."""
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s"
         + _CLEARED
         + " WHERE workspace_id = %s AND state = 'pending' AND expires_at <= clock_timestamp()",
         (_EXPIRED, req.workspace_id),
     )
+    try:
+        revisions = credential_precedence.stored_revisions(store_)
+    except CredentialStoreError:
+        return
+    held = sorted((slot, rev) for slot, rev in revisions.items() if rev is not None)
     req.conn.execute(
-        "DELETE FROM sortyard.sign_in_flow WHERE ended_at < clock_timestamp() - %s::interval",
-        (ENDED_KEPT,),
+        "DELETE FROM sortyard.sign_in_flow f WHERE f.ended_at < clock_timestamp() - %s::interval"
+        " AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
+        " WHERE s.revision = f.flow_id AND s.slot = 'byos/' || f.provider || '/' || f.name)",
+        (ENDED_KEPT, [h[0] for h in held], [h[1] for h in held]),
     )
 
 
@@ -231,7 +243,7 @@ def start_codex_sign_in(req: Request) -> Reply:
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
         (f"sign_in:{req.workspace_id}:codex:{name}",),
     )
-    _expire_lapsed(req)
+    _expire_lapsed(req, creds.store)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         live = cursor.execute(
             _FLOW + " AND provider = 'codex' AND name = %s AND state = 'pending'",
@@ -739,10 +751,12 @@ def list_subscriptions(req: Request) -> Reply:
         ]
         items.append({"provider": provider, "kind": kind, "credentials": named})
     body: Doc = {"items": items}
-    # A pending sign-in can be resumed by whoever may finish it: its user code signs the
-    # workspace in, so only a workspace-wide admin or operator sees it (SY-DEC-033).
-    if req.principal.role in SIGNS_IN and req.principal.project_id is None:
-        _expire_lapsed(req)
+    # A pending sign-in can be resumed by whoever may finish it: its user code (or authorize
+    # link) signs in the account installed as the workspace's shared credential, so only a
+    # caller who may write that credential sees it: a workspace-wide admin or operator token,
+    # and of sessions an owner or admin, never role=member or a viewer (SY-DEC-028 (2).4).
+    if may_see_codes(req):
+        _expire_lapsed(req, creds.store)
         with req.conn.cursor(row_factory=dict_row) as cursor:
             pending = cursor.execute(
                 _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
@@ -752,6 +766,20 @@ def list_subscriptions(req: Request) -> Reply:
             for r in pending
         ]
     return Reply(200, body)
+
+
+def may_see_codes(req: Request) -> bool:
+    """Whether the caller may be shown a pending sign-in's device code or authorize link:
+    whoever may take each of its steps (`SIGNS_IN`, workspace-wide, and the shared-write right
+    a session's workspace role gives: `credentials.shared_write`). Every read that answers a
+    pending flow's code asks this, or refuses first."""
+    if req.principal.role not in SIGNS_IN or req.principal.project_id is not None:
+        return False
+    try:
+        credentials.shared_write(req)
+    except ApiError:
+        return False
+    return True
 
 
 def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> Doc:

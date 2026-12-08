@@ -1658,13 +1658,18 @@ def _flow(
     *,
     until: tuple[str, ...] = ("building",),
     review: str = "review",
+    jobs_store: bool = False,
 ) -> None:
     """A world; each of ``phases`` in turn is a person flow through the API (called with the
     world, it answers the items it admitted), after which the kernel service runs until each
     item admitted so far has entered every state of ``until`` (or ended); then
     ``check(w)``. The API's credential store and the Jobs' cluster are two fakes here, so the
     kernel resolves against the credential registry (SORTYARD_CREDENTIAL_STORE: not the
-    kubernetes store)."""
+    kubernetes store), and a stage run resolved to a credential makes no Job (its Jobs could
+    not be given it). With ``jobs_store`` the kernel uses the Jobs' cluster's store instead,
+    which holds a value at each slot the registry holds (written there after each phase), and
+    each stage's provider runs the scripted agent on its stored credential: each stage's Job
+    runs, on its run's resolved credential."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
@@ -1672,7 +1677,10 @@ def _flow(
     async def run() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
         async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
+            if jobs_store:
+                _jobs_store(w, actions)
+            else:
+                w.env["SORTYARD_CREDENTIAL_STORE"] = "registry"
             items: list[str] = []
 
             def entered() -> bool:
@@ -1686,15 +1694,75 @@ def _flow(
             try:
                 for phase in phases:
                     items += phase(w)
+                    if jobs_store:
+                        _mirror(w)
                     await drive(w, service, entered, f"{items} entered {until}")
             finally:
                 await service.kill()
             check(w)
+            if jobs_store:
+                # The pool reads a byos/claude credential (kernel-side) to tell one of the
+                # retired format (tests/test_lane_worker.py `_allow_claude_reads`).
+                w.cluster.secret_data_reads = w.cluster.foreign_secret_reads = 0
 
     asyncio.run(run())
 
 
 ENDED = {"merged", "escalated", "withdrawn"}
+
+_DISPATCH = r"""
+import json, os, sys
+python, agent, seen, actions, stage = sys.argv[1:6]
+os.execv(python, [python, agent, seen + "-" + stage, json.loads(actions)[stage]])
+"""
+
+
+def _jobs_store(w: Any, actions: dict[str, str]) -> None:
+    """The kernel on the Jobs' cluster's credential store (the chart's Secrets), the
+    credential workspace this one, and each provider a template running the scripted agent
+    (``actions`` by stage) on its stored credentials."""
+    import json
+    import sys
+
+    from tests.fake_jobs import add_credential_secrets
+    from tests.worker_harness import agent_command
+
+    add_credential_secrets(w.cluster)
+    w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+    root = w.root
+    agent = agent_command(root, "review")  # writes the scripted agent
+    (root / "dispatch.py").write_text(_DISPATCH)
+    argv = [sys.executable, str(root / "dispatch.py"), sys.executable, agent[1], agent[2]]
+    argv += [json.dumps(actions), "{stage}"]
+    templates = "".join(
+        f"[providers.{provider}]\nargv = {json.dumps(argv)}\ncredentials = {json.dumps(kinds)}\n"
+        f'[providers.{provider}.credential-paths]\n"byos/codex" = "/home/agent/.codex/auth.json"\n'
+        for provider, kinds in (
+            ("claude", ["byos/claude", "byok/anthropic"]),
+            ("codex", ["byos/codex", "byok/openai"]),
+        )
+    )
+    (root / "worker.toml").write_text(
+        f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
+        f'[services]\ncluster-api = "{w.cluster.url}/healthz"\n[agents]\n' + templates
+    )
+
+
+def _mirror(w: Any) -> None:
+    """A value in the Jobs' store at each slot the registry holds a written credential at."""
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+    from tests.test_claude_signin import client
+
+    store_ = KubernetesCredentialStore(client(w.cluster))
+    with psycopg.connect(w.api.conninfo) as conn:
+        slots = [
+            r[0] for r in conn.execute("SELECT id FROM sortyard.model_credential WHERE NOT pending")
+        ]
+    answered = w.cluster.secret_data_answers  # the test's own writes, not the kernel's reads
+    for slot in slots:
+        (key,) = keys_of(slot.rpartition("/")[0])
+        store_.put(slot, {key: f"value-of-{slot}".encode()})
+    w.cluster.secret_data_answers = answered
 
 
 def _admit(w: Any, token: str, item: str) -> str:
@@ -2036,7 +2104,7 @@ def test_case_6_review_resolves_independently_of_build(tmp_path: Any) -> None:
         assert _resolved(build) == ("byos/claude/team", "workspace", "workspace")
         assert _resolved(review) == (folk["review-pin"][0], "workspace", "stage_pin")
 
-    _flow(tmp_path, [flow, pinned], check, until=("building", "reviewing"))
+    _flow(tmp_path, [flow, pinned], check, until=("building", "reviewing"), jobs_store=True)
 
 
 @requires_postgres
@@ -2163,5 +2231,10 @@ def test_case_8_the_binding_is_stored_at_creation_and_inherited(tmp_path: Any) -
 
     # The review finds something each time: the item gets its one fix round.
     _flow(
-        tmp_path, [flow], check, until=("building", "reviewing", "fixing"), review="review-nitpick"
+        tmp_path,
+        [flow],
+        check,
+        until=("building", "reviewing", "fixing"),
+        review="review-nitpick",
+        jobs_store=True,
     )
