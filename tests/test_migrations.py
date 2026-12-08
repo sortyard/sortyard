@@ -70,6 +70,8 @@ INFRASTRUCTURE = {
     "principal_session",
     "browser_sign_in",
     "owner_claim",
+    "job_log",
+    "job_log_line",
 }
 
 

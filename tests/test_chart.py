@@ -1330,6 +1330,8 @@ def exercised_port() -> set[tuple[str, str, str]]:
         jobs.delete_earlier("one", 2)
         cluster.finish("sy-one-2", "{}")
         jobs.status("sy-one-2")
+        cluster.write("sy-one-2", "agent", "a line\n")
+        assert "a line" in jobs.logs("sy-one-2", {}, 1024)["agent"]
         jobs.delete_secret("sy-one-2")
         jobs.delete("sy-one-2")
         assert cluster.violations == []

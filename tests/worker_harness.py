@@ -250,6 +250,7 @@ def run_worker(
     *,
     token_in: str = "file",
     block_sigterm: bool = False,
+    printed: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -259,7 +260,9 @@ def run_worker(
 
     With `token_in="env"` the token is instead put in the environment of all three, the agent
     step included: the worst a deployment could do. With `block_sigterm` the agent step starts
-    with SIGTERM blocked, as the agent command it runs does, until that unblocks it.
+    with SIGTERM blocked, as the agent command it runs does, until that unblocks it. Given
+    `printed`, what each step printed (standard output, then standard error) is put in it by
+    step: its container's log.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     status, text = 0, ""
@@ -274,6 +277,8 @@ def run_worker(
             check=False,
         )
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
+        if printed is not None:
+            printed[step] = done.stdout + done.stderr
         status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
             assert status == 0, "the agent container always exits 0"

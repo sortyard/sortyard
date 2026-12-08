@@ -4019,6 +4019,11 @@
       "name": "fieldValidation"
      }
     ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
     "responses": {
      "200": {
       "schema": {
@@ -4082,6 +4087,11 @@
       "in": "query",
       "name": "propagationPolicy"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {
@@ -4154,10 +4164,86 @@
       "name": "watch"
      }
     ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf",
+     "application/json;stream=watch",
+     "application/vnd.kubernetes.protobuf;stream=watch"
+    ],
     "responses": {
      "200": {
       "schema": {
        "$ref": "#/definitions/io.k8s.api.core.v1.PodList"
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/namespaces/{namespace}/pods/{name}/log": {
+   "get": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "readCoreV1NamespacedPodLog",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "container"
+     },
+     {
+      "in": "query",
+      "name": "follow"
+     },
+     {
+      "in": "query",
+      "name": "insecureSkipTLSVerifyBackend"
+     },
+     {
+      "in": "query",
+      "name": "limitBytes"
+     },
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "query",
+      "name": "previous"
+     },
+     {
+      "in": "query",
+      "name": "sinceSeconds"
+     },
+     {
+      "in": "query",
+      "name": "tailLines"
+     },
+     {
+      "in": "query",
+      "name": "timestamps"
+     }
+    ],
+    "produces": [
+     "text/plain",
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "type": "string"
       }
      }
     }
@@ -4199,6 +4285,11 @@
       "in": "query",
       "name": "fieldValidation"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {
@@ -4264,6 +4355,11 @@
       "name": "propagationPolicy"
      }
     ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
     "responses": {
      "200": {
       "schema": {
@@ -4297,6 +4393,11 @@
       "in": "query",
       "name": "pretty"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {
@@ -4353,6 +4454,11 @@
       "in": "query",
       "name": "force"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {
@@ -4425,6 +4531,13 @@
       "name": "watch"
      }
     ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf",
+     "application/json;stream=watch",
+     "application/vnd.kubernetes.protobuf;stream=watch"
+    ],
     "responses": {
      "200": {
       "schema": {
@@ -4468,6 +4581,11 @@
       "in": "query",
       "name": "fieldValidation"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {
@@ -4533,6 +4651,11 @@
       "name": "propagationPolicy"
      }
     ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
     "responses": {
      "200": {
       "schema": {
@@ -4566,6 +4689,11 @@
       "in": "query",
       "name": "pretty"
      }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
     ],
     "responses": {
      "200": {

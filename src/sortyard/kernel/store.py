@@ -384,3 +384,169 @@ class PgGapRegistry:
     def all(self) -> tuple[GapItem, ...]:
         """Every gap item, open and closed, in the order they were opened."""
         return self._many(" ORDER BY g.opened_at, length(g.id), g.id")
+
+
+# A worker Job's log (migration 0026; owner intent I123, the job-log addendum): what each
+# container of a dispatch's Job printed, masked once as it is written (sortyard.redaction).
+
+#: The most a dispatch's log keeps, in bytes of text; past it one marker line ends the log.
+LOG_CAP = 2 * 1024 * 1024
+LOG_TRUNCATED = f"[log truncated: the dispatch printed more than {LOG_CAP // 1024 // 1024} MiB]"
+#: The container a line Sortyard itself wrote is filed under (the truncation marker).
+LOG_SELF = "sortyard"
+#: The most lines one read of a log (getItemLog) answers.
+LOG_PAGE = 1000
+
+_LOGS_READY = False
+
+
+def logs_ready(conn: Conn) -> bool:
+    """Whether the database keeps Job logs (migration 0026); once seen, kept."""
+    global _LOGS_READY
+    if not _LOGS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.job_log_line') IS NOT NULL").fetchone()
+        _LOGS_READY = bool(row and row[0])
+    return _LOGS_READY
+
+
+@dataclass(frozen=True)
+class LogMark:
+    """Where a dispatch's log stands: `done` once nothing more is collected (it is complete,
+    or cut at the cap), and per container the time of its last kept line and how many kept
+    lines have that time (`last`)."""
+
+    done: bool
+    last: Mapping[str, tuple[Any, int]]
+
+
+class JobLogs:
+    """The kernel's writer of Job logs. Every call opens its own connection; before migration
+    0026 nothing is kept and every dispatch reads as done, so no log is collected."""
+
+    def __init__(self, connect: Connect, cap: int = LOG_CAP) -> None:
+        self._connect, self._cap = connect, cap
+
+    def mark(self, tenant: str, item: str, dispatch: int) -> LogMark:
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return LogMark(True, {})
+            return _mark(conn, tenant, item, dispatch)
+
+    def append(
+        self, tenant: str, item: str, dispatch: int, lines: Sequence[tuple[str, Any, str]]
+    ) -> int:
+        """Keep `lines` (container, time, text already masked) of the dispatch, each container's
+        in the order printed. A line at or before what is kept of its container is one kept
+        already (a read overlaps the last) and is passed over. Past the cap one marker line is
+        kept and nothing after it. How many lines were kept."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return 0
+            key = (tenant, item, dispatch)
+            conn.execute(
+                "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+                " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                key,
+            )
+            row = conn.execute(
+                "SELECT lines, bytes, truncated, complete_at IS NOT NULL FROM sortyard.job_log"
+                " WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s) FOR UPDATE",
+                key,
+            ).fetchone()
+            assert row is not None
+            count, size, truncated, complete = row
+            if truncated or complete:
+                return 0
+            last = dict(_mark(conn, tenant, item, dispatch).last)
+            kept: list[tuple[int, str, Any, str]] = []
+            for container, at, text in lines:
+                at_last, seen = last.get(container, (None, 0))
+                if at_last is not None and at < at_last:
+                    continue
+                if at_last is not None and at == at_last and seen > 0:
+                    last[container] = (at_last, seen - 1)  # kept already: passed over once
+                    continue
+                if at_last is None or at > at_last:
+                    last[container] = (at, 0)
+                if size + len(text.encode()) > self._cap:
+                    kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED))
+                    truncated = True
+                    break
+                size += len(text.encode())
+                kept.append((count + len(kept) + 1, container, at, text))
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO sortyard.job_log_line"
+                    " (workspace_id, item_id, dispatch, seq, container, at, text)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    [(*key, *line) for line in kept],
+                )
+            conn.execute(
+                "UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s"
+                " WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s)",
+                (count + len(kept), size, truncated, *key),
+            )
+            return len(kept)
+
+    def complete(self, tenant: str, item: str, dispatch: int) -> None:
+        """The dispatch's Job has ended and its last lines are kept: its log is complete."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return
+            conn.execute(
+                "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch, complete_at)"
+                " VALUES (%s, %s, %s, now()) ON CONFLICT (workspace_id, item_id, dispatch)"
+                " DO UPDATE SET complete_at = COALESCE(sortyard.job_log.complete_at, now())",
+                (tenant, item, dispatch),
+            )
+
+
+def _mark(conn: Conn, tenant: str, item: str, dispatch: int) -> LogMark:
+    key = (tenant, item, dispatch)
+    row = conn.execute(
+        "SELECT truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
+        " WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s)",
+        key,
+    ).fetchone()
+    rows = conn.execute(
+        "SELECT DISTINCT ON (container) container, at,"
+        "       count(*) OVER (PARTITION BY container, at)"
+        " FROM sortyard.job_log_line WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s)"
+        " ORDER BY container, at DESC",
+        key,
+    ).fetchall()
+    return LogMark(bool(row and row[0]), {name: (at, int(n)) for name, at, n in rows})
+
+
+def log_dispatch(conn: Conn, tenant: str, item: str) -> int | None:
+    """The item's latest dispatch that has a log; None when none has (or before 0026)."""
+    if not logs_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT max(dispatch) FROM sortyard.job_log WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def read_log(
+    conn: Conn, tenant: str, item: str, dispatch: int, after: int = 0, limit: int = LOG_PAGE
+) -> tuple[list[dict[str, Any]], bool]:
+    """The dispatch's lines after the line `after`, at most `limit`, each `{seq, container, at,
+    text}`; and whether its log is complete and these reach its end. Nothing before 0026."""
+    if not logs_ready(conn):
+        return [], False
+    with conn.cursor(row_factory=dict_row) as cursor:
+        lines = cursor.execute(
+            "SELECT seq, container, at, text FROM sortyard.job_log_line"
+            " WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s) AND seq > %s"
+            " ORDER BY seq LIMIT %s",
+            (tenant, item, dispatch, after, limit),
+        ).fetchall()
+    row = conn.execute(
+        "SELECT lines, complete_at IS NOT NULL FROM sortyard.job_log"
+        " WHERE (workspace_id, item_id, dispatch) = (%s, %s, %s)",
+        (tenant, item, dispatch),
+    ).fetchone()
+    reached = lines[-1]["seq"] if lines else after
+    return lines, bool(row and row[1] and reached >= row[0])

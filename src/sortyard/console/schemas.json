@@ -35,6 +35,10 @@
   "getIntegrator": [],
   "getItem": [],
   "getItemFindings": [],
+  "getItemLog": [
+   "after",
+   "dispatch"
+  ],
   "getItemTimeline": [],
   "getLane": [],
   "getMilestone": [],

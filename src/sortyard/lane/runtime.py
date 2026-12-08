@@ -67,7 +67,7 @@ from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
 from sortyard.kernel.states import StateTable
-from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
+from sortyard.kernel.store import Connect, Items, ItemSpec, JobLogs, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
     BASE_GREEN,
@@ -166,13 +166,15 @@ def build(
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
     credentials: worker.CredentialPool | None = None,
+    mask: worker.Mask | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
     provider's status read: true when down, false when operational, none when not read.
     `credentials` is the pool of stored credentials Jobs run on (SY-DEC-031); none: lane
-    secrets alone."""
+    secrets alone. `mask` is the one redaction (sortyard.redaction.masked): with it each
+    dispatch's Job log is kept, masked, in the same database (I123); without it none is."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -206,6 +208,8 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        logs=JobLogs(connect) if mask is not None else None,
+        mask=mask,
     )
     preflight = Preflight(
         lookup=needs,

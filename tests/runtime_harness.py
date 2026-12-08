@@ -10,7 +10,7 @@ fakes, each over real HTTP and held to its provider's published schema: GitHub
 
 - the cluster runs the pod of every Job that can start, with the real `sortyard-worker` entry
   point against a git remote on disk and a scripted agent (`tests/worker_harness.py`), and
-  keeps the termination message;
+  keeps what each container printed (its log) and the termination message;
 - GitHub's hosting side shows what was pushed (the branch head on disk becomes the branch head
   the fake's API serves);
 - CI reports the check `test` on the head of every open pull request.
@@ -164,8 +164,9 @@ class World:
                 continue  # deleted meanwhile: a later dispatch of the item replaced it
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
                 continue
+            printed: dict[str, str] = {}
             status, text = await asyncio.to_thread(
-                run_worker, self.root / "jobs" / name, brief, token
+                run_worker, self.root / "jobs" / name, brief, token, printed=printed
             )
             self.ran.append(brief)
             if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":
@@ -173,7 +174,9 @@ class World:
             head = remote_head(self.bare, brief["branch"])
             if head is not None and self.repo.refs.get(f"refs/heads/{brief['branch']}") != head:
                 self.fake.push(self.repo, brief["branch"], sha=head)
-            with contextlib.suppress(KeyError):  # deleted while its pod ran
+            with contextlib.suppress(KeyError, StopIteration):  # deleted while its pod ran
+                for step, said in printed.items():  # each container's log, as the kubelet kept it
+                    self.cluster.write(name, step, said)
                 self.cluster.finish(name, text, status)
         if self.ci_held:
             return

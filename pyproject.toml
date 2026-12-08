@@ -57,6 +57,8 @@ sortyard-red-main = "sortyard.services.red_main:main"
 sortyard-exit-report = "sortyard.report.exit_report:main"
 # The backlog's command line (SORTYARD-275, SY-DEC-021): a client of the public API.
 sortyard-backlog = "sortyard.services.backlog:main"
+# The operator's command line for an item's work (I123): `sortyard logs ITEM [--follow]`.
+sortyard = "sortyard.services.cli:main"
 
 # Credential stores (sortyard.secrets): SORTYARD_CREDENTIAL_STORE names one of these; an estate
 # adds its own under the same group.

@@ -16883,7 +16883,7 @@
                       }
                     },
                     "stop": {
-                      "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
+                      "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `log`: the log of the dispatch it came from. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
                       "type": [
                         "object",
                         "null"
@@ -16901,6 +16901,13 @@
                             "null"
                           ],
                           "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
+                        },
+                        "log": {
+                          "description": "Where getItemLog serves the log of the dispatch the stop came from (the item's latest dispatch whose worker Job left one): `/v1/workspaces/{workspace_id}/items/{item_id}/log?dispatch=N`; null when no Job of the item left a log.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         },
                         "workflow": {
                           "type": "object",
@@ -17717,6 +17724,183 @@
           "grooming-agent"
         ],
         "x-sortyard-mcp-tool": "get_item_findings"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/log": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getItemLog",
+        "summary": "The log of one dispatch's worker Job",
+        "tags": [
+          "Work"
+        ],
+        "description": "What the containers of one dispatch's worker Job (clone, agent, push; a build, a fix or a review, its capacity failovers included) printed, kept by the kernel while the Job runs and once more when it ends, so it is read the same once the pod is gone (owner intent I123, the job-log addendum). Each line is masked once, as it is written, with the one redaction every item read uses (credential-shaped text replaced by `***`); nothing unmasked is stored. A dispatch keeps at most 2 MiB of text: past that one `[log truncated ...]` line from the container `sortyard` ends it. `dispatch` names the dispatch (getItem's `stop.log` links to the one a stop came from; listItemRuns gives each stay's); absent, the item's latest dispatch that has a log, and `dispatch` is null in the answer when none has. Lines come in the order kept, `after` the last `seq` read and at most 1000 at a time: `next` is the `after` of the next read. `complete` is true once the Job has ended, its last lines are kept and this answer reaches the last of them: a reader that follows a running Job reads again with `after` until then (`sortyard logs ITEM --follow`). A caller confined to a project reads only that project's items.",
+        "parameters": [
+          {
+            "name": "dispatch",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The dispatch whose log is read; absent: the item's latest that has one.",
+              "x-sortyard-api-defined": true
+            },
+            "description": "The dispatch whose log is read; absent: the item's latest that has one."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Only lines after this one (its `seq`).",
+              "x-sortyard-api-defined": true
+            },
+            "description": "Only lines after this one (its `seq`)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item_id",
+                    "dispatch",
+                    "lines",
+                    "next",
+                    "complete"
+                  ],
+                  "properties": {
+                    "item_id": {
+                      "type": "string"
+                    },
+                    "dispatch": {
+                      "description": "The dispatch read; null when the item has no log yet.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "lines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "seq",
+                          "container",
+                          "at",
+                          "text"
+                        ],
+                        "properties": {
+                          "seq": {
+                            "description": "The line's place in the dispatch's log, from 1.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "container": {
+                            "description": "The container that printed it (clone, agent, push), or sortyard for a line Sortyard wrote.",
+                            "type": "string"
+                          },
+                          "at": {
+                            "description": "When the container printed it, as the node stamped it.",
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "text": {
+                            "description": "The line, masked.",
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "next": {
+                      "description": "The `after` of the next read: the last `seq` answered, else the `after` given.",
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "complete": {
+                      "description": "The Job has ended, its log is kept whole, and this answer reaches its last line.",
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "filer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "get_item_log"
       }
     },
     "/v1/workspaces/{workspace_id}/backlog": {

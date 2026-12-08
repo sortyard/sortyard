@@ -85,6 +85,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard import redaction
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -336,6 +337,7 @@ def assemble(settings: Settings) -> Runtime:
     jobs = settings.jobs()
     return build(
         credentials=credential_pool(settings, jobs),
+        mask=redaction.masked,  # each Job's log is kept masked with the one redaction (I123)
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
         github=github,
