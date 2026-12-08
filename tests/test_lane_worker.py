@@ -2137,13 +2137,14 @@ def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_
         "never a deployed environment",
         "3. Write the item's acceptance test",
         "user flow",
-        "fail on the base",
+        "fail on the base branch",
         "4. Commit",
     ]
     assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)
     for made in (answering, old):
         assert FIX_STEPS in made["text"] and BUILD_STEPS not in made["text"]
         assert "1. Fix" in made["text"] and "user flow" in made["text"]
+        assert "when it is missing or falls short, add or change it" in made["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]

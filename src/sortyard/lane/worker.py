@@ -138,8 +138,9 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # What a build or a fix is told of tests (owner intent I123): the evidence that a change works
 # is the repository's CI on the pull request; the worker proves nothing itself.
 # Owner intent I123: the steps a build and a fix are told, in order. The evidence is the
-# repository's CI on the pull request, where the acceptance test runs; CI also checks that the
-# change's tests fail on the base (scripts/ci/new_tests_fail_on_base.py in sortyard's own CI).
+# repository's CI on the pull request, where the acceptance test runs (sortyard's own CI also
+# checks a change's tests fail on the base: scripts/ci/new_tests_fail_on_base.py; another
+# repository's may not, so the agent runs it against both).
 LOCAL_TESTS = (
     "run the project's tests here (never a deployed environment; for Postgres 16 and helm run "
     "`estate-ci-services start` first; docker is not available). That is your own practice, not "
@@ -149,8 +150,7 @@ ACCEPTANCE = (
     "a minimal test of the user flow the spec states: what a user or caller does and what they "
     "get, through the product's real entry point (an API request, a CLI command, a console "
     "view), not the code's internals. Put it in the repository's test suite so its CI runs it. "
-    "It must fail on the base branch and pass with your change; CI checks that it fails on the "
-    "base."
+    "It must fail on the base branch and pass with your change: run it against both here."
 )
 PUSH = (
     "Commit your work. What you committed is pushed to the work branch when you end, and the "
@@ -167,8 +167,8 @@ BUILD_STEPS = (
 FIX_STEPS = (
     "Work in four steps. 1. Fix what the findings ask. 2. Test: "
     + LOCAL_TESTS
-    + " 3. Keep the item's acceptance test true to the fix: where a fix changes what the user "
-    "flow does, add or change " + ACCEPTANCE + " 4. " + PUSH
+    + " 3. Make sure the item has its acceptance test and that it proves the fixed outcome; "
+    "when it is missing or falls short, add or change it: " + ACCEPTANCE + " 4. " + PUSH
 )
 
 
