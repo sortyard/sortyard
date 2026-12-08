@@ -120,9 +120,9 @@ def test_an_https_collector_is_reached_by_a_connect_through_the_proxy(
         tracer = telemetry.Tracer("sortyard-kernel", f"https://{NAME}/v1/traces", proxy=proxy)
         now = datetime.now(UTC)
         tracer.span("item", trace="a" * 32, span="b" * 16, start=now, end=now, attributes={})
-        tracer.flush()  # the tunnel is refused here: logged and dropped, never raised
+        tracer.flush()  # the tunnel is refused here: logged and kept, never raised
     assert seen == [f"CONNECT {NAME}:443"]
-    assert tracer.dropped == 1
+    assert (tracer.failed, tracer.dropped, tracer.exported) == (1, 0, 0)
 
 
 @pytest.mark.skipif(HELM is None, reason="helm not on PATH (CI sets SORTYARD_REQUIRE_HELM)")
