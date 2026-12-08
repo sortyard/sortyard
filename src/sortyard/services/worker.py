@@ -1126,10 +1126,11 @@ def _hand_over(
 ) -> Handed | None:
     """Before the agent process starts with the Job's credential (seal checked): connect to
     the `witness` container, which alone writes the credential-use record (SY-DEC-028 (4).1),
-    and only once told on this connection that the agent's program was executed (`_launched`). The connection is
-    made before any agent code exists and is not inherited by it, so nothing the agent runs can
-    take it, write into it or take its word back. Push not listening within `wait` seconds:
-    `WorkerError`, and the agent does not start. None for a Job on no stored credential."""
+    and only once told on this connection that the agent's program was executed (`_launched`).
+    The connection is made before any agent code exists and is not inherited by it, so nothing
+    the agent runs can take it, write into it or take its word back. The witness not listening
+    within `wait` seconds: `WorkerError`, and the agent does not start.
+    None for a Job on no stored credential."""
     record = _use_record(brief)
     if record is None:
         return None
