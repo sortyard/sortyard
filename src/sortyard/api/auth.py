@@ -442,6 +442,82 @@ def authenticate_session(conn: Conn, token: str) -> Principal | None:
     )
 
 
+#: The header a signed-in person's request names one of their acting identities in, to act
+#: through it (SY-DEC-028 (2)): the request's actor is then the identity, on behalf of the person.
+ACTING_IDENTITY_HEADER = "X-Sortyard-Acting-Identity"
+
+
+#: The kernel roles an acting identity may act with, highest first, each with the workspace
+#: role whose rights it must hold in full (`SESSION_ROLES`, read the other way).
+IDENTITY_ROLES = (
+    ("admin", principals.ADMIN),
+    ("operator", principals.MEMBER),
+    ("viewer", principals.VIEWER),
+)
+
+
+def _ranks(kernel_role: str) -> int:
+    return {"viewer": 0, "operator": 1, "admin": 2}.get(kernel_role, -1)
+
+
+def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
+    """The accountable party of an authenticated caller, from how it authenticated: a signed-in
+    person's session is on behalf of that person, an acting identity of its principal, a
+    human operator token of the workspace's `store.LEGACY_OPERATOR`, and a service account of
+    the workspace's `store.SYSTEM_PRINCIPAL`."""
+    kind, oid = principal.actor.get("kind"), str(principal.actor.get("id") or "")
+    if kind == "identity":
+        identity = principals.get_identity(conn, principal.workspace_id, oid)
+        return {"kind": "principal", "id": "" if identity is None else identity.principal_id}
+    if kind == "operator" and principal.token_id.startswith("session-"):
+        return {"kind": "principal", "id": oid}
+    if kind == "operator":
+        return dict(store.LEGACY_OPERATOR)
+    return dict(store.SYSTEM_PRINCIPAL)
+
+
+def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
+    """``principal`` (a signed-in person) acting through its acting identity ``identity_id``:
+    the actor is the identity, and its role on the §7 matrix narrows to what the person's
+    rights and the identity's rights both hold (``principal_rights ∩ identity_rights``).
+    Refused (403 ``identity``) for a token that is not a person's session, an identity that is
+    not theirs or is revoked, or one left with no right to act at all."""
+    person = principal.actor
+    if person.get("kind") != "operator" or not principal.token_id.startswith("session-"):
+        raise store.forbidden("only a signed-in person acts through an acting identity", "identity")
+    identity = principals.get_identity(conn, principal.workspace_id, identity_id)
+    member = principals.member(conn, principal.workspace_id, str(person.get("id")))
+    if identity is None or member is None or identity.principal_id != member.principal_id:
+        raise store.forbidden(f"no acting identity {identity_id!r} of this principal", "identity")
+    if identity.revoked_at is not None:
+        raise store.forbidden(f"acting identity {identity_id!r} is revoked", "identity_revoked")
+    rights = principals.effective_rights(member, identity)
+    # The identity acts with the highest session role every right of which it holds: a role's
+    # operations exercise all of that role's rights, so no operation it reaches needs a right
+    # the identity lacks (an identity with only stage.start, missing view, reaches none).
+    role = next(
+        (
+            kernel_role
+            for kernel_role, member_role in IDENTITY_ROLES
+            if _ranks(principal.role) >= _ranks(kernel_role)
+            and principals.ROLE_RIGHTS[member_role] <= rights
+        ),
+        None,
+    )
+    if role is None:
+        raise store.forbidden(
+            f"acting identity {identity_id!r} holds no role's full rights", "narrowed"
+        )
+    return Principal(
+        actor={"kind": "identity", "id": identity.id},
+        role=role,
+        workspace_id=principal.workspace_id,
+        project_id=principal.project_id,
+        token_id=principal.token_id,
+        expires_at=principal.expires_at,
+    )
+
+
 def authenticate(conn: Conn, token: str) -> Principal | None:
     """The principal behind a bearer token or a session token; None when unknown, expired,
     revoked, or its binding (membership) no longer grants it."""
