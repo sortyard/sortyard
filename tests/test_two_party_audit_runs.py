@@ -785,3 +785,39 @@ def test_case_4c_a_later_dispatch_collects_the_earlier_jobs_results_before_delet
             both = (WORKER, _principal(alice), None, run)
             for entry in [*did, use]:
                 assert _parties(entry) == both and _parties(entry["event"]) == both
+
+
+@requires_postgres
+def test_case_4c_an_earlier_job_still_running_is_kept_until_its_containers_have_written() -> None:
+    """CASE 4c: an earlier Job whose push container still runs when a later dispatch replaces
+    it is not deleted with what it has not written yet: its token is revoked, the Job kept, and
+    its push and report are recorded once push has written them, when the item's end collects
+    it before deleting it (a withdrawal's cleanup)."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            agent = _started(w, 1)
+            w.cluster.finish(name, "", messages={"agent": agent}, running=("push",))
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is not None  # kept: push has not written yet
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            assert _audited(connect, TENANT, run, ("push", "report")) == []
+            (use,) = _lane_uses(connect, 1)  # its agent started: that is recorded already
+            # GitHub accepted push's push; then push wrote its result, after the replacement.
+            w.cluster.finish(name, result("built", pushed=HEAD), messages={"agent": agent})
+            launcher.collect_all(TENANT, "ITEM-1")
+            did = sorted(
+                _audited(connect, TENANT, run, ("push", "report")), key=lambda d: d["action"]
+            )
+            assert [d["action"] for d in did] == ["push", "report"]
+            assert did[0]["after"]["head"] == HEAD
+            both = (WORKER, _principal(alice), None, run)
+            assert all(_parties(entry) == both for entry in [*did, use])
+            launcher.collect_all(TENANT, "ITEM-1")  # seen again: recorded once
+            assert len(_audited(connect, TENANT, run, ("push", "report", "use"))) == 3

@@ -536,8 +536,12 @@ class FakeCluster:
         mistake of the test's subject.
         """
         with self._lock:
-            assert not self.unstartable(job), f"the pod cannot start: {self.unstartable(job)}"
             pod = self._pod_of(job)
+            started = bool((pod.get("status") or {}).get("containerStatuses"))
+            # A pod that started already (its secret deleted since) goes on running.
+            assert started or not self.unstartable(job), (
+                f"the pod cannot start: {self.unstartable(job)}"
+            )
             names = [made["name"] for made in pod["spec"]["containers"]]
             assert container in names, f"the pod has no container {container}: {names}"
             count = len(pod["spec"].get("initContainers", ())) + len(names)
