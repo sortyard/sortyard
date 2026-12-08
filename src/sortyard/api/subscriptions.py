@@ -15,7 +15,11 @@ expiring, refresh-failed, expired, or unknown (set some other way, so nothing is
 A provider with no credential is missing, by having none listed.
 
 Workspace-level credentials only (I98): every sign-in is the workspace's, and only a
-workspace-wide admin or operator starts, polls, submits or cancels one (SY-DEC-033).
+workspace-wide admin or operator starts, polls, submits or cancels one (SY-DEC-033). A
+sign-in never writes a personal credential (SY-DEC-028 (3)): its name may not be one's slot nor,
+for a new credential, a personal name's shape; a completed one is registered as the
+workspace's shared credential for the resolver (`sortyard.credential_precedence`). Personal
+credentials are not listed here: they are their owners' alone.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from typing import Any, NamedTuple
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import credential_precedence
 from sortyard.api import credentials, permissions, store
 from sortyard.api.handlers import Reply, Request, closed, handles, workspace_wide
 from sortyard.api.store import ApiError, Doc, conflict, not_found, unprocessable
@@ -156,12 +161,24 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
+def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
+    """A sign-in signs the workspace in: it never writes a personal credential's slot, nor a
+    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence)."""
+    try:
+        stored = bool(store_.describe(slot).get("set"))
+    except CredentialStoreError as error:
+        raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=stored)
+
+
 def _typed_name(body: Doc) -> str:
     """The credential name a sign-in writes: what the person typed, slugified.
 
     A name is typed by a person, not picked from a list, so it is normalized
-    (slots.slugify), never refused for its shape; the one refusal is a name with no
-    letter or digit in it, which has no slug to store under.
+    (slots.slugify), never refused for its shape but in two cases: a name with no
+    letter or digit in it, which has no slug to store under, and a name with a personal
+    credential's shape (slots.is_reserved, SY-DEC-028 (3)): a sign-in signs the workspace
+    in, and every personal credential's slot has that shape, so a sign-in never reaches one.
     """
     name = body.get("name", slots.DEFAULT)
     if not isinstance(name, str):
@@ -169,7 +186,23 @@ def _typed_name(body: Doc) -> str:
     slug = slots.slugify(name)
     if not slug:
         raise unprocessable("that name has no letters or digits: type a name with at least one")
+    if slots.is_reserved(slug):
+        raise unprocessable(
+            f"{slug!r} has the shape reserved for personal credentials: type another name",
+            "credential_slot",
+        )
     return slug
+
+
+def _not_shared(req: Request, slot: str) -> str | None:
+    """Why a sign-in may not complete at ``slot`` (a personal credential's, another
+    workspace's, or a personal name's shape), under the slot's write lock until the request's
+    transaction ends; None when it may."""
+    credential_precedence.lock_for_write(req.conn)
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:{slot}",))
+    if slots.is_reserved(slot.rpartition("/")[2]):
+        return f"{slot!r} has the shape reserved for personal credentials"
+    return credential_precedence.foreign_slot(req.conn, req.workspace_id, slot)
 
 
 # --- Codex by device code ---------------------------------------------------------------------
@@ -184,6 +217,7 @@ def start_codex_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
+    _shared_only(req, creds.store, f"byos/codex/{name}")
     # One live flow per credential name: concurrent starts queue on this lock.
     req.conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -231,6 +265,10 @@ def start_codex_sign_in(req: Request) -> Reply:
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
     assert row is not None
+    # Committed with the flow, before any poll writes the store: the value a poll writes lands
+    # under a committed row saying it is the workspace's, whatever becomes of that poll's own
+    # transaction (SY-DEC-028 (3)).
+    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/codex/{name}")
     return Reply(201, _view(row, creds.codex.verification_url))
 
 
@@ -252,6 +290,9 @@ def poll_codex_sign_in(req: Request) -> Reply:
     if written:
         # An earlier poll wrote this flow's credential and failed before its records were
         # committed: finish them, without asking the issuer again (the code is single-use).
+        if (taken := _not_shared(req, slot)) is not None:
+            reason = f"signed in, but the credential is not the workspace's: {taken}"
+            return Reply(200, _view(_end(req, flow, "failed", reason), url))
         return Reply(200, _view(_complete(req, row, slot, None), url))
     try:
         if row["authorization_code"] is None:
@@ -273,6 +314,14 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
+    if (taken := _not_shared(req, slot)) is not None:
+        reason = f"signed in, but the credential is not the workspace's to write: {taken}"
+        return Reply(200, _view(_end(req, flow, "failed", reason), url))
+    if not credential_precedence.claimed(req.conn, req.workspace_id, slot):
+        # The flow's reservation is gone (the credential was removed meanwhile): nothing is
+        # written that no committed row says is the workspace's.
+        reason = "signed in, but the credential's slot was released meanwhile: start again"
+        return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
         # The write names the flow, so a retry can tell that it happened.
         creds.store.put(slot, {"auth.json": document}, revision=flow)
@@ -288,6 +337,7 @@ def _complete(req: Request, row: Doc, slot: str, claims: Doc | None) -> Doc:
     known only to the poll that wrote it, so the status says the expiry is not known."""
     claims = claims or {}
     who = claims.get("email") or claims.get("account_id")
+    credential_precedence.register_shared(req.conn, req.workspace_id, slot)
     record_status(
         req, slot, revision=row["flow_id"], signed_in_as=who, access_expires_at=claims.get("exp")
     )
@@ -378,6 +428,11 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
+    _shared_only(
+        req,
+        credentials.open_store(credentials.credential_access(req)),
+        f"byos/claude/{name}",
+    )
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"
@@ -413,6 +468,9 @@ def start_claude_sign_in(req: Request) -> Reply:
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
     assert row is not None
+    # The Job writes the store directly, later: the slot is the workspace's from now on, so no
+    # other workspace takes it before the Job's write lands (SY-DEC-028 (3)).
+    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/claude/{name}")
     try:
         # The channel is taken only while no Job serves it: a cancelled flow's Job holds it
         # until the kernel service has stopped that Job.
@@ -448,6 +506,10 @@ def poll_claude_sign_in(req: Request) -> Reply:
     # when the Job's own report was lost or the poll comes after the flow's deadline.
     stored = _stored_at(req, slot, row["flow_id"])
     if stored is not None:
+        if (taken := _not_shared(req, slot)) is not None:
+            reason = f"signed in, but the credential is not the workspace's: {taken}"
+            return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+        credential_precedence.register_shared(req.conn, req.workspace_id, slot)
         record_status(
             req,
             slot,
@@ -620,13 +682,25 @@ def list_subscriptions(req: Request) -> Reply:
         clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
     assert clock is not None
     now: datetime = clock["now"]
+    # Neither a personal credential nor another workspace's is this workspace's to see; the
+    # registry lock, held until the request ends, keeps every credential write out from here
+    # until after the store is listed, so the registry read says whose each listed value is.
+    credential_precedence.lock_for_read(req.conn)
+    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     items = []
     for provider, kind in PROVIDERS.items():
         try:
             listed = creds.store.list(kind)
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
-        slots_of = {f"{kind}/{found['name']}": found for found in listed}
+        stored = [f"{kind}/{found['name']}" for found in listed]
+        # One the registry does not hold that another workspace last wrote is not this one's.
+        foreign |= credential_precedence.unregistered_foreign(req.conn, req.workspace_id, stored)
+        slots_of = {
+            f"{kind}/{found['name']}": found
+            for found in listed
+            if f"{kind}/{found['name']}" not in foreign
+        }
         out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-031)
         named = [
             {

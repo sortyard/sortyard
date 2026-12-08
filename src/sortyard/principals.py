@@ -106,6 +106,8 @@ INVITE_TTL = dt.timedelta(days=7)
 INVITE_TTL_MAX = dt.timedelta(days=30)
 SESSION_TTL = dt.timedelta(hours=8)
 SESSION_PREFIX = "sys_"
+#: Each session's id (`principal_session.id`): a session's caller carries it as its token id.
+SESSION_ID_PREFIX = "session-"
 INVITE_PREFIX = "syi_"
 
 
@@ -512,7 +514,8 @@ def remove_member(
     conn: Conn, actor: Member, identity: ActingIdentity | None, target_id: str
 ) -> Removal:
     """Remove a member: its membership goes, and its sessions and acting identities in this
-    workspace are revoked in the same transaction. (Its personal credentials are entry 4's.)"""
+    workspace are revoked in the same transaction, and so are its personal credentials there
+    (sortyard.credential_precedence)."""
     actor, target, last_owner = _target(conn, actor, target_id)
     identity = _stored_identity(conn, actor, identity)
     can(
@@ -538,6 +541,9 @@ def remove_member(
         " WHERE workspace_id = %s AND principal_id = %s AND revoked_at IS NULL",
         [ws, target_id],
     ).rowcount
+    from sortyard.credential_precedence import revoke_personal
+
+    credentials = revoke_personal(conn, ws, target_id)
     store.record(
         conn,
         ws,
@@ -548,7 +554,11 @@ def remove_member(
         transition="member.removed",
         before=_member_doc(target),
         after=None,
-        facts={"sessions_revoked": sessions, "identities_revoked": identities},
+        facts={
+            "sessions_revoked": sessions,
+            "identities_revoked": identities,
+            "credentials_revoked": credentials,
+        },
     )
     return Removal(target_id, sessions, identities)
 
@@ -1158,7 +1168,7 @@ def start_session(
     found = _issuing(conn, Member(principal_id, workspace_id, VIEWER))
     expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
-    session_id = f"session-{uuid.uuid4().hex}"
+    session_id = f"{SESSION_ID_PREFIX}{uuid.uuid4().hex}"
     factor = assertion.second_factor
     conn.execute(
         "INSERT INTO sortyard.principal_session"

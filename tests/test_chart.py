@@ -1703,6 +1703,19 @@ def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
 
 
+def test_the_credential_workspace_reaches_the_kernel_when_set(tmp_path: pathlib.Path) -> None:
+    """The kernel's pool never runs a Job on a credential registered as another workspace's
+    (credential_precedence.foreign_slots), so it gets the same workspace as the API."""
+
+    def kernel_env(*sets: str) -> dict[str, Any]:
+        docs = render(*kernel_values(tmp_path), *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-kernel"), "kernel"))
+
+    assert "SORTYARD_CREDENTIAL_WORKSPACE" not in kernel_env()
+    env = kernel_env("--set", "kernel.credentialWorkspace=ws-estate")
+    assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
+
+
 def test_browser_sign_in_reaches_the_api_only_with_a_public_url() -> None:
     """kernel.auth: the API's SORTYARD_AUTH_* settings, the client id and secret from the
     operator's Secret (optional keys: while it is missing the API runs with sign-in off), and

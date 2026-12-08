@@ -165,6 +165,35 @@ _OPERATIONS = [
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),
+    # A principal's own model credentials (SY-DEC-028 (2).4): its owner's alone, whatever the
+    # role (the handler refuses another principal's, 403 not_owner); never a viewer's.
+    _op(
+        "listPersonalCredentials",
+        "GET",
+        "/principals/{principal_id}/credentials",
+        "admin operator",
+    ),
+    _op(
+        "setPersonalCredential",
+        "PUT",
+        "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
+        "admin operator",
+    ),
+    _op(
+        "removePersonalCredential",
+        "DELETE",
+        "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
+        "admin operator",
+    ),
+    # credential_pin and credential_kind (SY-DEC-028 (3)): a stage's is an admin's, as its
+    # provider configuration is; an item's is whoever changes the item's work.
+    _op("updateStageCredentialSetting", "PUT", "/credential-settings/{stage}", "admin"),
+    _op(
+        "updateItemCredentialSetting",
+        "PUT",
+        "/items/{item_id}/credential-settings",
+        "admin operator",
+    ),
     # Subscriptions (Settings > Subscriptions; owner intents I96, I106): each subscription
     # credential's state, and the Claude Code and Codex sign-ins. A workspace-wide admin or
     # operator signs a subscription in (SY-DEC-033); a project-confined token is refused.

@@ -22183,6 +22183,697 @@
           }
         }
       }
+    },
+    "/v1/workspaces/{workspace_id}/principals/{principal_id}/credentials": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "principal_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The principal whose personal credentials these are: the caller's own, or the call is refused (403, reason `not_owner`)."
+        }
+      ],
+      "get": {
+        "operationId": "listPersonalCredentials",
+        "summary": "List one's own personal model credentials",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A principal's own personal model credentials (SY-DEC-028 (2).4, (3)). The caller is the workspace member its token or session names; `principal_id` must be the caller: another principal's personal credential is refused (403, reason `not_owner`) to every role, before anything is read. A caller that is no workspace member is refused (403, reason `not_member`). A viewer holds no such right. No answer holds a value. Lists their registry metadata only.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "scope",
+                          "provider",
+                          "kind",
+                          "name",
+                          "usable",
+                          "expires_at",
+                          "revoked_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "scope": {
+                            "type": "string",
+                            "enum": [
+                              "personal"
+                            ]
+                          },
+                          "provider": {
+                            "type": "string",
+                            "enum": [
+                              "claude",
+                              "codex"
+                            ]
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "subscription",
+                              "key"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "usable": {
+                            "type": "boolean"
+                          },
+                          "expires_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "revoked_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/principals/{principal_id}/credentials/{provider}/{kind}/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "principal_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The principal whose personal credentials these are: the caller's own, or the call is refused (403, reason `not_owner`)."
+        },
+        {
+          "name": "provider",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex"
+            ]
+          }
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "subscription",
+              "key"
+            ]
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "1-40 lower-case letters, digits or inner dashes."
+        }
+      ],
+      "put": {
+        "operationId": "setPersonalCredential",
+        "summary": "Add one's own personal credential, or rotate it",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A principal's own personal model credentials (SY-DEC-028 (2).4, (3)). The caller is the workspace member its token or session names; `principal_id` must be the caller: another principal's personal credential is refused (403, reason `not_owner`) to every role, before anything is read. A caller that is no workspace member is refused (403, reason `not_member`). A viewer holds no such right. No answer holds a value. `files` carries exactly the file names of the credential's store kind, each a non-empty string; the value goes to the credential store only. A new one is added (201), a set one rotated (200). A slot another credential holds is refused, and the refusal does not say whose it is.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "files"
+                ],
+                "properties": {
+                  "files": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "scope",
+                    "provider",
+                    "kind",
+                    "name",
+                    "usable",
+                    "expires_at",
+                    "revoked_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "type": "string",
+                      "enum": [
+                        "personal"
+                      ]
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "claude",
+                        "codex"
+                      ]
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "subscription",
+                        "key"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "usable": {
+                      "type": "boolean"
+                    },
+                    "expires_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "revoked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "scope",
+                    "provider",
+                    "kind",
+                    "name",
+                    "usable",
+                    "expires_at",
+                    "revoked_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "type": "string",
+                      "enum": [
+                        "personal"
+                      ]
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "claude",
+                        "codex"
+                      ]
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "subscription",
+                        "key"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "usable": {
+                      "type": "boolean"
+                    },
+                    "expires_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "revoked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      },
+      "delete": {
+        "operationId": "removePersonalCredential",
+        "summary": "Remove one's own personal credential",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A principal's own personal model credentials (SY-DEC-028 (2).4, (3)). The caller is the workspace member its token or session names; `principal_id` must be the caller: another principal's personal credential is refused (403, reason `not_owner`) to every role, before anything is read. A caller that is no workspace member is refused (403, reason `not_member`). A viewer holds no such right. No answer holds a value. A pin naming it resolves to `pin_missing` from then on.",
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credential-settings/{stage}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "stage",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "build",
+              "fix",
+              "review",
+              "view"
+            ]
+          }
+        }
+      ],
+      "put": {
+        "operationId": "updateStageCredentialSetting",
+        "summary": "Set a stage's credential pin and kind",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, as the stage's provider configuration is. `credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`) and never falls through.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "credential_pin": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "x-sortyard-api-defined": true
+                  },
+                  "credential_kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "subscription",
+                      "key",
+                      "prefer_subscription",
+                      null
+                    ],
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "stage",
+                    "credential_pin",
+                    "credential_kind"
+                  ],
+                  "properties": {
+                    "stage": {
+                      "type": "string",
+                      "enum": [
+                        "build",
+                        "fix",
+                        "review",
+                        "view"
+                      ]
+                    },
+                    "credential_pin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "credential_kind": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "subscription",
+                        "key",
+                        "prefer_subscription",
+                        null
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/credential-settings": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "updateItemCredentialSetting",
+        "summary": "Set an item's credential pin and kind",
+        "tags": [
+          "Work"
+        ],
+        "description": "`credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`) and never falls through.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "credential_pin": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "x-sortyard-api-defined": true
+                  },
+                  "credential_kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "subscription",
+                      "key",
+                      "prefer_subscription",
+                      null
+                    ],
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item_id",
+                    "credential_pin",
+                    "credential_kind"
+                  ],
+                  "properties": {
+                    "item_id": {
+                      "type": "string"
+                    },
+                    "credential_pin": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "credential_kind": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "subscription",
+                        "key",
+                        "prefer_subscription",
+                        null
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
     }
   },
   "components": {

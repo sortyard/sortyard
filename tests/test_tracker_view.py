@@ -651,8 +651,8 @@ def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
 
 
 def test_no_endpoint_writes_item_state() -> None:
-    """Statically: the only item operations that are not reads are the request, admission and
-    a queued item's amendment, and no API code writes the item tables: admission creates an
+    """Statically: the only item operations that are not reads are the request, admission, a
+    queued item's amendment and its credential settings, and no API code writes the item tables: admission creates an
     item, with no state, and an amendment rewrites a queued item's links, through the kernel
     (sortyard.kernel.admission). (The database refuses a direct write of state as
     well: tests/test_ledger_projection.py.)"""
@@ -672,6 +672,8 @@ def test_no_endpoint_writes_item_state() -> None:
         "requestItemChange": "POST",
         "amendItem": "POST",
         "admitItem": "POST",
+        # The item's credential settings (SY-DEC-028 (3)): its own table, never its state.
+        "updateItemCredentialSetting": "PUT",
     }
     assert set(item_ops) <= set(handlers.HANDLERS)
     writes = re.compile(

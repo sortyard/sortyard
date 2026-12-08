@@ -29,7 +29,13 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import ENDED, register, send_outcome, start_item, workflow_id
-from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.kernel.preflight import (
+    CAPACITY_MARGIN,
+    ForTenant,
+    Preflight,
+    ProbeResult,
+    TaskNeeds,
+)
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -1915,7 +1921,9 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         def __init__(self) -> None:
             self.stored: list[Mapping[str, str]] = []
 
-        def usable(self, kinds: Any) -> tuple[list[Mapping[str, str]], str | None]:
+        def usable(
+            self, kinds: Any, workspace: Any = None
+        ) -> tuple[list[Mapping[str, str]], str | None]:
             return [c for c in self.stored if c["slot"].rpartition("/")[0] in kinds], None
 
         def exhaust(self, slot: str, marker: str, until: str) -> None:
@@ -1925,12 +1933,13 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         pool = Pool()
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         secret = probes(jobs, config, pool)["secret"]
+        assert isinstance(secret, ForTenant)  # asked with the item's workspace
         need = Need("secret", "ANTHROPIC_API_KEY")
-        assert not secret(need, lane).passed
+        assert not secret(need, lane, "ws").passed
         pool.stored = [key]
-        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane)
+        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane, "ws")
         assert found.passed and "byok/anthropic/default" in found.output
-        assert not secret(Need("secret", "OPENAI_API_KEY"), lane).passed
+        assert not secret(Need("secret", "OPENAI_API_KEY"), lane, "ws").passed
 
 
 def test_a_template_with_a_file_kind_needs_a_path_and_unknown_kinds_are_refused() -> None:
@@ -2306,3 +2315,67 @@ def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> No
     # A stay that does not say (before level 9) keeps the worker's tags.
     old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
     assert old is not None and old["detail"]["findings"] == found
+
+
+@requires_postgres
+def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch: Any) -> None:
+    """A Job refers to its stored credential by Secret name and key, which its pod resolves when
+    it starts: it carries the seal of the write it was chosen on and reads the Secret's seal
+    after the credential, and the agent runs only when they match. A shared credential removed
+    and another (a personal one, or another workspace's on a reassigned store) written at that
+    name before the pod starts carries another seal."""
+    from sortyard.lane.worker import SEAL_ENV, SEALED_ENV
+    from sortyard.secrets.kubernetes import GENERATION, SEALED
+    from sortyard.services import worker as entry
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-OURS"})
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        env = _agent_spec(w, "ITEM-1", 1)["pod"]["containers"][0]["env"]
+        names = [e["name"] for e in env]
+        # The seal is read after the credential.
+        assert names.index("ANTHROPIC_API_KEY") < names.index(SEALED_ENV)
+        by_name = {e["name"]: e for e in env}
+        chosen = by_name[SEAL_ENV]["value"]
+        assert by_name[SEALED_ENV]["valueFrom"]["secretKeyRef"] == {
+            "name": "sortyard-credential-byok-anthropic",
+            "key": "team.sortyard-seal",
+            "optional": True,
+        }
+        assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
+
+        def seal_now() -> str | None:
+            data = w.cluster.get("secret", "sortyard-credential-byok-anthropic").get("data") or {}
+            held = data.get("team.sortyard-seal")
+            return None if held is None else base64.b64decode(held).decode()
+
+        assert seal_now() == chosen
+        # The pod starts on the write it was chosen on: the agent runs.
+        monkeypatch.setenv(SEAL_ENV, chosen)
+        monkeypatch.setenv(SEALED_ENV, seal_now() or "")
+        entry._check_seal()
+        assert SEAL_ENV not in entry._agent_env({}) and SEALED_ENV not in entry._agent_env({})
+        # Removed, and another credential written at the name before the pod starts.
+        store.remove("byok/anthropic/team")
+        assert seal_now() is None
+        monkeypatch.delenv(SEALED_ENV)
+        with pytest.raises(entry.WorkerError):
+            entry._check_seal()
+        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-SOMEONE-ELSES"})
+        assert seal_now() not in (None, chosen)
+        monkeypatch.setenv(SEALED_ENV, seal_now() or "")
+        with pytest.raises(entry.WorkerError):
+            entry._check_seal()
+
+        # A write made before writes were sealed is sealed by the pool before it is offered.
+        secret = w.cluster.objects[("secret", "sortyard-credential-byok-anthropic")]
+        del secret["metadata"]["labels"][SEALED + "team"]
+        del secret["data"]["team.sortyard-seal"]
+        generation = secret["metadata"]["labels"][GENERATION + "team"]
+        assert "seal" not in store.describe("byok/anthropic/team")
+        assert w.pool is not None
+        (offered,) = w.pool.usable(["byok/anthropic"])[0]
+        assert offered["seal"] == generation == seal_now()
+        # Another write than the one listed is not sealed for it.
+        assert store.seal("byok/anthropic/team", "not-this-write") is None

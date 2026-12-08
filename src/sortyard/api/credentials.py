@@ -10,7 +10,14 @@ an operator signs subscriptions in (subscriptions.py) and removes them, never an
 
 A value goes from the request body straight to the CredentialStore (`sortyard.secrets`): no
 database row, audit entry, event, log line, problem body or response holds it. The audit entry
-names the slot, its keys and the actor. The API never calls the store's `read`.
+names the slot, its keys and the actor. The API never calls the store's `read`. A credential
+set here is registered as the workspace's shared credential for the resolver
+(`sortyard.credential_precedence`, SY-DEC-028 (3)), and a listing registers what the store
+holds besides (`sync_shared`). A personal credential (the registry's: `personal_slots`) is
+neither listed nor reached here: it is its owner's alone; nor is one the registry holds as
+another workspace's (`foreign_slots`). A new credential may not take a
+personal one's name shape (`slots.is_reserved`); one stored under it before stays the
+workspace's.
 
 The store is the installation's, not a workspace's (the worker Jobs of the installation mount
 it), so the credentials belong to one workspace, SORTYARD_CREDENTIAL_WORKSPACE. Unset, every
@@ -18,7 +25,9 @@ credential operation answers 503 (nothing is shared by default); another workspa
 404. A write to one slot holds a
 transaction-scoped advisory lock from before it looks whether the slot is set until it
 commits, so add or rotate (201 or 200) and the audit's order follow the order of the writes,
-across API replicas.
+across API replicas. Every write holds the credential registry's lock shared, and a listing
+holds it exclusively from before it reads the store (`credential_precedence.REGISTRY_LOCK`), so
+a listing never shows a value whose ownership row changed after it was read.
 """
 
 from __future__ import annotations
@@ -29,6 +38,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from sortyard import credential_precedence, principals
 from sortyard.api import store
 from sortyard.api.handlers import (
     CredentialAccess,
@@ -93,6 +103,16 @@ def _call(what: Callable[[], Any]) -> Any:
         raise _unavailable(f"the credential store failed: {error}") from None
 
 
+def _shared_write(req: Request) -> None:
+    """A signed-in person (a session) writes a workspace-shared credential by their workspace
+    role (SY-DEC-028 (2).4): an owner or admin, never role=member or a viewer (403 `role`)."""
+    if not req.principal.token_id.startswith(principals.SESSION_ID_PREFIX):
+        return
+    member = principals.member(req.conn, req.workspace_id, str(req.actor.get("id", "")))
+    resource = principals.Resource("model_credential", req.workspace_id)
+    principals.can(member, None, principals.SHARED_CREDENTIAL_WRITE, resource).require()
+
+
 def _slot(req: Request) -> str:
     source, provider, name = (req.params[k] for k in ("source", "provider", "name"))
     # A name in the path was typed by a person: it is slugified, as a sign-in's name is,
@@ -152,19 +172,28 @@ def _serialize(req: Request, slot: str) -> None:
 @handles("listCredentials")
 def list_credentials(req: Request) -> Reply:
     credentials = open_store(credential_access(req))
+    # No credential write lands between the store's listing and the registry read that says
+    # whose each listed value is: both under the registry lock, held until the request ends.
+    credential_precedence.lock_for_read(req.conn)
     writers = _writers(req)
     listed = {kind: _call(functools.partial(credentials.list, kind)) for kind in KINDS}
     every = {f"{k}/{f['name']}": f for k, found in listed.items() for f in found if f.get("set")}
     out = marked(req.conn, every, time.time())
+    # The resolver's registry follows the store (a sign-in or an earlier version wrote there).
+    _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
+    # Neither a personal credential nor another workspace's is this workspace's to see.
+    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, every)
     kinds = []
     for kind in KINDS:
-        entries = [_entry(kind, f, writers, out) for f in listed[kind] if f.get("set")]
+        shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in foreign]
+        entries = [_entry(kind, f, writers, out) for f in shared]
         kinds.append({"kind": kind, "keys": list(keys_of(kind)), "credentials": entries})
     return Reply(200, {"kinds": kinds})
 
 
 @handles("setCredential")
 def set_credential(req: Request) -> Reply:
+    _shared_write(req)
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
@@ -181,8 +210,21 @@ def set_credential(req: Request) -> Reply:
     if not all(isinstance(value, str) and value for value in files.values()):
         raise unprocessable("each file must be a non-empty string", "credential_keys")
     credentials = open_store(access)
+    # The slot's ownership commits before the value is written, on a connection of its own: a
+    # rollback after the write must not leave the value with no workspace's row over it.
+    if req.connect is None:
+        raise ApiError(503, "Service Unavailable", "no database to commit to", "database")
+    credential_precedence.claim_shared(req.connect, req.workspace_id, slot)
+    credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
+    # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
+    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=existed)
+    if not existed and not credential_precedence.claimed(req.conn, req.workspace_id, slot):
+        # Dropped in between (a sync found nothing stored there, or a removal): no new value
+        # is written that no committed row says is the workspace's. (A value already stored is
+        # rotated: a rollback leaves its ownership as it was.)
+        raise store.conflict(f"{slot!r} changed while it was written: try again", "credential_slot")
     # Audited first, inside the request's transaction: a failed store write rolls it back.
     store.record(
         req.conn,
@@ -197,6 +239,8 @@ def set_credential(req: Request) -> Reply:
     )
     # The write answers the credential's metadata itself: no store call follows it that could
     # fail and roll back the audit of a write that was made.
+    # The resolver's registry (sortyard.credential_precedence): a workspace-shared credential.
+    credential_precedence.register_shared(req.conn, req.workspace_id, slot)
     written = _call(lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()}))
     found = {"name": name, **written}
     return Reply(200 if existed else 201, _entry(kind, found, {slot: req.actor}))
@@ -213,12 +257,18 @@ def remove_credential(req: Request) -> Reply:
             " an API key (byok) is an admin's to remove",
             "role",
         )
+    _shared_write(req)
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
     kind, _ = split(slot)
     credentials = open_store(access)
+    credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
+    # A personal credential's slot, or another workspace's, is not found here, whether a value
+    # is stored there or not: the answer is the one an empty slot gets.
+    if credential_precedence.foreign_slot(req.conn, req.workspace_id, slot) is not None:
+        raise store.not_found("credential", slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)
     store.record(
@@ -232,5 +282,6 @@ def remove_credential(req: Request) -> Reply:
         before={"keys": sorted(keys_of(kind))},
         after=None,
     )
+    credential_precedence.forget_shared(req.conn, req.workspace_id, slot)
     _call(lambda: credentials.remove(slot))
     return Reply(204)
