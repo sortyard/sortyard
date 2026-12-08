@@ -2200,6 +2200,18 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     }
     built = outcome_of("building", result("built", proof=proof), 0.0, building)
     assert built == {"outcome": "built", "detail": {"head": HEAD}}
+    # A Job of a T1 image still running reports unproven when its own proof failed: since I123
+    # that is read as what it stood for, and the item goes on to CI (#244 review).
+    t1 = outcome_of("building", result("unproven", proof=proof), 0.0, building)
+    assert t1 == {"outcome": "built", "detail": {"head": HEAD}}
+    answered = {"codes": "f,f"}
+    moved = outcome_of(
+        "fixing", result("unproven", answers=answered), 0.0, {**fixing, "head": "0" * 40}
+    )
+    assert moved is not None and moved["outcome"] == "fixed", moved
+    said = {"codes": "s,s", "reasons": {"0": "already so", "1": "already so"}}
+    still = outcome_of("fixing", result("unproven", answers=said), 0.0, {**fixing, "head": HEAD})
+    assert still is not None and still["outcome"] == "replied", still
     assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
     # A fix without answers leaves every finding unanswered: each is a person's (audit S3).
     bare = outcome_of("fixing", result("fixed"), 0.0, fixing)

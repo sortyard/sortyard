@@ -735,6 +735,22 @@ def _parses(message: str) -> bool:
     return True
 
 
+# A worker image of T1 (before I123) still running turns a build's or fix's built, fixed or
+# replied into unproven when its own proof failed. Since I123 the evidence is CI, so that
+# result is read as what it was before the proof: the item goes on to CI.
+LEGACY_UNPROVEN = frozenset({"building", "fixing", "fixing-checks"})
+
+
+def _legacy(state: str, result: Mapping[str, Any], stay: Any) -> str:
+    """What a T1 image's `unproven` stood for: built for a build; for a fix, fixed when it moved
+    the head past the stay's (a commit), else replied (answers alone)."""
+    if state == "building":
+        return "built"
+    before = stay.get("head") if isinstance(stay, Mapping) else None
+    moved = not isinstance(before, str) or result.get("head") != before
+    return "fixed" if moved or state == "fixing-checks" else "replied"
+
+
 def outcome_of(
     state: str,
     message: str,
@@ -750,6 +766,9 @@ def outcome_of(
     except ValueError:
         return None
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
+    if outcome == "unproven" and state in LEGACY_UNPROVEN and isinstance(result, Mapping):
+        outcome = _legacy(state, result, stay)  # a Job of a T1 worker image (I123)
+        result = {**result, "outcome": outcome}
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
     head = result.get("head")
