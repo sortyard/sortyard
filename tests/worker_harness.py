@@ -223,6 +223,20 @@ elif action in ("review-outside", "review-outside-and-in"):
         print(json.dumps({"verdict": "approve", "checked": ["fix.txt"], "evidence": ["ls"]}))
     else:
         print(json.dumps({"verdict": "findings", "findings": found}))
+elif action == "review-many":
+    # A review with far more findings than the termination message holds (60, each a few
+    # hundred characters, two of them naming a credential so the kept log's mask would rewrite
+    # them as JSON); the review of the fix's diff approves once fix.txt is there.
+    handed = brief()
+    if "fix-diff-review" in handed.get("text", "") and pathlib.Path("fix.txt").exists():
+        print(json.dumps({"verdict": "approve", "checked": ["fix.txt is added"],
+                          "evidence": ["ls: fix.txt"]}))
+    else:
+        many = [{"key": f"many-{n:02d}", "kind": "other",
+                 "text": (f"credential_token: value-{n} " if n < 2 else "")
+                 + f"At src/module_{n}.py:{n + 1}, " + "this needs a change. " * 15}
+                for n in range(60)]
+        print(json.dumps({"verdict": "findings", "findings": many}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).
