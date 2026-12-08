@@ -22,7 +22,6 @@ from typing import Any
 
 from sortyard.lane.github import branch_of
 from sortyard.services import kernel
-from sortyard.services.findings_filed import open_findings
 from tests.pg import requires_postgres
 from tests.runtime_harness import REPO, Service, World, drive, world
 
@@ -268,6 +267,8 @@ def test_a_withdrawn_item_with_findings_noticed_files_nothing(tmp_path: pathlib.
 def test_a_later_answer_and_a_verify_report_s_in_scope_notes_are_not_open() -> None:
     """A finding the review of a later fix's diff answered is not filed; a verify report's
     in-scope notes (`noticed`) are not, its findings outside the scope (`outside`) are."""
+    from sortyard.services.findings_filed import open_findings
+
     handed = [{"key": "a", "text": "A."}, {"key": "b", "text": "B."}]
     stays = [
         {"state": "fixing", "from_state": "reviewing", "detail": {"findings": handed}},
