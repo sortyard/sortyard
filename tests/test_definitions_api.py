@@ -438,3 +438,48 @@ def test_a_question_offered_no_answer_or_carried_into_a_person_state_is_asked(ap
     refused_naming(r, "held")
     assert "cause no-change" in str(r.body)
     assert rows(api) == held + 1
+
+
+#: The shipped table with a second person-owned state, held, that restart alone leads to: a
+#: checked restart builds from the base and records no question, so held is asked only requests.
+RESTART_HELD = WAIT_HELD.replace('wait = "held"', 'wait = "waiting"', 1).replace(
+    'restart = "building"', 'restart = "held"', 1
+)
+LIMIT_ANSWERS = next(line for line in TABLE.splitlines() if line.startswith("limit = ["))
+#: The shipped table in which no limit, owner failure or unread output comes to the decision:
+#: every cause a question there can have is listed, and the limit's fallback is not.
+NO_LIMIT = (
+    TABLE.replace('then = "decision"', 'then = "withdrawn"')
+    .replace('{ to = "decision", action = "narrow-or-split" }', '{ to = "withdrawn" }')
+    .replace('default = { to = "decision" }', 'default = { to = "withdrawn" }')
+    .replace('output-unavailable = "decision"', 'output-unavailable = "waiting"')
+    .replace('unrunnable = "decision"', 'unrunnable = "withdrawn"')
+    .replace(LIMIT_ANSWERS, 'answered = ["withdraw", "wait"]', 1)
+)
+
+
+@requires_postgres
+def test_only_a_cause_that_can_reach_the_person_state_is_asked(api: Api) -> None:
+    """A person-owned state a checked restart alone leads to holds no open question, so an
+    admin's recheck there answers it; and a table no limit can bring to the decision needs no
+    limit answers: both adopt with an admin-only policy. The same table that lets a limit come
+    to the decision again, with no limit answers, is refused naming escalated."""
+    proj = with_project(api, "proj-ask-8")
+    assert RESTART_HELD.count('"held"') >= 1 and 'wait = "waiting"' in RESTART_HELD
+    only_admin = asked_by("admin", state="escalated") + (
+        '\n[[rules]]\nstate = "held"\ncause = "request"\nrequest = "recheck"\nrole = "admin"\n'
+        'answer = "recheck"\nreverse = "Wait again."\n'
+    )
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": only_admin, "project_id": proj})
+    assert r.status == 201, r.body
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": RESTART_HELD, "project_id": proj})
+    assert r.status == 201, r.body
+    assert "\nlimit = [" not in NO_LIMIT and 'then = "decision"' not in NO_LIMIT
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": NO_LIMIT, "project_id": proj})
+    assert r.status == 201, r.body
+    held = rows(api)
+    limited = NO_LIMIT.replace('output-unavailable = "waiting"', 'output-unavailable = "decision"')
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": limited, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert "cause limit" in str(r.body)
+    assert rows(api) == held

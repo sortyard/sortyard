@@ -571,9 +571,9 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     decision states' answers sent as they are, unchecked and with no kind."""
     offered = next((dict(s.answers) for s in table.states.values() if s.decision), {})
     if offered:
-        # Every cause a question can have reads its answers as the API does: one the table does
-        # not name takes the limit's, and none when the table lists no limit (or no request).
-        causes = [*offered, *(c for c in ("limit", "request") if c not in offered)]
+        # Every cause a question can have (`_causes`) reads its answers as the API does: one the
+        # table does not name takes the limit's, and none when the table lists no limit.
+        causes = [*sorted(_causes(table, rules)), "request"]
         by_cause = {cause: tuple(policy.offered(offered, cause)) for cause in causes}
     else:
         decided = sorted({a for s in table.states.values() if s.decision for a in s.next})
@@ -583,7 +583,7 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
         if state.owner != item.PERSON_OWNER:
             continue
         asked = {"state": name, "cause": "request", "outcome": None, "action": None}
-        occurs = _occurring(table, name) if offered else None
+        occurs = _occurring(table, rules, name) if offered else None
         for cause, answers in by_cause.items():
             if occurs is not None and not occurs(cause):
                 continue
@@ -598,7 +598,52 @@ def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
     return found
 
 
-def _occurring(table: states.StateTable, name: str) -> Callable[[str], bool] | None:
+def _causes(table: states.StateTable, rules: policy.Policy) -> set[str]:
+    """Every cause (`policy.cause_of`) a question put to a decision state of `table` can have,
+    by how an item comes to the decision (sortyard.kernel.item): a work state's outcome that
+    leads there (its name; output-unavailable is also asked as a limit), a stay's limit whose
+    default leads there (unanswered when its action is, else limit), no progress when the table
+    stops a round of none, and a request answered with the on-repeat answer (by the table's
+    default or a policy rule), whose question is asked again as a limit."""
+    deciding = {s.name for s in table.states.values() if s.decision}
+    found: set[str] = set()
+    for state in table.states.values():
+        default = state.default
+        if state.decision:
+            if default is not None and default.on_repeat is not None:
+                answers = {default.answer, *(r.get("answer") for r in rules.rules)}
+                found |= {"limit"} if default.on_repeat in answers else set()
+            continue
+        for outcome, target in state.next.items():
+            if target in deciding:
+                found.add(outcome)
+                found |= {"limit"} if outcome == item.OUTPUT_UNAVAILABLE else set()
+        if default is not None and default.to in deciding:
+            found.add("unanswered" if default.action == "unanswered" else "limit")
+    if item.rules_of(table).progress:
+        found.add(item.NO_PROGRESS)
+    return found
+
+
+def _keeps(
+    table: states.StateTable, rules: policy.Policy, state: states.State, answer: str
+) -> bool:
+    """Whether decision `state` can answer `answer` and leave the item the detail it was asked
+    with, an open question too: a request's answer that brings detail of its own (restart, one
+    that closes findings or gives a person's words, `policy.detail`) replaces it, and the API
+    sends every request checked; the same answer given by the table's default, or by a policy
+    rule that can answer a question no request put, keeps it."""
+    if answer not in (policy.RESTART, *policy.CLOSING, *policy.DIRECTING):
+        return True
+    if state.default is not None and state.default.answer == answer:
+        return True
+    unasked = ("request", "role", "kind", "via")  # a question no request put has none of them
+    return any(r.get("answer") == answer and not set(unasked) & set(r) for r in rules.rules)
+
+
+def _occurring(
+    table: states.StateTable, rules: policy.Policy, name: str
+) -> Callable[[str], bool] | None:
     """Which causes a question can have at person-owned state `name`, by how an item enters it
     (sortyard.kernel.item): a decision's on-repeat answer that leads there records the question
     the decision was asked (`need`), so any cause but request (and request too on a version 1
@@ -621,7 +666,9 @@ def _occurring(table: states.StateTable, name: str) -> Callable[[str], bool] | N
                 else:
                     # An answer with no detail of its own (wait, resume, a table's or policy's
                     # answer) keeps the item's: the question it was asked with goes on with it.
-                    asked = plain = True
+                    # One that brings its own (a checked restart) records none (`_keeps`).
+                    asked = asked or _keeps(table, rules, state, answer)
+                    plain = True
         elif name in state.next.values() or (default is not None and default.to == name):
             plain = True
     if not (asked or plain):
