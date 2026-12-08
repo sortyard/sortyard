@@ -87,8 +87,9 @@ told what each changed on the branch: `clone` reads each round's commit subjects
 from the bare clone (beyond the head the round before left, the base branch for the first),
 bounded and marked as data, and leaves them in the workspace (`CHANGES`); `agent` takes them
 out (reads, deletes) before the command starts and gives them after the brief text. A fix whose
-answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and reports
-`stuck` with that reason: the fixer ends the loop.
+answer ends with one line `{"outcome":"stuck","reason":"<why>"}` reports `stuck` with that
+reason: the fixer ends the loop. What it committed is pushed first, as a fix stopped at its
+limit's is, and the result names that head.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
@@ -482,6 +483,10 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
             raise WorkerError(f"the review approves with an empty {part}: not an approval")
 
 
+# The name of a runner doctrine rule a review finding says it breaks (R1, R2, ...).
+RULE = re.compile(r"R[0-9]{1,2}")
+
+
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
@@ -495,6 +500,9 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
+    rule = finding.get("rule") if isinstance(finding, Mapping) else None
+    if isinstance(rule, str) and RULE.fullmatch(rule.strip()):  # the doctrine rule it breaks
+        kept["rule"] = rule.strip()
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
@@ -1315,21 +1323,30 @@ def _report(
             scope if isinstance(scope, Mapping) else None,
             str(brief.get("repository") or ""),
         )
-    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
-        # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
-        # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and
-        # the same words are read as before. The reason is cut until the serialized result
-        # fits, as a review's findings are: cut by characters alone it can still outgrow
-        # the termination message once escaped, and Kubernetes would cut the message
-        # itself, losing the result whole.
-        result = {"outcome": "stuck", "head": before, "reason": reason}
-        while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
-            result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
-        return result
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
     ref = f"refs/heads/{branch}"
+    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
+        # It ends the loop. Only a brief carrying the rounds is a fix of the current table
+        # (SY-DEC-034): an older brief has no stuck outcome to give, and the same words are
+        # read as before. What it committed is pushed, as a fix stopped at its limit's is (the
+        # lead, 12-08 2:20 PM ET: sy-two-party-audit-run-binding-2 lost three commits that
+        # fixed four findings), and the result names that head: the next round starts from
+        # it. The reason is cut until the serialized result fits, as a review's findings
+        # are: cut by characters alone it can still outgrow the termination message once
+        # escaped, and Kubernetes would cut the message itself, losing the result whole.
+        # Only commits on top of the head it began from: a stuck fix that reset behind it
+        # would drop earlier rounds' work from the branch, so it pushes nothing.
+        ahead = int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) > 0
+        if ahead and _descends(origin, before, head):
+            _push_head(url, origin, branch, ref, seen, head)
+        else:
+            head = before
+        result = {"outcome": "stuck", "head": head, "reason": reason}
+        while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
+            result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
+        return result
     if int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) == 0:
         if stopped:
             raise WorkerError("the agent command was stopped at its limit with nothing committed")
@@ -1342,10 +1359,7 @@ def _report(
         if mode == "fix" and (unrelated := _unrelated_result(brief, answer, before)):
             return unrelated
         return {"outcome": "no-change", "head": before}
-    lease = f"--force-with-lease={ref}:{seen}"
-    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
-        raise WorkerError(f"the remote branch {branch} is not at the pushed head")
+    _push_head(url, origin, branch, ref, seen, head)
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
         raise WorkerError(
             f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
@@ -1358,6 +1372,25 @@ def _report(
         return unrelated
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     return fixed
+
+
+def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
+    """Whether `head` has `before` among its ancestors (it only adds commits on top of it)."""
+    done = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", before, head],
+        cwd=origin,
+        capture_output=True,
+        check=False,
+    )
+    return done.returncode == 0
+
+
+def _push_head(url: str, origin: pathlib.Path, branch: str, ref: str, seen: str, head: str) -> None:
+    """Push `head` to the work branch, leased on the head the clone saw; then check it is there."""
+    lease = f"--force-with-lease={ref}:{seen}"
+    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
+        raise WorkerError(f"the remote branch {branch} is not at the pushed head")
 
 
 PROBE_OUTPUT = 160  # characters of one need's output

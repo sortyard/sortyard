@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import pathlib
@@ -137,8 +138,12 @@ _WORKER_KEYS = {
     "agents",
     "secrets",
     "providers",
+    "doctrine",
 }
 _WORKER_KEYS |= {"services", "no-model-credential"}
+# The runner doctrine's text is put in every brief (a ConfigMap holds a brief: 1 MiB at most):
+# bounded by the bytes it takes there, escaped as JSON, not by its characters.
+DOCTRINE_LIMIT = 32_000
 
 
 class SettingsError(Exception):
@@ -161,6 +166,13 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        if "doctrine" in raw:  # the runner doctrine's text, which every brief carries
+            text = raw["doctrine"]
+            if not isinstance(text, str) or len(json.dumps(text).encode()) > DOCTRINE_LIMIT:
+                raise ValueError(
+                    f"doctrine is text of at most {DOCTRINE_LIMIT} bytes as a brief holds it"
+                )
+            options["doctrine"] = raw["doctrine"]
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         # The sources declared to hold no model credential (`WorkerConfig.plain`).
         plain = raw.get("no-model-credential", [])

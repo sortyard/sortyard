@@ -287,6 +287,10 @@ kernel:
     deadlineSeconds: 0
     ttlSeconds: 0
     tokenAgeSeconds: 0
+    # The runner doctrine: standing rules (R1..Rn) every build, fix and review brief carries,
+    # and that a review names when a finding breaks one. Text, at most 32000 characters.
+    # Empty: briefs carry none.
+    doctrine: ""
     # Lane secret name -> the Secret and key that hold it in the worker namespace:
     #   MODEL_API_KEY: {secret: models, key: api-key}
     # A name not listed is read from the Secret named after it (lower case, dashes), key = name.
