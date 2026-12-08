@@ -19702,7 +19702,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A sign-in of this credential is pending (reason `sign_in_pending`): its writer may still write the slot. Cancel the sign-in or poll it to its end, then remove the credential. Nothing was removed.",
+            "description": "Another workspace holds the credential's slot (reason `foreign_slot`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
             "content": {
               "application/problem+json": {
                 "schema": {

@@ -61,6 +61,9 @@ log = logging.getLogger("sortyard.kernel.sign_in")
 
 DEADLINE_SECONDS = 17 * 60  # the flow's 15 minutes, and time to report how it ended
 JOB_PREFIX = "sortyard-sign-in-"
+#: Passes a `requested` flow waits for the API's row of it to be committed before it is
+#: claimed (and, with no row, fails: `_issue`).
+UNSEEN_PASSES = 5
 
 
 def job_name(flow: str) -> str:
@@ -129,6 +132,7 @@ class SignInLauncher:
     ) -> None:
         self._client, self._image, self._account = client, image, account
         self._connect = connect  # the kernel's database: the slots' revisions (R3)
+        self._unseen: dict[str, int] = {}  # passes that found a requested flow with no row
         self._clock = clock
 
     @classmethod
@@ -175,7 +179,13 @@ class SignInLauncher:
             # The flow is claimed first, by a write conditional on the channel still saying
             # `requested` for it (`_mark`): one pass, of all that ever read it so, gives it its
             # revision, once. A pass that read `requested` earlier, or a retry after a lost
-            # answer, finds its claim refused and gives nothing.
+            # answer, finds its claim refused and gives nothing. The API asks on the channel
+            # inside the transaction that records the flow: until that row is committed the
+            # flow is left `requested` (a few passes; one never recorded then fails).
+            if not self._recorded(flow):
+                self._unseen[flow] = self._unseen.get(flow, 0) + 1
+                if self._unseen[flow] < UNSEEN_PASSES:
+                    return
             if not self._mark(flow, "requested", ADMITTING):
                 return
             try:
@@ -218,6 +228,18 @@ class SignInLauncher:
             elif not job or status.get("failed"):
                 self._mark(flow, state, "failed", JOB_ENDED, **{"from": state})
                 log.info("sign-in %s: its Job ended without finishing", flow)
+
+    def _recorded(self, flow: str) -> bool:
+        """Whether the API's row of ``flow`` is committed (a pending Claude sign-in)."""
+        with self._connect() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM sortyard.sign_in_flow"
+                    " WHERE flow_id = %s AND provider = 'claude'",
+                    [flow],
+                ).fetchone()
+                is not None
+            )
 
     def _issue(self, flow: str, slot: str) -> int:
         """Give ``flow`` its revision of ``slot`` (`revision.issue`), recorded on its row, in one
