@@ -460,9 +460,10 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
 PLANNING_STATE = "planning"
 # What a person may answer a need the lane file does not declare (D3, P9): add it to the lane
 # file (the item waits on a gap item naming that lane-file change, for the lane's resolver;
-# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, or let it
-# proceed without the need. The shipped table lists them for the cause `unknown-need`.
-UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed")
+# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, let it
+# proceed without the need, or withdraw it (the work should not run; the item ends `withdrawn`
+# with the reason). The shipped table lists them for the cause `unknown-need`.
+UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed", "withdraw")
 
 # From (tenant, item) to the items it must follow that have not merged (its prerequisites).
 PrerequisitesLookup = Callable[[str, str], tuple[str, ...]]
@@ -493,7 +494,7 @@ class Planner(Preflight):
     prerequisites (the items it is blocked by that have not merged), and answers:
 
     - `unknown-need`, when the lane file does not declare a need: one decision naming every
-      such need, with the options add-to-set, re-scope and proceed; nothing is probed;
+      such need, with the options add-to-set, re-scope, proceed and withdraw; nothing is probed;
     - `gap`, when a probe failed: a gap item for the lane's resolver, as the preflight opens one,
       and the item waits on that named need;
     - `prerequisite`, when every probe passed and some item it must follow has not merged: it
@@ -590,6 +591,15 @@ class Planner(Preflight):
                 return {"outcome": "gap", "detail": detail}
             if checked["outcome"] == "ready" and asking:
                 # Nothing to probe it against: a person says what the item does without it.
+                # The options are those the item's pinned table takes (the call's `options`,
+                # which the item workflow reads from it), so none is published that
+                # requestItemChange would refuse; a call without them: the shipped ones.
+                given_options = call.get("options")
+                options = (
+                    [o for o in given_options if isinstance(o, str)]
+                    if isinstance(given_options, list)
+                    else list(UNKNOWN_OPTIONS)
+                )
                 return {
                     "outcome": UNKNOWN_NEED,
                     "detail": {
@@ -597,7 +607,7 @@ class Planner(Preflight):
                         "lane": lane.name,
                         "need": asking[0],
                         "needs": asking,
-                        "options": list(UNKNOWN_OPTIONS),
+                        "options": options,
                         "resolver": lane.resolver,
                         "finding": f"the lane file does not declare {', '.join(asking)}",
                     },

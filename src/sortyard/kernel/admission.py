@@ -181,8 +181,8 @@ def check(
             reasons.extend(scopes.reasons(asked.scope, list(lane.repositories)))
         needs: list[Need | str] = [Need(REPOSITORY, asked.repository), *asked.needs]
         # A table with a planning stage asks a person about a well-formed need the lane file
-        # does not declare (G3: add-to-set, re-scope or proceed), so admission leaves it to
-        # that question; the item's own repository is always one the lane declares.
+        # does not declare (G3: add-to-set, re-scope, proceed or withdraw), so admission leaves
+        # it to that question; the item's own repository is always one the lane declares.
         asks = plans(table or shipped())
         for place, need in enumerate(needs):
             try:
