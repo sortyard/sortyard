@@ -866,11 +866,19 @@ def manifest(
         # A Job on its stage run's resolved credential gets that one and no other: no model
         # variable of any kind reaches it from the lane or the template (SY-DEC-028 (3)).
         replaced |= model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
+    # The filter is on what a variable reads, not only on its name: a lane variable of another
+    # name mapped to a replaced credential's Secret or key (MODEL_API_KEY read from the
+    # OPENAI_API_KEY key, say) is that credential, and is left off too.
+    replaced_refs = {config.secret_ref(variable) for variable in replaced}
+
+    def reads_replaced(declared: str, secret: str, key: str) -> bool:
+        return declared in replaced or key in replaced or (secret, key) in replaced_refs
+
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
-        if declared not in replaced
         for secret, key in [config.secret_ref(declared)]
+        if not reads_replaced(declared, secret, key)
     ] + stored
     credential_volume = [
         {

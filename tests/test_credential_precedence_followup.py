@@ -333,7 +333,8 @@ os.execv(python, [python, agent, seen + "-" + stage, actions[stage]])
 
 def _worker_config(root: pathlib.Path, cluster_url: str) -> None:
     """Each stage's provider runs the scripted agent through a template that runs on stored
-    API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031)."""
+    API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031). The lane's
+    MODEL_API_KEY is read from the lane's OpenAI Secret, under its OPENAI_API_KEY key."""
     from tests.worker_harness import agent_command
 
     agent = agent_command(root, "review")  # writes the scripted agent
@@ -346,7 +347,9 @@ def _worker_config(root: pathlib.Path, cluster_url: str) -> None:
     )
     (root / "worker.toml").write_text(
         f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
-        f'[services]\ncluster-api = "{cluster_url}/healthz"\n[agents]\n' + templates
+        f'[services]\ncluster-api = "{cluster_url}/healthz"\n'
+        '[secrets.MODEL_API_KEY]\nsecret = "openai-api-key"\nkey = "OPENAI_API_KEY"\n'
+        "[agents]\n" + templates
     )
 
 
@@ -368,19 +371,24 @@ def _strict_pods(
         cluster = cluster_box[0]
         pod = cluster.get("job", root.name)["spec"]["template"]["spec"]
         (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
-        got: dict[str, str] = {}
-        refs: dict[str, str] = {}
+        # Every reference that reads a model credential, by the variable's name or by the
+        # Secret key it reads (a lane's MODEL_API_KEY mapped to an OPENAI_API_KEY key is one),
+        # each validated and counted before they are collapsed by name.
+        model_refs: list[tuple[str, dict[str, Any]]] = []
         for env in agent.get("env", []):
-            if env["name"] not in every:
+            ref = (env.get("valueFrom") or {}).get("secretKeyRef")
+            if ref is None:
                 continue
-            ref = (env.get("valueFrom") or {}).get("secretKeyRef") or {}
-            refs[env["name"]] = str(ref.get("name", ""))
-            got[env["name"]] = cluster.secret_value(ref["name"], ref["key"])
-        received[(brief["item"], brief["mode"])] = got
+            if env["name"] in every or ref.get("key") in every:
+                model_refs.append((env["name"], ref))
         # A model credential reaches the agent only from the credential store's Secrets, and
         # only the one resolved.
-        assert all(r.startswith("sortyard-credential-") for r in refs.values()), refs
-        assert len(got) == 1, (brief["item"], brief["mode"], sorted(got))
+        assert all(
+            str(r.get("name", "")).startswith("sortyard-credential-") for _, r in model_refs
+        ), model_refs
+        assert len(model_refs) == 1, (brief["item"], brief["mode"], model_refs)
+        got = {n: cluster.secret_value(r["name"], r["key"]) for n, r in model_refs}
+        received[(brief["item"], brief["mode"])] = got
         saved = {k: os.environ.get(k) for k in got}
         os.environ.update(got)
         try:
@@ -399,8 +407,9 @@ def _c4_world(w: Any, tmp_path: pathlib.Path, folk: dict[str, Any], values: dict
     """Olivia (owner) and Alice (role=member); review runs on Codex; the workspace's shared
     Claude and OpenAI keys and Alice's personal Claude key, through the API, and the store the
     Jobs read (the worker namespace's Secrets) holding the same credentials, each its own
-    value. The lane also declares OPENAI_API_KEY, a lane secret of its own: a Job on a
-    resolved credential gets none of the lane's model variables, of whatever kind."""
+    value. The lane also declares OPENAI_API_KEY, a lane secret of its own, and its
+    MODEL_API_KEY, which the deployment maps to that Secret's OPENAI_API_KEY key: a Job on a
+    resolved credential gets none of the lane's model credentials, of whatever kind or name."""
     from sortyard.secrets.slots import keys_of
     from tests.fake_jobs import add_credential_secrets
     from tests.runtime_harness import LANE
