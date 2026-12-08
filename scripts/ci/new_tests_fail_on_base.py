@@ -9,7 +9,9 @@ cannot change the guard it is judged by; queue-built pull requests cannot change
 either: the sortyard lane's token has no workflows permission). When the change touches shipped
 code (`CODE`: added, changed or deleted there), it must add or change a test file (a pytest file
 `tests/**/test_*.py`, `spec/test_*.py`, or a console Vitest file `console/src/**/*.test.ts(x)`),
-and each such file, run against the base commit, must fail there:
+and at least one such file, run against the base commit, must fail there (the change's acceptance
+test). Other test files the change adapted (a fixture moved, a test of removed code deleted) may
+pass there; each is named, and none of them may give a usage error, collect nothing or time out:
 
 - the base commit is checked out apart, and only the change's test files and test support
   (`tests/`, and `spec/test_*.py`) are copied in; contracts, schemas and code stay the base's;
@@ -18,8 +20,8 @@ and each such file, run against the base commit, must fail there:
   the base when a selected file reads it; Vitest files run under the base's console install;
 - a file fails there when a test of it fails (pytest exit 1, Vitest exit 1), or when it cannot
   be collected against the base (a pytest collection error naming that file: it imports what the
-  base lacks). Anything else (it passes, collects nothing, a usage or internal error, a timeout)
-  is no proof and fails the check.
+  base lacks). A file that passes there is adapted, not proof; anything else (it collects
+  nothing, a usage or internal error, a timeout) is no proof and fails the check.
 
 A change that touches no shipped code (docs, tests alone) is not held to it. Exit status 0 when
 the change passes, 1 when it does not; what was found is printed.
@@ -33,6 +35,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 
 CODE = ("src/", "charts/", "replica/", "console/")
 PYTESTS = ("tests/test_*.py", "tests/*/test_*.py", "spec/test_*.py")
@@ -86,7 +89,7 @@ def check(base: str, head: str = "HEAD") -> tuple[bool, list[str]]:
     if not (pytests or vitests):
         return False, [f"the change touches code ({', '.join(touched[:5])}) and no test file"]
     said: list[str] = []
-    ok = True
+    fails, broken = 0, False
     with tempfile.TemporaryDirectory(prefix="base-") as tmp:
         root = pathlib.Path(tmp)
         tree = root / "base"
@@ -101,13 +104,16 @@ def check(base: str, head: str = "HEAD") -> tuple[bool, list[str]]:
                     )
                     target.write_bytes(shown.stdout)
             env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "VIRTUAL"))}
-            if pytests:
-                ok &= _pytests(tree, root / "venv", env, pytests, base, said)
-            if vitests:
-                ok &= _vitests(tree, env, vitests, base, said)
+            for ran in (
+                _pytests(tree, root / "venv", env, pytests, base, said) if pytests else (0, False),
+                _vitests(tree, env, vitests, base, said) if vitests else (0, False),
+            ):
+                fails, broken = fails + ran[0], broken or ran[1]
         finally:
             git("worktree", "remove", "--force", str(tree))
-    return ok, said
+    if not fails and not broken:
+        said.append(f"no test file of the change fails on the base {base[:12]}: nothing proves it")
+    return fails > 0 and not broken, said
 
 
 def _pytests(
@@ -117,8 +123,9 @@ def _pytests(
     files: list[str],
     base: str,
     said: list[str],
-) -> bool:
-    """The pytest files, each run in a virtual environment of the base's own install."""
+) -> tuple[int, bool]:
+    """The pytest files, each run in a virtual environment of the base's own install: how many
+    fail there, and whether any gave no verdict."""
     python = venv / "bin" / "python"
     code, out = run([sys.executable, "-m", "venv", str(venv)], tree, env, INSTALL_SECONDS)
     if code == 0:
@@ -126,24 +133,49 @@ def _pytests(
         code, out = run(install, tree, env, INSTALL_SECONDS)
     if code != 0:
         said.append(f"the base {base[:12]} could not be installed: {last(out)}")
-        return False
+        return 0, True
     if any("console" in (tree / f).read_text(errors="replace") for f in files):
         built, out = _console(tree, env, build=True)
         if not built:
             said.append(f"the base {base[:12]} console bundle could not be built: {last(out)}")
-            return False
-    ok = True
+            return 0, True
+    return _verdicts(
+        files,
+        lambda path: run(
+            [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", path],
+            tree,
+            env,
+            RUN_SECONDS,
+        ),
+        lambda path, code, out: code == 1 or (code == 2 and f"ERROR collecting {path}" in out),
+        base,
+        said,
+    )
+
+
+def _verdicts(
+    files: list[str],
+    runs: Callable[[str], tuple[int, str]],
+    failed: Callable[[str, int, str], bool],
+    base: str,
+    said: list[str],
+) -> tuple[int, bool]:
+    """Each file run against the base: how many fail there, and whether any gave no verdict."""
+    fails, broken = 0, False
     for path in files:
-        argv = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", path]
-        code, out = run(argv, tree, env, RUN_SECONDS)
-        collected_against_base = code == 2 and f"ERROR collecting {path}" in out
-        if code == 1 or collected_against_base:
+        code, out = runs(path)
+        if failed(path, code, out):
+            fails += 1
             said.append(f"{path} fails on the base {base[:12]}, as it must ({last(out)})")
+        elif code == 0:
+            said.append(f"{path} passes on the base {base[:12]}: adapted, not proof ({last(out)})")
         else:
-            ok = False
-            why = "passes" if code == 0 else f"gives no failure (exit {code})"
-            said.append(f"{path} {why} on the base {base[:12]}: proves nothing ({last(out)})")
-    return ok
+            broken = True
+            said.append(
+                f"{path} gives no failure (exit {code}) on the base {base[:12]}: proves nothing"
+                f" ({last(out)})"
+            )
+    return fails, broken
 
 
 def _console(tree: pathlib.Path, env: dict[str, str], *, build: bool) -> tuple[bool, str]:
@@ -156,23 +188,24 @@ def _console(tree: pathlib.Path, env: dict[str, str], *, build: bool) -> tuple[b
 
 def _vitests(
     tree: pathlib.Path, env: dict[str, str], files: list[str], base: str, said: list[str]
-) -> bool:
+) -> tuple[int, bool]:
     """The console's Vitest files, each run under the base's console install."""
     installed, out = _console(tree, env, build=False)
     if not installed:
         said.append(f"the base {base[:12]} console could not be installed: {last(out)}")
-        return False
-    ok = True
-    for path in files:
-        inside = path.removeprefix("console/")
-        code, out = run(["npx", "vitest", "run", inside], tree / "console", env, RUN_SECONDS)
-        if code == 1:
-            said.append(f"{path} fails on the base {base[:12]}, as it must ({last(out)})")
-        else:
-            ok = False
-            why = "passes" if code == 0 else f"gives no failure (exit {code})"
-            said.append(f"{path} {why} on the base {base[:12]}: proves nothing ({last(out)})")
-    return ok
+        return 0, True
+    return _verdicts(
+        files,
+        lambda path: run(
+            ["npx", "vitest", "run", path.removeprefix("console/")],
+            tree / "console",
+            env,
+            RUN_SECONDS,
+        ),
+        lambda path, code, out: code == 1,
+        base,
+        said,
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -181,7 +214,8 @@ def main(argv: list[str]) -> int:
         return 2
     ok, said = check(*argv)
     for line in said:
-        print(line if ok or "as it must" in line else f"::error::{line}")
+        fine = ok or "as it must" in line or "adapted, not proof" in line
+        print(line if fine else f"::error::{line}")
     return 0 if ok else 1
 
 

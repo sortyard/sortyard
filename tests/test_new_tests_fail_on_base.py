@@ -110,7 +110,30 @@ def test_a_test_that_passes_on_the_base_proves_nothing(tmp_path: pathlib.Path) -
     )
     status, said = judge(repo, base)
     assert status == 1, said
-    assert "tests/test_again.py passes on the base" in said and "proves nothing" in said
+    assert "tests/test_again.py passes on the base" in said and "nothing proves it" in said
+
+
+def test_an_adapted_test_may_pass_beside_one_that_fails_on_the_base(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A change that adapts an existing test (it still passes on the base) and adds its acceptance
+    test (it fails there) passes: one failing file is the proof, the adapted one is named."""
+    repo, base = repo_with_base(tmp_path)
+    change(
+        repo,
+        {
+            "src/app/greet.py": "def greet(name):\n    return 'hi ' + name\n\n\n"
+            "def bye(name):\n    return 'bye ' + name\n",
+            "tests/test_greet.py": "from app.greet import greet\n\n\ndef test_hi():\n"
+            "    assert greet('z') == 'hi z'\n",
+            "tests/test_bye.py": "from app.greet import bye\n\n\ndef test_bye():\n"
+            "    assert bye('a') == 'bye a'\n",
+        },
+    )
+    status, said = judge(repo, base)
+    assert status == 0, said
+    assert "tests/test_greet.py passes on the base" in said and "adapted, not proof" in said
+    assert "tests/test_bye.py fails on the base" in said
 
 
 def test_a_test_file_that_collects_nothing_on_the_base_proves_nothing(
