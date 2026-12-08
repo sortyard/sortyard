@@ -24,6 +24,13 @@ and fixing. Until those rules are in the table, a table that drops or re-owns on
 states, or states another rules level than the running code interprets, is refused here, and so
 is one that names an owner no worker registers (the image table's owners, which every worker is
 held to by `item.register`).
+
+Every ask has someone to answer it (plan item D2's adoption half, P4): a table or a policy is
+refused when, with the scope's other definition, a person-owned state of the table (escalated)
+has no policy rule that grants a role an ask goes to (`sortyard.kernel.asks.ROUTE`) an answer to
+a request there (`unanswerable`). A workspace's adoption is checked for every project that
+inherits it as well. Following the default is never refused by it, and nothing stored or pinned
+is checked again.
 """
 
 from __future__ import annotations
@@ -44,6 +51,7 @@ from psycopg.types.json import Jsonb
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import capabilities, item, policy, states
+from sortyard.kernel.asks import ROUTE
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -476,6 +484,9 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
+        errors = _unanswered(conn, workspace, kind, record, project)
+        if errors:
+            raise Refused(errors)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
     if not conn.autocommit:
@@ -541,6 +552,67 @@ def _adopt(
         facts=after,
     )
     return adopted, True
+
+
+def unanswerable(table: states.StateTable, rules: policy.Policy) -> list[str]:
+    """Every person-owned state of `table` (owner "person", such as escalated) at which `rules`
+    grant no role an ask goes to (`sortyard.kernel.asks.ROUTE`) any answer to a request: an item
+    there would wait on a person nobody could be. A request is put as requestItemChange puts it
+    (cause request, checked against the question), for every answer of the table's decision
+    states and every kind of finding it might close."""
+    answers = sorted({a for s in table.states.values() if s.decision for a in s.next})
+    found: list[str] = []
+    for name, state in table.states.items():
+        if state.owner != item.PERSON_OWNER:
+            continue
+        asked = {"state": name, "cause": "request", "outcome": None, "action": None}
+        if not any(
+            policy.grants(
+                rules,
+                {**asked, "request": {"answer": answer, **({"kind": k} if k else {})}},
+                answer,
+                role,
+            )
+            for answer in answers
+            for role in ROUTE
+            for k in (None, policy.OTHER, *policy.GRAVE)
+        ):
+            found.append(
+                f"state {name!r} is owned by a person, and the decision policy lets none of the "
+                f"roles asked there ({' or '.join(ROUTE)}) answer a request at it: an item there "
+                "would wait on nobody who can move it"
+            )
+    return found
+
+
+def _unanswered(
+    conn: Conn, workspace: str, kind: str, record: Mapping[str, Any], project: str | None
+) -> list[str]:
+    """Why adopting a checked `record` of `kind` in a scope would leave a person-owned state
+    with nobody to answer it, with the scope's other definition (`unanswerable`): the project's,
+    or for the workspace its own and every project's that inherits the workspace's `kind`.
+    Nothing stored is checked again."""
+    other = DECISION_POLICY if kind == STATE_TABLE else STATE_TABLE
+    scopes: list[str | None] = [project]
+    if project is None:
+        with conn.cursor() as cursor:
+            ids = cursor.execute(
+                "SELECT id FROM sortyard.project WHERE workspace_id = %s ORDER BY id",
+                (workspace,),
+            ).fetchall()
+        scopes += [p for (p,) in ids if latest(conn, workspace, kind, p) is None]
+    found: list[str] = []
+    for scope in scopes:
+        paired = resolve(conn, workspace, other, scope)
+        if kind == STATE_TABLE:
+            errors = unanswerable(states.from_record(record), policy_of(paired))
+        else:
+            errors = unanswerable(table_of(paired), policy.from_record(record))
+        where = (
+            f" (with project {scope}'s {other})" if scope is not None and project is None else ""
+        )
+        found += [f"{e}{where}" for e in errors if f"{e}{where}" not in found]
+    return found
 
 
 def table_of(definition: Definition) -> states.StateTable:

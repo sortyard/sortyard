@@ -13,12 +13,13 @@ permission matrix.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
 from sortyard.api import auth
 from sortyard.kernel import policy, states
-from tests.api_harness import WS, Api, running_api
+from tests.api_harness import WS, Api, project, running_api
 from tests.pg import requires_postgres
 from tests.test_api_scope import project_binding
 
@@ -162,3 +163,108 @@ def test_malformed_scopes_and_versions_are_refused(api: Api) -> None:
     r = api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW, "project_id": None})
     assert r.status == 422 and rows(api) == held
     assert api.ws("GET", f"{BASE}/versions/%C2%B2", "viewer").status in (404, 422)
+
+
+# --- every ask has someone to answer it (plan item D2's adoption half, P4) ---------------------
+
+POLICY = "/definitions/decision-policy"
+ESCALATED_UNANSWERED = """
+[[rules]]
+state = "escalated"
+cause = "limit"
+action = "unanswered"
+answer = "withdraw"
+reverse = "Admit the work again."
+"""
+#: A policy no request of an operator or an admin is granted by: nobody can move an escalated item.
+NOBODY = "version = 1\n" + ESCALATED_UNANSWERED
+
+
+def asked_by(role: str, state: str | None = None) -> str:
+    """A policy that grants `role` alone an answer to a request (at `state`, or anywhere)."""
+    at = f'state = "{state}"\n' if state else ""
+    return (
+        "version = 1\n"
+        + ESCALATED_UNANSWERED
+        + f'\n[[rules]]\n{at}cause = "request"\nrequest = "withdraw"\nrole = "{role}"\n'
+        'answer = "withdraw"\nreverse = "Admit the work again."\n'
+    )
+
+
+#: The shipped table with its person-owned state named held instead of escalated.
+HELD = TABLE.replace("[states.escalated]", "[states.held]").replace(
+    'escalate = "escalated"', 'escalate = "held"'
+)
+
+
+def with_project(api: Api, name: str) -> str:
+    with api.db() as conn:
+        known = conn.execute("SELECT 1 FROM sortyard.project WHERE id = %s", (name,)).fetchone()
+    if known is None:
+        api.insert("project", project(name))
+    return name
+
+
+def refused_naming(reply: Any, state: str) -> None:
+    """A 422 adoption refusal naming `state` and both roles an ask goes to."""
+    status, body = reply.status, reply.body
+    assert status == 422 and body["reason_code"] == "definition", body
+    errors = body["errors"]
+    named = [e for e in errors if f"'{state}'" in e]
+    assert named and all("operator" in e and "admin" in e for e in named), body
+
+
+@requires_postgres
+def test_a_policy_that_lets_nobody_answer_an_escalated_item_is_refused(api: Api) -> None:
+    """A policy that grants neither the operator nor the admin any answer at the scope's table's
+    person-owned state (escalated) is refused 422, naming the state and the roles asked, and
+    nothing is stored: for a project, and for the workspace."""
+    proj = with_project(api, "proj-ask-1")
+    held = rows(api)
+    r = api.ws("POST", f"{POLICY}/versions", "operator", {"text": NOBODY, "project_id": proj})
+    refused_naming(r, "escalated")
+    r = api.ws("POST", f"{POLICY}/versions", "admin", {"text": NOBODY})
+    refused_naming(r, "escalated")
+    # Granting only at another state is the same: nobody at escalated.
+    other = asked_by("operator", state="checking")
+    r = api.ws("POST", f"{POLICY}/versions", "operator", {"text": other, "project_id": proj})
+    refused_naming(r, "escalated")
+    assert rows(api) == held
+    assert api.ws("GET", f"{POLICY}?project_id={proj}", "viewer").body["scope"] == "default"
+
+
+@requires_postgres
+def test_a_table_whose_person_state_the_policy_lets_nobody_answer_is_refused(api: Api) -> None:
+    """A table with a person-owned state the scope's policy grants nobody an answer at is
+    refused the same way, as is a workspace table a project that inherits it could not answer."""
+    proj = with_project(api, "proj-ask-2")
+    only_escalated = asked_by("operator", state="escalated")
+    r = api.ws(
+        "POST", f"{POLICY}/versions", "operator", {"text": only_escalated, "project_id": proj}
+    )
+    assert r.status == 201, r.body
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "operator", {"text": HELD, "project_id": proj})
+    refused_naming(r, "held")
+    # The workspace's table: the workspace's own policy (the default) answers held, but proj's,
+    # which inherits the workspace's table, does not.
+    r = api.ws("POST", f"{BASE}/versions", "admin", {"text": HELD})
+    refused_naming(r, "held")
+    assert proj in str(r.body)
+    assert rows(api) == held
+
+
+@requires_postgres
+def test_the_default_pair_and_an_admin_only_policy_adopt_as_before(api: Api) -> None:
+    proj = with_project(api, "proj-ask-3")
+    for path, text in ((BASE, TABLE), (POLICY, policy.shipped_text()), (POLICY, asked_by("admin"))):
+        r = api.ws("POST", f"{path}/versions", "operator", {"text": text, "project_id": proj})
+        assert r.status == 201, r.body
+    # The table again, now against the admin-only policy; and following the default.
+    r = api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW, "project_id": proj})
+    assert r.status == 201, r.body
+    for path in (BASE, POLICY):
+        r = api.ws(
+            "POST", f"{path}/versions", "operator", {"follow": "default", "project_id": proj}
+        )
+        assert r.status == 201, r.body
