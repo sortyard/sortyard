@@ -176,6 +176,8 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         # The findings the question left open go on with the person's words: the workflow puts
         # them back (by their places in the fix's findings), and the fix answers each again.
         found["carry"] = [n for n in carries if isinstance(n, int)]
+    if request.get("carry_held") is True:  # a direct on a held review of a fix's diff
+        found["carry_held"] = True
     if request.get("input_version") is not None:
         found["input_version"] = request["input_version"]
     return found

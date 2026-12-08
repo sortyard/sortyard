@@ -14,6 +14,7 @@ import asyncio
 import pathlib
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from sortyard.report import exit_report
 from tests.api_harness import WS
@@ -229,3 +230,77 @@ def test_a_security_finding_re_raised_under_another_kind_still_goes_to_a_person(
         assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
 
     asyncio.run(_run(tmp_path, "review-reraise-security-as-other", check))
+
+
+@requires_postgres
+def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole_and_the_class(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Seen on 12-08 (the lead, 12:20 PM ET): two items each needed a second person round for a
+    security fix that came back narrower. A `direct` on a review the fix-diff rule held handed
+    the fix only the person's words: not the reviewer's finding (its key, kind, text and file),
+    and the brief asked for that one finding and nothing else. Now the fix gets the held
+    findings whole beside the person's direction, answers each by key, and is asked for the
+    cause and every instance of it, with a test of the class."""
+
+    def fixes(w: World) -> list[dict[str, Any]]:
+        return [b for b in w.ran if b["mode"] == "fix"]
+
+    def reviews(w: World) -> list[dict[str, Any]]:
+        return [b for b in w.ran if b["mode"] == "review"]
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-introduce-security",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                held = w.path("ITEM-1")
+                assert held[-1] == "escalated" and held.count("fixing") == 1, held
+                said = "Log no token on any path the fix touches."
+                sent = {"answer": "direct", "reason": said}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: len(fixes(w)) == 2, "the directed fix")
+                await drive(w, service, lambda: len(reviews(w)) == 3, "the directed fix's review")
+            finally:
+                await service.kill()
+            directed = fixes(w)[1]
+            # The held finding, whole as the reviewer wrote it, is the fix's to answer by key.
+            assert [f["key"] for f in directed["finding"]["findings"]] == ["leak"], directed
+            (leak,) = directed["finding"]["findings"]
+            assert leak["kind"] == "security" and leak["text"] == "The fix logs a token."
+            assert directed["answers"] == [{"key": "leak", "kind": "security"}], directed
+            text = directed["text"]
+            assert "The fix logs a token." in text and "Answer every finding below" in text
+            # The person's words, as a direction, beside the findings.
+            assert "A person's direction for this fix" in text and said in text
+            # Asked for the cause and its class, not the one instance named.
+            assert "fix its cause, not only that instance" in text
+            assert "The acceptance test covers the class" in text
+            assert "Fix this finding and nothing else" not in text
+            # The review of the directed fix checks the findings that fix was handed (the held
+            # one), not the first review's.
+            third = reviews(w)[2]["text"]
+            assert '"key": "leak"' in third and '"key": "keep-me"' not in third, third
+
+    asyncio.run(scenario())
+
+
+def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> None:
+    """A finding the first review called security, re-raised by the review of the fix under
+    kind "other", is held as security: what a person's direct hands the fix, and what its
+    answer is judged by."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    earlier = [{"key": "token-in-log", "text": "t", "kind": "security"}]
+    again = {"head": "a" * 40, "findings": [{"key": "token-in-log", "text": "u", "kind": "other"}]}
+    held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
+    assert held is not None and held["outcome"] == "unrunnable"
+    assert held["detail"]["findings"] == [{"key": "token-in-log", "text": "u", "kind": "security"}]

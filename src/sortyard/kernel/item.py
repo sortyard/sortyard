@@ -66,6 +66,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
+from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
     FIX,
@@ -327,6 +328,7 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail carries
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
 RESULT_UNREADABLE = "result-unreadable"
@@ -491,12 +493,28 @@ def _asked_outcome(question: Payload) -> Any:
     return (asked if isinstance(asked, Mapping) else question).get("outcome")
 
 
-def _asked_needs(question: Payload) -> list[str]:
-    """The needs the question a decision answers named (an unknown-need question's `needs`)."""
+def _asked_detail(question: Payload) -> Mapping[str, Any]:
+    """The detail of the question a decision answers: the one an escalation recorded
+    (`{"need": .., "question": {"detail": ..}}`), else the decision's own; {} when none."""
     detail = question.get("detail")
     asked = detail.get("question") if isinstance(detail, Mapping) else None
     held = (asked if isinstance(asked, Mapping) else question).get("detail")
-    if not isinstance(held, Mapping):
+    return held if isinstance(held, Mapping) else {}
+
+
+def _held_review_findings(question: Payload) -> list[Any] | None:
+    """The findings a review of a fix's diff held for a person (rule fix-diff-review), whole as
+    the review wrote them, when that is the question a decision answers; else None."""
+    held = _asked_detail(question)
+    if held.get("rule") != FIX_DIFF_RULE or not isinstance(held.get("findings"), list):
+        return None
+    return [f for f in held["findings"] if isinstance(f, Mapping)]
+
+
+def _asked_needs(question: Payload) -> list[str]:
+    """The needs the question a decision answers named (an unknown-need question's `needs`)."""
+    held = _asked_detail(question)
+    if not held:
         return []
     listed = held.get("needs")
     needs = listed if isinstance(listed, list) else [held.get("need")]
@@ -772,10 +790,20 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
                 carry = detail.pop("carry", None)
+                carry_held = detail.pop("carry_held", None) is True
                 if isinstance(carry, list):  # the findings a person's answer goes on with
                     detail["findings"] = [
                         handed[n] for n in carry if isinstance(n, int) and 0 <= n < len(handed)
                     ]
+                elif carry_held and (held_found := _held_review_findings(question)):
+                    # A person's direct on a review the fix-diff rule held (the request marks
+                    # it, so an answer from before this replays unchanged) goes on with that
+                    # review's held findings, whole as the reviewer wrote them (key, kind,
+                    # text, anchor): the fix answers each by key, and one of kind security or
+                    # data-loss not settled comes back to a person. Without them the fix had
+                    # only the person's summary of one instance (12-08, two items each needed
+                    # a second person round for a narrower re-raise).
+                    detail["findings"] = held_found
                 elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
                     # A need the lane file does not declare stopped the work (G3), perhaps a fix
                     # of a review's findings: a person's words go on with every finding the last
