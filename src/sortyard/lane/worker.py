@@ -64,6 +64,7 @@ that what the image or the lane lacks is found before any build is dispatched.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -174,6 +175,28 @@ PUSH_MARGIN = 300
 MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
+# A review's whole result (every finding) is read from the Job's kept log, not from the termination
+# message, which carries the packed result and the whole one's digest (`full`; the lead, 12-08
+# 10:52 AM ET: no finding is dropped silently, at any count). The line that carries it, as the
+# worker entry point prints it (sortyard.services.worker.FULL_MARKER; a test holds them equal).
+# Read lines are (container, text); the push container prints it.
+FULL_MARKER = "sortyard-worker: full result "
+FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
+
+
+def _unpacked(line: str) -> str | None:
+    """The JSON text a full-result line carries (standard base64, padding dropped)."""
+    try:
+        return base64.b64decode(
+            line.strip() + "=" * (-len(line.strip()) % 4), validate=True
+        ).decode()
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+# The outcome of a review whose whole result could not be read back: a person decides, it never
+# merges on a partial list (a table that does not name it takes UNRUNNABLE).
+RESULT_UNREADABLE = "result-unreadable"
 
 
 # The one-pass workflow (SY-DEC-043, owner intent I118): a fix answers every finding, ending the
@@ -1200,8 +1223,13 @@ class Launcher:
         holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        full_log: FullLog | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # The lines of a dispatch's Job log, read to the end of the Job named (the kept log,
+        # brought up to date first): where a review's whole result is read from. None: none
+        # can be read, so a result that names a whole one is unreadable.
+        self._full_log = full_log
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
         # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
@@ -1423,6 +1451,55 @@ class Launcher:
             facts["agent_seconds"] = made["agent_seconds"]
             self._traced.started(tenant, item, dispatch, attempt, name, facts)
 
+    def _whole(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
+        """A review's findings as its whole result has them, read from the Job's kept log when
+        the termination message names one (`full`: its digest and how many findings); else the
+        reply as it is (a worker before the whole result). A whole result that cannot be read,
+        or does not match its digest or count, gives RESULT_UNREADABLE (UNRUNNABLE on a table
+        that does not name it), with the cause: a person decides, never a merge on part."""
+        try:
+            full = json.loads(message).get("full")
+        except (ValueError, AttributeError):
+            full = None
+        if not isinstance(full, Mapping):
+            return reply
+        digest, count = full.get("sha256"), full.get("findings")
+        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
+        detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+        why = None
+        try:
+            lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
+        except Exception as error:  # the database or the pod could not be read
+            lines, why = None, f"reading the log failed ({type(error).__name__})"
+        if lines is None:
+            why = why or "the Job's log could not be read"
+        else:
+            said = [t[len(FULL_MARKER) :] for c, t in lines if t.startswith(FULL_MARKER)]
+            text = _unpacked(said[-1]) if said else None
+            if not said:
+                why = "the Job's log has no full-result line (cut at its cap, or not kept)"
+            elif text is None or hashlib.sha256(text.encode()).hexdigest() != digest:
+                why = "the full-result line does not match its digest (altered or cut in the log)"
+            else:
+                got = outcome_of(str(stay["state"]), text, self._clock(), detail)
+                found = (got or {}).get("detail", {}).get("findings")
+                if got is None or got["outcome"] != "findings" or not isinstance(found, list):
+                    why = "the full-result line is not a findings result"
+                elif len(found) != count:
+                    why = f"the full result has {len(found)} findings, the digest names {count}"
+                else:
+                    return got
+        takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+        outcome = RESULT_UNREADABLE if RESULT_UNREADABLE in (takes or ()) else UNRUNNABLE
+        reason = (
+            f"the review's whole result ({count} findings) could not be read from the kept "
+            f"log of {name}: {why}. A person decides; the item never merges on part of it"
+        )
+        return {
+            "outcome": outcome,
+            "detail": {"head": reply["detail"].get("head"), "reason": reason},
+        }
+
     def observe(self, stay: Payload) -> Payload | None:
         """The outcome of the stay (tenant, item, state, dispatch), once its Job has finished.
 
@@ -1486,6 +1563,8 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
+        if MODES.get(state) == REVIEW and reply["outcome"] == "findings":
+            reply = self._whole(stay, name, status.message, reply)
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}
