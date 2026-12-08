@@ -151,3 +151,15 @@ def test_an_https_export_through_the_proxy_names_the_collector_as_its_host() -> 
     assert request.host == "sortyard-tailnet:1055"  # the connection goes to the proxy
     direct = telemetry.Tracer("sortyard-kernel", f"https://{NAME}/v1/traces").request([])
     assert direct.get_header("Host") is None  # set by urllib from the URL, as before
+
+
+def test_a_configured_host_header_does_not_replace_the_collectors_through_the_proxy() -> None:
+    tracer = telemetry.Tracer(
+        "sortyard-kernel",
+        f"https://{NAME}/v1/traces",
+        headers={"Host": "sortyard-tailnet:1055"},
+        proxy="http://sortyard-tailnet:1055",
+    )
+    request = tracer.request([])
+    sent = {k.lower(): v for k, v in request.header_items()}
+    assert sent["host"] == NAME

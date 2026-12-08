@@ -254,6 +254,8 @@ class Tracer:
             headers={"Content-Type": "application/json", **self._headers},
         )
         if self._proxy is not None:  # through the proxy: CONNECT for https, else via it
+            for name in [k for k in request.headers if k.lower() == "host"]:
+                request.remove_header(name)  # a configured Host would win over this one
             request.add_unredirected_header("Host", request.host)
             request.set_proxy(self._proxy, "http")
         return request
