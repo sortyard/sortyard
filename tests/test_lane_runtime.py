@@ -1562,3 +1562,48 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         assert len(reads) == 2 and len(gaps.all()) == 1
         status[0] = False
         assert dispatch(ci_wait) == {"outcome": "operational", "detail": {}}
+
+
+@requires_postgres
+def test_a_withdrawn_items_job_still_running_past_the_limit_is_collected_before_the_item_ends(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 (collect before delete): R is withdrawn while its fix Job's pod runs on a node. Its
+    record step does not delete the Job, and past `CLEANUP_ESCALATE_AFTER` it escalates once
+    but keeps the collection pending: the workflow does not complete and the Job stays, until
+    the pod has ended; then the Job is collected and deleted and the item's end completes."""
+    monkeypatch.setattr(runtime, "UNREAD_FIRST_AFTER", 1.0)
+    monkeypatch.setattr(runtime, "CLEANUP_ESCALATE_AFTER", 2.0)
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.held, w.red_once = {"R:fix"}, {"R"}
+            assert w.admit("R").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: fix_launched(w, "R"), "R mid-fix")
+                (job,) = left_in_cluster(w, "R")["job"]
+                pod = w.cluster._pod_of(job)
+                pod["spec"]["nodeName"] = "node-1"  # bound to a node: it may start
+                pod["status"] = {"phase": "Running"}
+                assert withdraw(w, "R") == 202
+                await drive(w, service, lambda: bool(escalations(w, "R")), "R escalated")
+                for _ in range(3):
+                    await service.run_pass()
+                    await w.turn()
+                assert job in left_in_cluster(w, "R")["job"]  # kept: not collected
+                recorded = await w.engine.recorded(workflow_id(WS, "R"))
+                assert recorded is None or recorded.status != "completed"
+                w.cluster.fail(job)  # its deadline ended it: its pod is gone
+                await until(
+                    lambda: w.engine.recorded(workflow_id(WS, "R")),
+                    lambda done: done.status == "completed",
+                    "the workflow of R ended",
+                )
+            finally:
+                await service.kill()
+            assert left_in_cluster(w, "R")["job"] == []
+            (escalated,) = escalations(w, "R")
+            assert "job_collection_pending" in escalated["facts"]
+
+    asyncio.run(scenario())
