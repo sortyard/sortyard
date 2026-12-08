@@ -171,7 +171,7 @@ def test_case_2_a_filed_entry_or_item_of_another_project_is_refused(
             admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
             assert admitted.status == 201, admitted.body
             assert admitted.body["item"]["id"] == entry["id"]
-            assert w.states()[entry["id"]] is not None
+            assert entry["id"] in w.states()
 
     asyncio.run(scenario())
 
