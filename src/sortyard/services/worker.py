@@ -154,7 +154,7 @@ import termios
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sortyard import telemetry
@@ -165,6 +165,10 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# The time the agent command is stopped, in UTC (the lead, 12-08 2:20 PM ET): an agent that
+# estimated its own time ended a fix at 37% of it, saying time ran out. It gets the deadline
+# itself, in its environment and after the brief text, and is told to check it with `date -u`.
+DEADLINE_ENV = "SORTYARD_DEADLINE"
 # Where the agent command may write its stats (in the workspace, never the clone), and the most
 # of it that is read.
 STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
@@ -314,11 +318,16 @@ def _trace(brief: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def _agent_env(brief: Mapping[str, Any], work: pathlib.Path | None = None) -> dict[str, str]:
-    """The agent's environment: this container's less the token, the seconds it has, where it
-    may write its stats, and the W3C trace context of its Job's span."""
+def _agent_env(
+    brief: Mapping[str, Any], work: pathlib.Path | None = None, deadline: str | None = None
+) -> dict[str, str]:
+    """The agent's environment: this container's less the token, the seconds it has and the
+    time it is stopped (UTC), where it may write its stats, and the W3C trace context of its
+    Job's span."""
     limit = _agent_seconds(brief)
     env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    if deadline is not None:
+        env[DEADLINE_ENV] = deadline
     if work is not None:
         env[STATS_ENV] = str(work / STATS_FILE)
     if traced := _trace(brief):
@@ -1049,6 +1058,27 @@ def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None,
     return max(0.0, seconds - (time.time() - began)), grace
 
 
+def _deadline(limit: float | None) -> str | None:
+    """When the agent command is stopped, in UTC to the second (`YYYY-MM-DDTHH:MM:SSZ`), from the
+    seconds it has left now; None when it has no limit."""
+    if limit is None:
+        return None
+    at = datetime.now(UTC) + timedelta(seconds=limit)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _deadline_said(deadline: str | None) -> str:
+    """The line after the brief text that gives the agent its deadline; none without one."""
+    if deadline is None:
+        return ""
+    return (
+        f"\nYour deadline: {deadline} (UTC; also in {DEADLINE_ENV}). You are stopped then. "
+        "Check the time with `date -u` against it whenever you plan the next step, and never "
+        "estimate how much time you have left: end, with your work committed, a few minutes "
+        "before it.\n"
+    )
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel."""
@@ -1075,8 +1105,9 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     began = time.monotonic()
     try:
         argv = [str(part) for part in brief["agent"]]
-        text = str(brief.get("text") or "") + changes
-        env = _agent_env(brief, work)
+        deadline = _deadline(limit)
+        text = str(brief.get("text") or "") + changes + _deadline_said(deadline)
+        env = _agent_env(brief, work, deadline)
         status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)

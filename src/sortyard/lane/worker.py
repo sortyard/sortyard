@@ -647,8 +647,10 @@ def brief(
     lines = [
         f"Item {item} in repository {work.repository}.",
         f"Base branch: {work.base}. Work branch: {made['branch']} (checked out here).",
-        f"You have {made['agent_seconds']} seconds ({LIMIT_ENV}); then you are stopped. End "
-        "before then."
+        f"You have {made['agent_seconds']} seconds ({LIMIT_ENV}); you are stopped at the "
+        "deadline given at the end of this brief (UTC, also in SORTYARD_DEADLINE). Check the "
+        "time with `date -u` against it; never estimate how much time you have. End before "
+        "then."
         + (
             ""
             if mode == REVIEW
