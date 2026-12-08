@@ -578,8 +578,11 @@ def poll_claude_sign_in(req: Request) -> Reply:
     except CredentialStoreError as error:
         raise _store_unavailable(error) from None
     if notes.get("flow") != row["flow_id"]:
-        reason = "the sign-in channel serves another sign-in now"
-        return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+        # The channel no longer serves this flow (it is missing, or was recreated without
+        # it): nothing says its Job cannot still write, so the flow is not ended here; its
+        # row keeps refusing the credential's removal (`credential_precedence.unvouched`)
+        # until the store shows its write (the poll above completes it) or it lapses.
+        return Reply(200, _claude_view(row))
     state = notes.get("state", "")
     if state in _CLAUDE_PENDING or state == "complete":
         # complete with no write for this flow in the store yet: the next poll finds it.
@@ -636,7 +639,8 @@ def cancel_claude_sign_in(req: Request) -> Reply:
             raise _store_unavailable(error) from None
         if not stopped:
             raise conflict(
-                "too late to cancel: the sign-in is storing the credential; poll it to its end",
+                "too late to cancel: the sign-in may be storing the credential (or the channel"
+                " no longer serves it); poll it to its end",
                 "sign_in_storing",
             )
         who = req.actor.get("id") or "an admin or operator"

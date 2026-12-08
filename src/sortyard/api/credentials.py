@@ -285,7 +285,7 @@ def remove_credential(req: Request) -> Reply:
         raise store.not_found("credential", slot)
     # A sign-in that may still write there keeps the slot until it has ended; a Claude Job
     # whose flow ended unseen by the channel is stopped first (it then never writes).
-    credential_precedence.check_no_sign_in(req.conn, slot, access.claude)
+    credential_precedence.check_no_sign_in(req.conn, slot, access.claude, revision)
     store.record(
         req.conn,
         req.workspace_id,

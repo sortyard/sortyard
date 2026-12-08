@@ -667,7 +667,9 @@ class SignInChannel(Protocol):
 JOB_CANCELLABLE = ("requested", "admitting", "starting", "awaiting_code")
 
 
-def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None) -> None:
+def check_no_sign_in(
+    conn: Conn, slot: str, channel: SignInChannel | None = None, revision: str | None = None
+) -> None:
     """Refuse removing the credential at ``slot`` while a sign-in for it may still write there
     (409 `sign_in_pending`), whatever the flow's row says, by asking what can write.
 
@@ -684,7 +686,10 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     here, a conditional write on the channel after which it never writes; one that won that
     race, or that has accepted a code (`verifying`) or holds `storing`, refuses the removal.
     Without a channel (not the kubernetes store) a pending Claude flow refuses as a Codex one.
-    Under the slot's lock. One answer whoever's flow it is."""
+    The channel answers only for the flow it serves: a flow of this slot the database records
+    as possibly writing (`unvouched`) that the channel does not serve (it is missing, or was
+    recreated without it) refuses too, unless the store's ``revision`` of the slot names it
+    (its Job's one write has landed). Under the slot's lock. One answer whoever's flow it is."""
     from sortyard.services.claude_signin import may_write
 
     store_kind, _, name = slot.rpartition("/")
@@ -704,6 +709,12 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     try:
         notes = channel.notes()
         flow, state = notes.get("flow") or "", notes.get("state") or ""
+        # A flow the database still records as one whose Job may write, but that the channel
+        # does not serve (missing, or recreated without it), is not established settled by
+        # anything: its Job (of an earlier image, writing with no fence) may have its write
+        # in flight. It refuses until the store shows that one write (``revision``).
+        if any(f != flow and f != revision for f in unvouched(conn, name, pending)):
+            raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
         if notes.get("name") != name or not may_write(notes):
             return  # no Job of this slot may write: the last one is past the fence
         if flow not in pending and state in JOB_CANCELLABLE and channel.cancel(flow):
@@ -713,6 +724,31 @@ def check_no_sign_in(conn: Conn, slot: str, channel: SignInChannel | None = None
     except CredentialStoreError as error:
         raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
     raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
+
+
+#: The reason an earlier version ended a pending Claude flow with when the channel served
+#: another one: an end no channel vouched for.
+CHANNEL_MOVED = "the sign-in channel serves another sign-in now"
+
+
+def unvouched(conn: Conn, name: str, pending: Iterable[str] = ()) -> set[str]:
+    """The Claude flows of credential ``name`` whose Job the database alone says may still
+    write: those ``pending``, and the latest Claude flow of all (one runs at a time; a later
+    one took the channel only once this one's Job was past its fence) when it ended with no
+    one seeing its Job end: expired by a sweep, or ended because the channel no longer served
+    it (`CHANNEL_MOVED`). Only the channel serving that flow, or the store holding its one
+    write, says otherwise (`check_no_sign_in`)."""
+    found = set(pending)
+    last = conn.execute(
+        "SELECT flow_id, name, state, reason FROM sortyard.sign_in_flow"
+        " WHERE provider = 'claude' ORDER BY created_at DESC, flow_id DESC LIMIT 1"
+    ).fetchone()
+    ended_unseen = last is not None and (
+        last[2] in ("pending", "expired") or last[3] == CHANNEL_MOVED
+    )
+    if last is not None and ended_unseen and last[1] == name:
+        found.add(last[0])
+    return found
 
 
 def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:

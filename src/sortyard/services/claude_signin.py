@@ -280,7 +280,9 @@ class ApiChannel:
 
     def cancel(self, flow: str) -> bool:
         """Ask the kernel service to stop the Job of `flow`; False once the Job is storing the
-        credential (too late to cancel). A flow the channel no longer serves is already over."""
+        credential (too late to cancel), and False for a flow the channel does not serve (it
+        is missing, or was recreated without it): nothing then says that flow's Job will not
+        write, so it is not taken for stopped."""
         live = ("requested", ADMITTING, "starting", "awaiting_code", "verifying")
         if self._swap(
             lambda n: n.get("flow") == flow and n.get("state") in live,
@@ -289,7 +291,7 @@ class ApiChannel:
         ):
             return True
         notes = self.notes()
-        return notes.get("flow") != flow or notes.get("state") not in ("storing", "complete")
+        return notes.get("flow") == flow and notes.get("state") not in ("storing", "complete")
 
 
 def clean(raw: bytes) -> str:

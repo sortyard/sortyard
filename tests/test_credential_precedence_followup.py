@@ -505,6 +505,43 @@ def test_case_1_an_earlier_image_jobs_unfenced_write_holds_the_slot_until_it_is_
 
 
 @requires_postgres
+def test_case_1_a_pending_signin_the_channel_no_longer_serves_still_refuses_the_removal(
+    api: Api,
+) -> None:
+    """A sign-in Job of an earlier image is storing (its write a patch the store cannot
+    refuse) when the channel is recreated without its flow, or is missing. Nothing then says
+    its write is settled: the removal is refused 409 while the flow is pending, a cancel is
+    refused (it is not taken for stopped) and a poll leaves it pending; marked expired by a
+    listing, it still refuses. Once its write is seen in the store, the removal goes through
+    and the slot stays removed."""
+    cluster = cluster_of(api)
+    jobs = client(cluster)
+    for name, channel in (("recreated", "recreated"), ("unserved", "missing")):
+        path, slot = f"/credentials/byos/claude/{name}", f"byos/claude/{name}"
+        _signed_in(api, name)
+        flow = _earlier_image_storing(api, name)
+        if channel == "recreated":
+            cluster.add_secret(CHANNEL, {})
+        else:
+            with cluster._lock:
+                del cluster.objects[("secret", CHANNEL)]
+        _refused(api, path)
+        # 409, or 503 with no channel to ask: either way not taken for stopped.
+        cancel = api.ws("DELETE", f"{START}/{flow}", "admin")
+        assert cancel.status in (409, 503), cancel.body
+        assert poll(api, flow)["state"] == "pending"
+        _refused(api, path)
+        _expire_by_listing(api, flow)
+        _refused(api, path)
+        # Its patch lands: the Job's one write, seen in the store; the removal goes through.
+        KubernetesCredentialStore(jobs).put(slot, {KEY: b"sk-ant-oat01-late"}, revision=flow)
+        assert api.ws("DELETE", path, "admin").status == 204
+        assert _stored(api, name) is None and _registered(api, slot) == []
+        if channel == "missing":
+            cluster.add_secret(CHANNEL, {})
+
+
+@requires_postgres
 def test_case_1_a_job_verifying_an_accepted_code_refuses_the_removal(api: Api) -> None:
     """A sign-in's Job took the person's approval code and is verifying it with Claude: it
     may claim the write next. Its flow marked expired by a listing, the removal is still
