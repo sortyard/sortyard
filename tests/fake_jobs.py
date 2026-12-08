@@ -106,8 +106,11 @@ class FakeCluster:
     objects: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     exchanges: list[Exchange] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
-    # Reads of a Secret that asked for more than its metadata.
+    # Reads of a Secret that asked for more than its metadata, but for a per-job secret's (a
+    # Job's own, of its name): the kernel reads back the tokens it wrote there only to revoke
+    # them (single writer, X2), counted apart in `job_token_reads`.
     secret_data_reads: int = 0
+    job_token_reads: int = 0
     # Answers to a Secret patch that carried its data (the patch did not ask for metadata only).
     secret_data_answers: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
@@ -248,11 +251,12 @@ class FakeCluster:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
         if method == "DELETE":
             # A uid precondition, as the API server holds it: 409 Conflict on another object.
-            uid = ((request or {}).get("preconditions") or {}).get("uid")
-            if uid is not None and uid != current["metadata"].get("uid"):
-                return self._status(
-                    409, "Conflict", f'{resource}s "{name}": the precondition on uid failed'
-                )
+            pre = (request or {}).get("preconditions") or {}
+            for key in ("uid", "resourceVersion"):
+                if pre.get(key) is not None and pre[key] != current["metadata"].get(key):
+                    return self._status(
+                        409, "Conflict", f'{resource}s "{name}": the precondition on {key} failed'
+                    )
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
@@ -303,7 +307,11 @@ class FakeCluster:
                     "apiVersion": "meta.k8s.io/v1",
                     "metadata": copy.deepcopy(current["metadata"]),
                 }
-            self.secret_data_reads += 1
+            owners = current["metadata"].get("ownerReferences") or ()
+            if any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                self.job_token_reads += 1
+            else:
+                self.secret_data_reads += 1
         return 200, copy.deepcopy(current)
 
     def _create(self, resource: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:

@@ -240,6 +240,9 @@ class GitHub(Protocol):
 
     def delete_ref(self, token: Token, repository: str, ref: str) -> None: ...
 
+    def revoke(self, repository: str, token: str) -> None:
+        """Revoke an installation token of the repository (its value); 401 or 404 is done."""
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is an error, not a place to send the Authorization header."""
@@ -471,6 +474,16 @@ class HttpGitHub:
     def delete_ref(self, token: Token, repository: str, ref: str) -> None:
         path = f"/repos/{repository}/git/{ref}"  # ref is fully qualified: git/refs/heads/...
         self._call("DELETE", path, token.value)
+
+    def revoke(self, repository: str, token: str) -> None:
+        """Revoke an installation token of `repository` at GitHub, with that token. One
+        GitHub answers 401 or 404 to (expired, or revoked already) is revoked: that counts as
+        done. Any other failure is a `GitHubError`, and the token may still be live."""
+        try:
+            self._call("DELETE", "/installation/token", token)
+        except GitHubError as error:
+            if error.status not in (401, 404):
+                raise
 
 
 @dataclass(frozen=True)

@@ -107,6 +107,7 @@ ALSO_NEEDS = {
         {"resource": "PullRequest", "code": "custom", "message": "not all refs are readable"},
     ),
 }
+REVOKE = "apps/revoke-installation-access-token"
 APP_OPERATIONS = ("apps/get-repo-installation", "apps/create-installation-access-token")
 
 
@@ -331,6 +332,8 @@ class FakeGitHub:
         self.repos: dict[str, FakeRepo] = {}
         self.granted: dict[str, dict[str, str]] = {}  # by owner: the installation's grant
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
+        self.revoked: set[str] = set()  # tokens revoked (DELETE /installation/token)
+        self.revoke_answers: list[int] = []  # statuses the next revocations get, unserved
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
@@ -388,6 +391,17 @@ class FakeGitHub:
             if pull.open and pull.branch == branch:
                 pull.head = sha
         return sha
+
+    def push_with(self, token: str, repo: FakeRepo, branch: str) -> str:
+        """A git push over HTTPS authenticated with an installation token: GitHub refuses it
+        (401) when the token is expired or revoked, or cannot write the repository."""
+        with self._lock:
+            names, permissions, _ = self.tokens.get(token, (set(), {}, 0.0))
+            if token not in self.tokens or self._dead(token):
+                raise Refused(401, "Invalid username or token")
+            if repo.full_name not in names or permissions.get("contents") != "write":
+                raise Refused(403, "Permission denied")
+        return self.push(repo, branch)
 
     def close(self, repo: FakeRepo, pull: FakePull, *, delete_branch: bool = False) -> None:
         """A person closes the pull request without merging it, and may delete its branch (the
@@ -585,6 +599,13 @@ class FakeGitHub:
         scheme, _, credential = headers.get("authorization", "").partition(" ")
         if scheme not in ("Bearer", "token") or not credential:
             raise Refused(401, "Requires authentication")
+        if operation.id == REVOKE:  # with the token itself: it is dead from here on
+            if self.revoke_answers:  # scripted: GitHub answers this instead
+                raise Refused(self.revoke_answers.pop(0), "scripted")
+            if credential not in self.tokens or self._dead(credential):
+                raise Refused(401, "Bad credentials")
+            self.revoked.add(credential)
+            return 204, None
         if operation.id in APP_OPERATIONS:
             app = self._app(credential)
             if operation.id == "apps/get-repo-installation":
@@ -595,7 +616,7 @@ class FakeGitHub:
             return self._mint(app, int(params["installation_id"]), body)
         repo = self._repo(params)
         repos, permissions, expires = self.tokens.get(credential, (set(), {}, 0.0))
-        if expires <= self._clock():
+        if expires <= self._clock() or credential in self.revoked:
             raise Refused(401, "Bad credentials")
         if repo.full_name not in repos:
             raise Refused(404, "Not Found")
@@ -613,6 +634,16 @@ class FakeGitHub:
             self, "_" + re.sub(r"\W", "_", operation.id)
         )
         return handler(repo, params, query, body)
+
+    def _dead(self, token: str) -> bool:
+        """Whether an installation token is expired or revoked: GitHub refuses it on every
+        call, a push included."""
+        return token in self.revoked or self.tokens[token][2] <= self._clock()
+
+    def live(self, token: str) -> bool:
+        """Whether GitHub would take the installation token (on a push, as on any call)."""
+        with self._lock:
+            return token in self.tokens and not self._dead(token)
 
     def _app(self, token: str) -> str:
         """The App of a JSON web token; refuse one GitHub would refuse."""

@@ -15,7 +15,11 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - **delete** the per-job secret alone, a Job with everything it created, or every earlier
   dispatch's Job of an item (found by label).
 - read when a Secret's token was minted, from its metadata only (never its data), and
-  **refresh** the token of a per-job secret that exists.
+  **refresh** the token of a per-job secret that exists (the token it replaces is kept beside
+  it, so that it can still be revoked).
+- **retire** a per-job secret: every token it holds is revoked (by the caller's `revoke`, at
+  GitHub) before the Secret is deleted, so a pod that still mounts it holds no live token. This
+  reads the Secret's data: the one read of a Secret's data here, of a Secret this port wrote.
 
 Nothing here keeps state: every answer is read from the cluster, so a Job launched by one
 process is observed by the next. An error (`JobsError`) names the request and the status the
@@ -24,6 +28,7 @@ server gave, and never a request or response body, so no secret value can reach 
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -48,6 +53,12 @@ MINTED = "sortyard.dev/token-minted-at"
 RESULT_CONTAINER = "push"
 # The keys of the brief ConfigMap and the per-job Secret.
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
+# The per-job Secret's key holding the tokens a refresh replaced, one per line, newest first:
+# a pod may still hold one until the kubelet syncs its volume, so each is revoked with the
+# current one. Only the last few are kept; an installation token lives an hour.
+SUPERSEDED_KEY, SUPERSEDED_KEPT = "superseded", 4
+# How often a write that a concurrent one conflicted with (409) is read again and retried.
+ATTEMPTS = 5
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
@@ -55,7 +66,12 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
 class JobsError(Exception):
-    """A request to the cluster failed. The message never holds a request or response body."""
+    """A request to the cluster failed. The message never holds a request or response body;
+    `status` is the HTTP status the cluster answered, when it answered one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -91,15 +107,27 @@ class Jobs(Protocol):
     def delete(self, name: str) -> None:
         """Delete the Job with its pods, brief and per-job secret."""
 
-    def delete_earlier(self, item: str, dispatch: int) -> None:
-        """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+    def delete_earlier(
+        self, item: str, dispatch: int, revoke: Callable[[str], None] | None = None
+    ) -> None:
+        """Delete every Job labelled with the item whose dispatch is below `dispatch`; with
+        `revoke`, each one's per-job secret is retired first (`retire_secret`)."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
         nothing when no Secret has the name."""
 
-    def refresh_secret(self, name: str, token: str, stamp: str) -> None:
-        """Replace the token of the per-job secret, if the secret exists."""
+    def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
+        """Replace the token of the per-job secret, if the secret exists, keeping the token it
+        replaces among its superseded ones; whether it was written."""
+
+    def retire_secret(self, name: str, revoke: Callable[[str], None]) -> None:
+        """Revoke every token the Job's own per-job secret holds, then delete it; nothing when
+        no Secret of the name is the Job's. A failed revocation fails the call and leaves the
+        Secret, so its tokens are revoked when it is called again."""
+
+    def later(self, item: str, dispatch: int) -> bool:
+        """Whether a Job labelled with the item has a dispatch above `dispatch`."""
 
 
 def _phase(job: Mapping[str, Any]) -> str:
@@ -177,7 +205,8 @@ class KubeJobs:
             with error:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
-                raise JobsError(f"{what} answered {error.code} {error.reason}") from None
+                answered = f"{what} answered {error.code} {error.reason}"
+                raise JobsError(answered, error.code) from None
         except (OSError, ValueError) as error:
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
         if not isinstance(answer, dict):
@@ -257,10 +286,14 @@ class KubeJobs:
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
 
-    def delete_earlier(self, item: str, dispatch: int) -> None:
+    def delete_earlier(
+        self, item: str, dispatch: int, revoke: Callable[[str], None] | None = None
+    ) -> None:
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
+                if revoke is not None:  # its tokens are dead before anything else goes
+                    self.retire_secret(job["metadata"]["name"], revoke)
                 self.delete(job["metadata"]["name"])
 
     def secret_minted(self, name: str) -> str | None:
@@ -269,6 +302,74 @@ class KubeJobs:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
 
-    def refresh_secret(self, name: str, token: str, stamp: str) -> None:
-        patch = {"metadata": {"annotations": {MINTED: stamp}}, "stringData": {TOKEN_KEY: token}}
-        self._call("PATCH", f"{self._core}/secrets/{name}", patch, absent=404, content=MERGE_PATCH)
+    def _own_secret(self, name: str) -> Mapping[str, Any] | None:
+        """The Job's own per-job secret with its data, or None (gone, or not the Job's)."""
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404)
+        owners = (found or {}).get("metadata", {}).get("ownerReferences") or ()
+        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+            return None
+        return found
+
+    def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
+        # The replaced token is kept to be revoked; the version read is the patch's
+        # precondition, so a concurrent write (a retire) is read again, not overwritten.
+        path = f"{self._core}/secrets/{name}"
+        for _ in range(ATTEMPTS):
+            found = self._own_secret(name)
+            if found is None:
+                return False
+            held = _held(found)
+            meta: dict[str, Any] = {"annotations": {MINTED: stamp}}
+            if version := found["metadata"].get("resourceVersion"):
+                meta["resourceVersion"] = version
+            superseded = "\n".join(held[:SUPERSEDED_KEPT])
+            patch = {"metadata": meta, "stringData": {TOKEN_KEY: token, SUPERSEDED_KEY: superseded}}
+            try:
+                written = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+            except JobsError as error:
+                if error.status != 409:
+                    raise
+                continue
+            return written is not None
+        raise JobsError(f"the Secret {name} kept changing; its token is not refreshed")
+
+    def retire_secret(self, name: str, revoke: Callable[[str], None]) -> None:
+        path = f"{self._core}/secrets/{name}"
+        for _ in range(ATTEMPTS):
+            found = self._own_secret(name)
+            if found is None:
+                return
+            for token in _held(found):
+                revoke(token)
+            # Deleted only as it was read: a refresh that wrote a new token since is read and
+            # revoked again before the Secret goes.
+            meta = found["metadata"]
+            pre = {"uid": meta["uid"], "resourceVersion": meta.get("resourceVersion")}
+            options = {"propagationPolicy": "Background", "preconditions": pre}
+            try:
+                self._call("DELETE", path, options, absent=404)
+            except JobsError as error:
+                if error.status != 409:
+                    raise
+                continue
+            return
+        raise JobsError(f"the Secret {name} kept changing; its tokens are not all revoked")
+
+    def later(self, item: str, dispatch: int) -> bool:
+        for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
+            number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
+            if number.isdigit() and int(number) > dispatch:
+                return True
+        return False
+
+
+def _held(secret: Mapping[str, Any]) -> list[str]:
+    """The tokens a per-job secret holds: its current one first, then those it superseded."""
+    data = secret.get("data") or {}
+    found = []
+    for key in (TOKEN_KEY, SUPERSEDED_KEY):
+        raw = data.get(key)
+        if raw:
+            text = base64.b64decode(raw).decode()
+            found += [line.strip() for line in text.splitlines() if line.strip()]
+    return list(dict.fromkeys(found))

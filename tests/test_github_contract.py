@@ -134,6 +134,11 @@ def test_every_fake_response_matches_the_published_github_schema_for_its_endpoin
         run = port.newest_verdict(reads, REPO, live, "main")
         assert run is not None and run.red and run.workflow == live
         assert port.workflow_files(reads, REPO, "no-such-branch") == frozenset()  # a 404
+        # Revocation (single writer, X2): a revoked token is refused on every call after; one
+        # revoked already GitHub answers 401 to, which counts as done.
+        port.revoke(REPO, reads.value)
+        assert refused(lambda: port.default_branch(reads, REPO)) == 401
+        port.revoke(REPO, reads.value)
         assert refused(lambda: port.live_workflows(narrow, REPO, "main")) == 404
     fake.verify()
     # Every operation of the vendored fragment was served, and each reply matches its schema

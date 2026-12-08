@@ -970,8 +970,12 @@ class Launcher:
         credentials: CredentialPool | None = None,
         reviewed: Callable[[str, str, str], str | None] | None = None,
         reviewed_commit: Callable[[str, str], str | None] | None = None,
+        revoke: Callable[[str, str], None] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Revokes an installation token (repository, value) at GitHub (single writer, X2):
+        # with it, no token of an earlier stay of an item is live once a later Job is made.
+        self._revoke = revoke
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
@@ -1073,7 +1077,11 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
-        self._jobs.delete_earlier(item_label(tenant, item), dispatch)
+        # One writer per item (X2, P11): every token of an earlier stay's Job is revoked at
+        # GitHub before that Job goes and before this one is made, so a pod left over from it
+        # is refused whatever its mounted Secret still says. A revocation that fails fails
+        # the launch (the engine retries it) and nothing is made.
+        self._jobs.delete_earlier(item_label(tenant, item), dispatch, self._revoker(work))
         try:
             chosen = self.chosen(tenant, state, name)
         except Exhausted as every:
@@ -1147,12 +1155,22 @@ class Launcher:
             status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
-            if minted is not None and not (
-                minted.isdigit() and now - int(minted) < self._config.token_age
+            if (
+                minted is not None
+                and not (minted.isdigit() and now - int(minted) < self._config.token_age)
+                # A stay a later dispatch of the item has closed gets no new token.
+                and not self._jobs.later(item_label(tenant, item), int(stay["dispatch"]))
             ):
-                self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
+                work, mint = self._mint(tenant, item, state)
+                token = mint()
+                written = self._jobs.refresh_secret(name, token, str(now))
+                if not written and (revoke := self._revoker(work)) is not None:
+                    revoke(token)  # its Secret went meanwhile: the token is held by no one
             return None
-        self._jobs.delete_secret(name)
+        if (revoke := self._revoker(self._lookup(tenant, item))) is not None:
+            self._jobs.retire_secret(name, revoke)  # a pod in its grace period holds nothing
+        else:
+            self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
         commands = None
@@ -1167,6 +1185,13 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _revoker(self, work: Work) -> Callable[[str], None] | None:
+        """How a token of the item's repository is revoked, when this launcher revokes."""
+        if self._revoke is None:
+            return None
+        revoke, repository = self._revoke, work.repository
+        return lambda token: revoke(repository, token)
 
     def _current(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""

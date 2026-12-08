@@ -155,3 +155,6 @@ class Apps(Generic[C]):
 
     def delete_ref(self, token: Token, repository: str, ref: str) -> None:
         self.of(repository).delete_ref(token, repository, ref)
+
+    def revoke(self, repository: str, token: str) -> None:
+        self.of(repository).revoke(repository, token)

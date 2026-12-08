@@ -44,6 +44,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import psycopg
@@ -200,6 +201,7 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        revoke=github.revoke,
     )
     preflight = Preflight(
         lookup=needs,
@@ -365,8 +367,12 @@ def build(
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         try:
-            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
-        except JobsError as error:  # past the limit: escalated once, then no longer retried
+            revoke = partial(github.revoke, spec.repository)  # no live token outlives it
+            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31, revoke)
+        except (
+            JobsError,
+            GitHubError,
+        ) as error:  # past the limit: escalated once, then no longer retried
             if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
                 raise
             return ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})

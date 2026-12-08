@@ -21,6 +21,7 @@ from typing import Any
 # (the last four).
 OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/installation"),
+    ("delete", "/installation/token"),
     ("post", "/app/installations/{installation_id}/access_tokens"),
     ("get", "/repos/{owner}/{repo}/pulls"),
     ("post", "/repos/{owner}/{repo}/pulls"),
