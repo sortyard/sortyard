@@ -1,11 +1,11 @@
 """The GitHub port, and the three things a lane runs on it (HARNESS-V3 sections 3.1, 3.3).
 
-`GitHub` is the port: mint an installation token scoped to one repository with named
-permissions, find and open the pull request of a branch, read the required checks of a base
-branch and the check runs of a head commit, update a pull request branch, merge with the head
-commit matched, read a commit's parents and whether a commit is on a branch, and list, create
-and delete refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web
-token signed with `cryptography`: SY-DEC-008).
+`GitHub` is the port: mint an installation token scoped to one repository with named permissions and
+revoke one, find and open the pull request of a branch, read the required checks of a base branch
+and the check runs of a head commit, update a pull request branch, merge with the head commit
+matched, read a commit's parents and whether a commit is on a branch, and list, create and delete
+refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token signed with
+`cryptography`: SY-DEC-008).
 
 Built on the port:
 
@@ -113,6 +113,8 @@ DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Act
 BASE_GREEN = "base-green"
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
+# What GitHub answers a revocation of a token that is expired or revoked already: done.
+REVOKED = frozenset({401, 404})
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
@@ -206,6 +208,11 @@ class GitHub(Protocol):
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         """A new installation token for that one repository with those permissions only."""
+
+    def revoke(self, token: str) -> None:
+        """Revoke the installation token `token` (its value) at GitHub: every call made with it,
+        a push too, is refused from then on. One GitHub answers 401 or 404 for (expired, or
+        revoked already) counts as revoked; any other failure raises `GitHubError`."""
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
         """The pull request of a branch of the repository: the open one, else the newest."""
@@ -376,6 +383,14 @@ class HttpGitHub:
         except GitHubError:
             self._installations.pop(repository, None)  # the installation may have changed
             raise
+
+    def revoke(self, token: str) -> None:
+        # DELETE /installation/token, authenticated with the token itself (204 No Content).
+        try:
+            self._call("DELETE", "/installation/token", token)
+        except GitHubError as error:
+            if error.status not in REVOKED:
+                raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
         owner = repository.split("/", 1)[0]

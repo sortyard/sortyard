@@ -225,6 +225,10 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        revoke=github.revoke,
+        current=items.stay_open,
+        holding=items.holding_open,
+        serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
     )

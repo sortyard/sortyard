@@ -6985,6 +6985,17 @@
     }
    }
   },
+  "/installation/token": {
+   "delete": {
+    "operationId": "apps/revoke-installation-access-token",
+    "parameters": [],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "204": null
+    }
+   }
+  },
   "/repos/{owner}/{repo}": {
    "get": {
     "operationId": "repos/get",
