@@ -92,6 +92,9 @@ MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
+# A head GitHub runs no check for because its pull request conflicts with the base branch
+# (GitHub starts no pull_request workflow then): red at once, for a fix that merges the base.
+CONFLICTED = "the pull request conflicts with its base branch at head "
 # A red head whose failed checks' output could not be read (sy-red-carries-failure, plan C1): the
 # outcome (`OUTPUT_UNAVAILABLE`) is offered only to a stay whose table takes it (its `outcomes`).
 # The key of the stay's detail counting the looks that found it unread, per head, and how many
@@ -770,6 +773,19 @@ class CiAdapter(_Adapter):
                 # it. Any other stay is answered as before, even one with an outcome of the name.
                 said = {"waiting": "check run in progress", "running": running}
                 return Observation(RUNNING, {**seen, **named, **said})
+            if pull.mergeable is False and not self._port.checks(
+                token, target.repository, pull.head
+            ):
+                # GitHub runs no check for a pull request in conflict with its base: no run
+                # will come, so it is red now, not output-unavailable at the limit, and the
+                # fix merges the base (seen on the sortyard lane 12-08: main moved under a fix).
+                why = (
+                    f"the pull request conflicts with its base {target.base}: GitHub starts no "
+                    "check for it until the base is merged into the branch"
+                )
+                return Observation(
+                    "red", {**seen, "finding": CONFLICTED + pull.head, "reason": why}
+                )
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
                 if takes:  # no check run, so no output to read: no fix is sent without one
                     return self._runless(call, pull, seen)

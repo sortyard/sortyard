@@ -81,7 +81,7 @@ from sortyard.kernel.item import (
     log_of,
 )
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
-from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
+from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -528,6 +528,13 @@ def brief(
                 '"<why>"} as its last line.',
                 json.dumps(made["history"], indent=1, sort_keys=True),
             ]
+        if str(detail.get("finding", "")).startswith(CONFLICTED):
+            lines.append(
+                f"The pull request conflicts with its base {work.base}, so CI cannot run: fetch "
+                f"{work.base}, merge it into the work branch (a merge, not a rebase), resolve each "
+                "conflict so both this change and the base's changes hold, run the tests, and "
+                "commit the merge; the worker pushes it, and the pushed head starts CI."
+            )
         if no_run:
             lines.append(
                 "No check ran, whatever caused that: a pushed new commit starts CI. Rebase on "
