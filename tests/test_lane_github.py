@@ -33,6 +33,8 @@ from sortyard.kernel.preflight import Probe
 from sortyard.lane.github import (
     CI_OWNER,
     MERGE_OWNER,
+    UNMERGEABLE,
+    UNMERGEABLE_LOOKS,
     CiAdapter,
     GitHub,
     GitHubError,
@@ -526,9 +528,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         stuck("base", w, elsewhere, merging)
         pull.draft = True
         stuck("draft", w, merge, merging)
-        pull.draft, pull.blocked = False, True
-        stuck("blocked", w, merge, merging)
-        pull.blocked = False
+        pull.draft = False
         w.fake.granted["walwarden"]["actions"] = "read"
         log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
         w.fake.check(w.repo, pull.head, "test", "failure", log=log, steps=[("pytest", "failure")])
@@ -557,7 +557,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         pull.open = False
         stuck("closed", w, merge, merging)
         pull.open = True
-        assert len(set(findings.values())) == 7
+        assert len(set(findings.values())) == 6
 
         # A check the base requires has not reported: that clears by itself; no finding.
         w.fake.protect(w.repo, "main", ["test", "lint"])
@@ -1988,3 +1988,43 @@ def test_an_unreadable_first_page_of_the_output_listing_marks_each_check() -> No
             assert e["title"].startswith("output unavailable: ") and e["log"] == e["title"]
             assert e["log"] != "output unavailable: not listed"  # why the listing failed
         assert w.calls("actions/download-job-logs-for-workflow-run") == 0
+
+
+def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_again() -> None:
+    """Checks green and GitHub says `blocked` (it recomputes the merge state after a check run
+    completes, not with it; seen on sortyard#266 two seconds after its check went green): the
+    merging stay waits and reads it again, and merges once GitHub calls it mergeable. Only
+    UNMERGEABLE_LOOKS looks on one head are a finding (`conflict`), the same on every look
+    after."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
+        # Three looks wait, the fourth is the finding (about a minute at 15 s a pass).
+        assert UNMERGEABLE_LOOKS == 4
+        pull.blocked = True
+        for look in (1, 2, 3):
+            seen = adapter.observe(stays.read(merging))
+            assert seen.outcome is None, look
+            assert seen.detail[UNMERGEABLE] == {"head": pull.head, "count": look, "said": "blocked"}
+            assert "read again" in seen.detail["waiting"]
+        assert w.calls("pulls/merge") == 0
+        pull.blocked = False
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
+        pull.blocked = True
+        for _ in range(3):
+            assert adapter(stays.read(merging)) is None
+        last = adapter(stays.read(merging))
+        assert last is not None and last["outcome"] == "conflict"
+        assert last["detail"]["finding"] == "GitHub will not merge: blocked"
+        assert adapter(stays.read(merging)) == last  # the same finding on every look after
+        assert w.calls("pulls/merge") == 0 and not pull.merged

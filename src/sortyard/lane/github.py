@@ -101,6 +101,16 @@ CONFLICTED = "the pull request conflicts with its base branch at head "
 # such looks end the stay.
 UNREAD = "output_unread"
 UNREAD_LOOKS = 2
+# A head whose checks are green but whose pull request GitHub calls `blocked` (e.g. read just
+# after the last required check completed: GitHub recomputes the merge
+# state after a check run, not with it). The key of the merging stay's detail counting the
+# looks that found it so, per head; only that many looks on one head (about a minute at the
+# observer's default 15 s) are a finding, the same on every look after.
+# `blocked` alone is read again: the other states that are not mergeable (`draft`, `dirty`)
+# do not clear by themselves.
+BLOCKED = "blocked"
+UNMERGEABLE = "unmergeable"
+UNMERGEABLE_LOOKS = 4
 # The detail key saying whether the check names in it (`failed`, `checks`, a finding or wait that
 # lists them) are configured ones (`Target.checks`, the base's required checks): True. Otherwise
 # they are whatever names the head's check runs gave GitHub, text the branch's code chose, and
@@ -959,6 +969,27 @@ class MergeAdapter(_Adapter):
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
 
+    def _unmergeable(
+        self, call: Payload, stay: Mapping[str, Any], pull: Pull, seen: dict[str, Any]
+    ) -> Observation:
+        """Green checks, and GitHub calls the pull request `blocked`: looked at again,
+        since GitHub may not have recomputed it since the last check completed; only
+        UNMERGEABLE_LOOKS looks on one head are a finding (`conflict`)."""
+        said = str(pull.mergeable_state)
+        looks = self._count(call, UNMERGEABLE, pull.head, said)
+        if looks is None:  # no store: the stay's detail as the call carries it, plus this look
+            looks, before = 1, stay.get(UNMERGEABLE)
+            if isinstance(before, Mapping) and before.get("head") == pull.head:
+                with suppress(TypeError, ValueError):
+                    looks += max(0, int(before.get("count") or 0))
+        if looks < UNMERGEABLE_LOOKS:
+            return _waiting(
+                f"checks green, but GitHub does not merge yet ({said}); it is read again next",
+                **seen,
+                **{UNMERGEABLE: {"head": pull.head, "count": looks, "said": said}},
+            )
+        return self._stuck(f"GitHub will not merge: {said}", **seen)
+
     def _reviewed(
         self, token: Token, repository: str, pull: Pull, reviewed: Any, signed: bool = False
     ) -> bool:
@@ -1023,6 +1054,8 @@ class MergeAdapter(_Adapter):
             )
         if state == "pending":
             return _waiting("checks pending on the head to merge", **seen)
+        if pull.mergeable_state == BLOCKED:
+            return self._unmergeable(call, stay, pull, seen)
         if pull.mergeable_state not in MERGEABLE_STATES:
             return self._stuck(f"GitHub will not merge: {pull.mergeable_state}", **seen)
         try:
