@@ -559,7 +559,8 @@ def _started(w: Any, dispatch: int) -> str:
     import os
     import tempfile
 
-    from sortyard.lane.worker import BRIEF_KEY, job_name
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
     from sortyard.services import worker as entry
     from tests.test_lane_worker import TENANT
 
@@ -633,7 +634,8 @@ def test_case_4a_no_start_no_use(tmp_path: Any) -> None:
     through the API)."""
     import os
 
-    from sortyard.lane.worker import BRIEF_KEY, job_name
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
     from sortyard.services import worker as entry
     from tests import kernel_db
     from tests.test_lane_worker import TENANT, result
