@@ -9,25 +9,23 @@ each one as an open entry of the item's project's backlog, linked to the item an
 request: lane, repository and base the item's, so it can be admitted as it is; the default rank
 (the bottom); the source `finding:<item-id>:<finding key>`.
 
-Filing is idempotent on (item, finding): an item is done once the filer's own ledger Event
-(`findings-filed` of kind `item_findings` and the item's id, by `ACTOR`) is recorded, in the
-same transaction as every entry filed from it, under a lock of the item, so a second pass, a
+Filing is idempotent on (item, review run, index): an item is done once the filer's own ledger
+Event (`findings-filed` of kind `item_findings` and the item's id, by `ACTOR`) is recorded, in
+the same transaction as every entry filed from it, under a lock of the item, so a second pass, a
 restart or two kernels at once never make a second entry. Nothing a caller of the API can write
-marks an item done: not a backlog entry's spec, not an entry made beforehand under the id the
-filer derives (`entry_id`; the entry is then filed under another). A finding recorded both
-ways (re-raised and noticed) is one finding, by its key; one the review of a later fix's diff
-answered is not open. A pass that cannot write (the database away, an insert refused) files
-nothing for that item and leaves it to the next pass. Each entry's creation is recorded as the
-API's is (an AuditLog entry and a `create` ledger Event).
+marks an item done. A finding recorded both ways (re-raised and noticed) is one finding; one the
+review of a later fix's diff answered is not open. A pass that cannot write files nothing for
+that item and leaves it to the next pass. Each entry's creation is recorded as the API's is (an
+AuditLog entry and a `create` ledger Event).
 
-An entry carries the finding's key, kind and anchor (repository, file, line), the item's id and
-its pull request's URL, and never the reviewer's text (lead decision 12-08 on
-backlog-exposes-reviewer-secrets): a reviewer runs the branch's code, so the text can repeat a
-credential of any shape, and no title, spec, audit entry or ledger Event of the filer holds it.
-The key and the anchor go through the one redaction (which knows Sortyard's own tokens) and
-`opaque_masked`, which masks any long run of mixed letters and digits. The text stays on the
-source item, read through its findings; the worker brief of an item admitted from a filed entry
-reads it from there (`source_finding`), as untrusted data.
+An entry holds NO text the reviewer wrote (lead decision 12-08 12:42 PM ET, after the review of
+sy-review-findings-filed-2): no key, no file anchor, no title or outcome built from them. It
+holds only references: the source item, the review run (the reviewing stay's sequence), the
+finding's index in that review's `findings` or `noticed` (as GET /items/{id}/findings lists
+them), its kind as that path serves it (a blocking kind or none), and the item's pull request;
+its title and outcome are fixed text built from those. An item admitted from such an entry reads
+the finding through the source item's redacted findings path, in the same project only
+(`source_finding`), and its worker gets it in the brief's findings-as-data section.
 
 The pass is the kernel service's, beside `sortyard.lane.withdrawn`; it is not a counted kernel
 package (SY-DEC-010): it reads the records the kernel keeps and writes the backlog of the API.
@@ -37,25 +35,25 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
-import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any
 
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard.api import store
+from sortyard.api import handlers, store
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import store as kstore
 from sortyard.kernel.admission import ref_safe
-from sortyard.redaction import MASK
+
+BLOCKING = handlers.BLOCKING
 
 log = logging.getLogger(__name__)
 
 #: Who files the entries, on their AuditLog entries and ledger Events.
-ACTOR = {"kind": "system", "id": "review-findings-filer"}
+ACTOR = handlers.FINDING_FILER
 #: The ledger Event that records an item's findings filed (its object: this kind, the item's id,
 #: so the item's own history is untouched): the only proof an item is done.
 MARK, FILED = "item_findings", "findings-filed"
@@ -64,8 +62,6 @@ RANK_STEP = 1024.0
 TITLE_LIMIT = 200
 
 Connect = Callable[[], Any]
-#: The one redaction (sortyard.redaction.masked), handed in by the service.
-Mask = Callable[[Any], Any]
 
 # A stay that may hold a finding left open: a fix-diff record with an unanswered place, findings
 # noticed outside the scope, or a verify report's findings outside it (`open_findings` judges).
@@ -128,25 +124,30 @@ def _findings(value: Any) -> list[Mapping[str, Any]]:
 
 
 def _key(finding: Mapping[str, Any]) -> str:
+    """What makes two records of a finding one (its key, else its text): compared, never kept."""
     key = finding.get("key")
     return str(key) if key is not None and str(key).strip() else str(finding.get("text") or "")
 
 
-def shown_key(finding: Mapping[str, Any], mask: Mask) -> str:
-    """A finding's key as a backlog entry shows it: its key masked, or for one with no key a
-    name derived from its text (never the text itself)."""
-    key = finding.get("key")
-    if key is not None and str(key).strip():
-        return opaque_masked(str(mask(str(key))))
-    return "unkeyed-" + hashlib.sha256(_key(finding).encode()).hexdigest()[:12]
+def _sequence(stay: Mapping[str, Any] | None) -> int | None:
+    value = None if stay is None else stay.get("sequence")
+    return value if type(value) is int else None
+
+
+def _noticed_before(report: Mapping[str, Any]) -> int:
+    """How many of a review round's `noticed` (as GET /items/{id}/findings lists them) come
+    before the outcome's own: a verify report's in-scope notes."""
+    return len(_findings(report.get("noticed"))) if "fixed" in report else 0
 
 
 def open_findings(
     stays: Iterable[Mapping[str, Any]], scope: Any = None, repository: str = ""
 ) -> tuple[list[Mapping[str, Any]], int | None]:
     """The findings an item's stays (in order) recorded as left open, one per key, in the
-    order first recorded, each with how it was recorded (`unanswered` or `noticed`); and the
-    item's pull request number, the last one its stays name.
+    order first recorded, each with how it was recorded (`recorded`: `unanswered`, a place in
+    the review round's `findings`, or `noticed`, one in its `noticed`), the review round's run
+    (`run`: the reviewing stay's sequence, as GET /items/{id}/findings gives a round's) and its
+    `index` there; and the item's pull request number, the last one its stays name.
 
     A held review of a fix's diff a person's closing answer named (`closed.held`: waived,
     deferred, accepted) left nothing open: the item records what it held as closed. The
@@ -154,6 +155,7 @@ def open_findings(
     fix-diff-review): only those anchored outside the item's `scope` are filed."""
     stays = list(stays)
     handed: list[Mapping[str, Any]] = []  # the findings sent to the item's latest fix
+    handed_run: int | None = None  # the review round that sent them
     found: dict[str, dict[str, Any]] = {}
     pull: int | None = None
     area = scopes.of(scope, repository)
@@ -163,19 +165,23 @@ def open_findings(
         if type(held := _mapping(_mapping(stay.get("detail")).get("closed")).get("held")) is int
     }
 
-    def add(finding: Mapping[str, Any], how: str) -> None:
+    def add(finding: Mapping[str, Any], how: str, run: int | None, index: int) -> None:
         key = _key(finding)
         if key and key not in found:
-            found[key] = {**finding, "recorded": how}
-        elif key:  # recorded again: what the first record left out (a kind, an anchor) is added
+            found[key] = {**finding, "recorded": how, "run": run, "index": index}
+        elif key:  # recorded again: what the first record left out (a kind) is added
             found[key] = {**finding, **found[key]}
 
-    for stay in stays:
+    for n, stay in enumerate(stays):
         detail = _mapping(stay.get("detail"))
+        before = stays[n - 1] if n else None
+        after = stays[n + 1] if n + 1 < len(stays) else None
+        review = before if before is not None and before.get("state") == "reviewing" else None
         if type(detail.get("pull")) is int:
             pull = detail["pull"]
         if stay.get("state") == "fixing" and stay.get("from_state") == "reviewing":
             handed = _findings(detail.get("findings"))
+            handed_run = _sequence(review) if review is not None else _sequence(stay)
         if stay.get("sequence") in closed:  # a person closed what this held review recorded
             continue
         record = _mapping(detail.get("fix_diff"))
@@ -186,53 +192,37 @@ def open_findings(
                 found.pop(_key(handed[place]), None)
         for place in record.get("unanswered") or []:
             if type(place) is int and 0 <= place < len(handed):
-                add(handed[place], "unanswered")
+                add(handed[place], "unanswered", handed_run, place)
         # A verify report keeps its in-scope notes as `noticed` and what is outside the scope
-        # as `outside`: only the latter is filed. A full review's `noticed` is outside it.
+        # as `outside`: only the latter is filed. A full review's `noticed` is outside it. Its
+        # place is the one GET /items/{id}/findings gives it in the round's `noticed`.
         verify = any(k in detail for k in ("fixed", "new", "outside"))
-        for finding in _findings(detail.get("outside" if verify else "noticed")):
+        if verify and stay.get("state") == "reviewing":  # the round's own report
+            run = _sequence(stay)
+            offset = _noticed_before(detail)
+            offset += len(_findings(_mapping(_mapping(after).get("detail")).get("noticed")))
+        else:
+            run = _sequence(review) if review is not None else _sequence(stay)
+            offset = _noticed_before(_mapping(review.get("detail"))) if review else 0
+        for i, finding in enumerate(_findings(detail.get("outside" if verify else "noticed"))):
             if record and scopes.inside(area, repository, finding):
                 continue  # a fix-diff review's new in-scope note: not outside the scope
-            add(finding, "noticed")
+            add(finding, "noticed", run, offset + i)
     return list(found.values()), pull
 
 
-# A run of token characters long enough to be a credential (base64 or URL-safe base64).
-_RUN = re.compile(r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{24,}+")
-
-
-def opaque_masked(text: str) -> str:
-    """`text` with each long run of token characters that mixes upper and lower case letters and
-    digits (a token's shape, a commit id's or a path's not) replaced by the redaction's mask."""
-
-    def mask(match: re.Match[str]) -> str:
-        run = match.group(0)
-        mixed = (
-            any(c.isupper() for c in run)
-            and any(c.islower() for c in run)
-            and any(c.isdigit() for c in run)
-        )
-        return MASK if mixed else run
-
-    return _RUN.sub(mask, text)
-
-
-def anchor_masked(value: str) -> str:
-    """An anchor (a repository, a file) masked as `opaque_masked`, one path segment at a time: a
-    path's segments are its own (`src/APIv2/RequestRouterConfig.py` is kept), a long mixed run
-    within one is masked."""
-    return "/".join(opaque_masked(segment) for segment in value.split("/"))
+def kind_of(finding: Mapping[str, Any]) -> str | None:
+    """A finding's kind as the findings path serves it: a blocking kind, or none."""
+    kind = finding.get("kind")
+    return kind if kind in BLOCKING else None
 
 
 def entry_id(item: str, finding: Mapping[str, Any]) -> str:
-    """The backlog entry id of (item, finding): the same for the same pair, always."""
-    digest = hashlib.sha256(f"{item}\0{_key(finding)}".encode()).hexdigest()[:16]
+    """The backlog entry id of (item, review run, place): the same for the same, always."""
+    place = f"{item}\0{finding.get('run')}\0{finding.get('recorded')}\0{finding.get('index')}"
+    digest = hashlib.sha256(place.encode()).hexdigest()[:16]
     candidate = f"{item[:150].rstrip('.')}-finding-{digest}"
     return candidate if ref_safe(candidate) else f"finding-{digest}"
-
-
-def anchor_of(finding: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: finding[k] for k in ("repository", "file", "line") if finding.get(k) is not None}
 
 
 def pull_url(web: str, repository: str, number: int | None) -> str | None:
@@ -250,8 +240,8 @@ def web_of(api_url: str) -> str:
 class FindingFiler:
     """Files each finding a merged item left open as one backlog entry of its project."""
 
-    def __init__(self, connect: Connect, mask: Mask, web: str = "https://github.com") -> None:
-        self._connect, self._mask, self._web = connect, mask, web
+    def __init__(self, connect: Connect, web: str = "https://github.com") -> None:
+        self._connect, self._web = connect, web
 
     def run_pass(self) -> int:
         """One pass; how many entries were filed."""
@@ -346,39 +336,36 @@ class FindingFiler:
         if self._taken(conn, tenant, oid):  # made by someone else: filed under another id
             oid = f"finding-{secrets.token_hex(8)}"
         lane, repository, base = where
-        key = shown_key(finding, self._mask)
-        kind = finding.get("kind") if isinstance(finding.get("kind"), str) else None
-        anchor = {
-            k: anchor_masked(v) if isinstance(v, str) else v
-            for k, v in self._mask(anchor_of(finding)).items()
+        # References only (lead decision 12-08 on backlog-exposes-reviewer-secrets): no key,
+        # anchor or text the reviewer wrote, which can hold a credential of any shape. The
+        # finding stays on the source item, read through its redacted findings.
+        ref = {
+            "item_id": item,
+            "review_run": finding["run"],
+            "recorded": finding["recorded"],
+            "index": finding["index"],
+            "kind": kind_of(finding),
+            "pull_request": url,
         }
-        said = f"; anchored at {anchor}" if anchor else ""
-        # The reviewer's text is not kept here (lead decision 12-08 on
-        # backlog-exposes-reviewer-secrets): it can hold a credential of any shape, so it stays
-        # on the source item, read through its findings, and the brief of an item admitted from
-        # this entry reads it from there (`source_finding`).
         outcome = (
-            f"A review finding item {item} merged with open"
-            f" ({finding['recorded']}; pull request {url or 'unknown'}) is answered: the finding"
-            f" {json.dumps(key)}, kind {kind or 'none'}{said}. Its text is the source item's"
-            f" (GET /items/{item}/findings), not kept in the backlog."
+            f"Review finding {ref['index']} ({ref['recorded']}) of review run"
+            f" {ref['review_run']} of item {item}, which merged with it open (pull request"
+            f" {url or 'unknown'}; kind {ref['kind'] or 'none'}), is answered. The finding is"
+            f" the source item's: GET /items/{item}/findings."
         )
         spec = {
             "outcome": outcome,
             "acceptance": [
-                {"name": f"the finding {key} no longer holds", "test": "named when groomed"}
+                {
+                    "name": f"review finding {ref['index']} of item {item} no longer holds",
+                    "test": "named when groomed",
+                }
             ],
-            "finding": {
-                "item_id": item,
-                "pull_request": url,
-                "key": key,
-                "kind": kind,
-                "anchor": anchor,
-                "recorded": finding["recorded"],
-            },
+            "finding": ref,
         }
-        title = f"Review finding of {item}: {key}"[:TITLE_LIMIT]
-        source = f"finding:{item}:{key}"
+        title = f"Review finding {ref['index']} of item {item} (run {ref['review_run']})"
+        title = title[:TITLE_LIMIT]
+        source = f"finding:{item}:{ref['review_run']}:{ref['recorded']}:{ref['index']}"
         asked: dict[str, Any] = {
             "project_id": project,
             "source": source,
@@ -413,7 +400,7 @@ class FindingFiler:
             transition="create",
             before=None,
             after=after,
-            facts={"filed_from": {"item_id": item, "pull_request": url, "key": key}},
+            facts={"filed_from": {**ref, "project_id": project}},
             channel="system",
         )
         return oid
@@ -434,40 +421,49 @@ class FindingFiler:
 _FILED_FROM = (
     "SELECT doc->'facts'->'filed_from' FROM sortyard.event WHERE workspace_id = %s"
     " AND object_kind = 'backlog_entry' AND object_id = %s AND transition = 'create'"
-    " AND doc->'actor' = %s ORDER BY 1 LIMIT 1"
+    " AND doc->'actor' = %s ORDER BY seq LIMIT 1"
 )
+_PROJECT = "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s"
 
 
-def source_finding(connect: Connect, mask: Mask) -> Callable[[str, str], Mapping[str, Any] | None]:
-    """What an item admitted from an entry the filer made reads of its finding from the source
-    item: (tenant, item) to the finding (`item_id`, `key`, `kind`, `text` through the one
-    redaction), or None for an item not admitted from such an entry. The source item and the
-    key are the filer's own record of the entry's creation, which no caller of the API writes,
-    never the entry's (editable) spec."""
+def filed_from(conn: Any, tenant: str, entry: str) -> Mapping[str, Any] | None:
+    """The references the filer recorded when it made entry `entry` (its own `create` Event,
+    which no caller of the API writes), or None for an entry it did not make."""
+    row = conn.execute(_FILED_FROM, (tenant, entry, Jsonb(ACTOR))).fetchone()
+    found = _mapping(row[0] if row else None)
+    return found if isinstance(found.get("item_id"), str) else None
+
+
+def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] | None]:
+    """What an item admitted from an entry the filer made reads of its finding: (tenant, item)
+    to the filer's references and the finding as the source item's redacted findings path
+    (GET /items/{id}/findings) serves it, or None for an item not admitted from such an entry
+    or one in another project than its source item."""
 
     def lookup(tenant: str, item: str) -> Mapping[str, Any] | None:
         with connect() as conn:
-            row = conn.execute(_FILED_FROM, (tenant, item, Jsonb(ACTOR))).fetchone()
-            filed = _mapping(row[0] if row else None)
-            source, key = filed.get("item_id"), filed.get("key")
-            if not isinstance(source, str) or not isinstance(key, str):
+            ref = filed_from(conn, tenant, item)
+            if ref is None:
                 return None
-            columns = ("sequence", "state", "from_state", "detail")
-            stays = [
-                dict(zip(columns, each, strict=True))
-                for each in conn.execute(_STAYS, (tenant, source))
-            ]
-            spec_row = conn.execute(_spec_sql(conn), (tenant, source)).fetchone()
-        _, repository, _, scope = spec_row if spec_row is not None else (None, "", None, None)
-        for finding in open_findings(stays, scope, repository)[0]:
-            if shown_key(finding, mask) == key:
-                text = finding.get("text")
-                return {
-                    "item_id": source,
-                    "key": key,
-                    "kind": finding.get("kind") if isinstance(finding.get("kind"), str) else None,
-                    "text": str(mask(text)) if isinstance(text, str) else None,
-                }
-        return None
+            source = ref["item_id"]
+            mine = conn.execute(_PROJECT, (tenant, item)).fetchone()
+            theirs = conn.execute(_PROJECT, (tenant, source)).fetchone()
+            if mine is None or theirs is None or mine[0] != theirs[0]:
+                return None  # the same project only
+            with conn.cursor(row_factory=dict_row) as cursor:
+                rows = cursor.execute(handlers.FINDING_RUNS, (tenant, source)).fetchall()
+        rounds = handlers.finding_rounds(
+            [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
+        )
+        listed = "findings" if ref.get("recorded") == "unanswered" else "noticed"
+        served = None
+        for each in rounds:
+            if each.get("sequence") == ref.get("review_run") and each.get("kind") != "fix":
+                places = each.get(listed) or []
+                index = ref.get("index")
+                if type(index) is int and 0 <= index < len(places):  # its place in the list
+                    served = {"round": each.get("round"), "list": listed, **places[index]}
+        keys = ("item_id", "review_run", "recorded", "index", "kind", "pull_request")
+        return {**{k: ref.get(k) for k in keys}, "served": served}
 
     return lookup

@@ -363,9 +363,9 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
 
 def finding_filer(settings: Settings) -> FindingFiler:
     """Files the review findings an item merged with open in its project's backlog
-    (sy-review-findings-filed), their text through the one redaction."""
+    (sy-review-findings-filed), as references only: never a text the reviewer wrote."""
     connect = functools.partial(psycopg.connect, settings.conninfo)
-    return FindingFiler(connect, redaction.masked, web_of(settings.github_api_url))
+    return FindingFiler(connect, web_of(settings.github_api_url))
 
 
 def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
@@ -393,7 +393,7 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         policy=settings.decisions,
         ci_outage=github_actions_outage,
         tracer=tracer,
-        filed=source_finding(connect, redaction.masked),
+        filed=source_finding(connect),
     )
 
 
