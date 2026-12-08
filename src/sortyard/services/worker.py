@@ -163,6 +163,17 @@ from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
+# Where `clone` hands the sealing key to `agent` (R10: memory-backed storage the Job mounts in
+# those two containers only); a Job from before it names none, and the workspace is used.
+SEAL_DIR_ENV = "SORTYARD_SEAL_DIR"
+
+
+def _key_path(work: pathlib.Path) -> pathlib.Path:
+    """Where the key that seals the agent's result passes from `clone` to `agent`."""
+    sealed = os.environ.get(SEAL_DIR_ENV)
+    return pathlib.Path(sealed) / KEY if sealed else work / KEY
+
+
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 # The time the agent command is stopped, in UTC (the lead, 12-08 2:20 PM ET): an agent that
@@ -699,7 +710,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     record = {"before": before, "seen": seen, "key": key, "continued": continued}
     record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
     (state / RECORD).write_text(json.dumps(record))
-    _put(work / KEY, key)
+    _put(_key_path(work), key)
     return {"outcome": "cloned", "head": before}
 
 
@@ -1101,8 +1112,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
     _check_seal()
-    key = (work / KEY).read_text()
-    (work / KEY).unlink()
+    key = _key_path(work).read_text()
+    _key_path(work).unlink()
     limit, grace = _budget(brief, work)
     changes = ""
     with contextlib.suppress(FileNotFoundError):  # a fix's earlier rounds, which `clone` read

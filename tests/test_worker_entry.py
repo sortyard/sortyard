@@ -1725,6 +1725,29 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
     assert (repo / "work.txt").read_text() == "kept"
 
 
+def test_the_sealing_key_passes_through_the_seal_volume_never_the_workspace(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R10 (runner doctrine): the key that seals the agent's result goes from `clone` to `agent`
+    through the memory-backed seal volume, is gone once the agent has read it, and is never
+    written to the disk-backed workspace; the result is sealed and read as before."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    status, said = run_worker(
+        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:new.txt"))
+    )
+    assert status == 0 and json.loads(said)["outcome"] == "built", said
+    assert not (tmp_path / "job" / "work" / entry.KEY).exists()
+    assert not (tmp_path / "job" / "seal" / entry.KEY).exists()  # read and removed
+    # Where clone puts it: the seal directory the Job names, else (a Job from before) the work.
+    os.environ[entry.SEAL_DIR_ENV] = str(tmp_path / "s")
+    try:
+        assert entry._key_path(tmp_path / "w") == tmp_path / "s" / entry.KEY
+    finally:
+        del os.environ[entry.SEAL_DIR_ENV]
+    assert entry._key_path(tmp_path / "w") == tmp_path / "w" / entry.KEY
+
+
 def test_a_force_stopped_runs_work_is_recorded_lost_with_the_reason(tmp_path: pathlib.Path) -> None:
     """R5 (runner doctrine; the lead, 12-08 4:40 PM ET): an agent killed after its grace never
     ran its credential check, and no check outside the agent's reach exists yet (R10), so its

@@ -479,7 +479,7 @@ def worker_env(
     """Lay out a Job's directories under `root` and give the environment of the containers
     that hold the token (`clone`, `push`) and of the one that does not (`agent`)."""
     root.mkdir(parents=True, exist_ok=True)
-    for directory in ("work", "state"):
+    for directory in ("work", "state", "seal"):
         (root / directory).mkdir(exist_ok=True)
     (root / "brief.json").write_text(json.dumps(brief))
     shared = {
@@ -489,6 +489,8 @@ def worker_env(
         "SORTYARD_BRIEF": str(root / "brief.json"),
         "SORTYARD_WORKDIR": str(root / "work"),
         "SORTYARD_RESULT": str(root / "result.json"),
+        # The memory-backed volume `clone` hands the sealing key to `agent` through (R10).
+        "SORTYARD_SEAL_DIR": str(root / "seal"),
     }
     trusted = {**shared, "SORTYARD_STATE": str(root / "state")}
     # A lane secret the agent is meant to have: only the GitHub token is withheld.

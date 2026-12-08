@@ -159,6 +159,16 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
+# R10 (runner doctrine): the key that seals the agent's result is handed from `clone` to `agent`
+# in memory-backed storage only (never the disk-backed workspace), and the agent container runs
+# as a non-root user on a read-only root filesystem, with its scratch on volumes of its own.
+SEAL_DIR, SEAL_DIR_ENV = "/var/run/sortyard/seal", "SORTYARD_SEAL_DIR"
+SCRATCH = (("tmp", "/tmp"), ("var-tmp", "/var/tmp"))
+AGENT_SECURITY = {
+    "runAsNonRoot": True,
+    "readOnlyRootFilesystem": True,
+    "allowPrivilegeEscalation": False,
+}
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # The seal of the stored credential's write the Job was chosen on, and the seal the Secret holds
@@ -893,6 +903,8 @@ def manifest(
         {"name": "github", "mountPath": TOKEN_DIR, "readOnly": True},
         {"name": "state", "mountPath": STATE_DIR},
     ]
+    seal = {"name": "seal", "mountPath": SEAL_DIR}
+    scratch = [{"name": n, "mountPath": path} for n, path in SCRATCH]
 
     def envs(values: dict[str, str]) -> list[dict[str, str]]:
         return [{"name": name, "value": value} for name, value in values.items()]
@@ -954,8 +966,10 @@ def manifest(
         }
 
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
-    clone = container(CLONE, holds_token, trusted)
-    agent = container(AGENT, [*lane_secrets, limit_env], mounted)
+    seal_env = {"name": SEAL_DIR_ENV, "value": SEAL_DIR}
+    clone = container(CLONE, [*holds_token, seal_env], [*trusted, seal])
+    agent = container(AGENT, [*lane_secrets, limit_env, seal_env], [*mounted, seal, *scratch])
+    agent["securityContext"] = dict(AGENT_SECURITY)
     push = container(RESULT_CONTAINER, holds_token, trusted)
     pod = {
         "restartPolicy": "Never",
@@ -966,6 +980,8 @@ def manifest(
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
             *({"name": n, "emptyDir": {}} for n in ("work", "state")),
+            {"name": "seal", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+            *({"name": n, "emptyDir": {}} for n, _ in SCRATCH),
             *credential_volume,
         ],
     }
