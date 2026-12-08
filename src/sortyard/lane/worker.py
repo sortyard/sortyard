@@ -60,6 +60,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel import scope as scopes
+from sortyard.kernel import trace_ids
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,
@@ -93,6 +94,7 @@ from sortyard.lane.jobs import (
     TOKEN_KEY,
     Jobs,
     JobsError,
+    JobStatus,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -298,6 +300,29 @@ class Provider:
             elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
                 out.pop()
         return out, self.secrets
+
+
+class JobRecorder(Protocol):
+    """Keeps each Job attempt for its item's trace (`sortyard.lane.traces.JobTraces`)."""
+
+    def started(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        attempt: int,
+        job: str,
+        facts: Mapping[str, Any],
+    ) -> None: ...
+
+    def ended(
+        self, tenant: str, item: str, dispatch: int, attempt: int, status: JobStatus
+    ) -> None: ...
+
+
+def attempt_of(name: str, first: str) -> int:
+    """A dispatch's Job attempt: 0 for its first Job `first`, n for its n-th failover."""
+    return 0 if name == first else int(name.rpartition("-f")[2])
 
 
 class CredentialPool(Protocol):
@@ -932,8 +957,10 @@ class Launcher:
         credentials: CredentialPool | None = None,
         reviewed: Callable[[str, str, str], str | None] | None = None,
         reviewed_commit: Callable[[str, str], str | None] | None = None,
+        traced: JobRecorder | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         self._reviewed = reviewed  # the head an item's last review gave its verdict on
         # The commit the item's last verdict was on, from its record (trust T2): what a review
         # of a later head is told to review the diff since, however it came to be launched.
@@ -984,6 +1011,8 @@ class Launcher:
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+            if effort:  # shown on the Job's span (I123, traces), never relied on
+                made["effort"] = str(effort)
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
                 if credential := self._credential(provider, made["kinds"]):
@@ -1076,6 +1105,14 @@ class Launcher:
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 call = {**call, "detail": {**detail, "since": since}}  # a diff review (T2)
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
+        dispatch = int(call["dispatch"])
+        attempt = attempt_of(name, job_name(tenant, item, dispatch))
+        # The item's trace and this Job attempt's span in it (I123, traces): the Job prints
+        # them in its log, and the agent may parent spans of its own on them (TRACEPARENT).
+        made["trace"] = {
+            "trace_id": trace_ids.trace_id(tenant, item),
+            "span_id": trace_ids.span_id(tenant, item, "job", dispatch, attempt),
+        }
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
         job = manifest(
             name,
@@ -1091,6 +1128,11 @@ class Launcher:
             return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
+        if self._traced is not None:
+            harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
+            facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
+            facts["agent_seconds"] = made["agent_seconds"]
+            self._traced.started(tenant, item, dispatch, attempt, name, facts)
 
     def observe(self, stay: Payload) -> Payload | None:
         """The outcome of the stay (tenant, item, state, dispatch), once its Job has finished.
@@ -1118,6 +1160,10 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None:
             return None
+        if self._traced is not None:  # kept before a failover or a cleanup deletes it
+            dispatch = int(stay["dispatch"])
+            first = job_name(tenant, item, dispatch)
+            self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
@@ -1142,6 +1188,10 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def current(self, first: str) -> str:
+        """The dispatch's Job that runs now, or ran last: `first`, or its last failover."""
+        return self._current(first)
 
     def _current(self, first: str) -> str:
         """The dispatch's Job that runs now: `first`, or the last one it handed on to."""
@@ -1225,6 +1275,11 @@ def _left(deadline: Any, now: float) -> float | None:
 def _kept(job: Mapping[str, Any]) -> dict[str, Any]:
     """What a Job was made to run: argv, secrets, provider and model."""
     return dict(json.loads(job["metadata"].get("annotations", {}).get(CHOSEN, "{}")))
+
+
+def made_with(job: Mapping[str, Any]) -> dict[str, Any]:
+    """What the Job was made to run (its record): argv, secrets, provider, model, effort."""
+    return _kept(job)
 
 
 def _http_status(url: str, timeout: float) -> int:

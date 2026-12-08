@@ -930,7 +930,9 @@ def finish(step: subprocess.Popen[str], result: pathlib.Path) -> tuple[int, dict
         step.communicate(timeout=60)
     finally:
         step.kill()
-    return step.returncode, json.loads(result.read_text())
+    # The run's `stats` (I123, traces; tests/test_traces.py) are set aside, as run_worker does.
+    said = json.loads(result.read_text())
+    return step.returncode, {k: v for k, v in said.items() if k != "stats"}
 
 
 def test_push_does_not_act_before_the_entry_point_says_the_agent_command_ended(

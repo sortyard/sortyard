@@ -25,6 +25,13 @@ definitions:
   # that reads it is the rollback floor, pin this to the level before it.
   adoptLevel: ""
 
+# Each item's trace (owner intent I123, the traces addendum; src/sortyard/telemetry.py).
+observability:
+  # The OTLP/HTTP collector the kernel sends each item's trace to, e.g. SigNoz's ingest
+  # https://signoz.ts.noncelogic.com (OTEL_EXPORTER_OTLP_ENDPOINT on the kernel; the spans go to
+  # <endpoint>/v1/traces, OTLP's JSON encoding). Empty: tracing is off and no span is made.
+  otlpEndpoint: ""
+
 api:
   replicas: 1
   port: 8080
