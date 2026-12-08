@@ -594,6 +594,16 @@ class _Inputs:
                 return REQUESTED, request
 
 
+def _unknown_options(table: StateTable, state: State) -> tuple[str, ...]:
+    """The answers the decision a planner's unknown-need leads to lists for that cause, as
+    getItem and requestItemChange read them from the pinned table (a cause it does not name is
+    a limit's); empty when the table lists none for its decision."""
+    target = table.states.get(state.next.get(UNKNOWN_NEED, ""))
+    if target is None or not target.answers:
+        return ()
+    return tuple(target.answers.get(UNKNOWN_NEED, target.answers.get("limit", ())))
+
+
 async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
     rules = rules_of(table)
@@ -854,6 +864,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             **({"settled": list(settled)} if settled and state.owner == PLANNER_OWNER else {}),
             # And the needs a person asked a lane-file change for (add-to-set); none: no key.
             **({"added": list(added)} if added and state.owner == PLANNER_OWNER else {}),
+            # And the answers its pinned table's decision takes on unknown-need, which the
+            # planner publishes as the question's options; a table that lists none: no key.
+            **(
+                {"options": list(options)}
+                if state.owner == PLANNER_OWNER and (options := _unknown_options(table, state))
+                else {}
+            ),
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
