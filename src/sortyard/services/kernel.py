@@ -44,6 +44,8 @@ optional credentials.
                                               chart observability.otlpEndpoint). Unset: none
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT          the traces URL in full, instead
   OTEL_EXPORTER_OTLP_HEADERS                  headers sent with each export (k=v,k=v)
+  SORTYARD_OTLP_PROXY                         an HTTP proxy the exports alone go through (chart
+                                              observability.otlpProxy)
 
 The worker configuration file says how workers run in this deployment
 (`sortyard.lane.worker.WorkerConfig`):
@@ -205,6 +207,7 @@ class Settings:
     # sent with it (which may hold a collector's key); no endpoint: tracing is off.
     otlp_endpoint: str | None = None
     otlp_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    otlp_proxy: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -266,6 +269,7 @@ class Settings:
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
             otlp_endpoint=telemetry.endpoint_of(env),
             otlp_headers=telemetry.headers_of(env),
+            otlp_proxy=telemetry.proxy_of(env),
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:
@@ -379,7 +383,12 @@ async def serve(
     """Run the worker, the observer loop and the log collector's loop (paced by
     `collect_sleep`) until `stop` is set (0) or one of them ends (1)."""
     tracer = (
-        telemetry.Tracer(SERVICE, settings.otlp_endpoint, headers=settings.otlp_headers)
+        telemetry.Tracer(
+            SERVICE,
+            settings.otlp_endpoint,
+            headers=settings.otlp_headers,
+            proxy=settings.otlp_proxy,
+        )
         if settings.otlp_endpoint
         else None
     )

@@ -31,6 +31,9 @@ observability:
   # https://signoz.ts.noncelogic.com (OTEL_EXPORTER_OTLP_ENDPOINT on the kernel; the spans go to
   # <endpoint>/v1/traces, OTLP's JSON encoding). Empty: tracing is off and no span is made.
   otlpEndpoint: ""
+  # An HTTP proxy the kernel's exports alone go through (SORTYARD_OTLP_PROXY), e.g. the install's
+  # tailnet node when the collector is reached only over the tailnet. Empty: sent directly.
+  otlpProxy: ""
 
 api:
   replicas: 1
