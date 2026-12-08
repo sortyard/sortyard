@@ -15,6 +15,7 @@ import asyncio
 import json
 import pathlib
 from collections.abc import Callable
+from typing import Any
 
 from sortyard.lane import worker as lane_worker
 from sortyard.services import worker as entry
@@ -88,10 +89,12 @@ def test_a_whole_result_that_cannot_be_read_goes_to_a_person(tmp_path: pathlib.P
         # The cause is named on the review's run as it closed, a fault of the pipeline.
         # (Item reads withhold stored reasons, audit S1: the record is read where it is kept.)
         with w.connect() as conn:
-            (kept,) = conn.execute(
+            row = conn.execute(
                 "SELECT detail FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
                 " AND state = 'reviewing'"
             ).fetchone()
+        assert row is not None
+        (kept,) = row
         assert "has no full-result line" in json.dumps(kept), kept
         assert "pipeline" in json.dumps(kept), kept
 
@@ -131,21 +134,17 @@ def test_the_worker_prints_the_whole_result_and_names_its_digest() -> None:
 def test_a_result_that_names_a_malformed_whole_one_is_unreadable() -> None:
     """Only a result with no `full` at all is read as it is: a `full` that is not a well-formed
     digest goes to a person like a whole result that cannot be read."""
-    from sortyard.lane.worker import RESULT_UNREADABLE, Launcher
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.lane.worker import Launcher
 
     reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [{"key": "k"}]}}
     stay = {"tenant": "t", "item": "i", "dispatch": 1, "state": "reviewing",
             "detail": {"outcomes": ["findings", RESULT_UNREADABLE]}}  # fmt: skip
-    seen = Launcher._whole(
-        _Bare(),
-        stay,
-        "job",
-        json.dumps({**reply, "full": None}),
-        reply,  # type: ignore[arg-type]
-    )
+    bare: Any = _Bare()
+    seen = Launcher._whole(bare, stay, "job", json.dumps({**reply, "full": None}), reply)
     assert seen["outcome"] == RESULT_UNREADABLE
     assert "well-formed digest" in seen["detail"]["reason"]
-    plain = Launcher._whole(_Bare(), stay, "job", json.dumps(reply), reply)  # type: ignore[arg-type]
+    plain = Launcher._whole(bare, stay, "job", json.dumps(reply), reply)
     assert plain is reply
 
 
