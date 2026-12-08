@@ -17002,6 +17002,34 @@
                             "need": {
                               "type": "string",
                               "pattern": "^[a-z0-9][a-z0-9@_.:-]{0,63}$"
+                            },
+                            "fix_diff": {
+                              "description": "A review of a fix's diff held for a person (rule fix-diff-review): how many findings were sent to the fix (`earlier`), and the places among them of those the review found answered and unanswered. Numbers only.",
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "earlier": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "minimum": 0
+                                },
+                                "answered": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  }
+                                },
+                                "unanswered": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  }
+                                }
+                              }
                             }
                           }
                         }

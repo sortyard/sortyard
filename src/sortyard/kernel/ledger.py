@@ -92,6 +92,17 @@ def _timestamp(value: str) -> str:
 _WHEN_GIVEN = ("owner", "limit", "outcome", "default", "action", "decision", "request")
 
 
+def _fix_diff(detail: Any) -> dict[str, Any]:
+    record = detail.get("fix_diff") if isinstance(detail, Mapping) else None
+    if not isinstance(record, Mapping):
+        return {}
+    places = {
+        k: [n for n in record.get(k) or [] if type(n) is int] for k in ("answered", "unanswered")
+    }
+    earlier = record.get("earlier")
+    return {"fix_diff": {"earlier": earlier if type(earlier) is int else None, **places}}
+
+
 def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
     """The ledger Event (spec/event.schema.json, less the seq the ledger assigns) of a transition.
 
@@ -108,6 +119,9 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
         **{key: transition[key] for key in ("left_open",) if key in transition},
+        # What a review of a fix's diff recorded of the findings sent to the fix (rule
+        # fix-diff-review): the places of those answered and unanswered, numbers only.
+        **_fix_diff(transition.get("detail")),
         "lifecycle": {"record_type": LIFECYCLE_RECORD_TYPE, "kind": lifecycle_kind(transition)},
     }
     return {

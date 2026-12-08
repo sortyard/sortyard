@@ -31,7 +31,7 @@ def test_a_waive_of_a_held_review_of_a_fix_merges_the_item_without_another_revie
         actions = {
             "build": "commit:feature.txt",
             "fix": "commit:fix.txt",
-            "review": "review-reraise",
+            "review": "review-introduce-security",
         }
         async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
@@ -44,7 +44,9 @@ def test_a_waive_of_a_held_review_of_a_fix_merges_the_item_without_another_revie
                 item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
                 assert "waive" in item["question"]["answers"], item["question"]
                 sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                reply = w.api.ws(
+                    "POST", "/items/ITEM-1/requests", "admin", sent
+                )  # a security finding
                 assert reply.status in (200, 201, 202), reply.body
                 await drive(w, service, lambda: _state(w) in {"merged", "withdrawn"}, "merged")
             finally:

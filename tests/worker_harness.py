@@ -187,6 +187,14 @@ elif action in ("review-nitpick", "review-reraise"):
     key = "keep-me" if action == "review-reraise" else f"nit-{head}"
     print(json.dumps({"verdict": "findings", "findings": [
         {"key": key, "text": f"Something more to change at {head}.", "kind": "other"}]}))
+elif action == "review-introduce-security":
+    # The first review finds one ordinary thing; a review of the fix's diff finds a security
+    # problem the fix itself introduced (a key the fix was never sent).
+    handed = brief()
+    found = ({"key": "leak", "text": "The fix logs a token.", "kind": "security"}
+             if "fix-diff-review" in handed.get("text", "") else
+             {"key": "keep-me", "text": "Something to change.", "kind": "other"})
+    print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action.startswith("say-wait:"):
