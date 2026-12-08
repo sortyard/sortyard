@@ -94,12 +94,14 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         # Each container's exit status is read with the result's message (fail-fast).
         exits = {"agent": 3, "push": 0}
         # And why the Job failed, as its Failed condition says (shown on its trace: I123).
-        failed = JobStatus(FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded")
+        # And each container's own termination message (the agent's: its credential-use record).
+        said = {"agent": "", "push": '{"outcome":"built"}'}
+        failed = JobStatus(FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded", said)
         assert jobs.status("sy-one-2") == failed
         jobs.delete("sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0})
+        done = JobStatus(SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0}, "", said)
         assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
