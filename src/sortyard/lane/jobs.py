@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
@@ -60,10 +60,12 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`) and its result container's message."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message, and
+    the exit status of each of its pod's containers that has ended (`exits`, by name)."""
 
     phase: str
     message: str = ""
+    exits: dict[str, int] = field(default_factory=dict)
 
 
 class Jobs(Protocol):
@@ -225,12 +227,19 @@ class KubeJobs:
         phase = _phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
+        message, exits = "", {}
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
-                if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""))
-        return JobStatus(phase)
+                if not isinstance(terminated, Mapping):
+                    continue
+                if type(code := terminated.get("exitCode")) is int:
+                    exits[str(container.get("name"))] = code
+                if container.get("name") == RESULT_CONTAINER:
+                    message = str(terminated.get("message") or "")
+            if exits:
+                break  # one pod per Job (backoffLimit 0)
+        return JobStatus(phase, message, exits)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

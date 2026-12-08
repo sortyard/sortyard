@@ -28,7 +28,7 @@ from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
-from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
+from sortyard.kernel.item import ENDED, register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
@@ -579,8 +579,13 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "dropped": 0,
             },
         }
-        assert launcher.observe(keyless) is None
-        assert launcher.observe(cut) is None
+        # Neither can be used, and nothing more will come from a Job that ended: the stay
+        # ends now (ENDED, with why), not at its limit.
+        for unusable in (keyless, cut):
+            said = launcher.observe(unusable)
+            assert said is not None and said["outcome"] == ENDED
+            # It succeeded and only its report is unusable: dispatched again at once.
+            assert said["detail"]["route"] == "retry" and "can use" in said["detail"]["reason"]
         assert w.job_secrets() == []
     for blank in ("", "   ", None, 7):
         assert (
@@ -669,7 +674,9 @@ def test_a_capacity_result_with_a_long_reset_fits_the_termination_message(
 
 
 def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None:
-    """A failed Job gives no reply and its per-job secret is deleted."""
+    """A Job that ended without a usable result reports ENDED, at once and on every look, so
+    the stay ends now; a Job that is gone gives no reply (its limit applies). Every per-job
+    secret is deleted."""
     with world() as w:
         launcher = w.launcher()
         deadline, crashed, vanished, wrong = (
@@ -685,15 +692,56 @@ def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None
         w.cluster.finish(job_name(TENANT, "ITEM-4", 3), result("built"), 1)
         w.cluster.vanish(job_name(TENANT, "ITEM-3", 3))
         assert job_name(TENANT, "ITEM-3", 3) in w.job_secrets()  # left behind by the cluster
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
-        assert w.job_secrets() == []
-        # Asked again (the stay is still open until its limit passes): still nothing, no error.
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
+        for _ in range(2):  # asked again (the report may be read late): the same, no error
+            for made in (deadline, crashed, wrong):
+                said = launcher.observe(made)
+                assert said is not None and said["outcome"] == ENDED, made
+                assert (
+                    said["detail"]["route"] == "failure"
+                    and "ended failed" in said["detail"]["reason"]
+                )
+            assert launcher.observe(vanished) is None
+            assert w.job_secrets() == []
         # A stay whose Job was never launched is the same as a vanished one.
         assert launcher.observe(call("ITEM-9", "building", 3)) is None
         assert len(w.tokens.minted) == 4
+
+
+def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_message() -> None:
+    """Owner, 2026-12-08: once a Job has terminated the stay ends at once, read from the Job's
+    status and its containers' exit statuses. A message that is missing or cut: a Job that
+    succeeded is dispatched again (route retry); anything else takes the table's failure route.
+    A readable result is taken when push exited 0, even if another container failed the Job."""
+    takes = {"outcomes": ["built", "no-change", "unproven", "unrunnable"]}
+    with world() as w:
+        launcher = w.launcher()
+        stays = [call(f"ITEM-{n}", "building", 3, detail=takes) for n in range(1, 6)]
+        for n, made in enumerate(stays, 1):
+            w.repositories[f"ITEM-{n}"] = "walwarden/infra"  # its lane declares proof
+            launcher.launch(made)
+        names = [job_name(TENANT, f"ITEM-{n}", 3) for n in range(1, 6)]
+        pod = w.cluster.get("job", names[0])["spec"]["template"]["spec"]
+        assert len(pod["initContainers"]) + len(pod["containers"]) == 4
+        long = result("built", proof=[{"output": "x" * 4000}])
+        assert len(long.encode()) > 3072
+        # 1: succeeded, the report cut at the kubelet's 3072-byte share.
+        w.cluster.finish(names[0], long)
+        # 2: another container exited 1, push exited 0 with a report: read it.
+        w.cluster.finish(names[1], result("unproven"), exits={"proof": 1})
+        # 3: the same, push says built with no proof: never built.
+        w.cluster.finish(names[2], result("built"), exits={"proof": 1})
+        # 4: the Job failed and push's report is cut.
+        w.cluster.finish(names[3], long, exits={"proof": 1})
+        # 5: push itself failed.
+        w.cluster.finish(names[4], '{"outcome":"failed","reason":"x"}', 1)
+        said = [launcher.observe(made) for made in stays]
+    assert said[0] is not None and said[0]["outcome"] == ENDED
+    assert said[0]["detail"]["route"] == "retry" and "cut short" in said[0]["detail"]["reason"]
+    assert said[1] is not None and said[1]["outcome"] == "unproven"
+    assert said[2] is not None and said[2]["outcome"] != "built"
+    for other in said[3:]:
+        assert other is not None and other["outcome"] == ENDED
+        assert other["detail"]["route"] == "failure"
 
 
 def test_the_probes_exercise_a_named_secret_a_named_service_and_the_worker_image() -> None:

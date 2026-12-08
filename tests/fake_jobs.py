@@ -27,6 +27,7 @@ import re
 import threading
 import urllib.parse
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -447,22 +448,33 @@ class FakeCluster:
                         missing.append(f"secret {ref['name']} key {ref['key']}")
             return missing
 
-    def finish(self, job: str, message: str, exit_code: int = 0, container: str = "push") -> None:
+    def finish(
+        self,
+        job: str,
+        message: str,
+        exit_code: int = 0,
+        container: str = "push",
+        exits: Mapping[str, int] | None = None,
+    ) -> None:
         """The Job's pod ran: `container` ended with this exit status and termination message,
-        the others with success and none.
+        the others with the status `exits` gives them (success by default) and none.
 
-        As the kubelet does, the message is cut at 4096 bytes. A pod that mounts something
-        that does not exist never starts, so finishing it is a mistake of the test's subject.
+        As the kubelet does, the message is cut at the container's share: 4096 bytes at most,
+        and 12 KiB across the pod's containers, init containers included, shared equally. A
+        pod that mounts something that does not exist never starts, so finishing it is a
+        mistake of the test's subject.
         """
         with self._lock:
             assert not self.unstartable(job), f"the pod cannot start: {self.unstartable(job)}"
             pod = self._pod_of(job)
             names = [made["name"] for made in pod["spec"]["containers"]]
             assert container in names, f"the pod has no container {container}: {names}"
-            cut = message.encode()[:4096].decode(errors="ignore")
+            count = len(pod["spec"].get("initContainers", ())) + len(names)
+            cut = message.encode()[: min(4096, 12288 // count)].decode(errors="ignore")
+            others = dict(exits or {})
 
             def ended(made: dict[str, Any]) -> dict[str, Any]:
-                code = exit_code if made["name"] == container else 0
+                code = exit_code if made["name"] == container else others.get(made["name"], 0)
                 terminated = {"exitCode": code, "reason": "Completed" if code == 0 else "Error"}
                 if made["name"] == container:
                     terminated["message"] = cut
@@ -475,8 +487,9 @@ class FakeCluster:
                     "state": {"terminated": terminated},
                 }
 
+            all_codes = [exit_code, *others.values()]
             pod["status"] = {
-                "phase": "Succeeded" if exit_code == 0 else "Failed",
+                "phase": "Succeeded" if not any(all_codes) else "Failed",
                 "initContainerStatuses": [
                     ended(made) for made in pod["spec"].get("initContainers", ())
                 ],
@@ -486,7 +499,7 @@ class FakeCluster:
             failed = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
             self.objects[("job", job)]["status"] = (
                 {"succeeded": 1, "conditions": [done]}
-                if exit_code == 0
+                if not any(all_codes)
                 else {"failed": 1, "conditions": [failed]}
             )
 

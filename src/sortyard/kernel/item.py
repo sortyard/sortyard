@@ -350,6 +350,12 @@ LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking 
 RUNNING = "running"  # its answer when a run is in progress: not late (a `running` table)
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
+# An owner's report that its work ended with no outcome the state can use (a worker Job that
+# ended, failed or with a result that could not be read): the stay ends now, and the table's
+# default (a retry, then the decision) applies at once instead of after the whole limit. Only
+# an observer that knows the work has ended sends it; a history without one
+# replays unchanged.
+ENDED = "@ended"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -538,7 +544,7 @@ class _Inputs:
                 and received.get("dispatch") in (None, dispatch)
             ):
                 outcome = _outcome(received)
-                if outcome is not None and outcome[0] in state.next:
+                if outcome is not None and (outcome[0] in state.next or outcome[0] == ENDED):
                     return outcome
             request = self._new_request(received)
             if request is not None:
@@ -863,6 +869,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             break
         if outcome is None and probing:
             outcome = await inputs.next(state, dispatch, deadline)
+        ended = None
+        if outcome is not None and outcome[0] == ENDED:
+            # The work ended with nothing this state can use: the stay ends now, by the table's
+            # default, as at its limit when only its report was lost (route "retry"), else as an
+            # owner that failed.
+            route = outcome[1].get("route")
+            ended, outcome = str(outcome[1].get("reason") or "ended")[:500], None
+            cause = "limit" if route == "retry" else "owner-failed"
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
@@ -880,6 +894,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "outcome": unknown,
                 "default": default.text,
                 "action": default.action,
+                **({"ended": ended} if ended is not None else {}),
             }
             state = table.state(_apply_default(state, default, retries_used))
         else:

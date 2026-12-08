@@ -25,6 +25,7 @@ from sortyard.engine.testing import TestClock, local_engine, time_skipping_engin
 from sortyard.kernel import item as current_item
 from sortyard.kernel import policy
 from sortyard.kernel.item import (
+    ENDED,
     INPUT_SIGNAL,
     register,
     send_outcome,
@@ -826,6 +827,38 @@ def test_a_wait_on_another_need_still_takes_its_default_when_its_limit_passes() 
 
     assert asyncio.run(scenario())["state"] == "merged"
     assert [q["cause"] for q in fakes.questions] == ["limit"] * 4
+
+
+def test_a_terminated_job_ends_the_stay_at_once_by_the_tables_default() -> None:
+    """Owner, 2026-12-08: once the work has ended with nothing the state can use (ENDED), the
+    stay does not wait out its limit. A lost report (route retry) takes the default at once as
+    the limit would (building: dispatched again); anything else (route failure) takes it as a
+    failed owner. No clock moves: nothing waits for the hour."""
+    withdraw = {"answer": "withdraw", "reverse": "admit it again"}
+    fakes = Fakes(script={"building": [SILENT, SILENT]}, decisions=[withdraw])
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "building")
+            assert len(fakes.calls_for("building")) == 1
+            lost = {"reason": "push's report was cut", "route": "retry"}
+            await send_outcome(k.engine, identifier, state="building", outcome=ENDED, detail=lost)
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("building")),
+                lambda calls: len(calls) == 2,
+                "the build dispatched again at once",
+            )
+            failed = {"reason": "the Job failed", "route": "failure"}
+            await send_outcome(k.engine, identifier, state="building", outcome=ENDED, detail=failed)
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "withdrawn"
+    ended = [e for e in fakes.events if e.get("from_state") == "building" and e.get("ended")]
+    assert [(e["cause"], e["state"], e["ended"]) for e in ended] == [
+        ("limit", "building", "push's report was cut"),
+        ("owner-failed", "decision", "the Job failed"),
+    ]
 
 
 def test_an_outcome_the_state_does_not_know_waits_out_the_limit_then_gets_the_default() -> None:

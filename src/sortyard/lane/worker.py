@@ -75,6 +75,7 @@ from sortyard.kernel.capabilities import (
 from sortyard.kernel.item import (
     BLOCKING,
     CHECK_LOG,
+    ENDED,
     FLAT_LOGS,
     UNRELATED,
     VERDICTS,
@@ -770,6 +771,20 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     return {**reply, "detail": detail}
 
 
+def _ended(reason: str, route: str) -> Payload:
+    """The report of a Job that ended with nothing its state can use (`item.ENDED`): `route`
+    is "retry" (it succeeded and only its report was lost) or "failure"."""
+    return {"outcome": ENDED, "detail": {"reason": reason[:500], "route": route}}
+
+
+def _parses(message: str) -> bool:
+    try:
+        json.loads(message)
+    except ValueError:
+        return False
+    return True
+
+
 def outcome_of(
     state: str,
     message: str,
@@ -1136,9 +1151,11 @@ class Launcher:
 
         While the Job runs there is no outcome; its token is replaced when it is older than
         the configured age, so a long Job pushes with a live one. When the Job has ended or
-        is gone its per-job secret is deleted, every time this is called, and a Job that
-        failed, vanished or reported something the state cannot use gives nothing: the
-        state's limit and default apply.
+        is gone its per-job secret is deleted, every time this is called. A Job that is gone
+        gives nothing (the state's limit and default apply). A Job that ended and failed, or
+        succeeded with a result that cannot be read or that the state cannot use (a message
+        the kubelet cut, say), gives `ENDED` with the reason: nothing more will come from it,
+        so the stay ends now and the table's default applies at once, not at the limit.
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
@@ -1153,15 +1170,33 @@ class Launcher:
                 self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         self._jobs.delete_secret(name)
-        if status is None or status.phase != SUCCEEDED:
+        if status is None:
             return None
+        # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
+        # message is read when push itself exited 0 (another container may have failed the
+        # Job), or, with no exit statuses to read, when the Job succeeded.
+        pushed = status.exits.get(RESULT_CONTAINER)
+        readable = pushed == 0 or (pushed is None and status.phase == SUCCEEDED)
         commands = None
         if MODES.get(state) in (BUILD, FIX):  # the proof commands the lane declares (T1)
             work = self._lookup(tenant, item)
             declared = work.lane.repositories.get(work.repository)
             proof = declared.proof if declared is not None else None
             commands = {} if proof is None else {"tests": proof.tests, "system": proof.system}
-        reply = outcome_of(state, status.message, self._clock(), stay.get("detail"), commands)
+        reply = None
+        if readable:
+            reply = outcome_of(state, status.message, self._clock(), stay.get("detail"), commands)
+        if reply is None:
+            size = len(status.message.encode())
+            said = "" if _parses(status.message) else ", not JSON: cut short?"
+            exits = dict(sorted(status.exits.items()))
+            why = (
+                f"the Job {name} ended {status.phase} (exit statuses {exits})"
+                f" with no result {state} can use ({size} bytes{said})"
+            )
+            # A Job that succeeded lost only its report: it is dispatched again at once (the
+            # table's retry). Anything else takes the table's failure route.
+            return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
         if reply is not None and reply["outcome"] == CAPACITY:
