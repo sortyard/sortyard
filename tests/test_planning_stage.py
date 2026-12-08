@@ -744,10 +744,11 @@ def test_admission_leaves_an_undeclared_need_to_a_planning_stage_only() -> None:
     assert reasons(shipped(), repository="walwarden/elsewhere") == ["undeclared-need"]
 
 
-def test_a_worker_s_missing_need_is_a_name_and_an_item_read_withholds_any_other_text() -> None:
-    """A worker's missing-dependency names a need of the lane file's kinds in the shape of a
-    name; free text, or a bare credential-shaped value, is no outcome. An item read serves a
-    stored need only as such a name and withholds anything else."""
+def test_a_worker_s_missing_need_is_a_need_and_an_item_read_withholds_any_but_a_name() -> None:
+    """A worker's missing-dependency names a need of the lane file's kinds (what Need.parse
+    takes), whatever its shape: a long program name or a dated path is a need, and sends the
+    item to its wait. Free text is no outcome. An item read serves a stored need only in the
+    shape of a name and withholds anything else, a bare credential-shaped value among them."""
     head = "a" * 40
     takes = {"outcomes": sorted(shipped().state("building").next)}
 
@@ -755,18 +756,31 @@ def test_a_worker_s_missing_need_is_a_name_and_an_item_read_withholds_any_other_
         message = json.dumps({"outcome": MISSING, "head": head, "need": need, "output": "x"})
         return outcome_of("building", message, 0.0, takes)
 
-    assert reported("tool:ssh")["detail"]["need"] == "tool:ssh"
-    assert reported("credential:DEPLOY_KEY")["detail"]["need"] == "credential:DEPLOY_KEY"
     bare = "q8ZxV2mN7pL4kR9tW3yB6cD1"  # a synthetic bare credential value
-    for leaky in (
-        bare,
+    for valid in (
+        "tool:ssh",
+        "credential:DEPLOY_KEY",
+        "tool:configurationgenerator",
+        "data:/var/lib/tool/2026-12-08/output-v2",
         f"tool:{bare}",
-        "credential:ghp_" + "A" * 36,
+    ):
+        found = reported(valid)
+        assert found is not None and found["detail"]["need"] == valid, valid
+    for text in (
+        bare,
         "secret:token=hunter2",
         "tool:ssh please use password hunter2",
-        "data:/tmp/3f2a9b1c-4d5e-6f70-8192-a3b4c5d6e7f8",
+        "",
+        "tool:" + "a" * 300,
     ):
-        assert reported(leaky) is None, leaky
+        assert reported(text) is None, text
+    served = handlers.redacted(
+        {
+            "need": "tool:configurationgenerator",
+            "needs": ["data:/var/lib/tool/2026-12-08/output-v2"],
+        }
+    )
+    assert served == {"need": handlers.NEED_WITHHELD, "needs": [handlers.NEED_WITHHELD]}
     served = handlers.redacted(
         {"need": f"tool:{bare}", "needs": ["tool:ssh", bare], "question": {"need": NEED}}
     )
@@ -775,3 +789,158 @@ def test_a_worker_s_missing_need_is_a_name_and_an_item_read_withholds_any_other_
         "needs": ["tool:ssh", handlers.NEED_WITHHELD],
         "question": {"need": NEED},
     }
+
+
+async def _planned(planner: Planner, item: str, dispatch: int) -> Mapping[str, Any]:
+    call = {"tenant": TENANT, "item": item, "state": "planning", "dispatch": dispatch}
+    return await asyncio.to_thread(planner.plan, call)
+
+
+def _planner(world: World, gaps: InMemoryGapRegistry) -> Planner:
+    return Planner(
+        prerequisites=world.prerequisites,
+        lookup=world.lookup,
+        probes=dict.fromkeys(KINDS, world.probe),
+        gaps=gaps,
+    )
+
+
+def test_a_need_a_build_found_is_still_asked_about_on_a_retry_and_after_a_declared_gap_closes() -> (
+    None
+):
+    """The gap item of an undeclared need a build found is the record that the item lacks it:
+    planning keeps the item linked to it, so a retry of the same planning dispatch asks about it
+    again, and so does planning again after a failing declared need's gap item closes."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    undeclared = UNKNOWN[0]
+    world.tasks["ITEM-10"] = ()
+    found = gaps.open_or_link(
+        tenant=TENANT, lane=LANE.name, need=undeclared, resolver="platform", output="x",
+        item="ITEM-10",
+    )  # fmt: skip
+    gaps.close(found.id)
+
+    async def scenario() -> None:
+        first = await _planned(planner, "ITEM-10", 5)
+        again = await _planned(planner, "ITEM-10", 5)  # the engine retried the step
+        for planned in (first, again):
+            assert planned["outcome"] == UNKNOWN_NEED and planned["detail"]["needs"] == [undeclared]
+        # A declared need fails as well: the item waits on its gap item, and still lacks the
+        # undeclared one when that gap item closes.
+        world.tasks["ITEM-10"] = (SECRET,)
+        world.findings[SECRET] = DENIED
+        held = await _planned(planner, "ITEM-10", 7)
+        assert held["outcome"] == "gap" and held["detail"]["needs"] == [SECRET]
+        (opened,) = [gap for gap in gaps.all() if gap.open]
+        gaps.close(opened.id)
+        world.findings[SECRET] = OK
+        back = await _planned(planner, "ITEM-10", 9)
+        assert back["outcome"] == UNKNOWN_NEED and back["detail"]["needs"] == [undeclared]
+
+    asyncio.run(scenario())
+    assert undeclared not in world.probed and world.unscripted == []
+
+
+def test_an_add_to_set_wait_whose_own_gap_item_closed_untold_returns_to_planning() -> None:
+    """add-to-set opens a gap item for the lane-file change; when it closes and the close is not
+    told (or the wait is dispatched again), the wait returns the item to planning instead of
+    opening another. A closed gap item from before the answer does not stand for it."""
+    world = World()
+    gaps = InMemoryGapRegistry()
+    planner = _planner(world, gaps)
+    undeclared = UNKNOWN[0]
+    world.tasks["ITEM-11"] = ()
+    before = gaps.open_or_link(
+        tenant=TENANT, lane=LANE.name, need=undeclared, resolver="platform", output="x",
+        item="ITEM-11",
+    )  # fmt: skip
+    gaps.close(before.id)
+    question = {
+        "cause": "request",
+        "request": {"id": "r9", "answer": "add-to-set", "via": policies.CHECKED},
+        "detail": {"need": NEED, "question": {"outcome": UNKNOWN_NEED, "detail": {
+            "lane": LANE.name, "need": undeclared, "needs": [undeclared]}}},
+    }  # fmt: skip
+    detail = policies.detail(question, "add-to-set")
+    assert detail is not None and "(request r9)" in detail["output"]
+    call = {"tenant": TENANT, "item": "ITEM-11", "state": "waiting", "detail": detail}
+    assert planner.wait(call) is None
+    (own,) = [gap for gap in gaps.all() if gap.open]
+    assert own.id != before.id and own.items == ("ITEM-11",)
+    assert planner.wait(call) is None  # a retry while it is open opens nothing more
+    gaps.close(own.id)  # closed, and the close never reached the item
+    replied = planner.wait(call)
+    assert replied is not None and replied["outcome"] == "closed"
+    assert len(gaps.all()) == 2  # no replacement was opened
+
+
+def test_a_fix_stopped_by_an_undeclared_need_and_re_scoped_carries_only_what_the_answer_carries() -> (  # noqa: E501
+    None
+):
+    """re-scope of an undeclared need's question carries the findings requestItemChange chose by
+    the new scope (`carries`, their places), and none when it chose none: the fix it starts is
+    handed no finding the new scope left out."""
+    grave = {"key": "k1", "kind": "security", "file": "docs/leak.md", "text": "a token"}
+    inside = {"key": "k2", "file": "src/app.py", "text": "in scope"}
+    outside = {"key": "k3", "file": "docs/guide.md", "text": "out of scope"}
+    undeclared = UNKNOWN[0]
+
+    def run(carries: list[int]) -> list[Mapping[str, Any]]:
+        world = World()
+        review = {"outcome": "findings",
+                  "detail": {"finding": "k1", "findings": [grave, inside, outside]}}  # fmt: skip
+        world.replies["reviewing"] = [review]
+        found = {"outcome": MISSING, "detail": {"need": undeclared, "output": "no such secret"}}
+        world.replies["fixing"] = [found, None]
+
+        async def scenario() -> None:
+            async with kernel(world) as k:
+                await k.start("ITEM-12")
+                await k.idle_in("ITEM-12", "waiting")
+                (gap,) = k.gaps.all()
+                await close_gap(k.engine, k.gaps, gap.id)
+                await k.idle_in("ITEM-12", "escalated")
+                request = {"id": "r1", "answer": "re-scope", "reason": "src only",
+                           "by": {"role": "operator"}, "via": policies.CHECKED,
+                           "carries": carries}  # fmt: skip
+                await k.engine.signal(
+                    workflow_id(TENANT, "ITEM-12"),
+                    INPUT_SIGNAL,
+                    {"kind": "request", "request": request},
+                )
+                await until(
+                    lambda: asyncio.sleep(0, world.dispatches("ITEM-12", "fixing")),
+                    lambda n: n == 2,
+                    "the fix the answer started",
+                )
+
+        asyncio.run(scenario())
+        fixes = [c for c in world.calls if c["item"] == "ITEM-12" and c["state"] == "fixing"]
+        assert fixes[1]["detail"]["direction"] == "src only"
+        return list(fixes[1]["detail"]["findings"])
+
+    assert run([0, 1]) == [grave, inside]
+    assert run([]) == []
+
+
+def test_a_table_whose_planner_does_not_ask_about_an_undeclared_need_is_refused() -> None:
+    """A planning stage that does not lead unknown-need to a decision cannot ask a person: the
+    loader refuses the table, and admission would refuse an undeclared need on it (`plans`)."""
+    from dataclasses import replace
+
+    text = (pathlib.Path(current_item.__file__).parent / "item_states.toml").read_text()
+    cut = text.replace(', unknown-need = "decision" }', " }", 1)
+    assert cut != text
+    try:
+        load(cut)
+    except ValueError as error:
+        assert "unknown-need" in str(error)
+    else:
+        raise AssertionError("the loader took a planner that cannot ask")
+    table = shipped()
+    planning = table.state("planning")
+    without = {k: v for k, v in planning.next.items() if k != UNKNOWN_NEED}
+    states = {**table.states, "planning": replace(planning, next=without)}
+    assert plans(table) and not plans(replace(table, states=states))

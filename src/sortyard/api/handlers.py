@@ -45,6 +45,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import (
+    UNKNOWN_NEED,
     StateTable,
     merged_states,
     shipped,
@@ -2196,6 +2197,17 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
     return found
 
 
+def handed_findings(conn: Conn, tenant: str, item: str) -> list[Any]:
+    """The findings the item's last stay with findings was handed (a fix's), as the item's
+    workflow holds them to carry on with a person's words."""
+    row = conn.execute(
+        "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND jsonb_typeof(detail->'findings') = 'array' ORDER BY sequence DESC LIMIT 1",
+        (tenant, item),
+    ).fetchone()
+    return list(row[0]) if row is not None and isinstance(row[0], list) else []
+
+
 def gravest(findings: Sequence[Doc]) -> str:
     """The gravest kind of `findings` as the decision policy matches it (`kind`)."""
     kinds = [f.get("kind") for f in findings]
@@ -2418,6 +2430,15 @@ def answer_checked(
             scope = scopes.of(brought.get("scope"), row["repository"])
             held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
         carried["carries"] = [f["index"] for f in held]
+    elif answer == "re-scope" and question is not None and cause == UNKNOWN_NEED:
+        # A need the lane file does not declare stopped the work (G3), perhaps a fix of a
+        # review's findings: the fix the answer starts goes on with the findings that fix was
+        # handed which the new scope keeps (X1), a security or data-loss one wherever it is.
+        scope = scopes.of(brought.get("scope"), row["repository"])
+        handed = handed_findings(req.conn, req.workspace_id, item_id)
+        carried["carries"] = [
+            n for n, f in enumerate(handed) if scopes.inside(scope, row["repository"], f)
+        ]
     rules = row["policy"]
     policy = policies.from_record(rules) if rules else policies.shipped()
     asked = {

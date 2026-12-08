@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
+from sortyard.kernel.states import UNKNOWN_NEED
+
 MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
 #: What a request checked by requestItemChange against the item's question carries as `via`
 #: (D3). The rules for a person's answers match it, so an item whose table lists no answers
@@ -133,9 +135,12 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         if not needs:
             return None
         lane = was.get("lane") if isinstance(was.get("lane"), str) else "the item's lane"
+        # The request named, so the gap item opened for this answer is told from any other.
+        asked_by = f" (request {request['id']})" if request.get("id") is not None else ""
         why = (
-            f"a person answered add-to-set: change the lane capability file of {lane} to declare"
-            f" {', '.join(needs)} (a lane-file change for the lane's resolver; nothing is adopted)"
+            f"a person answered add-to-set{asked_by}: change the lane capability file of {lane}"
+            f" to declare {', '.join(needs)} (a lane-file change for the lane's resolver;"
+            " nothing is adopted)"
         )
         return {
             "answered": {"answer": answer, "request": request.get("id")},
@@ -159,7 +164,10 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     found["finding"] = f"{answer}: {reason}"[:1000]
     found["direction"] = reason[:1000]
     carries = request.get("carries")
-    if isinstance(carries, list) and carries:
+    # A re-scope of an undeclared need's question (G3) carries the findings the new scope keeps,
+    # none among them too: the workflow then hands the fix none it left out.
+    unknown = answer == "re-scope" and asked.get("outcome") == UNKNOWN_NEED
+    if isinstance(carries, list) and (carries or unknown):
         # The findings the question left open go on with the person's words: the workflow puts
         # them back (by their places in the fix's findings), and the fix answers each again.
         found["carry"] = [n for n in carries if isinstance(n, int)]

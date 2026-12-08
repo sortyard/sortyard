@@ -71,7 +71,6 @@ from sortyard.kernel.capabilities import (
     Lane,
     Need,
     Proof,
-    plain_need,
     proven,
 )
 from sortyard.kernel.item import (
@@ -239,6 +238,8 @@ FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+# The most characters of a need a worker reports missing (the name of a gap item).
+NEED_LIMIT = 200
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
 # Mints a token for one repository ("owner/name") with the named permissions.
@@ -862,10 +863,12 @@ def outcome_of(
         taken = (stay or {}).get("outcomes") if isinstance(stay, Mapping) else None
         need = result.get("need")
         need = need.strip() if isinstance(need, str) else None
-        # A need as a name of the lane file's kinds, never free text: the worker may copy it
-        # from what a check printed, and an item read serves it (sortyard.redaction.need_name).
+        # A need of the lane file's kinds (what `Need.parse` takes), never free text: the worker
+        # may copy it from what a check printed. Any such need sends the item to its wait (a long
+        # program name or a dated path is a need too); an item read serves it only in the shape
+        # of a name and withholds any other (sortyard.redaction.need_name).
         try:
-            need = Need.parse(need).text if plain_need(need) else None
+            need = Need.parse(need).text if need and len(need) <= NEED_LIMIT else None
         except CapabilityError:
             need = None
         if need is None or MISSING not in (taken or ()):

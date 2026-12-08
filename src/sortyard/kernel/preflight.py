@@ -288,8 +288,9 @@ class Preflight:
         """
         return self._check(call, self._task(str(call["tenant"]), str(call["item"])))
 
-    def _check(self, call: Payload, task: TaskNeeds | str) -> Payload:
-        """`check`, on the item's lane and needs as read (or why they could not be)."""
+    def _check(self, call: Payload, task: TaskNeeds | str, keep: Collection[str] = ()) -> Payload:
+        """`check`, on the item's lane and needs as read (or why they could not be). The item
+        stays linked to the gap items `keep` as well as to those this run opened."""
         tenant, item = str(call["tenant"]), str(call["item"])
         dispatch = int(call["dispatch"])
         lane_name, resolver = self._where(task)
@@ -323,7 +324,7 @@ class Preflight:
         }
         failed = [record for record in records if not record.passed]
         opened = [self._open(tenant, item, task, record.need, record.output) for record in failed]
-        self._gaps.settle(tenant, item, keep=[gap.id for gap in opened])
+        self._gaps.settle(tenant, item, keep=[*(gap.id for gap in opened), *keep])
         if not failed:
             return {"outcome": "ready", "detail": detail}
         detail.update(
@@ -491,10 +492,10 @@ class Planner(Preflight):
     def owners(self) -> dict[str, Owner]:
         return {PLANNER_OWNER: self.plan, NEED_OWNER: self.wait}
 
-    def _found(self, tenant: str, item: str) -> list[str]:
-        """The needs earlier work found the item lacks: those of the gap items it was linked to."""
+    def _found(self, tenant: str, item: str) -> list[GapItem]:
+        """The gap items of the needs earlier work found the item lacks: those it is linked to."""
         return [
-            gap.need
+            gap
             for gap in self._gaps.for_item(tenant, item)
             if gap.need not in (PREFLIGHT_NEED, CAPACITY_NEED)
         ]
@@ -508,7 +509,8 @@ class Planner(Preflight):
             texts = dict.fromkeys(
                 [*(need.text for need in task.lane.defaults), *map(str, task.needs)]
             )
-            texts.update(dict.fromkeys(self._found(tenant, item)))
+            found = self._found(tenant, item)
+            texts.update(dict.fromkeys(gap.need for gap in found))
             unknown = []
             for text in texts:
                 try:
@@ -520,7 +522,12 @@ class Planner(Preflight):
             # about the others (proceed, re-scope) lets the item past a failing one.
             lane = task.lane
             task = TaskNeeds(lane, tuple(text for text in texts if text not in unknown))
-            checked = self._check(call, task)
+            # The item stays linked to the gap items of the found needs the lane file still
+            # does not declare: they are the record that it lacks them, so a retry of this
+            # dispatch, or planning again once a failing declared need's gap item closes, still
+            # asks about them. Only a need the lane file now declares is probed and let go.
+            kept = [gap.id for gap in found if gap.need in unknown]
+            checked = self._check(call, task, keep=kept)
             if checked["outcome"] == "ready" and unknown:
                 # Nothing to probe it against: a person says what the item does without it.
                 return {
@@ -557,10 +564,13 @@ class Planner(Preflight):
             # opened again: a closed one sends it back to planning, which probes that need again.
             # A person's add-to-set asks for a lane-file change that no gap item it was linked
             # for before (a closed one for the need a build found) stands for: a gap item is
-            # opened for it unless one is open already.
+            # opened for it unless one is open already, or one opened for this answer (its
+            # output is this answer's, which names the request) has closed: then it goes back
+            # to planning, as when that gap item's close was told, and opens no other.
             linked = self._gaps.for_item(tenant, item)
             added = isinstance(detail, Mapping) and isinstance(detail.get("answered"), Mapping)
-            held = {gap.need for gap in linked if gap.open or not added}
+            own = str(detail["output"]) if isinstance(detail, Mapping) else None
+            held = {gap.need for gap in linked if gap.open or not added or gap.output == own}
             missing = [need for need in found if need not in held]
             if missing:
                 task = self._task(tenant, item)

@@ -420,6 +420,15 @@ def _targets(state: State) -> set[str]:
 #: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
 #: prerequisite items before the item takes a lane slot.
 PLANNER_OWNER = "dependency-planner"
+#: The planner's outcome for a need the lane file does not declare: a table whose planning stage
+#: takes it leads it to a decision, which asks a person (G3).
+UNKNOWN_NEED = "unknown-need"
+
+
+def _asks_unknown(state: State, states: Mapping[str, State]) -> bool:
+    """Whether a planner's state leads `unknown-need` to a decision, which asks a person."""
+    target = state.next.get(UNKNOWN_NEED)
+    return target is not None and target in states and states[target].decision
 
 
 def planned_queue(table: StateTable) -> State | None:
@@ -437,8 +446,14 @@ def planned_queue(table: StateTable) -> State | None:
 def plans(table: StateTable) -> bool:
     """Whether the table plans an item before it queues: a planning stage the planner owns,
     which asks a person about a need the lane file does not declare (so admission need not
-    refuse one)."""
-    return planned_queue(table) is not None and table.state(table.initial).owner == PLANNER_OWNER
+    refuse one). One that does not lead `unknown-need` to a decision does not ask, so an
+    undeclared need is refused at admission, as on a table without a planning stage."""
+    first = table.state(table.initial)
+    return (
+        planned_queue(table) is not None
+        and first.owner == PLANNER_OWNER
+        and _asks_unknown(first, table.states)
+    )
 
 
 def load(text: str) -> StateTable:
@@ -501,6 +516,10 @@ def load(text: str) -> StateTable:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
                 )
+        if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
+            # The planner answers unknown-need for a need the lane file does not declare (one
+            # a build found, too): only a person can say what the item does without it.
+            raise _fail(state.name, f"the planner's {UNKNOWN_NEED} must lead to a decision")
         if state.decision:
             # A repeated decision must put a timer between its rounds: its on-repeat answer
             # leads to a wait on a named need, which always has a limit.
