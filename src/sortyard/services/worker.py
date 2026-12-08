@@ -1198,15 +1198,33 @@ UNRELATED = "unrelated-failure"
 
 def _said(answer: str, key: str) -> Any:
     """`key` of the last line of the agent's answer that is a JSON object holding it. The
-    estate wrapper may print a notice after the model's answer: the line is looked for."""
+    estate wrapper may print a notice after the model's answer: the line is looked for. A line
+    whose object is followed only by stray closing braces is read as that object (12-08: a fix
+    that answered all three findings lost every answer to one `}` too many)."""
     for line in reversed(answer.splitlines()):
         try:
             said = json.loads(line)
         except ValueError:
-            continue
+            said = _object_then_braces(line)
+            if said is None:
+                continue
         if isinstance(said, Mapping) and key in said:
             return said[key]
     return None
+
+
+def _object_then_braces(line: str) -> Any:
+    """The JSON object a line starts with when all that follows it is closing braces and spaces;
+    None for anything else (nothing is guessed beyond a stray closing brace)."""
+    text = line.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        said, end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return None
+    rest = text[end:]
+    return said if rest and not rest.strip("} \t") else None
 
 
 def _fixed_result(
