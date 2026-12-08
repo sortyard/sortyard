@@ -2002,8 +2002,10 @@ def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_agai
         stays = Stays()
         merging = call("merging", head=pull.head)
         adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
+        # Three looks wait, the fourth is the finding (about a minute at 15 s a pass).
+        assert UNMERGEABLE_LOOKS == 4
         pull.blocked = True
-        for look in range(1, UNMERGEABLE_LOOKS):
+        for look in (1, 2, 3):
             seen = adapter.observe(stays.read(merging))
             assert seen.outcome is None, look
             assert seen.detail[UNMERGEABLE] == {"head": pull.head, "count": look, "said": "blocked"}
@@ -2019,7 +2021,7 @@ def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_agai
         merging = call("merging", head=pull.head)
         adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
         pull.blocked = True
-        for _ in range(UNMERGEABLE_LOOKS - 1):
+        for _ in range(3):
             assert adapter(stays.read(merging)) is None
         last = adapter(stays.read(merging))
         assert last is not None and last["outcome"] == "conflict"
