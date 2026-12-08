@@ -142,3 +142,32 @@ def test_case_3_the_shipped_table_adopts_with_the_shipped_policy_and_the_operato
     # The shipped policy grants withdraw on this cause to an operator.
     asked = {"cause": "request", "request": {}}  # as requestItemChange asks it (test_planner)
     assert policy.grants(policy.shipped(), asked, "withdraw", "operator")
+
+
+@requires_postgres
+def test_the_options_an_unknown_need_question_publishes_are_those_of_the_items_pinned_table(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An item admitted under an adopted table whose unknown-need answers omit withdraw is not
+    offered withdraw: getItem's options are the answers requestItemChange takes, and a withdraw
+    is refused (422) on that table."""
+    shipped = states.shipped_text()
+    line = 'unknown-need = ["add-to-set", "re-scope", "proceed", "withdraw"]'
+    assert line in shipped
+    without = shipped.replace(line, 'unknown-need = ["add-to-set", "re-scope", "proceed"]')
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=without) as w:
+            assert w.admit("N", needs=[UNDECLARED]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("N") == "escalated", "N asked")
+            finally:
+                await service.kill()
+            seen = get(w, "N")
+            assert seen["question"]["answers"] == ANSWERS[:3], seen["question"]
+            options = seen["detail"]["question"]["detail"]["options"]
+            assert options == ANSWERS[:3], options
+            assert request(w, "N", "withdraw", REASON).status == 422
+
+    asyncio.run(scenario())

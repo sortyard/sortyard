@@ -575,6 +575,15 @@ class Planner(Preflight):
                 return {"outcome": "gap", "detail": detail}
             if checked["outcome"] == "ready" and asking:
                 # Nothing to probe it against: a person says what the item does without it.
+                # The options are those the item's pinned table takes (the call's `options`,
+                # which the item workflow reads from it), so none is published that
+                # requestItemChange would refuse; a call without them: the shipped ones.
+                given_options = call.get("options")
+                options = (
+                    [o for o in given_options if isinstance(o, str)]
+                    if isinstance(given_options, list)
+                    else list(UNKNOWN_OPTIONS)
+                )
                 return {
                     "outcome": UNKNOWN_NEED,
                     "detail": {
@@ -582,7 +591,7 @@ class Planner(Preflight):
                         "lane": lane.name,
                         "need": asking[0],
                         "needs": asking,
-                        "options": list(UNKNOWN_OPTIONS),
+                        "options": options,
                         "resolver": lane.resolver,
                         "finding": f"the lane file does not declare {', '.join(asking)}",
                     },
