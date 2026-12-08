@@ -364,6 +364,9 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     ),
     (frozenset({"byos/codex", "byok/openai"}), frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})),
 )
+# The Secret the documented lane mapping reads model keys from (`MODEL_API_KEY`: models/api-key),
+# and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
+MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -560,6 +563,15 @@ def model_variables(kinds: Sequence[str]) -> frozenset[str]:
         if family & set(kinds):
             found |= variables
     return frozenset(found)
+
+
+def model_secrets(config: WorkerConfig) -> frozenset[str]:
+    """The Secrets of the model credential store, by name, beside the credential kinds' own
+    (`CREDENTIAL_SECRET_PREFIX`): the `models` Secret (`MODEL_API_KEY: {secret: models, key:
+    api-key}`, the documented mapping), and each Secret a model credential variable is read
+    from in `config`."""
+    variables = model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
+    return frozenset({MODELS_SECRET, *(config.secret_ref(v)[0] for v in variables)})
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -881,7 +893,8 @@ def manifest(
     # A stored credential replaces each lane or template secret of its variable and of its kinds.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
     replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
-    if (chosen or {}).get("resolved"):
+    resolved = bool(credential) and bool((chosen or {}).get("resolved"))
+    if resolved:
         # A Job on its stage run's resolved credential gets that one and no other: no model
         # variable of any kind reaches it from the lane or the template (SY-DEC-028 (3)).
         replaced |= model_variables([k for family, _ in MODEL_CREDENTIALS for k in family])
@@ -889,9 +902,20 @@ def manifest(
     # name mapped to a replaced credential's Secret or key (MODEL_API_KEY read from the
     # OPENAI_API_KEY key, say) is that credential, and is left off too.
     replaced_refs = {config.secret_ref(variable) for variable in replaced}
+    # A resolved Job's filter is on the Secret a variable reads, whatever its name or key: none
+    # that reads the model credential store (the credential kinds' Secrets, the `models` Secret
+    # the documented MODEL_API_KEY mapping reads, a Secret a model variable is mapped to)
+    # reaches it beside the resolved one, which is added after.
+    store = model_secrets(config) if resolved else frozenset()
 
     def reads_replaced(declared: str, secret: str, key: str) -> bool:
-        return declared in replaced or key in replaced or (secret, key) in replaced_refs
+        return (
+            declared in replaced
+            or key in replaced
+            or (secret, key) in replaced_refs
+            or secret in store
+            or secret.startswith(CREDENTIAL_SECRET_PREFIX)
+        )
 
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
