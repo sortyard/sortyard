@@ -41,7 +41,6 @@ from sortyard.engine import Engine, WorkflowNotFound
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Lane, Need
 from sortyard.kernel.item import UNKNOWN_NEED as UNKNOWN_NEED
 from sortyard.kernel.item import Owner, Payload, send_outcome, workflow_id
-from sortyard.kernel.states import ADD_TO_SET_REQUEST
 from sortyard.kernel.states import PLANNER_OWNER as PLANNER_OWNER
 
 CHECKER_OWNER = "capability-checker"
@@ -512,10 +511,11 @@ class Planner(Preflight):
 
         A need a person already answered proceed or re-scope for (the call's `settled`, which
         the item workflow keeps) is not asked about again, nor probed: the item goes on without
-        it. A need a person answered add-to-set for whose gap item (the lane-file change) is
-        still open is not asked about again either: the item waits on that gap item, before
-        any other need is asked about. A gap item no add-to-set asked for (a probe's or a
-        build's) holds back no question."""
+        it. A need a person answered add-to-set for (the call's `added`, kept by the item
+        workflow from its recorded decisions) whose gap item (the lane-file change) is still
+        open is not asked about again either: the item waits on that gap item, before any other
+        need is asked about. A gap item of a need no add-to-set asked for (a probe's or a
+        build's) holds back no question, whatever its output says."""
         tenant, item = str(call["tenant"]), str(call["item"])
         listed = call.get("settled")
         settled = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
@@ -544,13 +544,17 @@ class Planner(Preflight):
             # item closes, still asks about them (or waits on the open one). Only a need the
             # lane file now declares is probed and let go.
             kept = [gap.id for gap in found if gap.need in unknown]
-            # A need a person answered add-to-set for is pending while the gap item carrying
-            # that request (the lane-file change) is open. A probe's or a build's gap item for a
-            # need the lane file no longer declares is no such request: that need is asked.
+            # A need a person answered add-to-set for (the call's `added`, which the item
+            # workflow keeps from the decisions it recorded) is pending while the gap item the
+            # item is linked to for it (the lane-file change) is open. A gap item of a need no
+            # person asked a lane-file change for (a probe's or a build's) is no such request,
+            # whatever its output says: that need is asked.
+            given = call.get("added")
+            asked_for = (
+                {n for n in given if isinstance(n, str)} if isinstance(given, list) else set()
+            )
             pending = [
-                gap
-                for gap in found
-                if gap.need in unknown and gap.open and ADD_TO_SET_REQUEST in gap.output
+                gap for gap in found if gap.need in unknown and gap.need in asked_for and gap.open
             ]
             asking = [text for text in unknown if text not in {gap.need for gap in pending}]
             checked = self._check(call, task, keep=kept)

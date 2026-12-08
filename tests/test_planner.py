@@ -752,8 +752,17 @@ def test_a_worker_s_missing_need_is_a_need_and_an_item_read_withholds_any_but_a_
     }
 
 
-async def _planned(planner: Planner, item: str, dispatch: int) -> Mapping[str, Any]:
-    call = {"tenant": TENANT, "item": item, "state": "planning", "dispatch": dispatch}
+async def _planned(
+    planner: Planner, item: str, dispatch: int, added: list[str] | None = None
+) -> Mapping[str, Any]:
+    call: dict[str, Any] = {
+        "tenant": TENANT,
+        "item": item,
+        "state": "planning",
+        "dispatch": dispatch,
+    }
+    if added:
+        call["added"] = added  # the needs a person answered add-to-set for (the workflow's)
     return await asyncio.to_thread(planner.plan, call)
 
 
@@ -995,7 +1004,7 @@ def test_planning_after_one_of_two_add_to_set_gap_items_closes_waits_on_the_othe
         probes=dict.fromkeys(KINDS, world.probe),
         gaps=gaps,
     )
-    planned = asyncio.run(_planned(planner, "ITEM-22", 4))
+    planned = asyncio.run(_planned(planner, "ITEM-22", 4, [first, second]))
     assert planned["outcome"] == "gap", planned
     assert planned["detail"]["needs"] == [second]
     assert planned["detail"]["gaps"] == [opened[second].id]
@@ -1064,12 +1073,12 @@ def test_an_open_add_to_set_request_is_waited_on_before_another_need_is_asked_ab
     assert planner.wait(call) is None
     opened = {gap.need: gap for gap in gaps.all()}
     gaps.close(opened[first].id)  # the lane file still does not declare it
-    planned = asyncio.run(_planned(planner, "ITEM-24", 4))
+    planned = asyncio.run(_planned(planner, "ITEM-24", 4, [first, second]))
     assert planned["outcome"] == "gap", planned
     assert planned["detail"]["needs"] == [second]
     assert planned["detail"]["gaps"] == [opened[second].id]
     gaps.close(opened[second].id)
-    asked = asyncio.run(_planned(planner, "ITEM-24", 5))
+    asked = asyncio.run(_planned(planner, "ITEM-24", 5, [first, second]))
     assert asked["outcome"] == UNKNOWN_NEED, asked
     assert asked["detail"]["needs"] == [first, second]
     assert first not in world.probed and second not in world.probed

@@ -15,6 +15,7 @@ with preflight, then lets the current code take it over (tests/test_planner.py).
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from typing import Any
 
@@ -314,3 +315,63 @@ def test_an_item_admitted_under_a_table_with_preflight_runs_through_preflight_un
     from tests.test_planner import replay_an_item_admitted_under_preflight
 
     replay_an_item_admitted_under_preflight()
+
+
+@requires_postgres
+def test_a_probe_diagnostic_naming_an_add_to_set_answer_does_not_hold_back_the_decision(
+    tmp_path: pathlib.Path,
+) -> None:
+    """P declares two needs the lane file declares, and both probes fail: the service's
+    diagnostic reads "a person answered add-to-set" (its configured URL says so), and the
+    repository is not on GitHub. P waits on both gap items. The lane file then stops declaring
+    the service; the repository appears and its gap item closes. Planned again, P is asked the
+    one decision (add-to-set, re-scope, proceed) about the service, though its probe's gap item
+    is still open: no person answered add-to-set, whatever a probe printed."""
+    phrase = "a person answered add-to-set"
+    dropped = "service:metrics-api"
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            lane_file = tmp_path / "lanes" / "walwarden.toml"
+            lane_file.write_text(LANE + '\n[[services]]\nname = "metrics-api"\n')
+            config = tmp_path / "worker.toml"
+            url = f"http://127.0.0.1:9/{phrase}"
+            config.write_text(
+                config.read_text().replace(
+                    "[services]\n", f"[services]\nmetrics-api = {json.dumps(url)}\n", 1
+                )
+            )
+            assert w.admit("P", needs=[dropped, f"repository:{OTHER_REPO}"]).status == 201
+            gaps = PgGapRegistry(w.connect)
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("P") == "waiting", "P waiting")
+            finally:
+                await service.kill()
+            found = {gap.need: gap for gap in gaps.for_item(WS, "P")}
+            assert set(found) == {dropped, f"repository:{OTHER_REPO}"}, found
+            assert phrase in found[dropped].output, found[dropped].output
+
+            # The lane file drops the service; the repository appears and its gap item closes.
+            lane_file.write_text(LANE)
+            w.fake.repo(OTHER_REPO)
+            service = Service(w)
+            try:
+                await close_gap(w.engine, gaps, found[f"repository:{OTHER_REPO}"].id)
+                await drive(w, service, lambda: w.states().get("P") == "escalated", "P asked")
+                await passes(w, service)
+            finally:
+                await service.kill()
+            assert gaps.get(found[dropped].id).open
+            seen = get(w, "P")
+            assert seen["state"] == "escalated", seen["state"]
+            question = seen["question"]
+            assert question["cause"] == "unknown-need"
+            assert question["answers"] == ["add-to-set", "re-scope", "proceed"]
+            path = w.path("P")
+            assert path[:5] == ["planning", "waiting", "planning", "decision", "escalated"], path
+            assert path.count("decision") == 1, path
+            asked = entered(w, "P", "decision")[0]
+            assert asked["detail"]["needs"] == [dropped]
+
+    asyncio.run(scenario())

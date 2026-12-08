@@ -372,6 +372,10 @@ FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `
 UNKNOWN_NEED = "unknown-need"
 # The answers to it by which the item goes on without the need: the planning stage is told so.
 SETTLING = ("proceed", "re-scope")
+# The answer to it by which a person asks for a lane-file change: the planning stage is told
+# the needs it was given for, so it waits on that request's gap item while it is open, and on
+# no other gap item (a probe's or a build's), whatever its output says.
+ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -632,6 +636,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # (G3): the planning stage is told them, so planning again (after a later wait) does not ask
     # again. Only a table with a planning stage asks, so an older item's calls are unchanged.
     settled: list[str] = []
+    # The needs whose last answer was add-to-set (G3): the ledger of the lane-file changes a
+    # person asked for, which the planning stage is told, as it is told `settled`.
+    added: list[str] = []
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -765,6 +772,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = list(handed)
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
+            if _asked_outcome(question) == UNKNOWN_NEED:
+                named = _asked_needs(question)
+                added = [n for n in added if n not in named]
+                added += named if answer == ADDING else []
             worked.clear()  # any decision, a person's too, is a new start for the same work
             unchanged.clear()
             if not requested:
@@ -845,6 +856,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "detail": sent,
             # The planning stage is told the needs a person settled (G3); none: no key.
             **({"settled": list(settled)} if settled and state.owner == PLANNER_OWNER else {}),
+            # And the needs a person asked a lane-file change for (add-to-set); none: no key.
+            **({"added": list(added)} if added and state.owner == PLANNER_OWNER else {}),
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
