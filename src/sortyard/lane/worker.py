@@ -137,10 +137,38 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # agent's answer with one JSON line the entry point reads (`sortyard.services.worker`).
 # What a build or a fix is told of tests (owner intent I123): the evidence that a change works
 # is the repository's CI on the pull request; the worker proves nothing itself.
-TESTS_RULE = (
-    "Run the project's tests here before you end (never a deployed environment; for Postgres "
-    "16 and helm run `estate-ci-services start` first; docker is not available). That is your "
-    "own practice, not the evidence: the evidence is the repository's CI on the pull request."
+# Owner intent I123: the steps a build and a fix are told, in order. The evidence is the
+# repository's CI on the pull request, where the acceptance test runs; CI also checks that the
+# change's tests fail on the base (scripts/ci/new_tests_fail_on_base.py in sortyard's own CI).
+LOCAL_TESTS = (
+    "run the project's tests here (never a deployed environment; for Postgres 16 and helm run "
+    "`estate-ci-services start` first; docker is not available). That is your own practice, not "
+    "the evidence."
+)
+ACCEPTANCE = (
+    "a minimal test of the user flow the spec states: what a user or caller does and what they "
+    "get, through the product's real entry point (an API request, a CLI command, a console "
+    "view), not the code's internals. Put it in the repository's test suite so its CI runs it. "
+    "It must fail on the base branch and pass with your change; CI checks that it fails on the "
+    "base."
+)
+PUSH = (
+    "Commit your work. What you committed is pushed to the work branch when you end, and the "
+    "repository's CI on the pull request is the evidence."
+)
+BUILD_STEPS = (
+    "Work in four steps. 1. Build what the spec asks. 2. Test: "
+    + LOCAL_TESTS
+    + " 3. Write the item's acceptance test: "
+    + ACCEPTANCE
+    + " 4. "
+    + PUSH
+)
+FIX_STEPS = (
+    "Work in four steps. 1. Fix what the findings ask. 2. Test: "
+    + LOCAL_TESTS
+    + " 3. Keep the item's acceptance test true to the fix: where a fix changes what the user "
+    "flow does, add or change " + ACCEPTANCE + " 4. " + PUSH
 )
 
 
@@ -422,7 +450,7 @@ def brief(
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
-        lines.append(TESTS_RULE)
+        lines.append(BUILD_STEPS if mode == BUILD else FIX_STEPS)
     if mode == BUILD and detail.get("restart") is True:  # a person answered restart (D3)
         made["restart"] = True  # the worker starts the branch again from the base
         lines.append(
