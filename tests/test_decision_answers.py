@@ -48,6 +48,7 @@ CAUSES = (
     "unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered",
     "unrelated-failure",
     "unknown-need",  # the planning stage's question (G3): add-to-set, re-scope or proceed
+    "unanswered-after-fix",  # a review of a fix's diff held (rule fix-diff-review)
 )  # fmt: skip
 NEW_SPEC = {
     "outcome": "the changed outcome",
@@ -63,9 +64,12 @@ def test_each_cause_lists_the_answers_that_fit_it_and_every_answer_is_the_tables
     assert set(CAUSES) | {"request"} == set(decision.answers)
     listed = {answer for answers in decision.answers.values() for answer in answers}
     assert set(PERSON_ANSWERS) <= listed <= set(decision.next)
-    # Closing a finding fits only a question with findings left open.
-    for closing in ("waive", "defer", "accept-out-of-scope"):
+    # Closing a finding fits only a question with findings left open; a held review of a fix's
+    # diff is closed by a waive alone (the head is accepted as reviewed).
+    for closing in ("defer", "accept-out-of-scope"):
         assert [c for c in CAUSES if closing in decision.answers[c]] == ["unresolved"]
+    held = [c for c in CAUSES if "waive" in decision.answers[c]]
+    assert held == ["unresolved", "unanswered-after-fix"]
     assert decision.answers["unanswered"] == ("withdraw", "wait")
     # A question of no progress is not answered by doing the same work again.
     assert "continue" not in decision.answers["no-progress"]
