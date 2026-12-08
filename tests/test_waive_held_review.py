@@ -55,6 +55,14 @@ def test_a_waive_of_a_held_review_of_a_fix_merges_the_item_without_another_revie
             assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
             reviews = [b for b in w.ran if b["mode"] == "review"]
             assert len(reviews) == 2, [b["mode"] for b in w.ran]
+            # The waive names the held review it closes (the decision stay the review went to):
+            # only that hold's head is taken as reviewed, never an earlier or later one.
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            (hold,) = [
+                r for r in runs if r["state"] == "decision" and r["from_state"] == "reviewing"
+            ]
+            waived = next(r for r in runs if (r["detail"] or {}).get("closed"))
+            assert waived["detail"]["closed"]["held"] == hold["sequence"], waived["detail"]
             # The waived finding is on the item's record as closed by the waive.
             found = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
             last = found["rounds"][-1]

@@ -1483,8 +1483,9 @@ COUNTS = frozenset({"dropped", "noticed_dropped"})
 
 
 def _closed(value: Any) -> Any:
-    """What a person's answer closed (D3: `{"answer", "findings", "follow_up"}`), in the shapes
-    the kernel writes it: the answer and the follow-up as text, the findings as their places."""
+    """What a person's answer closed (D3: `{"answer", "findings", "follow_up", "held"}`), in the
+    shapes the kernel writes it: the answer and the follow-up as text, the findings as their
+    places, the held review of a fix's diff as its stay."""
     if not isinstance(value, dict):
         return {}
     shown: dict[str, Any] = {}
@@ -1495,6 +1496,9 @@ def _closed(value: Any) -> Any:
         shown["findings"] = [n for n in places if isinstance(n, int) and not isinstance(n, bool)]
     if isinstance(value.get("follow_up"), str):
         shown["follow_up"] = value["follow_up"]
+    held = value.get("held")  # the held review of a fix's diff it closed, by its stay
+    if isinstance(held, int) and not isinstance(held, bool):
+        shown["held"] = held
     return shown
 
 
@@ -1775,8 +1779,13 @@ def _person_closed(rounds: list[dict[str, Any]], detail: Mapping[str, Any]) -> N
     them as no longer open."""
     closed = detail.get("closed")
     fixes = [r for r in rounds if r["kind"] == "fix"]
-    held = rounds[-1] if rounds and rounds[-1].get("held") else None  # rule fix-diff-review
     if not isinstance(closed, dict) or closed.get("answer") not in PERSON_CLOSED:
+        return
+    # A held review of a fix's diff (rule fix-diff-review) is closed only by the answer that
+    # names it (`held`: the decision stay it went to); any other closes the last fix's.
+    named = closed.get("held")
+    held = next((r for r in rounds if named is not None and r.get("_held") == named), None)
+    if named is not None and held is None:
         return
     if not fixes and held is None:
         return
@@ -1858,8 +1867,8 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "findings": found,
             "open": len(found),
         }
-        if held:  # a person's closing answer closes these (`_person_closed`)
-            entry["held"] = True
+        if held:  # a person's closing answer that names it closes these (`_person_closed`)
+            entry["_held"] = row["sequence"]
         if "fixed" in report:  # a verify round: the recorded findings it judged, and others
             bits = str(report.get("fixed") or "")
             entry["recorded"] = [
@@ -1875,7 +1884,10 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         rounds.append(entry)
         # Findings sent to a fix open a fix round; a stopped repeat (no-progress) sends none.
         handed, fix = (entry, row) if found and row["state"] == "fixing" else (None, None)
-    return [{"round": i, **entry} for i, entry in enumerate(rounds, 1)]
+    return [
+        {"round": i, **{k: v for k, v in entry.items() if k != "_held"}}
+        for i, entry in enumerate(rounds, 1)
+    ]
 
 
 @handles("getItemFindings")
@@ -2252,7 +2264,7 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
     carried into what is served or published."""
     held = question.get("detail")
     detail: Doc = held if isinstance(held, dict) else {}
-    if detail.get("rule") == policies.FIX_DIFF_RULE:  # a held review of a fix's diff: its findings
+    if _held_detail(question):  # a held review of a fix's diff: its findings
         return _held_review_findings(conn, tenant, item, detail)
     places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
     row = conn.execute(
@@ -2272,15 +2284,27 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
     return found
 
 
-def _held_review_findings(conn: Conn, tenant: str, item: str, detail: Doc) -> list[Doc]:
-    """The findings a review of a fix's diff held for a person (rule fix-diff-review), each with
-    its place in the held review's findings, its kind and the stay that holds them (the
-    decision the review went to): what a closing answer closes."""
+def _held_detail(question: Doc) -> bool:
+    """Whether the question is a review of a fix's diff the rule fix-diff-review held."""
+    detail = question.get("detail")
+    return isinstance(detail, dict) and detail.get("rule") == policies.FIX_DIFF_RULE
+
+
+def _held_stay(conn: Conn, tenant: str, item: str) -> int | None:
+    """The sequence of the item's last held review: the decision stay the review went to."""
     row = conn.execute(
         "SELECT sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
         " AND from_state = 'reviewing' AND detail->>'rule' = %s ORDER BY sequence DESC LIMIT 1",
         (tenant, item, policies.FIX_DIFF_RULE),
     ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _held_review_findings(conn: Conn, tenant: str, item: str, detail: Doc) -> list[Doc]:
+    """The findings a review of a fix's diff held for a person (rule fix-diff-review), each with
+    its place in the held review's findings, its kind and the stay that holds them (the
+    decision the review went to): what a closing answer closes."""
+    stay = _held_stay(conn, tenant, item)
     held = detail.get("findings")
     found: list[Doc] = []
     for n, finding in enumerate(held if isinstance(held, list) else []):
@@ -2290,7 +2314,7 @@ def _held_review_findings(conn: Conn, tenant: str, item: str, detail: Doc) -> li
             {
                 "index": n,
                 "kind": kind if isinstance(kind, str) else None,
-                "stay": row[0] if row else None,
+                "stay": stay,
                 "anchor": {k: finding[k] for k in ("repository", "file") if k in finding},
             }
         )
@@ -2522,6 +2546,10 @@ def answer_checked(
         closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
+        if question is not None and _held_detail(question):  # the held review it closes
+            carried["closes_held"] = (
+                closes[0]["stay"] if closes else _held_stay(req.conn, req.workspace_id, item_id)
+            )
     elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
         # The findings left open go on with the person's words, never dropped: the fix answers
         # each again, and a security or data-loss one not settled comes back to a person.

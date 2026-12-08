@@ -161,6 +161,8 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         found["closed"] = {
             "answer": answer,
             "findings": list(request.get("closes") or []),
+            # The held review of a fix's diff it closes (rule fix-diff-review), by its stay.
+            **({"held": request["closes_held"]} if request.get("closes_held") is not None else {}),
             **({"follow_up": request["follow_up"]} if request.get("follow_up") else {}),
         }
         return found

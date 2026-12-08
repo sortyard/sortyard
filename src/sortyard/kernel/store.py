@@ -328,8 +328,8 @@ class Items:
         """The commit the item's last review gave its verdict on (trust T2): the head of the
         stay a reviewing stay left for with the outcome approved or findings, as the ledger
         recorded that transition. A review of a fix's diff the rule fix-diff-review held for a
-        person counts once a person's closing answer (waive, defer, accept-out-of-scope) ended
-        that hold with no review since: the person accepted that head, so the merge does not
+        person counts once a person's closing answer (waive) that names that hold (its stay, as
+        `closed.held`) ended it: the person accepted that head, so the merge does not
         send it back to a review that would hold it again. None when no review gave a verdict."""
         with self._connect() as conn:
             row = conn.execute(
@@ -344,13 +344,10 @@ class Items:
                 "  JOIN sortyard.item_run AS a"
                 "    ON a.workspace_id = h.workspace_id AND a.item_id = h.item_id"
                 "   AND a.sequence > h.sequence"
+                "   AND a.detail->'closed'->'held' = to_jsonb(h.sequence)"
                 "  WHERE h.workspace_id = %(w)s AND h.item_id = %(i)s"
                 "    AND h.from_state = 'reviewing' AND h.detail->>'rule' = %(rule)s"
                 "    AND a.detail->'closed'->>'answer' = ANY(%(closing)s)"
-                "    AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS x"
-                "      WHERE x.workspace_id = h.workspace_id AND x.item_id = h.item_id"
-                "        AND x.sequence > h.sequence AND x.sequence < a.sequence"
-                "        AND x.state = 'reviewing')"
                 ") AS verdict ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item, "rule": FIX_DIFF_RULE, "closing": list(CLOSING)},
             ).fetchone()

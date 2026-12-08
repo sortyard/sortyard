@@ -17597,7 +17597,7 @@
                                   "minimum": 0
                                 },
                                 "closed": {
-                                  "description": "A fix round's finding a person closed by their answer to its question (D3): waive, defer or accept-out-of-scope. A closed finding is not open after the round.",
+                                  "description": "A fix round's finding a person closed by their answer to its question (D3): waive, defer or accept-out-of-scope; or a finding of a review of a fix's diff that the rule fix-diff-review held for a person, closed by their waive. A closed finding is not open after the round.",
                                   "type": "string",
                                   "enum": [
                                     "waive",
