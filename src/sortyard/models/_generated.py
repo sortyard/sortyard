@@ -80,6 +80,7 @@ __all__ = [
     "Mirror",
     "MirrorFreshness",
     "ObjectBase",
+    "OnBehalfOf",
     "Operator",
     "Policy",
     "PolicyCredentialPool",
@@ -209,9 +210,11 @@ class AlertSubject(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class Actor(Model):
-    """Who did something: a human operator, an agent (service account), the system, or a sensor."""
+    """Who did something: a human operator, an agent (service account), the system, a sensor, or an
+    acting identity of a principal (SY-DEC-028 (2)).
+    """
 
-    kind: Literal["operator", "agent", "system", "sensor"]
+    kind: Literal["operator", "agent", "system", "sensor", "identity"]
     id: str
 
 
@@ -271,7 +274,9 @@ class ArchetypeReplicaDefinition(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class AuditLogEntry(Model):
-    """One entry of the AuditLog (§3.9): every UI/API mutation — who, what, when, before, after."""
+    """One entry of the AuditLog (§3.9): every UI/API mutation, and every read of a protected
+    resource — who (actor and on_behalf_of), what, when, before, after.
+    """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/audit-log.schema.json"
     STORE: ClassVar[str | None] = "state"
@@ -281,12 +286,28 @@ class AuditLogEntry(Model):
     updated_at: str | None = None
     ts: str
     actor: Actor
+    on_behalf_of: OnBehalfOf | None = None
+    #: The acting identity the actor is, when it acts through one; null when the principal acts
+    #: directly. Absent on entries written before two-party audit.
+    acting_identity_id: str | None | Unset = UNSET
     channel: Literal["ui", "api", "mcp", "system"]
-    action: Literal["create", "update", "delete"]
+    #: read: a read of a protected resource; it names the resource and carries none of its content.
+    action: Literal["create", "update", "delete", "read"]
     object: AuditLogEntryObject
     before: dict[str, Any] | None
     after: dict[str, Any] | None
     reason: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class OnBehalfOf(Model):
+    """The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the
+    workspace's reserved system principal (pre-run machine actions), or its reserved
+    legacy_operator principal (a human operator token, until the session cutover). Never empty.
+    """
+
+    kind: Literal["principal", "system", "legacy_operator"]
+    id: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -679,6 +700,10 @@ class Event(Model):
     seq: int
     ts: str
     actor: Actor
+    on_behalf_of: OnBehalfOf | None = None
+    #: The acting identity the actor is, when it acts through one; null when the principal acts
+    #: directly. Absent on entries written before two-party audit.
+    acting_identity_id: str | None | Unset = UNSET
     object: EventObject
     transition: EventTransition
     facts: dict[str, Any]

@@ -48,11 +48,21 @@
       "uniqueItems": true
     },
     "actor": {
-      "description": "Who did something: a human operator, an agent (service account), the system, or a sensor.",
+      "description": "Who did something: a human operator, an agent (service account), the system, a sensor, or an acting identity of a principal (SY-DEC-028 (2)).",
       "type": "object",
       "required": ["kind", "id"],
       "properties": {
-        "kind": {"enum": ["operator", "agent", "system", "sensor"]},
+        "kind": {"enum": ["operator", "agent", "system", "sensor", "identity"]},
+        "id": {"$ref": "#/$defs/id"}
+      },
+      "additionalProperties": false
+    },
+    "on_behalf_of": {
+      "description": "The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the workspace's reserved system principal (pre-run machine actions), or its reserved legacy_operator principal (a human operator token, until the session cutover). Never empty.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {"enum": ["principal", "system", "legacy_operator"]},
         "id": {"$ref": "#/$defs/id"}
       },
       "additionalProperties": false

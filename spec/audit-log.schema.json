@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sortyard.ai/spec/audit-log.schema.json",
   "title": "AuditLogEntry",
-  "description": "One entry of the AuditLog (§3.9): every UI/API mutation — who, what, when, before, after.",
+  "description": "One entry of the AuditLog (§3.9): every UI/API mutation, and every read of a protected resource — who (actor and on_behalf_of), what, when, before, after.",
   "x-sortyard-design-ref": "§3.9",
   "x-sortyard-store": "state",
   "type": "object",
@@ -11,8 +11,13 @@
   "properties": {
     "ts": {"$ref": "common.schema.json#/$defs/timestamp"},
     "actor": {"$ref": "common.schema.json#/$defs/actor"},
+    "on_behalf_of": {"$ref": "common.schema.json#/$defs/on_behalf_of"},
+    "acting_identity_id": {
+      "description": "The acting identity the actor is, when it acts through one; null when the principal acts directly. Absent on entries written before two-party audit.",
+      "type": ["string", "null"]
+    },
     "channel": {"enum": ["ui", "api", "mcp", "system"]},
-    "action": {"enum": ["create", "update", "delete"]},
+    "action": {"description": "read: a read of a protected resource; it names the resource and carries none of its content.", "enum": ["create", "update", "delete", "read"]},
     "object": {
       "type": "object",
       "required": ["kind", "id"],
