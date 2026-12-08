@@ -60,8 +60,12 @@
 #                       or that commit with merges of the base alone on top (trust T2; the
 #                       merge adapter reads it from the item's record, and the merge records
 #                       it). Anything else is unreviewed: back to reviewing, for the diff since
-#                       that commit only, a full verdict (approved: merging; findings: one fix
-#                       round). One review per new diff, never a verify round. conflict: fixing;
+#                       that commit only (rule fix-diff-review, I112/I117: it converges): it
+#                       checks only that the fix answers the findings sent to it, and raises
+#                       nothing new. Approved: merging; what it notices is recorded and holds
+#                       nothing. An earlier finding left unanswered, or a security or data-loss
+#                       problem the fix introduced: unanswered-after-fix, a person decides. Never
+#                       a second fix round, never a verify round. conflict: fixing;
 #                       moved (an older table's: the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #
@@ -341,7 +345,7 @@ review = { blocking = ["security", "data-loss"] }
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision" }
 
 [states.fixing]
 owner = "executor"
@@ -414,7 +418,7 @@ next = { operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }

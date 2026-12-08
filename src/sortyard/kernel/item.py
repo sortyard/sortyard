@@ -324,6 +324,9 @@ RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the bas
 # The head to merge is not the commit the item's last review saw, nor that commit with only merges
 # of the base on top (trust T2): the commits since go to a review of their own diff.
 UNREVIEWED = "unreviewed"
+# A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
+# fix-diff-review): a person decides; never a second fix round.
+UNANSWERED_AFTER_FIX = "unanswered-after-fix"
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 # The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
 # the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
@@ -665,6 +668,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
         offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
         offers = offers or UNREVIEWED in state.next  # the merge adapter checks the review (T2)
+        # A review whose table names unanswered-after-fix is told so (rule fix-diff-review): only
+        # a table that names it sends it, so an item on an older table replays unchanged.
+        offers = offers or UNANSWERED_AFTER_FIX in state.next
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
