@@ -224,6 +224,7 @@ def build(
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
+    resolved_run: worker.ResolvedRun | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -238,7 +239,9 @@ def build(
     `exporter` sends it once the item has ended; without it nothing is kept or sent.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
-    records of it, or None when the run has no binding; none: no run is bound."""
+    records of it, or None when the run has no binding; none: no run is bound.
+    `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -278,6 +281,7 @@ def build(
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
+        resolved=resolved_run,
     )
     merged = merged_states(table)
 

@@ -1328,6 +1328,29 @@ def record_stage_run(
     return run, resolve_run(conn, run.id, secrets=secrets)
 
 
+def resolved_runs(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int], dict[str, Any] | None]:
+    """The launcher's `resolved` (sortyard.lane.worker): what the run of a stay (tenant, item,
+    stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
+    `credential_id`, `credential_scope`, `credential_step` and `credential_reason`; None when
+    the stay has no run, or it was never resolved."""
+
+    def resolved(tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT credential_id, credential_scope, credential_step, credential_reason"
+                " FROM sortyard.run_binding WHERE id = %s AND resolved_at IS NOT NULL",
+                [run_id_of(tenant, item, stage, dispatch)],
+            ).fetchone()
+        if row is None:
+            return None
+        keys = ("credential_id", "credential_scope", "credential_step", "credential_reason")
+        return dict(zip(keys, row, strict=True))
+
+    return resolved
+
+
 def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
     """What the transition into the stay records of its run: the binding and the credential's
     id and scope (never its value), the step and the reason."""

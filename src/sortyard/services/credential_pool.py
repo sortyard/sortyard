@@ -94,28 +94,34 @@ class StoreCredentialPool:
                 order.append((kind, name))
                 listed[f"{kind}/{name}"] = found[name]
         out = out_of_capacity(self._connect, listed, self._clock())
-        usable: list[Mapping[str, str]] = []
-        for kind, name in order:
-            slot = f"{kind}/{name}"
-            if slot in out:
-                continue
-            (file,) = keys_of(kind)
-            usable.append(
-                {
-                    "slot": slot,
-                    "secret": secret_name(kind),
-                    "key": data_key(name, file),
-                    "file": file,
-                    "marker": marker_of(listed[slot]),
-                    **(
-                        {"seal": str(listed[slot]["seal"]), "seal_key": data_key(name, SEAL_FILE)}
-                        if listed[slot].get("seal")
-                        else {}
-                    ),
-                }
-            )
+        usable = [
+            _offer(kind, name, listed[f"{kind}/{name}"])
+            for kind, name in order
+            if f"{kind}/{name}" not in out
+        ]
         again = min(out.values()).isoformat() if out and not usable else None
         return usable, again
+
+    def credential(
+        self, slot: str, workspace: str | None = None
+    ) -> tuple[Mapping[str, str] | None, str | None]:
+        """The one credential at ``slot`` for a Job of ``workspace``, as `usable` offers one:
+        the credential a stage run resolved to (`sortyard.credential_precedence`), whatever
+        its scope, since the resolution decided the run may use it. (None, the time it is back)
+        when it is out of capacity; (None, None) when the store holds none there, its write
+        cannot be sealed, it holds only a retired file, or the Job is of another workspace."""
+        if workspace is not None and self._workspace is not None and workspace != self._workspace:
+            return None, None
+        kind, _, name = slot.rpartition("/")
+        entry: Mapping[str, Any] | None = self._stored([kind]).get(kind, {}).get(name)
+        if entry is not None:
+            entry = self._sealed(slot, entry)
+        if entry is None or (kind in RETIRED and self._retired(slot)):
+            return None, None
+        out = out_of_capacity(self._connect, {slot: entry}, self._clock())
+        if slot in out:
+            return None, out[slot].isoformat()
+        return _offer(kind, name, entry), None
 
     def _stored(self, kinds: Sequence[str]) -> dict[str, dict[str, Mapping[str, Any]]]:
         return {
@@ -152,3 +158,21 @@ class StoreCredentialPool:
             return
         with self._connect() as conn:
             conn.execute(EXHAUST, [slot, marker, datetime.fromisoformat(until)])
+
+
+def _offer(kind: str, name: str, entry: Mapping[str, Any]) -> Mapping[str, str]:
+    """How a Job is given the credential ``name`` of ``kind``: its Secret and key, its file,
+    its write's marker and seal. Never a value."""
+    (file,) = keys_of(kind)
+    return {
+        "slot": f"{kind}/{name}",
+        "secret": secret_name(kind),
+        "key": data_key(name, file),
+        "file": file,
+        "marker": marker_of(entry),
+        **(
+            {"seal": str(entry["seal"]), "seal_key": data_key(name, SEAL_FILE)}
+            if entry.get("seal")
+            else {}
+        ),
+    }

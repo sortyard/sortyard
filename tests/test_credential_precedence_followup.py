@@ -20,7 +20,9 @@ Codex fakes.
 from __future__ import annotations
 
 import json
-import threading
+import os
+import pathlib
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -253,4 +255,178 @@ def test_case_3_a_pending_signins_code_is_shown_only_to_the_shared_write_right(
         _as(api, tokens["admin"], "DELETE", f"/credentials/byos/codex/sign-in/{flow}")
 
 
-_ = threading  # the sign-in Job runs in a thread (tests.test_claude_signin.run_job)
+# --- CASE 4 -----------------------------------------------------------------------------------
+
+DISPATCH = r"""
+import os, sys
+python, agent, seen, stage = sys.argv[1:5]
+actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
+os.execv(python, [python, agent, seen + "-" + stage, actions[stage]])
+"""
+
+
+def _worker_config(root: pathlib.Path, cluster_url: str) -> None:
+    """Each stage's provider runs the scripted agent through a template that runs on stored
+    API keys: Claude on byok/anthropic, Codex on byok/openai (SY-DEC-031)."""
+    from tests.worker_harness import agent_command
+
+    agent = agent_command(root, "review")  # writes the scripted agent
+    (root / "dispatch.py").write_text(DISPATCH)
+    argv = [sys.executable, str(root / "dispatch.py"), sys.executable, agent[1], agent[2]]
+    templates = "".join(
+        f"[providers.{provider}]\nargv = {json.dumps([*argv, '{stage}'])}\n"
+        f'credentials = ["{kind}"]\n'
+        for provider, kind in (("claude", "byok/anthropic"), ("codex", "byok/openai"))
+    )
+    (root / "worker.toml").write_text(
+        f'git-url = "{root.as_uri()}/{{repository}}.git"\n'
+        f'[services]\ncluster-api = "{cluster_url}/healthz"\n[agents]\n' + templates
+    )
+
+
+@requires_postgres
+def test_case_4_each_job_runs_on_its_runs_resolved_credential_and_none_launches_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alice (role=member) holds a personal Claude key; the workspace a shared Claude key and a
+    shared OpenAI key; review runs on Codex. Alice's item builds on her personal key and is
+    reviewed on the shared OpenAI key; Olivia's builds on the shared Claude key; an item pinned
+    to a credential that does not exist makes no Job, and says why. The fake cluster's pod
+    hands each Job what its manifest references, and the fake worker asserts it got exactly
+    one model credential, the resolved one."""
+    import asyncio
+
+    from sortyard.lane import worker as lane_worker
+    from sortyard.secrets.slots import keys_of
+    from tests import runtime_harness, worker_harness
+    from tests.fake_jobs import add_credential_secrets
+    from tests.runtime_harness import Service, drive, world
+    from tests.test_credential_precedence import (
+        _admit,
+        _first,
+        _people,
+        _personal,
+        _resolved,
+        _setting,
+        _shared,
+    )
+
+    received: dict[tuple[str, str], dict[str, str]] = {}
+    every = lane_worker.model_variables(["byok/anthropic", "byok/openai", "byos/claude"])
+    every |= lane_worker.model_variables(["byos/codex"])
+    real_run_worker = worker_harness.run_worker
+    cluster_box: list[Any] = []
+
+    def strict_worker(root: pathlib.Path, brief: dict[str, Any], *a: Any, **kw: Any) -> Any:
+        """The pod: its agent container's environment as its manifest says (each Secret
+        reference read from the cluster), then the real worker; the agent's model credential
+        is asserted here, as the agent would find it."""
+        cluster = cluster_box[0]
+        pod = cluster.get("job", root.name)["spec"]["template"]["spec"]
+        (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+        got: dict[str, str] = {}
+        for env in agent.get("env", []):
+            if env["name"] not in every:
+                continue
+            ref = (env.get("valueFrom") or {}).get("secretKeyRef") or {}
+            # A model credential reaches the agent only from the credential store's Secrets.
+            assert str(ref.get("name", "")).startswith("sortyard-credential-"), env
+            got[env["name"]] = cluster.secret_value(ref["name"], ref["key"])
+        assert len(got) == 1, (brief["item"], brief["mode"], sorted(got))
+        received[(brief["item"], brief["mode"])] = got
+        saved = {k: os.environ.get(k) for k in got}
+        os.environ.update(got)
+        try:
+            return real_run_worker(root, brief, *a, **kw)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    monkeypatch.setattr(runtime_harness, "run_worker", strict_worker)
+    values = {
+        "byok/anthropic/team": "sk-shared-anthropic",
+        "byok/openai/team": "sk-shared-openai",
+    }
+    folk: dict[str, Any] = {}
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            cluster_box.append(w.cluster)
+            add_credential_secrets(w.cluster)
+            _worker_config(tmp_path, w.cluster.url)
+            w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+            folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+            owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
+            config = {"provider": "codex", "model": "gpt-5", "effort": None}
+            got = _as_world(w, owner, "PUT", "/provider-config/review", config)
+            assert got.status == 200, got.body
+            _shared(w, owner, "claude", "key", "team")
+            _shared(w, owner, "codex", "key", "team")
+            mine = _personal(w, alice, alice_t, "claude", "key")
+            values[mine] = "sk-alice-personal-anthropic"
+            folk["mine"] = mine
+            # The store the Jobs read (the worker namespace's Secrets) holds the same
+            # credentials, each its own value.
+            jobs_store = KubernetesCredentialStore(client(w.cluster))
+            for slot, value in values.items():
+                (key,) = keys_of(slot.rpartition("/")[0])
+                jobs_store.put(slot, {key: value.encode()})
+            items = [
+                _admit(w, alice_t, "C4-PERSONAL"),
+                _admit(w, owner, "C4-SHARED"),
+                _admit(w, alice_t, "C4-PINNED"),
+            ]
+            _setting(w, alice_t, "/items/C4-PINNED/credential-settings", "byok/anthropic/gone")
+
+            def done() -> bool:
+                states = w.states()
+                return (
+                    all("reviewing" in w.path(i) for i in items[:2])
+                    and all((i, "review") in received for i in items[:2])
+                    and states.get("C4-PINNED") not in (None, "admitted", "queued", "building")
+                )
+
+            service = Service(w)
+            try:
+                await drive(w, service, done, "two items reviewed, the pinned one stopped")
+            finally:
+                await service.kill()
+            got = _as_world(w, alice_t, "GET", "/items/C4-PINNED/runs")
+            assert got.status == 200, got.body
+            folk["read"] = got.body
+            folk["runs"] = {
+                (i, s): _first(w, alice_t if i != "C4-SHARED" else owner, i, s)
+                for i in items[:2]
+                for s in ("building", "reviewing")
+            }
+            folk["pinned"] = _first(w, alice_t, "C4-PINNED")
+
+    asyncio.run(run())
+    mine = folk["mine"]
+    assert received[("C4-PERSONAL", "build")] == {"ANTHROPIC_API_KEY": values[mine]}
+    assert received[("C4-PERSONAL", "review")] == {"OPENAI_API_KEY": values["byok/openai/team"]}
+    assert received[("C4-SHARED", "build")] == {"ANTHROPIC_API_KEY": values["byok/anthropic/team"]}
+    assert received[("C4-SHARED", "review")] == {"OPENAI_API_KEY": values["byok/openai/team"]}
+    # What the runs recorded is what the Jobs got.
+    assert _resolved(folk["runs"][("C4-PERSONAL", "building")])[:2] == (mine, "personal")
+    assert _resolved(folk["runs"][("C4-SHARED", "building")])[:2] == (
+        "byok/anthropic/team",
+        "workspace",
+    )
+    # The pinned item: its run says why, no Job of it ran, and the item reports that reason.
+    pinned = folk["pinned"]
+    assert (pinned["credential_id"], pinned["credential_reason"]) == (None, "pin_missing")
+    assert not [k for k in received if k[0] == "C4-PINNED"]
+    (stopped,) = [r for r in folk["read"]["items"] if r["from_state"] == "building"]
+    assert stopped["detail"]["unresolved"] == {
+        "stage": "build",
+        "step": "item_pin",
+        "why": "pin_missing",
+    }, stopped
+
+
+def _as_world(w: Any, token: str, method: str, rest: str, body: Any = None) -> Any:
+    return w.api.call(method, f"/v1/workspaces/{WS}{rest}", body=body, token=token)

@@ -466,6 +466,40 @@ class CredentialPool(Protocol):
         (`marker`): a rotation or a removal ends the mark."""
 
 
+class ResolvingPool(CredentialPool, Protocol):
+    """A pool that also offers one named credential: what a Job runs on when its stage run
+    resolved to it (`sortyard.services.credential_pool.StoreCredentialPool`)."""
+
+    def credential(
+        self, slot: str, workspace: str | None = None
+    ) -> tuple[Mapping[str, str] | None, str | None]:
+        """The one credential at `slot` for a Job of `workspace` (a stage run's resolved
+        credential), as `usable` offers one; (None, when it is back) when it is out of
+        capacity, (None, None) when it cannot be run on."""
+
+
+class Unresolved(LookupError):
+    """A stay's stage run resolved to no credential (none found, or a pin it may not use): its
+    Job is not made. `record` is what the run recorded: the stage, the step and the reason."""
+
+    def __init__(self, stage: str, run: Mapping[str, Any]) -> None:
+        # Under keys no redaction takes for a secret's (`sortyard.redaction`): shown as they are.
+        self.record = {
+            "stage": stage,
+            "step": run.get("credential_step"),
+            "why": run.get("credential_reason"),
+        }
+        super().__init__(
+            f"no {stage} Job: the {stage} stage run resolved to no credential (step"
+            f" {self.record['step']}, reason {self.record['why']})"
+        )
+
+
+#: What the record of a stage run says it resolved to (`sortyard.credential_precedence`):
+#: `credential_id`, `credential_step`, `credential_reason`; None when the stay has no run.
+ResolvedRun = Callable[[str, str, str, int], "Mapping[str, Any] | None"]
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
@@ -1200,8 +1234,13 @@ class Launcher:
         holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        resolved: ResolvedRun | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
+        # that credential and no other, or is not made (SY-DEC-028 (3)). None: no run is bound,
+        # and a Job runs on the pool's choice.
+        self._resolved = resolved
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
         # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
@@ -1351,11 +1390,18 @@ class Launcher:
             self._jobs.revoke_secret(job, self._revoke)
         self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
-            chosen = self.chosen(tenant, state, name)
+            chosen = self._on_run(tenant, item, state, dispatch, name)
         except Exhausted as every:
             # Every credential of the stage is out of capacity: the model-capacity wait, until
             # the earliest is back (SY-DEC-017, per credential since SY-DEC-031).
             return {"outcome": CAPACITY, "detail": stored_wait(every.until, every.kinds)}
+        except Unresolved as stopped:
+            # The stage run resolved to no credential it may run on: no Job, and the item says
+            # why, in the words the run recorded (shown with the item's runs, unlike a finding).
+            return {
+                "outcome": UNRUNNABLE,
+                "detail": {"finding": str(stopped), "unresolved": stopped.record},
+            }
         except LookupError as error:
             # Answered at once, to a decision (table version 6); an item on an older table has
             # no such outcome and waits out the stay's limit, whose default ends in one too.
@@ -1368,6 +1414,59 @@ class Launcher:
         self._start(call, name, chosen, work, mint)
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
+
+    def _on_run(
+        self, tenant: str, item: str, state: str, dispatch: int, name: str
+    ) -> dict[str, Any]:
+        """What the Job `name` runs (`chosen`), on the credential its stage run resolved to and
+        no other (SY-DEC-028 (3)): a run resolved to none, or to a pin it may not use, makes
+        no Job (`LookupError` with the reason recorded on the run), and so does one whose
+        credential the Job cannot be given (not stored now, or of a kind the stage's provider
+        template does not run on); one out of capacity waits for it (`Exhausted`), never
+        moving to another. A Job already made keeps its own record; a stay with no run (no
+        principal took the action) runs as before, on the pool's choice. Where Jobs cannot read
+        the store (no pool) a resolved credential cannot reach them, and they keep the lane's
+        secrets, as every Job there does."""
+        chosen = self.chosen(tenant, state, name)
+        if self._resolved is None or self._jobs.get(name):
+            return chosen
+        stage = MODES[state]
+        run = self._resolved(tenant, item, stage, dispatch)
+        if run is None:
+            return chosen
+        slot = run.get("credential_id")
+        if not slot:
+            raise Unresolved(stage, run)
+        if self._credentials is None:
+            return chosen
+        slot, kind = str(slot), str(slot).rpartition("/")[0]
+        provider = str(chosen.get("provider", ""))
+        kinds = list(chosen.get("kinds") or [])
+        if kind not in kinds:
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a {kind} credential, and"
+                f" kernel.worker.providers.{provider or '?'} runs on none of that kind"
+            )
+        one = getattr(self._credentials, "credential", None)
+        if one is None:  # a pool that cannot name one credential gives the Job none of them
+            raise LookupError(f"no {stage} Job: the credential pool cannot offer one credential")
+        found, again = one(slot, tenant)
+        if found is None:
+            if again is not None:
+                raise Exhausted(again, [kind])
+            raise LookupError(
+                f"no {stage} Job: the credential the {stage} stage run resolved to is not stored"
+                " now (removed or rotated since it was resolved); retry"
+            )
+        template = self._config.providers.get(provider)
+        path = template.paths.get(kind, "") if template else ""
+        if not _ENV_NAME.fullmatch(found["file"]) and not path:
+            raise LookupError(
+                f"kernel.worker.providers.{provider}.credentialPaths names no path for {kind}"
+            )
+        # `kinds` stays the template's: every model variable of them is replaced (none of the
+        # lane's reaches the Job), and `resolved` keeps a capacity failover off another one.
+        return {**chosen, "credential": {**found, "path": path}, "resolved": slot}
 
     def _closed(self, tenant: str, item: str, dispatch: int) -> bool:
         return self._current is not None and not self._current(tenant, item, dispatch)
@@ -1590,7 +1689,12 @@ class Launcher:
         handed = 0 if name == first else int(name.rpartition("-f")[2])
         left = _left(stay.get("deadline"), self._clock())
         try:
-            nxt = self._credential(str(kept.get("provider", "")), kinds, tenant)
+            # A Job on its stage run's resolved credential runs on no other: it waits for it.
+            nxt = (
+                None
+                if kept.get("resolved")
+                else self._credential(str(kept.get("provider", "")), kinds, tenant)
+            )
         except Exhausted as every:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:

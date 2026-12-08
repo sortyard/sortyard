@@ -375,6 +375,8 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
         stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # ... and each worker Job runs on what its run resolved to, or is not made.
+        resolved_run=credential_precedence.resolved_runs(connect),
         connect=connect,
         lanes=settings.lanes,
         github=github,
