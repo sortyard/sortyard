@@ -16001,7 +16001,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask. `cause` and `answers` are the item's question and the answers it takes (D3), as getItem lists them.",
+        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit; or queued behind a blocked_by item that ended withdrawn, cause `blocker-withdrawn`, which only relinking it (amendItem, or admitting a replacement) or withdrawing it answers), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask. `cause` and `answers` are the item's question and the answers it takes (D3), as getItem lists them, but for the cause `blocker-withdrawn`: that one is this response's own, read from the item's blocked_by links and not from its workflow state, so getItem does not give it (the item asks no question of its state table there) and its `answers` are empty.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16028,6 +16028,7 @@
                           "asked",
                           "held",
                           "held_ids",
+                          "blockers",
                           "cause",
                           "answers"
                         ],
@@ -16039,7 +16040,7 @@
                             "type": "string"
                           },
                           "state": {
-                            "description": "The person-owned state the item is in.",
+                            "description": "The state the item is in: a person-owned one, or its queue state for a `blocker-withdrawn` ask.",
                             "type": "string"
                           },
                           "reason": {
@@ -16050,7 +16051,7 @@
                             ]
                           },
                           "entered_at": {
-                            "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as.",
+                            "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as; for a `blocker-withdrawn` ask, when the first of its withdrawn blockers ended.",
                             "type": "string",
                             "format": "date-time"
                           },
@@ -16078,8 +16079,15 @@
                               "$ref": "common.schema.json#/$defs/id"
                             }
                           },
+                          "blockers": {
+                            "description": "For a `blocker-withdrawn` ask, the ids of the items the item is directly blocked by that ended withdrawn (terminal, not in a merged state of their pinned table), sorted; empty for every other ask.",
+                            "type": "array",
+                            "items": {
+                              "$ref": "common.schema.json#/$defs/id"
+                            }
+                          },
                           "cause": {
-                            "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; null where its state table lists no answers or no question is open.",
+                            "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; or, specific to this response and absent from getItem, `blocker-withdrawn` for a queued item one of whose blocked_by items ended withdrawn (no answers: it is relinked through amendItem or a replacement, or withdrawn); null where its state table lists no answers or no question is open.",
                             "type": [
                               "string",
                               "null"
