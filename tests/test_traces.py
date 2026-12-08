@@ -7,13 +7,13 @@ GitHub and Kubernetes fakes. The collector is the strict fake OTLP/HTTP collecto
 (tests/fake_otlp.py), held to the opentelemetry-proto definitions vendored in
 tests/contracts/otlp/.
 
-One item goes admitted to merged; its scripted build agent reports its stats where the worker
+One item goes planning to merged; its scripted build agent reports its stats where the worker
 says (and junk beside them, a credential included), and its review agent writes none: the
 worker's own numbers (the measured duration, the seconds it was given) are on both. The
 collector then holds one trace for the item: its root span is the workflow; each stay is a span
-under it (preflight, the build, CI, the review, the merge); each Job attempt is a span under its
-stay, with its class, its harness, the stats and its outcome. getItem shows the same trace id,
-and each Job's log carries it.
+under it (planning, the queue, the build, CI, the review, the merge); each Job attempt is a
+span under its stay, with its class, its harness, the stats and its outcome. getItem shows the
+same trace id, and each Job's log carries it.
 No attribute, and nothing else sent, holds a credential or any of the text the item carries.
 """
 
@@ -55,8 +55,9 @@ BUILD_STATS = {
 }
 # What a stats file may hold beside its numbers, none of which may leave the Job.
 JUNK = {"note": SECRET, "cost_usd": 1.5, "cache_write_tokens": -1, "turns_left": 4}
-STAYS = ["preflight", "building", "checking", "reviewing", "merging"]  # admitted is a queue
-HAPPY = ["admitted", *STAYS, "merged"]
+# The shipped table plans the item before it takes a slot (G3): planning replaced preflight,
+# and admitted, the queue for a slot, follows it.
+HAPPY = ["planning", "admitted", "building", "checking", "reviewing", "merging", "merged"]
 
 
 def providers(w: World) -> None:
@@ -142,8 +143,8 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
     assert root.attributes["sortyard.item.risk_tier"] == "medium"
     assert root.raw["status"] == {"code": telemetry.STATUS_OK}
 
-    # Each stay is a span under it, in the order the item went: preflight, the build, CI, the
-    # review, the merge; each starts where the one before ended, inside the workflow.
+    # Each stay is a span under it, in the order the item went: planning, the queue, the build,
+    # CI, the review, the merge; each starts where the one before ended, inside the workflow.
     stays = by_sequence([span for span in ours if span.parent == root.id])
     assert [span.name for span in stays] == [f"stay {state}" for state in HAPPY[:-1]]
     assert [span.attributes["sortyard.stay.next"] for span in stays] == HAPPY[1:]
