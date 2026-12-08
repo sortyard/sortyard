@@ -110,7 +110,30 @@ def test_a_test_that_passes_on_the_base_proves_nothing(tmp_path: pathlib.Path) -
     )
     status, said = judge(repo, base)
     assert status == 1, said
-    assert "tests/test_again.py passes on the base" in said and "proves nothing" in said
+    assert "tests/test_again.py passes on the base" in said and "nothing proves it" in said
+
+
+def test_an_adapted_test_may_pass_beside_one_that_fails_on_the_base(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A change that adapts an existing test (it still passes on the base) and adds its acceptance
+    test (it fails there) passes: one failing file is the proof, the adapted one is named."""
+    repo, base = repo_with_base(tmp_path)
+    change(
+        repo,
+        {
+            "src/app/greet.py": "def greet(name):\n    return 'hi ' + name\n\n\n"
+            "def bye(name):\n    return 'bye ' + name\n",
+            "tests/test_greet.py": "from app.greet import greet\n\n\ndef test_hi():\n"
+            "    assert greet('z') == 'hi z'\n",
+            "tests/test_bye.py": "from app.greet import bye\n\n\ndef test_bye():\n"
+            "    assert bye('a') == 'bye a'\n",
+        },
+    )
+    status, said = judge(repo, base)
+    assert status == 0, said
+    assert "tests/test_greet.py passes on the base" in said and "adapted, not proof" in said
+    assert "tests/test_bye.py fails on the base" in said
 
 
 def test_a_test_file_that_collects_nothing_on_the_base_proves_nothing(
@@ -161,3 +184,31 @@ def test_code_changed_with_no_test_fails_and_a_change_of_no_code_is_not_held(
     change(repo2, {"README.md": "words\n"})
     status, said = judge(repo2, base2)
     assert status == 0 and "touches no shipped code" in said, said
+
+
+def test_a_vitest_run_counts_only_a_test_that_failed_or_a_file_that_would_not_load(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Vitest exits 1 for an empty file too: the guard reads its JSON report (shapes as Vitest
+    5.1.2 writes them) and takes only a failed test, or a suite that failed to load."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location("guard", SCRIPT)
+    assert spec and spec.loader
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    report = tmp_path / "r.json"
+
+    def reads(results: dict[str, object]) -> bool:
+        report.write_text(json.dumps(results))
+        return bool(guard.vitest_failed(report))
+
+    assert reads({"numFailedTests": 1, "testResults": [{"status": "failed", "message": ""}]})
+    load = {"status": "failed", "message": "Failed to load url ./missing"}
+    assert reads({"numFailedTests": 0, "testResults": [load]})
+    empty = {"status": "failed", "message": "No test suite found in file /x/empty.test.ts"}
+    assert not reads({"numFailedTests": 0, "testResults": [empty]})
+    assert not reads({"numFailedTests": 0, "testResults": [{"status": "passed", "message": ""}]})
+    report.unlink()
+    assert not guard.vitest_failed(report)
