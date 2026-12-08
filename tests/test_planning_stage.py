@@ -210,7 +210,7 @@ def test_a_need_the_lane_file_does_not_declare_asks_one_decision_and_each_answer
                     assert seen["state"] == "escalated", seen["state"]
                     question = seen["question"]
                     assert question["cause"] == "unknown-need"
-                    assert question["answers"] == ["add-to-set", "re-scope", "proceed"]
+                    assert question["answers"] == ["add-to-set", "re-scope", "proceed", "withdraw"]
                     asked[item] = question
                     assert given in question["answers"]
                     body: dict[str, Any] = {"answer": given, "reason": f"{item}: {given}"}
@@ -367,7 +367,7 @@ def test_a_probe_diagnostic_naming_an_add_to_set_answer_does_not_hold_back_the_d
             assert seen["state"] == "escalated", seen["state"]
             question = seen["question"]
             assert question["cause"] == "unknown-need"
-            assert question["answers"] == ["add-to-set", "re-scope", "proceed"]
+            assert question["answers"] == ["add-to-set", "re-scope", "proceed", "withdraw"]
             path = w.path("P")
             assert path[:5] == ["planning", "waiting", "planning", "decision", "escalated"], path
             assert path.count("decision") == 1, path
@@ -466,7 +466,7 @@ def test_a_probe_gap_item_opened_after_an_add_to_set_answer_does_not_inherit_tha
             assert seen["state"] == "escalated", seen["state"]
             question = seen["question"]
             assert question["cause"] == "unknown-need"
-            assert question["answers"] == ["add-to-set", "re-scope", "proceed"]
+            assert question["answers"] == ["add-to-set", "re-scope", "proceed", "withdraw"]
             again = entered(w, "P", "decision")[-1]
             assert again["detail"]["needs"] == [dropped], again
 
