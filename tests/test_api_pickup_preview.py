@@ -382,3 +382,20 @@ def test_case_5_lanes_carry_the_slots_the_project_holds(tmp_path: pathlib.Path) 
         ]
 
     run(scenario, tmp_path)
+
+
+def test_a_project_id_with_a_trailing_newline_is_refused(tmp_path: pathlib.Path) -> None:
+    """finding bff82608843c55d7: project_id is matched whole against the identifier pattern, so
+    `proj-a` followed by a newline is refused (never answered for proj-a nor echoed back)."""
+
+    async def scenario(w: World, service: Service) -> None:
+        await full_lane_and_three_queued(w, service)
+        for query in ("project_id=proj-a%0A", "project_id=proj-a%0A&claims=1"):
+            reply = preview(w, query)
+            assert reply.status == 400, (query, reply.status, reply.body)
+            assert "proj-a\n" not in str(reply.body)
+        doc = shown(w)
+        assert doc["project_id"] == "proj-a"
+        assert doc["queue"]
+
+    run(scenario, tmp_path)
