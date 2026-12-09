@@ -21,6 +21,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard import redaction
 from sortyard.api import handlers
 from sortyard.kernel.ledger import Ledger
 from tests.api_harness import WS, Api, running_api
@@ -200,3 +201,41 @@ def test_get_item_masks_a_credential_in_the_items_spec() -> None:
         assert api.ws("POST", "/items", "operator", asked).status == 201
         reply = api.ws("GET", "/items/SPEC-1", "viewer")
         assert reply.status == 200 and not leaked(reply.body), reply.body
+
+
+def test_a_count_of_tokens_is_kept_and_a_token_is_masked() -> None:
+    """Lead direction 2026-12-08 9:50 PM ET: the worker's stats (`input_tokens`,
+    `peak_context_tokens`, ...) were masked in the kept log. A name ending in the plural `tokens`
+    keeps a whole decimal number; every other value under it, and every singular `token`, is
+    masked as before."""
+    line = '{"stats":{"input_tokens":12345,"peak_context_tokens":88538,"turns":3}}'
+    assert redaction.masked(line) == line
+    assert redaction.masked("max_tokens=4096") == "max_tokens=4096"
+    for secret in (
+        "API_TOKEN=12345678",
+        "token=987654321",
+        "github_token: abcdef123456",
+        "api_tokens: abc123",
+        "x_tokens=12a",
+        'auth_tokens="123"',
+    ):
+        assert "***" in redaction.masked(secret), secret
+    assert redaction.masked("refresh_tokens=" + "ghp_" + "a" * 30) == "refresh_tokens=***"
+    kept = redaction.masked(
+        {
+            "input_tokens": 5,
+            "tokens": 7,
+            "api_token": "x",
+            "csrf_token": 123,
+            "auth_tokens": "abc",
+            "flag_tokens": True,
+        }
+    )
+    assert kept == {
+        "input_tokens": 5,
+        "tokens": 7,
+        "api_token": "***",
+        "csrf_token": "***",
+        "auth_tokens": "***",
+        "flag_tokens": "***",
+    }

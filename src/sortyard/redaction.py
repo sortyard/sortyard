@@ -35,16 +35,32 @@ _CREDENTIAL_PAIR = re.compile(
 )
 # A key naming a credential: its value is masked whatever it is.
 _CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
+# A count of tokens (`input_tokens`, `peak_context_tokens`, `max_tokens`): a name ending in the
+# plural `tokens` whose value is a whole decimal number is a number of model tokens, not a
+# credential, and is kept (the lead's direction of 2026-12-08: the worker's stats were masked in
+# the kept log). Any other value under such a name, and every singular `token`, is masked as before.
+_TOKEN_COUNT_NAME = re.compile(r"tokens[\"']?\s*+[:=]\s*+\Z", re.I)
+_TOKEN_COUNT_KEY = re.compile(r"tokens\Z", re.I)
+_WHOLE_NUMBER = re.compile(r"[0-9]{1,30}")
+
+
+def _pair(match: re.Match[str]) -> str:
+    """A credential pair with its value masked, or as it is when it is a count of tokens."""
+    if _TOKEN_COUNT_NAME.search(match.group(1)) and _WHOLE_NUMBER.fullmatch(match.group(2)):
+        return match.group(0)
+    return match.group(1) + MASK
 
 
 def masked(value: Any) -> Any:
     """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
     if isinstance(value, str):
-        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
+        return _CREDENTIAL_PAIR.sub(_pair, _CREDENTIAL_TEXT.sub(MASK, value))
     if isinstance(value, dict):
         return {
             masked(key): MASK
-            if _CREDENTIAL_KEY.search(str(key)) and value[key]
+            if _CREDENTIAL_KEY.search(str(key))
+            and value[key]
+            and not (_TOKEN_COUNT_KEY.search(str(key)) and type(value[key]) is int)
             else masked(value[key])
             for key in value
         }
