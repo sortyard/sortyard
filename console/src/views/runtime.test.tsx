@@ -514,18 +514,27 @@ describe("the runtime's rules", () => {
 
 // The built-in Pickup Preview view (src/sortyard/console/views/pickup.json, beside board.json):
 // opened at its own route, it reads getPickupPreview for the route's project and fills its tables
-// and lane tiles; a project with nothing queued shows each table's empty state, never an error.
+// (the lanes table with each lane's slots, free slots and the slots this project holds); a project
+// with nothing queued shows each table's empty state, never an error nor a stray caption.
 describe("the built-in Pickup Preview view", () => {
   const PREVIEW = {
     project_id: "proj-a",
     lane_id: null,
     computed_at: "2026-12-09T00:00:00+00:00",
-    lanes: [{ lane: "walwarden", slots: 2, free: 1 }],
+    lanes: [
+      { lane: "walwarden", slots: 3, free: 0, held: 2 },
+      { lane: "gatekeep", slots: 5, free: 4, held: 1 },
+      { lane: "quarry", slots: 7, free: 6, held: 0 },
+    ],
     queue: [
       { item_id: "item-d", title: "Waits on a withdrawn item", lane: "walwarden", state: "admitted", position: 0, reason: "held-ended-blocker", blockers: ["item-w"] },
       { item_id: "item-a", title: "Ready to go", lane: "walwarden", state: "admitted", position: 1, reason: "eligible", blockers: [] },
     ],
-    slots: [{ item_id: "item-s", title: "In its build", lane: "walwarden", state: "building", state_kind: "work", granted_at: "2026-12-08T23:00:00+00:00" }],
+    slots: [
+      { item_id: "item-s", title: "In its build", lane: "walwarden", state: "building", state_kind: "work", granted_at: "2026-12-08T23:00:00+00:00" },
+      { item_id: "item-t", title: "In its review", lane: "walwarden", state: "reviewing", state_kind: "work", granted_at: "2026-12-08T23:10:00+00:00" },
+      { item_id: "item-g", title: "Gatekept", lane: "gatekeep", state: "building", state_kind: "work", granted_at: "2026-12-08T23:20:00+00:00" },
+    ],
     next_claims: [{ item_id: "item-a", lane: "walwarden" }],
   };
   const EMPTY = { ...PREVIEW, lanes: [], queue: [], slots: [], next_claims: [] };
@@ -547,7 +556,7 @@ describe("the built-in Pickup Preview view", () => {
     expect(PICKUP.spec.bindings.map((b) => b.operation)).toEqual(["getPickupPreview"]);
   });
 
-  test("with seeded data: the queue with reasons, the next claims, and a tile per lane", async () => {
+  test("with seeded data: the queue with reasons, the next claims, and each lane's slots, free and held", async () => {
     const fn = open(PREVIEW);
     expect(await screen.findByText("held-ended-blocker")).toBeTruthy();
     expect(urls(fn)).toContain("/v1/workspaces/ws-1/pickup-preview?project_id=proj-a");
@@ -566,10 +575,20 @@ describe("the built-in Pickup Preview view", () => {
     expect(claims.getByText("item-a")).toBeTruthy();
     expect(claims.queryByText("item-d")).toBeNull();
     expect(within(table("Holding a slot")).getByText("item-s")).toBeTruthy();
-    // The lane's tile: its name and its free slots.
-    const tile = document.querySelector("sortyard-console-stat") as HTMLElement;
-    expect(within(tile).getByText("walwarden")).toBeTruthy();
-    expect(within(tile).getByText("1")).toBeTruthy();
+    // The lanes table: one row per lane returned, each with its slots, free slots and held slots.
+    const lanes = table("Lanes");
+    expect(within(lanes).getByText("Held here")).toBeTruthy();
+    const rows = [...lanes.querySelectorAll("tbody tr")].map((tr) =>
+      [...tr.querySelectorAll("td")].map((td) => td.textContent?.trim()),
+    );
+    expect(rows).toEqual([
+      ["walwarden", "3", "0", "2"],
+      ["gatekeep", "5", "4", "1"],
+      ["quarry", "7", "6", "0"],
+    ]);
+    // No per-lane tiles with captions the read cannot fill.
+    expect(document.querySelector("sortyard-console-stat")).toBeNull();
+    expect(screen.queryByText("slots free")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -579,6 +598,8 @@ describe("the built-in Pickup Preview view", () => {
     expect(screen.getByText("No item will be claimed next")).toBeTruthy();
     expect(screen.getByText("No item of this project holds a slot")).toBeTruthy();
     expect(screen.getByText("No lane holds or waits on this project's items")).toBeTruthy();
+    expect(document.querySelector("sortyard-console-stat")).toBeNull();
+    expect(screen.queryByText("slots free")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });

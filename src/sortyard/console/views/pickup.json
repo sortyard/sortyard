@@ -13,15 +13,10 @@
             {
               "id": "root",
               "component": "Column",
-              "children": ["title", "lanes_title", "lane_tiles", "lanes", "queue_title", "queue", "claims_title", "claims", "slots_title", "slots"]
+              "children": ["title", "lanes_title", "lanes", "queue_title", "queue", "claims_title", "claims", "slots_title", "slots"]
             },
             {"id": "title", "component": "Heading", "text": "Pickup Preview", "level": 1},
             {"id": "lanes_title", "component": "Heading", "text": "Lanes", "level": 2},
-            {"id": "lane_tiles", "component": "Row", "children": ["lane_0", "lane_1", "lane_2", "lane_3"]},
-            {"id": "lane_0", "component": "Stat", "label": {"@path": "/preview/lanes/0/lane"}, "value": {"@path": "/preview/lanes/0/free"}, "delta": "slots free"},
-            {"id": "lane_1", "component": "Stat", "label": {"@path": "/preview/lanes/1/lane"}, "value": {"@path": "/preview/lanes/1/free"}, "delta": "slots free"},
-            {"id": "lane_2", "component": "Stat", "label": {"@path": "/preview/lanes/2/lane"}, "value": {"@path": "/preview/lanes/2/free"}, "delta": "slots free"},
-            {"id": "lane_3", "component": "Stat", "label": {"@path": "/preview/lanes/3/lane"}, "value": {"@path": "/preview/lanes/3/free"}, "delta": "slots free"},
             {
               "id": "lanes",
               "component": "Table",
@@ -29,7 +24,8 @@
               "columns": [
                 {"key": "lane", "header": "Lane", "kind": "text"},
                 {"key": "slots", "header": "Slots", "kind": "count"},
-                {"key": "free", "header": "Free", "kind": "count"}
+                {"key": "free", "header": "Free", "kind": "count"},
+                {"key": "held", "header": "Held here", "kind": "count"}
               ],
               "empty": "No lane holds or waits on this project's items"
             },

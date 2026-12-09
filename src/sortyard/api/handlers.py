@@ -1364,7 +1364,7 @@ def get_pickup_preview(req: Request) -> Reply:
     (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes as the observer's
     passes ask); it writes nothing. Another project's items are never shown: a blocker there is
     counted in its item's reason, not named, and its items holding or taking a lane's slots
-    count in that lane's free slots only."""
+    count in that lane's free slots only (a lane's `held` counts this project's holders alone)."""
     project_id, lane_id, claims = _preview_query(req)
     in_project_scope(req.principal, project_id)
     lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
@@ -1440,7 +1440,13 @@ def get_pickup_preview(req: Request) -> Reply:
             "lane_id": lane_id,
             "computed_at": computed_at.isoformat(),
             "lanes": [
-                {"lane": name, "slots": lanes[name].slots, "free": free[name]} for name in shown
+                {
+                    "lane": name,
+                    "slots": lanes[name].slots,
+                    "free": free[name],
+                    "held": sum(1 for row in holders if row["lane"] == name),
+                }
+                for name in shown
             ],
             "queue": queue,
             "slots": [

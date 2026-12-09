@@ -463,12 +463,14 @@ def test_pickup_case_1_the_pickup_view_ships_and_keeps_the_rules() -> None:
     assert bindings and {b["operation"] for b in bindings} == {"getPickupPreview"}
     assert "viewer" in permissions.OPERATIONS["getPickupPreview"].roles
     assert all(b["params"] == {"project_id": "{project_id}"} for b in bindings)
-    # The queue with each item's reason, the next claims, and a Stat tile per lane.
+    # The queue with each item's reason, the next claims, and the lanes with slots, free and held.
     tables = {c["rows"]["@path"]: c for c in pickup_components() if c["component"] == "Table"}
     assert "reason" in {col["key"] for col in tables["/preview/queue"]["columns"]}
     assert "item_id" in {col["key"] for col in tables["/preview/next_claims"]["columns"]}
-    stats = [c for c in pickup_components() if c["component"] == "Stat"]
-    assert stats and all(c["label"]["@path"].startswith("/preview/lanes/") for c in stats)
+    lanes = [col["key"] for col in tables["/preview/lanes"]["columns"]]
+    assert lanes == ["lane", "slots", "free", "held"]
+    # No component binds one entry of a list (a fixed count of per-lane tiles).
+    assert not [c for c in pickup_components() if "/lanes/" in json.dumps(c)]
 
 
 def _scoped_viewer(api: Api, project: str) -> str:
@@ -517,8 +519,9 @@ def test_pickup_case_2_a_viewer_opens_the_view_and_reads_the_projects_preview(
         assert resolve(answers, "/preview/next_claims") == []
         held = resolve(answers, "/preview/slots")
         assert sorted((s["item_id"], s["lane"]) for s in held) == [("S1", pp.LANE), ("S2", pp.LANE)]
-        assert resolve(answers, "/preview/lanes/0/lane") == pp.LANE
-        assert resolve(answers, "/preview/lanes/0/free") == 0
+        assert resolve(answers, "/preview/lanes") == [
+            {"lane": pp.LANE, "slots": 2, "free": 0, "held": 2}
+        ]
         for c in pickup_components():
             if c["component"] == "Table":
                 assert isinstance(resolve(answers, c["rows"]["@path"]), list), c["id"]
