@@ -156,7 +156,14 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
     named = {span.attributes["sortyard.stay.state"]: span for span in stays}
     assert named["checking"].attributes["sortyard.stay.outcome"] == "green"
     assert named["merging"].attributes["sortyard.stay.outcome"] == "merged"
-    assert named["merging"].attributes["sortyard.item.merged"] is True
+    # Whether the item merged is on each span sent with the root; one sent while the item ran
+    # (I123, live spans) leaves it out. The root always says.
+    live = sent_live(w)
+    for span in ours:
+        if span.id in live:
+            assert "sortyard.item.merged" not in span.attributes, span.name
+        else:
+            assert span.attributes["sortyard.item.merged"] is True, span.name
 
     # Each Job dispatch is a span under its stay: the build under building, the review under
     # reviewing; nothing else has a child.
@@ -208,7 +215,6 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
     assert build["sortyard.job.outcome"] == "built" and review["sortyard.job.outcome"] == "approved"
     assert "sortyard.job.findings_raised" not in review  # an approval raises none
     assert build["sortyard.job.attempt"] == review["sortyard.job.attempt"] == 0
-    assert build["sortyard.item.merged"] is review["sortyard.item.merged"] is True
 
     # getItem shows the trace; each Job's log carries it.
     item = w.api.ws("GET", f"/items/{ITEM}", "viewer")
@@ -229,6 +235,22 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
     for span in ours:
         for value in span.attributes.values():
             assert not isinstance(value, str) or telemetry.is_name(value), value
+
+
+def sent_live(w: World, item: str = ITEM) -> set[str]:
+    """The span ids sent before the item's root: its parts marked before its trace was."""
+    with w.connect() as conn:
+        rows = conn.execute(
+            "SELECT p.part FROM sortyard.trace_part_sent AS p JOIN sortyard.trace_sent AS t"
+            " ON (t.workspace_id, t.item_id) = (p.workspace_id, p.item_id)"
+            " WHERE p.item_id = %s AND p.sent_at < t.sent_at",
+            (item,),
+        ).fetchall()
+    live = set()
+    for (part,) in rows:
+        kind, *numbers = part.split(":")
+        live.add(telemetry.span_id(WS, item, kind, *(int(n) for n in numbers)))
+    return live
 
 
 def worker_seconds(attributes: dict[str, Any]) -> int:
@@ -268,6 +290,97 @@ def test_a_job_withdrawn_mid_build_is_still_a_span_of_the_trace(tmp_path: pathli
                 assert int(job.raw["endTimeUnixNano"]) == int(building.raw["endTimeUnixNano"])
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_each_finished_stay_and_job_is_sent_while_its_item_still_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Lead decision 2026-12-08 (I123): SigNoz shows every finished stay and Job, with its
+    counts, while the item still runs. With the item held in review (the observer not let
+    pass), the collector receives the stays it left and the build Job with its stats, from the
+    kernel's own export loop, and no root; once it has merged, the root and the rest follow,
+    each span once, and only those sent with the root say whether it merged."""
+
+    async def scenario() -> None:
+        with collecting() as otlp:
+            async with world(tmp_path, adopted=None) as w:
+                providers(w)
+                w.env["OTEL_EXPORTER_OTLP_ENDPOINT"] = otlp.url + "/"
+                w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.2"  # the export loop's pace
+                assert w.admit(ITEM).status == 201
+                service = Service(w)
+                try:
+                    await drive(w, service, lambda: w.states()[ITEM] == "reviewing", "review")
+                    left = {f"stay {state}" for state in HAPPY[: HAPPY.index("reviewing")]}
+                    loop = asyncio.get_running_loop()
+                    until = loop.time() + 30  # the export loop, then the tracer's own send
+                    while not left | {"job build"} <= {span.name for span in otlp.spans}:
+                        assert loop.time() < until, [span.name for span in otlp.spans]
+                        await asyncio.sleep(0.1)
+                    assert w.states()[ITEM] == "reviewing"  # still running
+                    before = {span.id: span for span in otlp.spans}
+                    assert all(span.name != "sortyard.item" for span in before.values())
+                    (build,) = [s for s in before.values() if s.name == "job build"]
+                    assert "sortyard.item.merged" not in build.attributes
+                    for key in ("turns", "tool_calls", "compactions"):
+                        assert build.attributes[f"sortyard.agent.{key}"] == BUILD_STATS[key]
+                    building = next(s for s in before.values() if s.name == "stay building")
+                    assert build.parent == building.id
+                    await drive(w, service, lambda: w.states()[ITEM] == "merged", "merged")
+                finally:
+                    await service.kill()  # its last pass, then its spans are flushed
+                assert otlp.violations == []
+                ids_sent = [span.id for span in otlp.spans]
+                assert len(ids_sent) == len(set(ids_sent))  # each span sent once
+                assert sorted(span.name for span in otlp.spans) == sorted(
+                    ["sortyard.item", "job build", "job review"]
+                    + [f"stay {state}" for state in HAPPY[:-1]]
+                )
+                live = sent_live(w)  # those it sent before the root, the ones seen above too
+                assert set(before) <= live
+                for span in otlp.spans:
+                    if span.id in live:
+                        assert "sortyard.item.merged" not in span.attributes, span.name
+                    else:  # sent with the root
+                        assert span.attributes["sortyard.item.merged"] is True, span.name
+
+    asyncio.run(scenario())
+
+
+class Recorded:
+    """The exporter's `Spans`, kept as handed over: (name, span id, parent, attributes)."""
+
+    def __init__(self) -> None:
+        self.spans: list[tuple[str, str, str | None, dict[str, Any]]] = []
+
+    def span(self, name: str, *, span: str, parent: str | None = None, **more: Any) -> None:
+        self.spans.append((name, span, parent, dict(more["attributes"])))
+
+
+def test_a_job_that_ended_in_the_stay_the_item_is_in_goes_under_that_stay() -> None:
+    """A Job seen to end before its item leaves the stay is sent then, under that stay (not
+    the root); a Job whose stay was not read yet waits, so it is never sent without it."""
+    t0 = datetime(2026, 12, 8, 20, 0, tzinfo=UTC)
+    runs = [
+        (1, "planning", "active", "planner", None, t0, None, None, None),
+        (2, "building", "active", "lane", 2, t0 + timedelta(minutes=1), "outcome", None, None),
+    ]
+    jobs = [
+        (2, 0, t0, {"mode": "build"}, t0 + timedelta(minutes=5), "built", {"stats": {"turns": 3}}),
+        (3, 0, t0, {"mode": "review"}, t0 + timedelta(minutes=6), "approved", {}),
+    ]
+    recorded = Recorded()
+    exporter = traces.TraceExporter(recorded, connect=None)  # type: ignore[arg-type]
+    parts = exporter._parts(runs, jobs, ended=False)
+    assert parts == {"stay:1", "job:2:0"}
+    facts = ("medium", "walwarden", False, None, None)
+    exporter._spans(WS, ITEM, facts, runs, jobs, False, parts)
+    named = {name: (parent, attributes) for name, _, parent, attributes in recorded.spans}
+    assert set(named) == {"stay planning", "job build"}
+    assert named["job build"][0] == telemetry.span_id(WS, ITEM, "stay", 2)
+    assert named["job build"][1]["sortyard.agent.turns"] == 3
+    assert all("sortyard.item.merged" not in a for *_, a in recorded.spans)
 
 
 def test_a_job_attempt_ends_typed_from_its_own_result() -> None:
