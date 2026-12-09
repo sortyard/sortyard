@@ -2172,14 +2172,19 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
     # On a busy CI runner that moment was longer than the observer passes this test once
     # counted (sortyard CI run 48234364548). Its first collection is slowed here so the window
     # is always open, and the test waits for the escalation itself, not a number of passes.
+    # Each collection of the kept item that returned is counted, so the test can wait for a
+    # retry of the cleanup to have run while push still runs.
     collect = lane_worker.Launcher.collect_all
-    slowed: set[str] = set()
+    collected: list[str] = []
 
     def slow_collect(self: Any, tenant: str, item: str) -> list[str]:
-        if item == "TPR8-RUNNING" and item not in slowed:
-            slowed.add(item)
+        if item == "TPR8-RUNNING" and not collected:
             time.sleep(3.0)
-        return collect(self, tenant, item)
+        try:
+            return collect(self, tenant, item)
+        finally:
+            if item == "TPR8-RUNNING":
+                collected.append(item)
 
     monkeypatch.setattr(lane_worker.Launcher, "collect_all", slow_collect)
 
@@ -2225,13 +2230,21 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
             ),
             "both withdrawn, the unstarted Job deleted",
         )
-        # The cleanup past its limit is escalated (within the harness deadline), and the Job is
-        # still kept after it, pass after pass: push runs.
+        # The cleanup past its limit is escalated (within the harness deadline). A retry of it
+        # then runs while push still runs: the Job is still kept, and not escalated again.
         await drive(w, service, lambda: bool(pending()), "the kept Job's cleanup escalated")
-        await _passes(w, service, 3)
+        tries = len(collected)
+        await drive(w, service, lambda: len(collected) > tries, "the cleanup retried")
         assert _jobs_of(w, "TPR8-RUNNING") == [name]  # kept past the limit: push runs
         assert len(pending()) == 1, "escalated once, and the Job still kept"
         unstarted = _first(w, token, "TPR8-UNSTARTED")
+        # Its delete is audited on its own step, after the Job is gone.
+        await drive(
+            w,
+            service,
+            lambda: bool(_uses(w, unstarted["id"], ("delete",))),
+            "the unstarted Job's delete audited",
+        )
         (deleted,) = _uses(w, unstarted["id"], ("delete",))
         assert deleted["after"]["reason"] == "its pod never started"
         assert _parties(deleted) == (WORKER, _principal(alice), None, unstarted["id"])
@@ -2240,9 +2253,13 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
         w.cluster.finish(name, result("built", pushed=HEAD))
         await drive(w, service, lambda: not _jobs_of(w, "TPR8-RUNNING"), "TPR8's Job deleted")
         running = _first(w, token, "TPR8-RUNNING")
+        await drive(
+            w, service, lambda: bool(_uses(w, running["id"], ("report",))), "its report audited"
+        )
         (report,) = _uses(w, running["id"], ("report",))
         assert _parties(report) == (WORKER, _principal(alice), None, running["id"])
         assert _uses(w, running["id"], ("delete",)) == []  # not the exception: collected
+        assert len(pending()) == 1, "escalated once, over every retry"
 
     _scenario(tmp_path, body)
 
