@@ -605,9 +605,10 @@ def test_stats_fit_the_termination_message() -> None:
     # Where the command-class numbers would not fit beside the others, they go first, and the
     # others are kept as they were before those were added.
     base = {k: v for k, v in most.items() if not k.startswith("cmd_")}
-    tight = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": ""}]}
+    finding = {"text": ""}
+    tight: dict[str, Any] = {"outcome": "findings", "head": "a" * 40, "findings": [finding]}
     room = worker.RESULT_BUDGET - len(worker._fit(worker._with_stats(tight, base)))
-    tight["findings"][0]["text"] = "y" * room
+    finding["text"] = "y" * room
     assert worker._with_stats(tight, base)["stats"] == base  # base stats alone just fit
     assert worker._with_stats(tight, most)["stats"] == base  # the cmd_* ones go first
     full = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": "y" * 2700}]}
