@@ -249,11 +249,34 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         # not the old head's failure again (SY-DEC-040 P2).
         w.fake.push(w.repo, "main")
         pull.conflict = True
+        # The refusal alone is not evidence of a conflict: the pull request is read again, and
+        # while GitHub has not computed whether it merges, the stay waits.
+        pull.computing = 2  # the first read and the read after the refusal
+        look = ci.observe(checking)
+        assert look.outcome is None and "not computed" in look.detail["waiting"]
+        # A head that moved between the two reads: the stay waits and looks again.
+        real_find = w.port.find_pull
+        reads: list[int] = []
+
+        def moving(*args: Any) -> Any:
+            found = real_find(*args)
+            reads.append(1)
+            if len(reads) == 2 and found is not None:
+                return dataclasses.replace(found, head="f" * 40)
+            return found
+
+        w.port.find_pull = moving  # type: ignore[method-assign]
+        look = ci.observe(checking)
+        assert look.outcome is None and "moved" in look.detail["waiting"]
+        w.port.find_pull = real_find  # type: ignore[method-assign]
+        # Read again as conflicting: the conflict's finding, the red checks kept as evidence
+        # only (no `failed`, which would ask the fix to reproduce them).
         conflicted = ci(checking)
         assert conflicted is not None and conflicted["outcome"] == "red"
         assert conflicted["detail"]["finding"] == CONFLICTED + landed
         assert conflicted["detail"]["finding"] != red["detail"]["finding"]
-        assert conflicted["detail"]["failed"] == ["pr-tests"] and pull.updates == 1
+        assert conflicted["detail"]["red_checks"] == ["pr-tests"]
+        assert "failed" not in conflicted["detail"] and pull.updates == 1
 
 
 def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() -> None:
