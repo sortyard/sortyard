@@ -52,7 +52,9 @@ def git(*args: str, cwd: pathlib.Path | None = None) -> str:
 
 
 def diff(base: str, head: str, which: str) -> list[str]:
-    out = git("diff", "--name-only", f"--diff-filter={which}", f"{base}...{head}")
+    # No rename detection: a rename is its deletion and its addition, so a shipped file moved to
+    # a test path still counts as shipped code changed.
+    out = git("diff", "--name-only", "--no-renames", f"--diff-filter={which}", f"{base}...{head}")
     return [line for line in out.splitlines() if line]
 
 
@@ -81,7 +83,10 @@ def last(text: str) -> str:
 
 def check(base: str, head: str = "HEAD") -> tuple[bool, list[str]]:
     """Whether the change between `base` and `head` passes, and what was found."""
-    touched = [p for p in diff(base, head, "ACDMRT") if p.startswith(CODE)]
+    # Shipped code: under CODE and not a test file (console/ holds both code and Vitest files).
+    touched = [
+        p for p in diff(base, head, "ACDMRT") if p.startswith(CODE) and not matches(p, VITESTS)
+    ]
     added = diff(base, head, "AMR")
     pytests = [p for p in added if matches(p, PYTESTS)]
     vitests = [p for p in added if matches(p, VITESTS)]

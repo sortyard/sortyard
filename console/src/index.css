@@ -1,4 +1,8 @@
 @import "tailwindcss";
+/* The shipped stylesheet is built from the console's sources, never from its Vitest files: a
+   change of tests alone changes nothing shipped (tests/test_console_bundle.py). */
+@source not "./**/*.test.ts";
+@source not "./**/*.test.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* The theme tokens the copied-in shadcn Trace and Code Block read, mapped to the console's slate look
