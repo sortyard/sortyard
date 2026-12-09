@@ -155,8 +155,13 @@ class KubernetesCredentialStore:
             if found is None:
                 return None
             meta = found.get("metadata") or {}
-            if fence is not None and (carried := fence_of(name, meta.get("labels") or {})) > (
-                fence.revision
+            labels = meta.get("labels") or {}
+            carried = fence_of(name, labels)
+            # Later than this write's, or a removal's at this very revision (a tombstone's
+            # revision is never a value's); equal to a value's own is that write again.
+            if fence is not None and (
+                carried > fence.revision
+                or (carried == fence.revision and _iso(labels.get(STAMP + name)) is None)
             ):
                 raise StaleFence(
                     f"credential {kind}/{name} carries revision {carried}, later than this"

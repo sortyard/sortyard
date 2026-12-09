@@ -275,8 +275,8 @@ def readable(conn: Conn, slot: str, fence: int) -> int | None:
 def _resumes(found: Slot, workspace_id: str, held: int | None, writer: str | None) -> bool:
     """Whether this is ``writer``'s own write, bumped and committed from ``held`` and not
     finished (its store write failed; it is retried with the same value): the row names it as
-    the bump's writer, is exactly one past ``held``, is held by its workspace and is no
-    tombstone. Any other write since moved
+    the bump's writer, is exactly one past ``held``, is held by its workspace, is no tombstone,
+    and the value of that revision has not landed (`value_revision`). Any other write since moved
     the revision and cleared the writer."""
     return (
         writer is not None
@@ -285,6 +285,8 @@ def _resumes(found: Slot, workspace_id: str, held: int | None, writer: str | Non
         and found.revision == held + 1
         and found.workspace_id == workspace_id
         and not found.deleted
+        and found.value_revision < found.revision  # its value never landed: once it has, no
+        # writer resumes into that revision again (a later store of the same flow is refused)
     )
 
 
