@@ -421,6 +421,21 @@ class KubeJobs:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
 
+    def secret_values(self, name: str) -> dict[str, str] | None:
+        """Every key of the Secret ``name`` in the worker namespace, decoded (kernel-side: what
+        a lane or template entry would give a Job's agent, read to decide whether it may, R1);
+        None when no Secret has the name."""
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404)
+        if found is None:
+            return None
+        out: dict[str, str] = {}
+        for key, value in (found.get("data") or {}).items():
+            try:
+                out[str(key)] = base64.b64decode(str(value)).decode()
+            except (ValueError, UnicodeDecodeError):
+                out[str(key)] = "\ufffd"  # not text: never known to hold no credential
+        return out
+
     def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
         # The token replaced stays live at GitHub until it expires: it is kept, so that a later
         # stay of the item revokes it too. The version read is the patch's precondition, so a

@@ -126,6 +126,10 @@ class FakeCluster:
     # Of those reads, the ones of a Secret that is not a Job's own per-job secret (a lane's
     # secret, a stored credential): the launcher reads a per-job secret's tokens to revoke them.
     foreign_secret_reads: int = 0
+    # Reads of a lane's own Secret (not the product's: no `sortyard-` name, not the `models`
+    # Secret), by name: the launcher's R1 check reads the value of an entry no reference rule
+    # left off (a deploy token, trace settings) to see that it holds no model credential.
+    lane_secret_reads: list[str] = field(default_factory=list)
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
@@ -387,8 +391,12 @@ class FakeCluster:
                 }
             self.secret_data_reads += 1
             owners = current["metadata"].get("ownerReferences") or ()
-            if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
-                self.foreign_secret_reads += 1  # not a Job's own per-job secret
+            if any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                pass  # a Job's own per-job secret
+            elif not name.startswith("sortyard-") and name != "models":
+                self.lane_secret_reads.append(name)
+            else:
+                self.foreign_secret_reads += 1  # a stored credential, the product's own
         return 200, copy.deepcopy(current)
 
     def _log(self, pod_name: str, query: dict[str, str]) -> tuple[int, Any]:

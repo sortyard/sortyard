@@ -40,11 +40,14 @@ import secrets
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sortyard.lane.jobs import JSON_PATCH, MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets.slots import RETIRED, data_key, default_name, keys_of, secret_name, split
-from sortyard.secrets.store import CredentialStoreError, RetiredCredential
+from sortyard.secrets.store import CredentialStoreError, RetiredCredential, StaleFence
+
+if TYPE_CHECKING:
+    from sortyard.secrets.revision import Fence
 
 LABEL = "sortyard.io/credential"
 STAMP = "updated-at.sortyard.io/"
@@ -54,6 +57,13 @@ STATUS = "status.sortyard.io/"
 # The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
 # sign-in recorded about that write is bound to. A write without one clears it.
 REVISION = "revision.sortyard.io/"
+# The slot's revision in the database (R3, `sortyard.secrets.revision`) the write that put the
+# value there took it to, stamped by the same patch as the value (and kept by a removal, as
+# the Secret's tombstone of the slot): what a writer that reads the value to write it back (a
+# keeper's refresh) holds, read with the value and never apart from it. A put or remove whose
+# fence is below the one the Secret carries is refused (`StaleFence`): a late write, from
+# before a removal or another write, never lands, whatever path it took to this store.
+FENCE = "fence.sortyard.io/"
 # A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
 # within the second of the write before it is a new write all the same.
 GENERATION = "generation.sortyard.io/"
@@ -123,7 +133,9 @@ class KubernetesCredentialStore:
         except JobsError as error:
             raise CredentialStoreError(str(error)) from None
 
-    def _patch(self, kind: str, name: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+    def _patch(
+        self, kind: str, name: str, patch: dict[str, Any], fence: Fence | None = None
+    ) -> dict[str, Any] | None:
         """A conditional merge patch of credential ``name``: it carries the resourceVersion of
         the Secret as read just before it, so the API server applies it only to the Secret as
         it was when the write was decided, never later: a request that times out and lands
@@ -131,7 +143,11 @@ class KubernetesCredentialStore:
         is refused (409), whatever it would have restored. A 409 answered at once (a write of
         a sibling name in between) is tried again only while the slot's own state
         (`_slot_state`: its write and revision) is still the one first read; once it moved,
-        the write is refused. None when the Secret does not exist."""
+        the write is refused. None when the Secret does not exist.
+
+        ``fence`` (every put and remove gives one): refused (`StaleFence`) when the slot's
+        value there carries a later fence (`FENCE`) than this write's, checked on the very
+        read the conditional patch is bound to."""
         path = f"{self._path}/{secret_name(kind)}"
         first: tuple[str | None, ...] | None = None
         for _ in range(5):
@@ -139,6 +155,13 @@ class KubernetesCredentialStore:
             if found is None:
                 return None
             meta = found.get("metadata") or {}
+            if fence is not None and (carried := fence_of(name, meta.get("labels") or {})) > (
+                fence.revision
+            ):
+                raise StaleFence(
+                    f"credential {kind}/{name} carries revision {carried}, later than this"
+                    f" write's {fence.revision}: this write is refused"
+                )
             state = _slot_state(name, meta.get("labels") or {})
             if first is None:
                 first = state
@@ -161,12 +184,14 @@ class KubernetesCredentialStore:
         )
 
     def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None
+        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Fence
     ) -> dict[str, Any]:
         """Write ``slot``'s files. Kernel- or API-side only, inside the compare-and-set on the
         slot's revision in the database (`sortyard.secrets.revision.write`), which every write
-        of a slot holds while it writes."""
+        of a slot holds while it writes, and which hands it ``fence``: stamped on the value,
+        and refused when the value there carries a later one (`FENCE`)."""
         kind, name = split(slot)
+        _fits(slot, fence)
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
@@ -181,8 +206,9 @@ class KubernetesCredentialStore:
             REVISION + name: revision,
             GENERATION + name: generation,
             SEALED + name: generation,
+            FENCE + name: str(fence.revision),
         }
-        answer = self._patch(kind, name, {"metadata": {"labels": labels}, "data": data})
+        answer = self._patch(kind, name, {"metadata": {"labels": labels}, "data": data}, fence)
         if answer is None:
             raise CredentialStoreError(
                 f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
@@ -263,13 +289,18 @@ class KubernetesCredentialStore:
         except JobsError as error:
             raise CredentialStoreError(str(error)) from None
 
-    def remove(self, slot: str) -> None:
+    def remove(self, slot: str, *, fence: Fence) -> None:
+        """Remove ``slot``'s value, inside the compare-and-set that hands it ``fence`` (as
+        `put`): the Secret keeps the fence as the slot's tombstone, so a later put of any
+        earlier revision is refused here too."""
         kind, name = split(slot)
+        _fits(slot, fence)
         data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
         data[data_key(name, SEAL_FILE)] = None
-        labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
-        labels[GENERATION + name] = labels[SEALED + name] = None
-        self._patch(kind, name, {"metadata": {"labels": labels}, "data": data})
+        labels: dict[str, str | None] = {STAMP + name: None, STATUS + name: None}
+        labels[REVISION + name] = labels[GENERATION + name] = labels[SEALED + name] = None
+        labels[FENCE + name] = str(fence.revision)
+        self._patch(kind, name, {"metadata": {"labels": labels}, "data": data}, fence)
 
     def seal(self, slot: str, generation: str | None) -> str | None:
         """Seal the write of a credential whose generation is ``generation`` (None: a write
@@ -370,7 +401,28 @@ def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any
         found["generation"] = labels[GENERATION + name]
     if seal := _seal_of(name, labels):
         found["seal"] = seal
+    if fenced := fence_of(name, labels):
+        found["fence"] = fenced
     return found
+
+
+def fence_of(name: str, labels: Mapping[str, str]) -> int:
+    """The slot revision the value of credential ``name`` was written at (`FENCE`); 0 for a
+    value written before writes were fenced, or none."""
+    raw = labels.get(FENCE + name) or ""
+    return int(raw) if raw.isascii() and raw.isdigit() else 0
+
+
+def _fits(slot: str, fence: Any) -> None:
+    """A store write's fence must be the write's own slot's, a revision of it."""
+    revision = getattr(fence, "revision", None)
+    if (
+        getattr(fence, "slot", None) != slot
+        or not isinstance(revision, int)
+        or isinstance(revision, bool)
+        or revision < 1
+    ):
+        raise StaleFence(f"a write of credential {slot} carries no fence of that slot: refused")
 
 
 def _slot_state(name: str, labels: Mapping[str, str]) -> tuple[str | None, ...]:

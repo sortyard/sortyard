@@ -532,7 +532,7 @@ def set_credential(
             conn,
             actor.workspace_id,
             slot,
-            lambda: secrets.put(slot, {k: v.encode() for k, v in files.items()}),
+            lambda fence: secrets.put(slot, {k: v.encode() for k, v in files.items()}, fence=fence),
             connect=connect,
         )
     return made, added
@@ -654,7 +654,7 @@ def remove_credential(
         conn,
         actor.workspace_id,
         credential_id,
-        lambda: secrets.remove(credential_id),
+        lambda fence: secrets.remove(credential_id, fence=fence),
         delete=True,
         connect=connect,
     )
@@ -665,7 +665,7 @@ def _fenced_write(
     conn: Conn,
     workspace_id: str,
     slot: str,
-    write: Callable[[], Any],
+    write: Callable[[Any], Any],
     *,
     delete: bool = False,
     connect: Callable[[], Any] | None = None,
@@ -768,11 +768,29 @@ def adopt_revisions(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> Non
     """Make the registry's workspace-shared row of each of ``slots`` (as `Revisions`) the
     workspace whose sign-in flow the stored revision names (`revision_owners`): a row an
     earlier version registered to another workspace (by a newer audit entry, say) is moved to
-    the flow's. A personal row is left as it is. Under the registry lock."""
+    the flow's. A personal row is left as it is. Under the registry lock.
+
+    The slot's write fence (R3, `sortyard.credential_slot`) follows the same record: a row
+    seeded from a registry row that disagreed with the live value (migration 0030, or a slot
+    first fenced before this sync ran) is moved to the flow's workspace, by a write of the
+    fence that bumps its revision (any holder of the earlier one is refused), so the
+    workspace whose sign-in installed the value may rotate and remove it, and the workspace
+    the registry named wrongly may not. A tombstone is left as it is (the value is gone)."""
     for slot, owner in revision_owners(conn, slots).items():
         conn.execute(
             "UPDATE sortyard.model_credential SET workspace_id = %s, updated_at = now()"
             " WHERE id = %s AND scope = 'workspace' AND workspace_id IS DISTINCT FROM %s",
+            [owner, slot, owner],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, deleted)"
+            " VALUES (%s, 1, %s, false) ON CONFLICT (slot) DO NOTHING",
+            [slot, owner],
+        )
+        conn.execute(
+            "UPDATE sortyard.credential_slot SET revision = revision + 1, workspace_id = %s,"
+            " writer = NULL, updated_at = now() WHERE slot = %s AND NOT deleted AND NOT writing"
+            " AND workspace_id IS DISTINCT FROM %s",
             [owner, slot, owner],
         )
 

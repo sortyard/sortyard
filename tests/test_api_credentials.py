@@ -28,6 +28,7 @@ from sortyard.api import auth
 from sortyard.secrets.kubernetes import STATUS
 from sortyard.secrets.slots import data_key
 from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
+from tests.fences import seed
 from tests.pg import requires_postgres
 
 SECRET = "sk-ant-live-VALUE-never-shown-0123456789"
@@ -91,6 +92,12 @@ def names(api: Api, kind: str) -> dict[str, dict[str, Any]]:
     return {c["name"]: c for c in listed(api)[kind]["credentials"]}
 
 
+def rotation(api: Api, rest: str, body: dict[str, Any]) -> dict[str, Any]:
+    """A rotation's body (R3): its files and the revision listed with the value it replaces."""
+    kind, _, name = rest.removeprefix("/credentials/").rpartition("/")
+    return {**body, "revision": names(api, kind)[name]["revision"]}
+
+
 def everything_stored(api: Api) -> str:
     """Every row of every table of the API's database, as text."""
     with api.db() as conn:
@@ -143,7 +150,11 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     assert got["team"]["updated_by"] == added.body["updated_by"]
 
     rotated = call(
-        "PUT", "/credentials/byok/anthropic/team", {"files": {"ANTHROPIC_API_KEY": ROTATED}}
+        "PUT",
+        "/credentials/byok/anthropic/team",
+        rotation(
+            api, "/credentials/byok/anthropic/team", {"files": {"ANTHROPIC_API_KEY": ROTATED}}
+        ),
     )
     assert rotated.status == 200, rotated.body
     # The store holds the new value under the team's key; the spare is untouched.
@@ -322,7 +333,9 @@ def test_a_value_sent_as_a_property_name_is_never_echoed(api: Api) -> None:
 
 
 @requires_postgres
-def test_concurrent_writes_to_one_slot_add_once_and_audit_in_write_order(api: Api) -> None:
+def test_concurrent_writes_to_one_slot_add_once_and_refuse_the_rest_without_a_revision(
+    api: Api,
+) -> None:
     slot, rest = "byok/openai/race", "/credentials/byok/openai/race"
     count = 4
     barrier = threading.Barrier(count)
@@ -338,9 +351,12 @@ def test_concurrent_writes_to_one_slot_add_once_and_audit_in_write_order(api: Ap
         t.start()
     for t in threads:
         t.join()
-    assert sorted(r.status for r in answers) == [200, 200, 200, 201]
+    # One adds it; each other, finding it set once the first wrote, gave no revision read with
+    # its value and is refused (R3): no writer of a set value takes the revision afresh.
+    assert sorted(r.status for r in answers) == [201, 409, 409, 409]
+    assert {r.body["reason_code"] for r in answers if r.status == 409} == {"revision_required"}
     entries = audited(api, slot)
-    assert [e["action"] for e in entries] == ["create", "update", "update", "update"]
+    assert [e["action"] for e in entries] == ["create"]
     assert names(api, "byok/openai")["race"]["updated_by"] == entries[-1]["actor"]
     assert api.ws("DELETE", rest, "admin").status == 204
 
@@ -361,7 +377,12 @@ def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api
     labels = api.cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]
     labels["labels"][STATUS + "kept"] = "expired"  # as a keeper reports it
     assert names(api, "byos/codex")["kept"]["status"] == "expired"
-    rotated = api.ws("PUT", "/credentials/byos/codex/kept", "admin", {"files": {"auth.json": "1"}})
+    rotated = api.ws(
+        "PUT",
+        "/credentials/byos/codex/kept",
+        "admin",
+        rotation(api, "/credentials/byos/codex/kept", {"files": {"auth.json": "1"}}),
+    )
     assert rotated.status == 200 and rotated.body["status"] is None
     assert [e["action"] for e in audited(api, "byos/codex/kept")] == ["create", "update"]
     assert api.ws("DELETE", "/credentials/byos/codex/kept", "admin").status == 204
@@ -459,7 +480,9 @@ def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api
     with api.db() as conn:
         conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until])
     # A rotation is a new credential, even within the same second: no longer out of quota.
-    rotated = api.ws("PUT", rest, "admin", {"files": {"OPENAI_API_KEY": ROTATED}})
+    rotated = api.ws(
+        "PUT", rest, "admin", rotation(api, rest, {"files": {"OPENAI_API_KEY": ROTATED}})
+    )
     assert rotated.status == 200 and rotated.body["capacity"] == {"state": "ok", "until": None}
     assert names(api, "byok/openai")["quota"]["capacity"] == {"state": "ok", "until": None}
     assert SECRET not in json.dumps(api.ws("GET", "/credentials", "viewer").body)
@@ -485,7 +508,13 @@ def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api
     assert subscription()["state"] == "exhausted"
     assert datetime.fromisoformat(subscription()["until"]) == until
     assert (
-        api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": ROTATED}}).status == 200
+        api.ws(
+            "PUT",
+            login,
+            "admin",
+            rotation(api, login, {"files": {"CLAUDE_CODE_OAUTH_TOKEN": ROTATED}}),
+        ).status
+        == 200
     )
     assert subscription() == {"state": "ok", "until": None}
 
@@ -501,7 +530,9 @@ def _store_raw(api: Api, kind: str, name: str, value: bytes) -> None:
     assert cluster is not None
     client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
     (file,) = keys_of(kind)
-    KubernetesCredentialStore(client).put(f"{kind}/{name}", {file: value})
+    KubernetesCredentialStore(client).put(
+        f"{kind}/{name}", {file: value}, fence=seed(f"{kind}/{name}")
+    )
 
 
 def _registered(api: Api, slot: str) -> list[tuple[Any, ...]]:
@@ -560,7 +591,15 @@ def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registe
     assert _registered(api, "byos/claude/shared-one") == [
         ("byos/claude/shared-one", WS, "workspace", "claude", "subscription")
     ]
-    assert api.ws("PUT", "/credentials/byos/claude/shared-one", "admin", token).status == 200
+    assert (
+        api.ws(
+            "PUT",
+            "/credentials/byos/claude/shared-one",
+            "admin",
+            rotation(api, "/credentials/byos/claude/shared-one", token),
+        ).status
+        == 200
+    )
     assert len(_registered(api, "byos/claude/shared-one")) == 1
     assert api.ws("DELETE", "/credentials/byos/claude/shared-one", "admin").status == 204
     assert _registered(api, "byos/claude/shared-one") == []
@@ -583,7 +622,15 @@ def test_a_shared_credential_stored_under_a_personal_shape_stays_the_workspaces(
     subs = api.ws("GET", "/subscriptions", "admin")
     assert legacy in {c["name"] for p in subs.body["items"] for c in p["credentials"]}
     token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
-    assert api.ws("PUT", f"/credentials/byos/claude/{legacy}", "admin", token).status == 200
+    assert (
+        api.ws(
+            "PUT",
+            f"/credentials/byos/claude/{legacy}",
+            "admin",
+            rotation(api, f"/credentials/byos/claude/{legacy}", token),
+        ).status
+        == 200
+    )
     assert api.ws("DELETE", f"/credentials/byos/claude/{legacy}", "admin").status == 204
     assert _registered(api, f"byos/claude/{legacy}") == []
     r = api.ws("PUT", "/credentials/byos/claude/p-89abcdef-new", "admin", token)

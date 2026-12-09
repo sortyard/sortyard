@@ -15,6 +15,9 @@ export interface Credential {
   // Whether Jobs can run on it now: exhausted after a Job on it ran out of quota, until its
   // reset (SY-DEC-031). Absent from an API that predates it.
   capacity?: { state: "ok" | "exhausted"; until: string | null };
+  // The slot revision the listed value was written at (R3): a rotation gives it back, and is
+  // refused when anything wrote or removed the credential since. Absent from an older API.
+  revision?: number | null;
 }
 
 /** "out of quota until 3:40 PM" (viewer local time; the date too when it is not today), or
@@ -220,7 +223,12 @@ export function setCredential(workspaceId: string, kind: string, name: string, f
     workspaceId,
     kind,
     name,
-    () => apiSend<Credential>("PUT", path(workspaceId, kind, name), { files }),
+    () => {
+      // A rotation gives the revision of the value it replaces, as listed (R3).
+      const listed = (state.kinds ?? []).find((k) => k.kind === kind)?.credentials.find((c) => c.name === name);
+      const revision = listed?.set && typeof listed.revision === "number" ? listed.revision : undefined;
+      return apiSend<Credential>("PUT", path(workspaceId, kind, name), revision === undefined ? { files } : { files, revision });
+    },
     `Saved ${name}.`,
     "saved",
   );

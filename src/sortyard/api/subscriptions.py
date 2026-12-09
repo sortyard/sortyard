@@ -379,7 +379,10 @@ def poll_codex_sign_in(req: Request) -> Reply:
                 slot,
                 req.workspace_id,
                 row["revision"] or 0,  # a flow given none holds no revision: refused
-                lambda: creds.store.put(slot, {"auth.json": document}, revision=flow),
+                lambda fence: creds.store.put(
+                    slot, {"auth.json": document}, revision=flow, fence=fence
+                ),
+                writer=flow,
             )
     except slot_revision.Refused as refused:
         reason = f"signed in, but the credential was not written: {refused}"

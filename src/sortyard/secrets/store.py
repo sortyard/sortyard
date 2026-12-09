@@ -33,22 +33,38 @@ class RetiredCredential(CredentialStoreError):
     (`slots.RETIRED`) and none of the current ones: it must be signed in again."""
 
 
+class StaleFence(CredentialStoreError):
+    """A write whose fence (R3: the slot revision its compare-and-set took the slot to) is below
+    the one the value in the store already carries, or that carries none: refused, nothing
+    written."""
+
+
 class CredentialStore(Protocol):
+    """Every write (`put`, `remove`) carries the `sortyard.secrets.revision.Fence` its
+    compare-and-set on the slot's revision in the database gave it (R3,
+    `sortyard.secrets.revision.write`, the only maker of one): a store stamps it on what it
+    writes, reports it (`describe`'s and `list`'s `fence`), and refuses a write whose fence is
+    below the one there (`StaleFence`), so a writer that skips the database (a keeper on this
+    port with a revision it read before a removal) is refused here too."""
+
     def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None
+        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Any
     ) -> dict[str, Any]:
         """Set the named credential `<kind>/<name>` to exactly these files: adds a new name,
         rotates an existing one. The files are the kind's own. Answers the credential as
         `describe` would after the write, from the write itself. `revision` names this write
-        (a sign-in's flow id): `describe` and `list` report it until the next write."""
+        (a sign-in's flow id): `describe` and `list` report it until the next write. `fence`:
+        the write's (`StaleFence` when the value there carries a later one)."""
 
-    def remove(self, slot: str) -> None:
-        """Remove one named credential; removing one that is not set is not an error."""
+    def remove(self, slot: str, *, fence: Any) -> None:
+        """Remove one named credential; removing one that is not set is not an error. The
+        store keeps ``fence`` as the slot's tombstone (`StaleFence` as `put`)."""
 
     def describe(self, slot: str) -> dict[str, Any]:
         """`{set, keys, updated_at, status}` of one named credential: never a value. `status` is
         what a keeper last reported of it (a short word, e.g. `valid` or `expired`), or None.
-        A write that named a revision adds `revision`.
+        A write that named a revision adds `revision`; a fenced write adds `fence`, the slot
+        revision it wrote at (what a refresh of this value holds).
         Not set: `{set: False, keys: [], updated_at: None, status: None}`."""
 
     def list(self, kind: str) -> list[dict[str, Any]]:

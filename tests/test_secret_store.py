@@ -12,9 +12,10 @@ import pytest
 
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets import CredentialStoreError, open_store, resolve
-from sortyard.secrets.kubernetes import LABEL, STAMP, STATUS, KubernetesCredentialStore
+from sortyard.secrets.kubernetes import FENCE, LABEL, STAMP, STATUS, KubernetesCredentialStore
 from sortyard.secrets.slots import KINDS, NAME, default_name, secret_name, slugify, split
 from tests.fake_jobs import FakeCluster, add_credential_secrets
+from tests.fences import rising
 
 
 class Mine:
@@ -48,7 +49,7 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     store = store_for(cluster)
     assert store.describe("byos/claude/default") == UNSET
     assert store.list("byos/claude") == []
-    written = store.put("byos/claude/default", CLAUDE)
+    written = store.put("byos/claude/default", CLAUDE, fence=rising("byos/claude/default"))
     made = cluster.get("secret", CLAUDE_SECRET)
     assert made["metadata"]["labels"][LABEL] == "true"
     assert "annotations" not in made["metadata"]
@@ -59,6 +60,9 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     # The write is sealed with it: in its label and its data (what a worker Job checks).
     assert described.pop("seal") == generation
     assert cluster.secret_value(CLAUDE_SECRET, "default.sortyard-seal") == generation
+    # The write's fence (R3): the slot revision it was written at, stamped with the value.
+    fence = described.pop("fence")
+    assert isinstance(fence, int) and fence >= 1
     assert described == {
         "set": True,
         "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],
@@ -66,10 +70,14 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
         "status": None,
     }
     # The write answers what describe answers after it, from the write's own answer.
-    assert written == {**described, "generation": generation, "seal": generation}
+    assert written == {**described, "generation": generation, "seal": generation, "fence": fence}
     assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
     # A rotate replaces the value: same Secret, still no annotation.
-    store.put("byos/claude/default", {"CLAUDE_CODE_OAUTH_TOKEN": b"second"})
+    store.put(
+        "byos/claude/default",
+        {"CLAUDE_CODE_OAUTH_TOKEN": b"second"},
+        fence=rising("byos/claude/default"),
+    )
     assert cluster.secret_value(CLAUDE_SECRET, "default.CLAUDE_CODE_OAUTH_TOKEN") == "second"
     # Within the same second: a new write all the same.
     assert store.describe("byos/claude/default")["generation"] != generation
@@ -77,11 +85,17 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     # Nothing the API side calls (put, list, describe, remove) ever received a value.
     assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
     assert store.read("byos/claude/default") == {"CLAUDE_CODE_OAUTH_TOKEN": b"second"}
-    store.remove("byos/claude/default")
-    store.remove("byos/claude/default")  # not set: not an error
+    store.remove("byos/claude/default", fence=rising("byos/claude/default"))
+    store.remove(
+        "byos/claude/default", fence=rising("byos/claude/default")
+    )  # not set: not an error
     assert store.describe("byos/claude/default") == UNSET
     assert cluster.get("secret", CLAUDE_SECRET)["data"] == {}
-    assert cluster.get("secret", CLAUDE_SECRET)["metadata"]["labels"] == {LABEL: "true"}
+    # A removal leaves the slot's fence (its tombstone in the Secret) and nothing else.
+    assert set(cluster.get("secret", CLAUDE_SECRET)["metadata"]["labels"]) == {
+        LABEL,
+        FENCE + "default",
+    }
     with pytest.raises(CredentialStoreError, match="not set"):
         store.read("byos/claude/default")
     # Get and merge-patch alone: never a create, a delete, a replace or an apply.
@@ -96,8 +110,12 @@ def test_a_kind_holds_named_credentials_each_added_rotated_and_removed_alone(
     cluster: FakeCluster,
 ) -> None:
     store = store_for(cluster)
-    store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"k-team"})
-    store_for(cluster, now=1_767_225_660).put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+    store.put(
+        "byok/anthropic/team", {"ANTHROPIC_API_KEY": b"k-team"}, fence=rising("byok/anthropic/team")
+    )
+    store_for(cluster, now=1_767_225_660).put(
+        "byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"}, fence=rising("byok/anthropic/spare")
+    )
     listed = store.list("byok/anthropic")
     assert [(c["name"], c["updated_at"]) for c in listed] == [
         ("spare", "2026-01-01T00:01:00Z"),
@@ -105,12 +123,16 @@ def test_a_kind_holds_named_credentials_each_added_rotated_and_removed_alone(
     ]
     assert all(c["set"] and c["keys"] == ["ANTHROPIC_API_KEY"] for c in listed)
     # Rotating one leaves the other alone.
-    store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"k-team-2"})
+    store.put(
+        "byok/anthropic/team",
+        {"ANTHROPIC_API_KEY": b"k-team-2"},
+        fence=rising("byok/anthropic/team"),
+    )
     assert store.read("byok/anthropic/spare") == {"ANTHROPIC_API_KEY": b"k2"}
     assert store.read("byok/anthropic/team") == {"ANTHROPIC_API_KEY": b"k-team-2"}
     # Another kind is another Secret, untouched.
     assert store.list("byok/openai") == []
-    store.remove("byok/anthropic/spare")
+    store.remove("byok/anthropic/spare", fence=rising("byok/anthropic/spare"))
     assert [c["name"] for c in store.list("byok/anthropic")] == ["team"]
     assert store.read("byok/anthropic/team") == {"ANTHROPIC_API_KEY": b"k-team-2"}
     assert cluster.violations == []
@@ -124,11 +146,11 @@ def test_a_read_of_a_bare_kind_takes_its_default_credential(cluster: FakeCluster
     store = store_for(cluster)
     with pytest.raises(CredentialStoreError, match="not set"):
         store.read("byok/openai")
-    store.put("byok/openai/zeta", {"OPENAI_API_KEY": b"z"})
+    store.put("byok/openai/zeta", {"OPENAI_API_KEY": b"z"}, fence=rising("byok/openai/zeta"))
     assert store.read("byok/openai") == {"OPENAI_API_KEY": b"z"}  # the only one
-    store.put("byok/openai/alpha", {"OPENAI_API_KEY": b"a"})
+    store.put("byok/openai/alpha", {"OPENAI_API_KEY": b"a"}, fence=rising("byok/openai/alpha"))
     assert store.read("byok/openai") == {"OPENAI_API_KEY": b"a"}  # the first by name
-    store.put("byok/openai/default", {"OPENAI_API_KEY": b"d"})
+    store.put("byok/openai/default", {"OPENAI_API_KEY": b"d"}, fence=rising("byok/openai/default"))
     assert store.read("byok/openai") == {"OPENAI_API_KEY": b"d"}  # the one named default
 
 
@@ -148,11 +170,11 @@ def test_kinds_are_fixed_names_are_checked_and_a_put_carries_exactly_the_kinds_k
     )
     for slot in malformed:
         with pytest.raises(ValueError):
-            store.put(slot, {"OPENAI_API_KEY": b"1"})
+            store.put(slot, {"OPENAI_API_KEY": b"1"}, fence=rising(slot))
     with pytest.raises(ValueError):
         split("byok/openai/" + "a" * 41)
     with pytest.raises(ValueError):
-        store.put("byos/claude/default", {"wrong": b"1"})
+        store.put("byos/claude/default", {"wrong": b"1"}, fence=rising("byos/claude/default"))
     assert cluster.exchanges == []
 
 
@@ -161,8 +183,8 @@ def test_the_store_never_touches_the_charts_annotations_and_needs_the_charts_sec
     with FakeCluster() as cluster:
         chart_secrets(cluster, annotations=kept)
         store = store_for(cluster)
-        store.put("byos/codex/default", {"auth.json": b"{}"})
-        store.remove("byos/codex/default")
+        store.put("byos/codex/default", {"auth.json": b"{}"}, fence=rising("byos/codex/default"))
+        store.remove("byos/codex/default", fence=rising("byos/codex/default"))
         assert (
             cluster.get("secret", "sortyard-credential-byos-codex")["metadata"]["annotations"]
             == kept
@@ -170,8 +192,10 @@ def test_the_store_never_touches_the_charts_annotations_and_needs_the_charts_sec
         # The chart's Secret missing: the store never creates one, and says what makes it.
         del cluster.objects[("secret", "sortyard-credential-byos-codex")]
         with pytest.raises(CredentialStoreError, match="chart creates it"):
-            store.put("byos/codex/default", {"auth.json": b"{}"})
-        store.remove("byos/codex/default")
+            store.put(
+                "byos/codex/default", {"auth.json": b"{}"}, fence=rising("byos/codex/default")
+            )
+        store.remove("byos/codex/default", fence=rising("byos/codex/default"))
         assert store.list("byos/codex") == []
         assert cluster.violations == []
 
@@ -185,7 +209,7 @@ def test_a_stamp_that_is_not_a_time_is_not_a_credential(cluster: FakeCluster) ->
 def test_a_refused_call_names_the_request_and_no_value(cluster: FakeCluster) -> None:
     cluster.refuse[("PATCH", "secret")] = 403
     with pytest.raises(CredentialStoreError) as error:
-        store_for(cluster).put("byos/claude/default", CLAUDE)
+        store_for(cluster).put("byos/claude/default", CLAUDE, fence=rising("byos/claude/default"))
     assert "403" in str(error.value) and "s3cret-value" not in str(error.value)
 
 
@@ -231,19 +255,25 @@ def test_nothing_on_the_api_side_reads_a_credential() -> None:
 
 def test_a_keepers_status_is_reported_and_a_new_value_clears_it(cluster: FakeCluster) -> None:
     store = store_for(cluster)
-    store.put("byos/codex/work", {"auth.json": b"{}"})
+    store.put("byos/codex/work", {"auth.json": b"{}"}, fence=rising("byos/codex/work"))
     labels = cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]["labels"]
     labels[STATUS + "work"] = "expired"  # as a keeper would report it
     assert store.describe("byos/codex/work")["status"] == "expired"
     assert [c["status"] for c in store.list("byos/codex")] == ["expired"]
-    assert store.put("byos/codex/work", {"auth.json": b"{}"})["status"] is None
+    assert (
+        store.put("byos/codex/work", {"auth.json": b"{}"}, fence=rising("byos/codex/work"))[
+            "status"
+        ]
+        is None
+    )
     assert store.describe("byos/codex/work")["status"] is None
-    store.put("byos/codex/work", {"auth.json": b"{}"})
+    store.put("byos/codex/work", {"auth.json": b"{}"}, fence=rising("byos/codex/work"))
     labels = cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]["labels"]
     labels[STATUS + "work"] = "valid"
-    store.remove("byos/codex/work")
+    store.remove("byos/codex/work", fence=rising("byos/codex/work"))
     assert set(cluster.get("secret", "sortyard-credential-byos-codex")["metadata"]["labels"]) == {
-        LABEL
+        LABEL,
+        FENCE + "work",  # the removal's tombstone (R3)
     }
 
 
@@ -260,13 +290,13 @@ def test_a_claude_credential_of_the_earlier_format_is_cleared_and_read_as_such(
     """byos/claude held `.credentials.json` before CLAUDE_CODE_OAUTH_TOKEN: a read of a name that
     has only that says so, and a write or removal of the name clears its old bytes."""
     store = store_for(cluster)
-    store.put("byos/claude/old", CLAUDE)
+    store.put("byos/claude/old", CLAUDE, fence=rising("byos/claude/old"))
     # What an earlier release wrote: the old file only, under the same stamp.
     made = cluster.objects[("secret", CLAUDE_SECRET)]
     made["data"] = {"old..credentials.json": base64.b64encode(b"legacy-login").decode()}
     with pytest.raises(CredentialStoreError, match="earlier format"):
         store.read("byos/claude/old")
-    store.put("byos/claude/old", CLAUDE)
+    store.put("byos/claude/old", CLAUDE, fence=rising("byos/claude/old"))
     assert set(cluster.get("secret", CLAUDE_SECRET)["data"]) == {
         "old.CLAUDE_CODE_OAUTH_TOKEN",
         "old.sortyard-seal",
@@ -274,7 +304,7 @@ def test_a_claude_credential_of_the_earlier_format_is_cleared_and_read_as_such(
     assert store.read("byos/claude/old") == CLAUDE
     made = cluster.objects[("secret", CLAUDE_SECRET)]
     made["data"]["old..credentials.json"] = base64.b64encode(b"legacy-login").decode()
-    store.remove("byos/claude/old")
+    store.remove("byos/claude/old", fence=rising("byos/claude/old"))
     assert not cluster.get("secret", CLAUDE_SECRET).get("data")
     assert not cluster.violations
 

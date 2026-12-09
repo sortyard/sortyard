@@ -31,6 +31,7 @@ from tests import pg
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import PEM
 from tests.fake_jobs import CONTRACT, FakeCluster
+from tests.fences import seed
 from tests.runtime_harness import LANE as LANE_TEXT
 from tests.worker_harness import LANE, TOKEN
 
@@ -1638,7 +1639,9 @@ def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib
                 client = KubeJobs(cluster.url, str(namespace_of(env)), token=lambda: cluster.token)
                 return KubernetesCredentialStore(client, environ=env)
 
-            store(started["api"]).put("byos/codex/default", {"auth.json": b'{"k": 1}'})
+            store(started["api"]).put(
+                "byos/codex/default", {"auth.json": b'{"k": 1}'}, fence=seed("byos/codex/default")
+            )
             assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
             assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
             assert cluster.violations == []

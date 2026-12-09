@@ -53,6 +53,7 @@ from sortyard.secrets import CredentialStore, CredentialStoreError
 from sortyard.secrets import revision as slot_revision
 from sortyard.secrets.capacity import marked
 from sortyard.secrets.slots import KINDS, keys_of, slugify, split
+from sortyard.secrets.store import StaleFence
 
 #: The largest setCredential body the service reads (a subscription login is a few KiB).
 MAX_BODY = 64 * 1024
@@ -100,6 +101,8 @@ def _call(what: Callable[[], Any]) -> Any:
     """A store call; its failure is a 503 naming no value (the store's errors never hold one)."""
     try:
         return what()
+    except StaleFence as stale:  # a write the value there already outran (R3): refused
+        raise store.conflict(str(stale), "stale_revision") from None
     except CredentialStoreError as error:
         raise _unavailable(f"the credential store failed: {error}") from None
 
@@ -188,12 +191,12 @@ def list_credentials(req: Request) -> Reply:
     _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
     # Neither a personal credential nor another workspace's is this workspace's to see.
     foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, every)
-    revisions = dict(
-        req.conn.execute(
-            "SELECT slot, revision FROM sortyard.credential_slot WHERE slot = ANY(%s)",
-            (list(every),),
-        ).fetchall()
-    )
+    # The revision a refresh of each value holds: the value's own fence, read with it in this
+    # listing, made current only when nothing is replacing it (`revision.readable`).
+    revisions = {
+        slot: slot_revision.readable(req.conn, slot, int(f.get("fence") or 0))
+        for slot, f in every.items()
+    }
     kinds = []
     for kind in KINDS:
         shared = [
@@ -220,10 +223,12 @@ def set_credential(req: Request) -> Reply:
         raise unprocessable(
             'the body must be {"files": {...}} and, for a refresh, "revision"', "credential_body"
         )
-    # A refresh (a keeper's) gives the slot revision it read when it began (R3): its write is a
+    # Every write of a value that is set (a rotation, a keeper's refresh) gives the slot
+    # revision it read with the value (the listing's `revision`, R3): its write is a
     # compare-and-set against that revision, refused (409 stale_revision) when anything wrote
-    # or removed the slot since. A person's own write gives none: it is fenced by the revision
-    # read under the slot's lock as it writes.
+    # or removed the slot since, and refused (409 revision_required) when it gives none: no
+    # writer of a set value takes the current revision afresh. Only a new value (a slot not
+    # set: never written, or removed) may give none: there is no value it could be stale on.
     held = body.get("revision")
     if "revision" in body and (not isinstance(held, int) or isinstance(held, bool) or held < 1):
         raise unprocessable("revision must be the slot's revision, an integer", "credential_body")
@@ -252,6 +257,12 @@ def set_credential(req: Request) -> Reply:
         stored=existed,
         revision=described.get("revision") or None,
     )
+    if existed and held is None:
+        raise store.conflict(
+            f"{slot!r} is set: a write of it gives the revision it read with the value"
+            " (listCredentials' revision)",
+            "revision_required",
+        )
     if not existed and not credential_precedence.claimed(req.conn, req.workspace_id, slot):
         # Dropped in between (a sync found nothing stored there, or a removal): no new value
         # is written that no committed row says is the workspace's. (A value already stored is
@@ -277,7 +288,9 @@ def set_credential(req: Request) -> Reply:
     written, now = fenced(
         req,
         slot,
-        lambda: _call(lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()})),
+        lambda fence: _call(
+            lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()}, fence=fence)
+        ),
         held=held,
     )
     found = {"name": name, **written, "slot_revision": now}
@@ -327,14 +340,16 @@ def remove_credential(req: Request) -> Reply:
     credential_precedence.forget_shared(req.conn, req.workspace_id, slot)
     # The removal bumps the slot's revision and leaves a tombstone (R3): a write of any
     # earlier revision (a sign-in's late store, a retry, a refresh) is refused from now on.
-    fenced(req, slot, lambda: _call(lambda: credentials.remove(slot)), delete=True)
+    fenced(
+        req, slot, lambda fence: _call(lambda: credentials.remove(slot, fence=fence)), delete=True
+    )
     return Reply(204)
 
 
 def fenced(
     req: Request,
     slot: str,
-    store_write: Callable[[], Any],
+    store_write: Callable[[slot_revision.Fence], Any],
     *,
     delete: bool = False,
     held: int | None = None,

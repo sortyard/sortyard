@@ -694,7 +694,47 @@ def names_model_credential(*names: str) -> bool:
     return False
 
 
-def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
+#: What a provider's API key or login looks like as a value (an `sk-` key of OpenAI or
+#: Anthropic, a Claude OAuth token, a Google key, a login document's token fields): a Secret
+#: key holding one is a model credential source, whatever its variable, Secret or key is called.
+MODEL_VALUE = re.compile(
+    r"^\s*(sk-|sess-|AIza)"
+    r"|\"(access_?token|refresh_?token|id_?token|accessToken|refreshToken|OPENAI_API_KEY"
+    r"|ANTHROPIC_API_KEY|claudeAiOauth)\""
+)
+
+#: Reads a Secret of the worker namespace whole (kernel-side): its keys' values, decoded; None
+#: when there is no such Secret (`sortyard.lane.jobs.KubeJobs.secret_values`).
+SecretReader = Callable[[str], "Mapping[str, str] | None"]
+#: Whether a Secret's key is known to hold no model credential (`clean_reader`).
+Clean = Callable[[str, str], bool]
+
+
+def clean_reader(read: SecretReader) -> Clean:
+    """The allow-list's last test of a Secret reference (R1), for an entry no reference rule
+    left off: whether ``secret``'s ``key`` was read here and holds no model credential by its
+    value, never by a name: a value shaped as a provider key or login (`MODEL_VALUE`) is one.
+    A Secret or key that cannot be read, or a value that is not text, is not known to hold
+    none, and does not pass. Only such entries' Secrets are read (a deploy token, trace
+    settings), each once per reader: never a Secret of the credential store, the `models`
+    Secret or any other a reference rule already knows for a model credential's."""
+    cache: dict[str, Mapping[str, str] | None] = {}
+
+    def clean(secret: str, key: str) -> bool:
+        if secret not in cache:
+            try:
+                cache[secret] = read(secret)
+            except Exception:  # unreadable: not known clean
+                cache[secret] = None
+        value = (cache[secret] or {}).get(key)
+        if value is None or "\ufffd" in value:
+            return False
+        return not MODEL_VALUE.search(value)
+
+    return clean
+
+
+def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None = None) -> bool:
     """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
     model credential (R1): the one rule, on what the entry reads, never on what it is called
     alone. An entry that reads a model credential source (`known_model_source`: a Secret of
@@ -703,8 +743,8 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     credential's name, whatever it reads. An import (envFrom) never passes: it gives every key
     its Secret holds when the pod starts, keys nobody here sees (one may be an API key, under
     any name). Every other entry passes as the lane configures it, with no declaration: one
-    that reads no Secret (a plain value, trace settings), or a Secret and key no model
-    credential is read from (the deploy token)."""
+    that reads no Secret (a plain value), or a Secret and key whose value ``clean`` read and
+    found no model credential in (the deploy token, trace settings)."""
     if "secretRef" in entry or "configMapRef" in entry:
         return False
     if str(entry.get("name", "")) in MODEL_NAMES:
@@ -718,7 +758,13 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     # names one (an alias LLM_KEY of openai/api-key, mapped nowhere else).
     if names_model_credential(str(entry.get("name", "")), secret, key):
         return False
-    return not known_model_source(config, secret, key)
+    if known_model_source(config, secret, key):
+        return False
+    # The allow-list (R1): a Secret read passes only when its value was read here and holds no
+    # model credential (`clean_reader`): an alias SECONDARY_TOKEN of
+    # vendor-credentials/token holding an OpenAI key is left off, whatever it is called. With
+    # no reader, no Secret read is known clean, and none passes.
+    return clean is not None and clean(secret, key)
 
 
 def standing_in(variable: str) -> frozenset[str]:
@@ -1026,8 +1072,11 @@ def manifest(
     deadline: int,
     labels: Mapping[str, str] | None = None,
     chosen: Mapping[str, Any] | None = None,
+    clean: Clean | None = None,
 ) -> dict[str, Any]:
-    """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
+    """The batch/v1 Job the launcher creates under `name` for a task of `lane`. ``clean``:
+    the allow-list's test of a Secret reference (`clean_reader`), for a Job given a model
+    credential (`may_pass`).
 
     Three containers of the lane's worker image share the workspace. `clone` (an init
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
@@ -1094,8 +1143,8 @@ def manifest(
         {"secretRef": {"name": str(secret)}}
         for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
     ]
-    lane_secrets = [e for e in declared if not model or may_pass(config, e)] + stored
-    env_from = [e for e in imports if not model or may_pass(config, e)]
+    lane_secrets = [e for e in declared if not model or may_pass(config, e, clean)] + stored
+    env_from = [e for e in imports if not model or may_pass(config, e, clean)]
     credential_volume = [
         {
             "name": "credential",
@@ -1779,6 +1828,7 @@ class Launcher:
             made["limit_seconds"],
             labels,
             chosen,
+            secret_check(self._config, self._jobs),
         )
 
         # The brief carries the argv of the Job that is there, whichever call made it.
@@ -2204,6 +2254,13 @@ PROBE_DEADLINE = 300  # seconds a probe Job may run
 PROBE_WAIT = 40
 
 
+def secret_check(config: WorkerConfig, jobs: Any) -> Clean | None:
+    """`clean_reader` on the jobs port's Secret reads (`secret_values`); None (no Secret read
+    is known clean) for a port that cannot read a Secret."""
+    read = getattr(jobs, "secret_values", None)
+    return clean_reader(read) if callable(read) else None
+
+
 def probe_job_name(tenant: str, item: str, dispatch: int) -> str:
     """The probe Job of one preflight dispatch of one item: not the name of any build's Job."""
     return f"{job_name(tenant, item, dispatch)}-probe"
@@ -2215,13 +2272,14 @@ def probe_manifest(
     config: WorkerConfig,
     labels: Mapping[str, str],
     chosen: Mapping[str, Any] | None = None,
+    clean: Clean | None = None,
 ) -> Any:
     """The probe Job: the agent container's image and environment (the lane's secrets, and the
     secrets and stored credential of `chosen`, the build's choice, by reference, as a build's
     agent gets them), running `sortyard-worker probe` as the result container. A secret the
     cluster does not hold is optional here, so that the pod starts and reports it unread rather
     than never starting. It mounts no per-job secret: a probe holds no token."""
-    job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen)
+    job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen, clean)
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []
@@ -2301,7 +2359,14 @@ class WorkerProbe:
         tenant, item, dispatch = key
         name = probe_job_name(tenant, item, dispatch)
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(int(dispatch))}
-        job = probe_manifest(name, lane, self._config, labels, self._chosen(tenant))
+        job = probe_manifest(
+            name,
+            lane,
+            self._config,
+            labels,
+            self._chosen(tenant),
+            secret_check(self._config, self._jobs),
+        )
         made = {"version": 1, "mode": PROBE, "needs": [need.text for need in needs]}
 
         def failed(why: str) -> dict[Need, ProbeResult]:

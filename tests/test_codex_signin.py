@@ -25,6 +25,7 @@ import pytest
 
 from sortyard.api import auth
 from sortyard.lane.jobs import KubeJobs
+from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import REVISION, KubernetesCredentialStore
 from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.fake_codex import ACCOUNT, EMAIL, FakeCodex
@@ -398,7 +399,17 @@ def test_a_rotation_within_the_second_retires_the_sign_in_status(api: Api) -> No
     (before,) = [c for c in codex_credentials(api) if c["name"] == "quick"]
     assert before["state"] == "valid" and before["signed_in_as"] == EMAIL
     client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-    KubernetesCredentialStore(client).put("byos/codex/quick", {"auth.json": b"{}"})
+    # A write of the store's own, under the compare-and-set on the slot's revision (R3).
+    with api.db() as conn:
+        revision.write(
+            conn,
+            "byos/codex/quick",
+            WS,
+            None,
+            lambda fence: KubernetesCredentialStore(client).put(
+                "byos/codex/quick", {"auth.json": b"{}"}, fence=fence
+            ),
+        )
     (after,) = [c for c in codex_credentials(api) if c["name"] == "quick"]
     assert after["state"] == "unknown" and after["signed_in_as"] is None, after
 

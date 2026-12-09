@@ -15,6 +15,14 @@ CREATE TABLE sortyard.credential_slot (
     -- The workspace the slot is held by; null when nobody holds it (a tombstone).
     workspace_id text REFERENCES sortyard.workspace (id),
     deleted boolean NOT NULL DEFAULT false,
+    -- Who made the last bump, when it named itself (a sign-in's flow id): its next attempt
+    -- finishes that write if its store write failed (`revision.write`'s writer).
+    writer text,
+    -- A bump committed whose value is not written yet (or failed): a reader that is to write
+    -- back holds the value's own fence meanwhile, never this revision (`revision.readable`).
+    writing boolean NOT NULL DEFAULT false,
+    -- The revision whose value the store holds now (0: a value from before this migration).
+    value_revision bigint NOT NULL DEFAULT 0,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -23,6 +31,13 @@ LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'credential_slot rows are never deleted (a removal is a tombstone)';
+    END IF;
+    -- A write's settling (`writing`, `value_revision`) keeps the revision; nothing else does.
+    IF NEW.slot = OLD.slot AND NEW.revision = OLD.revision
+        AND NEW.workspace_id IS NOT DISTINCT FROM OLD.workspace_id
+        AND NEW.deleted = OLD.deleted AND NEW.writer IS NOT DISTINCT FROM OLD.writer
+        AND NEW.value_revision <= NEW.revision AND NEW.value_revision >= OLD.value_revision THEN
+        RETURN NEW;
     END IF;
     IF NEW.slot <> OLD.slot OR NEW.revision <= OLD.revision THEN
         RAISE EXCEPTION 'credential_slot % revision must grow (% to %)',
@@ -47,7 +62,10 @@ ALTER TABLE sortyard.sign_in_flow ADD COLUMN revision bigint;
 ALTER TABLE sortyard.sign_in_flow ADD COLUMN start_revision bigint;
 
 -- Every slot the registry already holds starts here held by the registry's workspace (a value
--- stored before this migration): a sign-in of another workspace is refused at its issue.
+-- stored before this migration): a sign-in of another workspace is refused at its issue. Where
+-- the live value's own record says otherwise (the store's revision label names a sign-in flow
+-- of another workspace), the registry sync corrects the registry and this row alike, by a
+-- write of the fence that bumps it (`credential_precedence.adopt_revisions`).
 INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, deleted)
 SELECT slot, 1, workspace_id, false FROM sortyard.model_credential
 WHERE slot ~ '^[a-z]+/[a-z]+/[a-z0-9][a-z0-9-]*$'

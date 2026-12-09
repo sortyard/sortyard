@@ -46,7 +46,8 @@ from typing import Any
 
 from sortyard.lane.jobs import METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets import CredentialStoreError, revision
-from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.secrets.kubernetes import KubernetesCredentialStore, Staged
+from sortyard.secrets.store import StaleFence
 from sortyard.services.claude_signin import (
     ACTIVE,
     ADMITTING,
@@ -294,15 +295,21 @@ class SignInLauncher:
                         "stale_revision",
                     )
                 # Committed before the value is written (`revision.write` on the connect
-                # callable): no rollback leaves the revision the token held current.
+                # callable): no rollback leaves the revision the token held current. The write
+                # names its flow: a store error after the bump committed leaves the token
+                # staged (not cleared below), and the next pass finishes this same write at the
+                # revision the bump took, unless anything wrote or removed the slot since.
                 revision.write(
                     self._connect,
                     entry.slot,
                     row[0],
                     entry.revision,
-                    functools.partial(store.put, entry.slot, entry.files, revision=entry.flow),
+                    functools.partial(_publish, store, entry),
+                    writer=entry.flow,
                 )
             except revision.Refused as error:
+                refused = str(error)
+            except StaleFence as error:  # the value there outran it: refused, as above
                 refused = str(error)
             except CredentialStoreError as error:
                 raise JobsError(f"sign-in {entry.flow}: {error}") from None
@@ -325,6 +332,13 @@ class SignInLauncher:
             except JobsError as error:
                 log.warning("sign-in pass: %s", error)
             await sleep(interval)
+
+
+def _publish(
+    store: KubernetesCredentialStore, entry: Staged, fence: revision.Fence
+) -> dict[str, Any]:
+    """Write a staged token to its slot, under the fence its compare-and-set gave it."""
+    return store.put(entry.slot, entry.files, revision=entry.flow, fence=fence)
 
 
 def from_env(

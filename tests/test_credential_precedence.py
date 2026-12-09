@@ -31,6 +31,7 @@ from sortyard.credential_precedence import Binding, Credential, Setting, resolve
 from sortyard.principals import ActingIdentity, Member
 from sortyard.secrets.slots import NAME, is_reserved, keys_of, personal_name
 from sortyard.services.credential_pool import StoreCredentialPool
+from tests.fences import rising, seed
 from tests.pg import migrated_database, requires_postgres
 
 WS, OTHER_WS = "ws-a", "ws-b"
@@ -436,14 +437,16 @@ class FakeSecrets:
             if slot.rpartition("/")[0] == kind
         ]
 
-    def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
+    def put(
+        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Any = None
+    ) -> Any:
         self.values[slot] = files
         self.revisions.pop(slot, None)
         if revision:
             self.revisions[slot] = revision
         return {"set": True}
 
-    def remove(self, slot: str) -> None:
+    def remove(self, slot: str, *, fence: Any = None) -> None:
         self.values.pop(slot, None)
         self.revisions.pop(slot, None)
 
@@ -1060,7 +1063,9 @@ class _WatchedSecrets(FakeSecrets):
         self.dsn, self.fail = dsn, fail
         self.seen: list[tuple[Any, ...] | None] = []
 
-    def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
+    def put(
+        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Any = None
+    ) -> Any:
         with psycopg.connect(self.dsn) as other:
             row = other.execute(
                 "SELECT scope, pending FROM sortyard.model_credential WHERE id = %s", [slot]
@@ -1068,7 +1073,7 @@ class _WatchedSecrets(FakeSecrets):
         self.seen.append(None if row is None else tuple(row))
         if self.fail:
             raise RuntimeError("the store is down")
-        return super().put(slot, files, revision)
+        return super().put(slot, files, revision, fence=fence)
 
 
 @requires_postgres
@@ -1158,7 +1163,7 @@ def test_removing_a_credential_removes_its_value_or_nothing(
         cp.remove_credential(conn, alice, None, made.id)  # type: ignore[call-arg]
 
     class Down(FakeSecrets):
-        def remove(self, slot: str) -> None:
+        def remove(self, slot: str, *, fence: Any = None) -> None:
             raise RuntimeError("the store is down")
 
     with pytest.raises(RuntimeError):
@@ -1219,7 +1224,11 @@ def test_the_pool_and_the_listings_keep_out_of_another_workspaces_slots(
     # The registry follows the store for this workspace, and leaves another's alone.
     secrets = FakeSecrets()
     for name in stored:
-        secrets.put(f"byok/anthropic/{name}", {"ANTHROPIC_API_KEY": b"x"})
+        secrets.put(
+            f"byok/anthropic/{name}",
+            {"ANTHROPIC_API_KEY": b"x"},
+            fence=rising(f"byok/anthropic/{name}"),
+        )
     assert cp.sync_shared(conn, WS, secrets) == [ours.id, "byok/anthropic/unregistered"]  # type: ignore[arg-type]
     assert cp.get_credential(conn, theirs.id).workspace_id == OTHER_WS  # type: ignore[union-attr]
 
@@ -1365,7 +1374,7 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
         with refused("credential_slot"):
             check()
     secrets = FakeSecrets()
-    secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"})
+    secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"}, fence=rising(slot))
     assert cp.sync_shared(conn, OTHER_WS, secrets) == []  # type: ignore[arg-type]
     # Not usable while pending: neither unpinned nor pinned.
     found = cp.credentials(conn, WS)
@@ -1468,9 +1477,11 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
     )
     secrets = FakeSecrets()
     for slot in (theirs, ours, plain, gone):
-        secrets.put(slot, {"ANTHROPIC_API_KEY": b"x"})
+        secrets.put(slot, {"ANTHROPIC_API_KEY": b"x"}, fence=rising(slot))
     # The store holds that sign-in's write: its revision is the flow's id.
-    secrets.put(signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, revision="f-legacy")
+    secrets.put(
+        signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, revision="f-legacy", fence=rising(signed)
+    )
 
     @contextlib.contextmanager
     def connect() -> Iterator[psycopg.Connection[Any]]:
@@ -1528,7 +1539,7 @@ def test_a_sign_in_flow_that_wrote_nothing_does_not_take_a_value_stored_before_t
     secrets = FakeSecrets()
     for slot in [*slots.values(), over]:
         audit(conn, WS, SYSTEM, "create", "credential", slot, None, None)
-        secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"})
+        secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, fence=rising(slot))
     # Then another workspace's sign-ins of the same names, newer than our write.
     later = "now() + interval '1 minute'"
     for state, slot in [*slots.items(), ("complete", over)]:
@@ -1571,7 +1582,7 @@ def test_the_shared_setter_never_writes_over_a_value_another_workspace_stored_be
     audit(conn, WS, SYSTEM, "create", "credential", ours, None, None)
     secrets = FakeSecrets()
     for slot in (theirs, ours):
-        secrets.put(slot, {"ANTHROPIC_API_KEY": b"before"})
+        secrets.put(slot, {"ANTHROPIC_API_KEY": b"before"}, fence=rising(slot))
     with refused("credential_slot"):
         put(
             conn,
@@ -1765,7 +1776,7 @@ def _mirror(w: Any) -> None:
     answered = w.cluster.secret_data_answers  # the test's own writes, not the kernel's reads
     for slot in slots:
         (key,) = keys_of(slot.rpartition("/")[0])
-        store_.put(slot, {key: f"value-of-{slot}".encode()})
+        store_.put(slot, {key: f"value-of-{slot}".encode()}, fence=seed(slot))
     w.cluster.secret_data_answers = answered
 
 
@@ -2131,7 +2142,15 @@ def test_case_7_rights_through_the_api_and_no_value_read_back(tmp_path: Any) -> 
             kept = "/credentials/byos/claude/kept"
             if role in ("owner", "admin"):
                 assert _as(w, token, "PUT", path, files).status == 201
-                assert _as(w, token, "PUT", path, files).status == 200  # rotated
+                # A rotation gives the revision listed with the value it replaces (R3).
+                (entry,) = [
+                    c
+                    for k in _as(w, token, "GET", "/credentials").body["kinds"]
+                    for c in k["credentials"]
+                    if f"{k['kind']}/{c['name']}" == path.removeprefix("/credentials/")
+                ]
+                rotated = {**files, "revision": entry["revision"]}
+                assert _as(w, token, "PUT", path, rotated).status == 200  # rotated
                 assert _as(w, token, "DELETE", path).status == 204
             else:
                 assert _as(w, token, "PUT", path, files).status == 403, role

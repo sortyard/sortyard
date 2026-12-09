@@ -70,6 +70,7 @@ from sortyard.lane.worker import (
     _kept,
     agent_seconds,
     capacity_back,
+    clean_reader,
     item_label,
     job_name,
     manifest,
@@ -78,6 +79,7 @@ from sortyard.lane.worker import (
     stored_wait,
 )
 from tests.fake_jobs import FakeCluster
+from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
@@ -1587,7 +1589,11 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
         }
         assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-0", 1)))
         # A stored key: the Job reads it from the store's Secret, and the lane secret is gone.
-        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"})
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"},
+            fence=seed("byok/anthropic/team"),
+        )
         w.launcher().launch(call("ITEM-1", "building", 1))
         spec = _agent_spec(w, "ITEM-1", 1)
         assert spec["env"]["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
@@ -1613,7 +1619,11 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
 def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: Any) -> None:
     with stored_world(capacity_db) as (w, store):
         w.stored["review"] = ("codex", "gpt", "high")
-        store.put("byos/codex/default", {"auth.json": b'{"tokens": "LOGIN-VALUE"}'})
+        store.put(
+            "byos/codex/default",
+            {"auth.json": b'{"tokens": "LOGIN-VALUE"}'},
+            fence=seed("byos/codex/default"),
+        )
         w.launcher().launch(call("ITEM-1", "reviewing", 1))
         spec = _agent_spec(w, "ITEM-1", 1)
         (mount,) = [m for m in spec["mounts"] if m["name"] == "credential"]
@@ -1647,8 +1657,16 @@ def test_no_failover_job_is_launched_with_too_little_of_the_stay_left(capacity_d
     outcome stands, and the item waits as it would with no other credential."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         deadline = datetime.fromtimestamp(w.now + 3600, UTC)
         stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
         first = job_name(TENANT, "ITEM-1", 1)
@@ -1669,8 +1687,16 @@ def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
     `spare` runs out too, the item waits until the first is back, by the marks' own times."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         deadline = datetime.fromtimestamp(w.now + 3600, UTC)
         stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD})
         stay |= {"limit_seconds": 3600.0, "deadline": deadline}
@@ -1706,7 +1732,11 @@ def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
         # within the second of the write before it.
         assert w.pool is not None
         assert not capacity_back(w.pool, waits["detail"])
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1-new"},
+            fence=rising("byok/anthropic/default"),
+        )
         assert capacity_back(w.pool, waits["detail"])
         assert w.launcher().launch(call("ITEM-1", "building", 3)) is None
         assert _slot_of(w, job_name(TENANT, "ITEM-1", 3)) == "byok/anthropic/default"
@@ -1724,15 +1754,27 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
 ) -> None:
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         assert w.pool is not None
         # A Job on `default`; `default` is rotated while it runs; its capacity result comes
         # late. The old write's mark is not made: the new write stays usable, and runs next.
         stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
         first = job_name(TENANT, "ITEM-1", 1)
         w.launcher().launch(stay)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1-new"},
+            fence=rising("byok/anthropic/default"),
+        )
         w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
         assert w.launcher().observe(stay) is None
         assert w.pool.usable(["byok/anthropic"])[0][0]["slot"] == "byok/anthropic/default"
@@ -1777,7 +1819,7 @@ def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity
         w.stored["build"] = ("claude-code", "opus", None)
         token = {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"}
         for name in ("default", "old", "spare"):
-            store.put(f"byos/claude/{name}", token)
+            store.put(f"byos/claude/{name}", token, fence=rising(f"byos/claude/{name}"))
         _retire(w, "byos/claude/old")
         assert w.pool is not None
         assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == [
@@ -1789,7 +1831,7 @@ def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity
         assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
         assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
         # Failover: from `default` (a token again) past `old` to `spare`, and never to `old`.
-        store.put("byos/claude/default", token)
+        store.put("byos/claude/default", token, fence=rising("byos/claude/default"))
         stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
         first = job_name(TENANT, "ITEM-1", 1)
         assert w.launcher().launch(stay) is None
@@ -1816,7 +1858,11 @@ def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
         )
         w.stored["build"] = ("claude-code", "opus", None)
         for name in ("default", "old"):
-            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
             _retire(w, f"byos/claude/{name}")
         assert w.pool is not None
         assert w.pool.usable(["byos/claude"]) == ([], None)
@@ -1839,7 +1885,11 @@ def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude-code", "opus", None)
         for name in ("default", "spare"):
-            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
         _retire(w, "byos/claude/default", login=b"")
         assert w.pool is not None
         assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
@@ -1869,7 +1919,11 @@ def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) 
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude-code", "opus", None)
         for name in ("default", "spare"):
-            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
         stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
         first = job_name(TENANT, "ITEM-1", 1)
         assert w.launcher().launch(stay) is None
@@ -1916,7 +1970,9 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     }
     chosen = {"agent": ["claude"], "secrets": ["ANTHROPIC_API_KEY"], "credential": key}
     chosen["kinds"] = ["byos/claude", "byok/anthropic"]
-    pod = manifest("j", lane, config, 60, chosen=chosen)["spec"]["template"]["spec"]
+    # The launcher reads the value of an entry no reference rule leaves off (R1, `clean`).
+    clean = clean_reader({"deploy-token": {"DEPLOY_TOKEN": LANE_SECRET_VALUE}}.get)
+    pod = manifest("j", lane, config, 60, chosen=chosen, clean=clean)["spec"]["template"]["spec"]
     (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
     env = {e["name"]: e for e in agent["env"]}
     assert "DEPLOY_TOKEN" in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
@@ -2043,8 +2099,16 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
 
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         reset = datetime.fromtimestamp(int(time.time()) + 7200, UTC).isoformat()
         last_wait = asyncio.run(scenario(w, reset))
         built = next(e for e in events if e["state"] == "building")
@@ -2128,8 +2192,16 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
     failover reads the choice back off the Job, so the rounds travel with the choice."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         history = [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]
         stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD}, history=history)
         deadline = datetime.fromtimestamp(w.now + 3600, UTC)
@@ -2345,7 +2417,11 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch
 
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-OURS"})
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-OURS"},
+            fence=rising("byok/anthropic/team"),
+        )
         w.launcher().launch(call("ITEM-1", "building", 1))
         env = _agent_spec(w, "ITEM-1", 1)["pod"]["containers"][0]["env"]
         names = [e["name"] for e in env]
@@ -2372,12 +2448,16 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch
         entry._check_seal()
         assert SEAL_ENV not in entry._agent_env({}) and SEALED_ENV not in entry._agent_env({})
         # Removed, and another credential written at the name before the pod starts.
-        store.remove("byok/anthropic/team")
+        store.remove("byok/anthropic/team", fence=rising("byok/anthropic/team"))
         assert seal_now() is None
         monkeypatch.delenv(SEALED_ENV)
         with pytest.raises(entry.WorkerError):
             entry._check_seal()
-        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-SOMEONE-ELSES"})
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-SOMEONE-ELSES"},
+            fence=rising("byok/anthropic/team"),
+        )
         assert seal_now() not in (None, chosen)
         monkeypatch.setenv(SEALED_ENV, seal_now() or "")
         with pytest.raises(entry.WorkerError):

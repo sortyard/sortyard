@@ -43,6 +43,7 @@ from sortyard.secrets.kubernetes import STAGING, KubernetesCredentialStore
 from sortyard.services.claude_signin import CHANNEL, Channel, notes_of, swap
 from sortyard.services.sign_in_launcher import job_name
 from tests.api_harness import OTHER_WS, WS, Api, running_api
+from tests.fences import seed
 from tests.pg import requires_postgres
 from tests.test_claude_signin import (
     CLAUDE_SECRET,
@@ -94,6 +95,24 @@ def _slot(api: Api, slot: str) -> tuple[int, str | None, bool] | None:
             [slot],
         ).fetchone()
     return (int(row[0]), row[1], bool(row[2])) if row else None
+
+
+def _listed(api: Api, slot: str) -> int | None:
+    """The revision listCredentials gives with the value at ``slot`` (what a rotation or a
+    keeper's refresh gives back, R3); None when the slot is not listed."""
+    kind, _, name = slot.rpartition("/")
+    got = api.ws("GET", "/credentials", "admin")
+    assert got.status == 200, got.body
+    for entry in got.body["kinds"]:
+        for credential in entry["credentials"]:
+            if entry["kind"] == kind and credential["name"] == name:
+                return credential["revision"]  # type: ignore[no-any-return]
+    return None
+
+
+def _rotation(api: Api, slot: str, files: dict[str, str]) -> dict[str, Any]:
+    """A rotation's body: the files and the revision listed with the value it replaces."""
+    return {"files": files, "revision": _listed(api, slot)}
 
 
 def _flow_revision(api: Api, flow: str) -> int | None:
@@ -223,10 +242,12 @@ def test_case_1_every_write_moves_the_slots_one_revision_and_a_stale_writer_is_r
     seen = []
     for method, body in (
         ("PUT", {"files": {"ANTHROPIC_API_KEY": "sk-c1-first"}}),
-        ("PUT", {"files": {"ANTHROPIC_API_KEY": "sk-c1-rotated"}}),
+        ("PUT", None),  # a rotation: with the revision listed with the value (`_rotation`)
         ("DELETE", None),
         ("PUT", {"files": {"ANTHROPIC_API_KEY": "sk-c1-again"}}),
     ):
+        if method == "PUT" and body is None:
+            body = _rotation(api, "byok/anthropic/c1", {"ANTHROPIC_API_KEY": "sk-c1-rotated"})
         got = api.ws(method, path, "admin", body)
         assert got.status in (200, 201, 204), got.body
         found = _slot(api, "byok/anthropic/c1")
@@ -600,9 +621,9 @@ def test_case_1_a_rotation_whose_request_rolls_back_after_its_store_write_still_
     def fail(*args: Any, **kwargs: Any) -> Any:
         raise psycopg.OperationalError("forced failure after the store write")
 
+    body = _rotation(api, f"byos/claude/{name}", {KEY: "sk-ant-oat01-rotated"})
     with monkeypatch.context() as patched:
         patched.setattr(api_credentials, "_entry", fail)
-        body = {"files": {KEY: "sk-ant-oat01-rotated"}}
         assert api.ws("PUT", f"/credentials/byos/claude/{name}", "admin", body).status == 500
     assert _stored(api, name) == b"sk-ant-oat01-rotated"
     assert _slot(api, f"byos/claude/{name}")[0] > given  # type: ignore[index]
@@ -621,7 +642,9 @@ def test_case_4_a_slot_stored_before_the_revision_existed_is_held_by_its_registe
     current revision is refused by the slot's owner; the value stays this workspace's."""
     name, cluster = "r2-legacy", cluster_of(api)
     slot = f"byos/claude/{name}"
-    KubernetesCredentialStore(client(cluster)).put(slot, {KEY: b"sk-ant-oat01-workspace-a"})
+    KubernetesCredentialStore(client(cluster)).put(
+        slot, {KEY: b"sk-ant-oat01-workspace-a"}, fence=seed(slot)
+    )
     with api.db() as conn:
         conn.execute(
             "INSERT INTO sortyard.model_credential"
@@ -725,7 +748,8 @@ def test_case_1_a_codex_start_and_a_rotation_at_once_both_answer(
 ) -> None:
     """A Codex sign-in starts while the same credential is rotated: the rotation's request
     arrives just as the start has been given its revision. Both answer (no 500): the
-    rotation waits for the start, and then moves the revision past the flow's."""
+    rotation waits for the start, and is then refused as stale (409): the revision it read
+    with the value is no longer the slot's."""
     from sortyard.api import subscriptions
 
     name = "r2-order"
@@ -734,9 +758,11 @@ def test_case_1_a_codex_start_and_a_rotation_at_once_both_answer(
     real = subscriptions._issue
     answers: list[int] = []
 
+    # The rotation gives the revision listed with the value, read before the start.
+    body = _rotation(api, f"byos/codex/{name}", {"auth.json": '{"a":2}'})
+
     def issued(req: Any, slot: str) -> int:
         given = real(req, slot)
-        body = {"files": {"auth.json": '{"a":2}'}}
         rotation = threading.Thread(
             target=lambda: answers.append(api.ws("PUT", path, "admin", body).status),
             daemon=True,
@@ -750,9 +776,11 @@ def test_case_1_a_codex_start_and_a_rotation_at_once_both_answer(
     monkeypatch.undo()
     until(lambda: answers)
     assert started.status == 201, started.body
-    assert answers == [200]
+    # The start moved the slot's revision past the one the rotation read with the value: the
+    # rotation is refused as stale (R3), not a 500, and the flow keeps the slot's revision.
+    assert answers == [409]
     flow = started.body["flow_id"]
-    assert _slot(api, f"byos/codex/{name}")[0] > _flow_revision(api, flow)  # type: ignore[index,operator]
+    assert _slot(api, f"byos/codex/{name}")[0] == _flow_revision(api, flow)  # type: ignore[index]
     api.ws("DELETE", f"{CODEX}/{flow}", "admin")
 
 
@@ -1183,7 +1211,7 @@ def _c4_world(
     jobs_store = KubernetesCredentialStore(client(w.cluster))
     for slot, value in values.items():
         (key,) = keys_of(slot.rpartition("/")[0])
-        jobs_store.put(slot, {key: value.encode()})
+        jobs_store.put(slot, {key: value.encode()}, fence=seed(slot))
 
 
 def _stopped_by_pin(w: Any, token: str, item: str) -> None:
