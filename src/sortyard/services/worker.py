@@ -153,7 +153,7 @@ import tempfile
 import termios
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -202,6 +202,11 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
+# The key a Job attempt's credential-use record is sealed with: minted by the launcher for that
+# attempt and given to `clone` and `push` only (sortyard.lane.worker.START_KEY_ENV; a test holds
+# them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
+# read; the launcher, which holds it on the Job, accepts only a record sealed with it.
+START_KEY_ENV = "SORTYARD_START_KEY"
 
 
 def canonical(result: Any) -> str:
@@ -243,6 +248,12 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # In the workspace: the agent's clone, the sentinel the entry point seals once the agent ended
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
+# In the workspace too: the socket `push` listens on for the entry point's word that the agent's
+# program was executed on the Job's credential (`_hand_over`, `_launched`): the entry point
+# connects before that program exists, so the agent can neither take that connection nor write
+# into it; and the most seconds the entry point waits for push to listen.
+USE_SOCKET = "use-socket"
+CARRY_SECONDS = 120.0
 # In the workspace too, for a fix: what each earlier round changed, until `agent` takes it; the
 # most commit subjects and diffstat lines shown of one round, and the characters of a subject.
 CHANGES, CHANGED_COMMITS, CHANGED_FILES, SUBJECT = "agent-changes", 10, 15, 200
@@ -713,7 +724,9 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         _put(work / CHANGES, changes)
     if continued:
         _put(work / CHANGES, _continued(brief, origin, base, seen))
-    key = secrets.token_hex(32)
+    # The Job attempt's start key, when the launcher minted one: the credential-use record is
+    # sealed with it, so the launcher can check it.
+    key = os.environ.get(START_KEY_ENV) or secrets.token_hex(32)
     record: dict[str, Any] = {"before": before, "seen": seen, "continued": continued}
     record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
     if verify := os.environ.get(VERIFY_DIR_ENV):  # R10: the key on no disk at all
@@ -903,10 +916,19 @@ def _kill_descendants() -> bool:
 
 
 def _start(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, stdout: int, env: dict[str, str]
+    argv: Sequence[str],
+    text: str,
+    cwd: pathlib.Path,
+    stdout: int,
+    env: dict[str, str],
+    started: Callable[[], None] | None = None,
 ) -> Any:
-    """Start the agent command with `text` on its standard input, fed from a thread."""
+    """Start the agent command with `text` on its standard input, fed from a thread. `started`
+    is called the moment its program was executed (`Popen` returned), before anything else here
+    can fail: a command that ran is never taken for one that could not be launched (R2)."""
     child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
+    if started is not None:
+        started()  # its program was executed: a command that could not be is OSError
 
     def feed() -> None:
         assert child.stdin is not None
@@ -1025,6 +1047,7 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    started: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -1034,7 +1057,7 @@ def _run(
     exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
-        child = _start(argv, text, cwd, output.child_fd, env)
+        child = _start(argv, text, cwd, output.child_fd, env, started)
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
@@ -1082,6 +1105,182 @@ def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None,
     return max(0.0, seconds - (time.time() - began)), grace
 
 
+#: The credential-use record the `witness` container wrote (`_carry`), its message alone.
+_USED: dict[str, Any] = {}
+
+
+def _use_record(brief: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What the brief says this Job attempt's credential use is (`credential_use`: the credential
+    id, the scope captured when the launcher selected it, the run and the Job attempt); None
+    for a Job on no stored credential."""
+    named = brief.get("credential_use")
+    if not isinstance(named, Mapping) or not named.get("credential_id"):
+        return None
+    keys = ("credential_id", "credential_scope", "run_id", "stage", "dispatch", "attempt", "job")
+    return {key: named.get(key) for key in keys}
+
+
+def use_seal(key: str, record: Mapping[str, Any]) -> str:
+    """The seal of a credential-use record (its fields but the seal, keys sorted, compact):
+    HMAC-SHA256 under the Job attempt's start key, which the agent command cannot read."""
+    whole = json.dumps(
+        {k: v for k, v in record.items() if k != "seal"}, sort_keys=True, separators=(",", ":")
+    )
+    return hmac.new(key.encode(), whole.encode(), hashlib.sha256).hexdigest()
+
+
+def _mark(key: str, what: str, seal: str) -> str:
+    """The keyed mark of `what` (`launched`) for the record sealed `seal`: what only a holder of
+    the attempt's start key (the entry point, `push`) can write."""
+    return hmac.new(key.encode(), f"{what}:{seal}".encode(), hashlib.sha256).hexdigest()
+
+
+def _socket_path(work: pathlib.Path) -> tuple[int, str]:
+    """A short path to the workspace's `USE_SOCKET` (a socket's path is at most 107 bytes): the
+    workspace held open, and its name through /proc. Close the descriptor after use."""
+    held = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    return held, f"/proc/self/fd/{held}/{USE_SOCKET}"
+
+
+class Handed:
+    """The entry point's connection to `push`, made before the agent's program exists, for the
+    record sealed `seal`."""
+
+    def __init__(self, seal: str, conn: socket.socket) -> None:
+        self.seal, self.conn = seal, conn
+
+
+def _hand_over(
+    brief: Mapping[str, Any], work: pathlib.Path, key: str, wait: float
+) -> Handed | None:
+    """Before the agent process starts with the Job's credential (seal checked): connect to
+    the `witness` container, which alone writes the credential-use record (SY-DEC-028 (4).1),
+    and only once told on this connection that the agent's program was executed (`_launched`).
+    The connection is made before any agent code exists and is not inherited by it, so nothing
+    the agent runs can take it, write into it or take its word back. The witness not listening
+    within `wait` seconds: `WorkerError`, and the agent does not start.
+    None for a Job on no stored credential."""
+    record = _use_record(brief)
+    if record is None:
+        return None
+    seal = use_seal(key, record)
+    until = time.monotonic() + wait
+    while True:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held, path = _socket_path(work)
+        try:
+            conn.connect(path)
+            return Handed(seal, conn)
+        except OSError:
+            conn.close()
+        finally:
+            os.close(held)
+        if time.monotonic() > until:
+            raise WorkerError("push did not carry the credential-use record: the agent never ran")
+        time.sleep(POLL_SECONDS)
+
+
+def _launched(handed: Handed | None, key: str) -> None:
+    """The agent's program was executed (its `exec` succeeded): the one point a credential use
+    is recorded. Push is told so, keyed, on the connection made before; it writes the record."""
+    if handed is None:
+        return
+    with handed.conn:
+        handed.conn.sendall((_mark(key, "launched", handed.seal) + "\n").encode())
+
+
+def _unlaunched(handed: Handed | None) -> None:
+    """The agent's program was not executed: the connection closes with no word, so push
+    records no use."""
+    if handed is not None:
+        handed.conn.close()
+
+
+# What `push` holds of each workspace's connection: its listening socket, the entry point's
+# connection (the first, made before the agent's program existed), what it said, and whether
+# that connection is done with.
+_CARRY: dict[str, dict[str, Any]] = {}
+
+
+def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
+    """The witness, without blocking: listen on the workspace's socket, take the first connection
+    (the entry point's), and on its keyed word that the agent's program was executed write the
+    sealed credential-use record (the Job attempt, the credential id and the scope captured at
+    selection, the run), once, at once, as the whole of its own termination message, which
+    neither the agent nor push can write at any time (push's report is its own message, and
+    a kill of push never touches it). A connection closed with no word (the program was not
+    executed, or the entry point stopped before) records nothing."""
+    record = _use_record(brief)
+    held = _CARRY.setdefault(str(work), {})
+    if record is None or _USED or held.get("done"):
+        return
+    if held.get("listener") is None:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        fd, path = _socket_path(work)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(work / USE_SOCKET)  # never the agent's: no agent code ran yet
+            listener.bind(path)
+            os.chmod(work / USE_SOCKET, 0o666)
+        finally:
+            os.close(fd)
+        listener.listen(8)
+        listener.setblocking(False)
+        held.update(listener=listener, said=b"")
+    if held.get("conn") is None:
+        try:
+            conn, _ = held["listener"].accept()
+        except (BlockingIOError, InterruptedError):
+            return
+        conn.setblocking(False)
+        held["conn"] = conn
+    try:
+        while (part := held["conn"].recv(256)) and len(held["said"]) < 256:
+            held["said"] += part
+        ended = True  # closed
+    except (BlockingIOError, InterruptedError):
+        ended = False
+    except OSError:
+        ended = True
+    said, seal = held["said"].split(b"\n")[0], use_seal(key, record)
+    if b"\n" in held["said"] and hmac.compare_digest(said, _mark(key, "launched", seal).encode()):
+        _USED.update({**record, "seal": seal})
+        _termination().write_text(json.dumps({"outcome": "agent-started", "used": dict(_USED)}))
+        ended = True
+    if ended:
+        held["done"] = True
+        held["conn"].close()
+        held["listener"].close()
+        with contextlib.suppress(OSError):
+            os.unlink(work / USE_SOCKET)
+
+
+def witness(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any] | None:
+    """The `witness` container (R2): it alone writes the Job attempt's sealed start record, to
+    its own termination message, which neither the agent's user (another container) nor `push`
+    (whose report is its own message) can write. It listens before the agent's entry point
+    connects, writes the record once that entry point says, keyed, that the agent's program was
+    executed, and then ends; a connection closed with no word, or an agent container that ended
+    (its sentinel) without ever connecting, ends it with no use. None once the record is
+    written (the message holds it alone); else the no-use result."""
+    key = os.environ.get(START_KEY_ENV) or ""
+    if not key or _use_record(brief) is None:
+        return {"outcome": "no-use"}
+    held = _CARRY.setdefault(str(work), {})
+    while not _USED and not held.get("done"):
+        _carry(brief, work, key)
+        if held.get("conn") is None and os.path.lexists(work / SENTINEL):
+            _carry(brief, work, key)  # a connection made just before the sentinel
+            if held.get("conn") is None:
+                break
+        time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
+    return None if _USED else {"outcome": "no-use"}
+
+
+def _termination() -> pathlib.Path:
+    return pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG)
+
+
 # How long before the worker stops the agent command its published deadline falls (at most half the
 # time it has): the estate agent stops Claude Code a minute before its own budget, from its own
 # start, and the clone took some of the worker's; the deadline is never later than either stop.
@@ -1118,7 +1317,9 @@ def _deadline_said(deadline: str | None, mode: object = None) -> str:
 
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
-    its exit status and its answer in the sentinel."""
+    its exit status and its answer in the sentinel. Once the command's program is executed,
+    push is told so on the connection made before it (`_hand_over`, `_launched`), and the step's
+    credential-use record, which the witness alone writes then, stands."""
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
@@ -1140,30 +1341,57 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     status, answer = "127", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
+    # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
+    # sentinel is the lane's evidence that the agent ran on the Job's credential (`push` reads
+    # it as `ran`), so a command that could not be launched leaves an unsealed one, and `push`
+    # reports a failed result that does not say the agent ran (SY-DEC-028 (4).1).
+    ran: list[bool] = []
+    unrun: Exception | None = None
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
         text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
-        status, answer = _run(argv, text, work / CLONE_DIR, env, limit, grace)
-    except OSError as error:
+
+        handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
+
+        def began_on_credential() -> None:
+            ran.append(True)
+            _launched(handed, key)  # its program was executed: the witness records the use
+
+        try:
+            status, answer = _run(
+                argv, text, work / CLONE_DIR, env, limit, grace, began_on_credential
+            )
+        finally:
+            if not ran:  # no agent code ever ran: push is told nothing, so records no use
+                _unlaunched(handed)
+    except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
+        unrun = error
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        # Read once the command and all it left are gone; with what the worker knows itself.
-        stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
-        sealed = {
-            "status": status,
-            "answer": answer,
-            **({"stats": stats} if stats else {}),
-            "digest": _digest(key, status, answer, stats),
-        }
-        _put(work / SENTINEL, json.dumps(sealed))
+        if ran:
+            # Read once the command and all it left are gone; with what the worker knows.
+            stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
+            sealed = {
+                "status": status,
+                "answer": answer,
+                **({"stats": stats} if stats else {}),
+                "digest": _digest(key, status, answer, stats),
+            }
+            _put(work / SENTINEL, json.dumps(sealed))
+        else:
+            _put(work / SENTINEL, "no agent")
+    if not ran:
+        raise WorkerError(f"the agent command could not be run: {unrun}")
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, dict[str, int]]:
+def _sealed(
+    brief: Mapping[str, Any], work: pathlib.Path, key: str
+) -> tuple[str, str, dict[str, int]]:
     """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
     entry point of the agent container sealed them. Anything else at that path is
     `WorkerError`."""
@@ -1353,27 +1581,48 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
     return result
 
 
+class Pushed(WorkerError):
+    """A failed result of work that was pushed all the same (an agent stopped at its limit):
+    `pushed` is the head now on the work branch, which the result names."""
+
+    def __init__(self, message: str, pushed: str) -> None:
+        super().__init__(message)
+        self.pushed = pushed
+
+
 class Reported(WorkerError):
     """A failed result that carries the agent's stats all the same, and says when the agent
-    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces)."""
+    was stopped at its limit (`timeout`: the Job's trace shows it timed out; I123, traces),
+    and the head it pushed when it pushed (`pushed`). It is a result of an agent that ran
+    (`ran`): the sentinel was sealed by its entry point."""
+
+    ran = True
 
     def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
         self.stats, self.timeout = dict(stats), timeout
+        self.pushed = getattr(error, "pushed", None)
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report (`_report`), with the agent's stats."""
+    """Wait for the agent to end, then report (`_report`), with the agent's stats. Every
+    result after the sentinel's seal held, a failed one too, says the agent ran (`ran`): its
+    entry point passed the credential's seal check and started the agent command, which is the
+    lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
+    agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats = _sealed(work, key)
+    status, answer, stats = _sealed(brief, work, key)
     try:
         result = _report(brief, work, state, record, status, answer)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
-    return _with_stats(result, stats)
+    ran = {**result, "ran": True}
+    if isinstance(result, Whole):  # a review's whole result stays beside it, for `main` to print
+        ran = Whole(ran, result.whole)
+    return _with_stats(ran, stats)
 
 
 def _report(
@@ -1444,11 +1693,13 @@ def _report(
         # Only commits on top of the head it began from: a stuck fix that reset behind it
         # would drop earlier rounds' work from the branch, so it pushes nothing.
         ahead = int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) > 0
+        pushed: dict[str, str] = {}
         if ahead and _descends(origin, before, head):
             _push_head(url, origin, branch, ref, seen, head)
+            pushed = {"pushed": head}  # the lane audits the push as the worker's
         else:
             head = before
-        result = {"outcome": "stuck", "head": head, "reason": reason}
+        result = {"outcome": "stuck", "head": head, **pushed, "reason": reason}
         while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
             result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
         return result
@@ -1466,17 +1717,18 @@ def _report(
         return {"outcome": "no-change", "head": before}
     _push_head(url, origin, branch, ref, seen, head)
     if stopped:  # no outcome: the stay's limit and default apply, and the next build continues
-        raise WorkerError(
-            f"the agent command was stopped at its limit; its work was pushed to {branch} at {head}"
-        )
+        said = f"the agent command was stopped at its limit; its work was pushed to {branch}"
+        raise Pushed(f"{said} at {head}", head)
+    # Every result of work pushed names the head it pushed (`pushed`): the lane's evidence of
+    # the push, which it audits as the worker's (SY-DEC-028 (4).1).
     if mode == "build":
-        return {"outcome": "built", "head": head}
+        return {"outcome": "built", "head": head, "pushed": head}
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return unrelated
+        return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    return fixed
+    return {**fixed, "pushed": head}
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
@@ -1494,8 +1746,15 @@ def _push_head(url: str, origin: pathlib.Path, branch: str, ref: str, seen: str,
     """Push `head` to the work branch, leased on the head the clone saw; then check it is there."""
     lease = f"--force-with-lease={ref}:{seen}"
     git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    if git("ls-remote", url, ref, cwd=origin, url=url).split()[:1] != [head]:
-        raise WorkerError(f"the remote branch {branch} is not at the pushed head")
+    # GitHub accepted the push: from here every failure still names the head pushed (`Pushed`),
+    # the lane's evidence of the push, a read of the branch after it that fails too.
+    try:
+        tip = git("ls-remote", url, ref, cwd=origin, url=url).split()[:1]
+    except WorkerError as error:
+        said = f"{head} was pushed to {branch}; reading the branch back: {error}"
+        raise Pushed(said, head) from error
+    if tip != [head]:
+        raise Pushed(f"{head} was pushed to {branch}, but the remote branch is not at it", head)
 
 
 PROBE_OUTPUT = 160  # characters of one need's output
@@ -1593,10 +1852,13 @@ def _fit(result: dict[str, Any]) -> str:
     if _size(result) <= RESULT_BUDGET:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
+    # The evidence of what the worker did (its push, and that its agent ran) is kept.
+    kept = {key: result[key] for key in ("pushed", "ran", "used") if key in result}
     return json.dumps(
         {
             "outcome": FAILED,
             "reason": f"the result does not fit the termination message ({size} bytes)",
+            **kept,
         },
         separators=(",", ":"),
     )
@@ -1611,9 +1873,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = args[:1]
     result: dict[str, Any]
     try:
-        if step not in (["clone"], ["agent"], ["push"], ["probe"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push|probe")
+        if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
+        if step == ["witness"]:
+            said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
+            if said is not None:
+                _termination().write_text(json.dumps(said))
+            return 0
         if step == ["probe"]:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
@@ -1646,12 +1913,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = {"outcome": FAILED, "reason": reason}
         if getattr(error, "timeout", False):
             result["timeout"] = True
+        if isinstance(pushed := getattr(error, "pushed", None), str):
+            result["pushed"] = pushed  # failed, but its work is on the branch
+        if getattr(error, "ran", False):
+            result["ran"] = True  # failed, but its agent ran on the Job's credential
         result = _with_stats(result, getattr(error, "stats", None))
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
     text = _fit(result)
     print(text, flush=True)
-    pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
+    if step == ["witness"]:
+        return 0  # the witness's message is its record or none: never a report
+    _termination().write_text(text)
     failed = json.loads(text)["outcome"] == FAILED
     return 1 if failed and step != ["agent"] else 0
 

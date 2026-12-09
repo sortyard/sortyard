@@ -40,7 +40,7 @@ from sortyard.redaction import masked
 from sortyard.services import cli
 from tests.api_harness import ITEM as SEEDED
 from tests.api_harness import WS, Api, running_api
-from tests.fake_jobs import FakeCluster
+from tests.fake_jobs import FakeCluster, collect_delete
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 from tests.test_api_contract import check_response
@@ -128,7 +128,15 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
                 assert follow.code is None and follow.thread.is_alive()
                 gate.touch()  # the agent ends
                 await running
-                await drive(w, service, lambda: w.states().get(ITEM) == "decision", "the decision")
+                # The build changed nothing: the item stops for a person. The table may not
+                # answer no-change, so the engine's decide step escalates it in the pass that
+                # asks, not paced by this test: it is seen in decision or already escalated.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states().get(ITEM) in ("decision", "escalated"),
+                    "the decision",
+                )
                 for _ in range(100):  # the stay has closed: the log ends
                     if follow.code is not None:
                         break
@@ -161,7 +169,9 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
             assert rest.body["lines"] == body["lines"][2:] and rest.body["complete"] is True
 
             # The Job and its pod are deleted: the log is read the same.
-            KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token).delete(job)
+            collect_delete(
+                KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token), job
+            )
             assert w.cluster.names("job") == [] and w.cluster.names("pod") == []
             assert w.api.ws("GET", f"/items/{ITEM}/log", "viewer").body == body
             code, again = await asyncio.to_thread(run_logs, ITEM)
@@ -275,7 +285,7 @@ def test_a_log_whose_pod_is_gone_ends_incomplete_and_a_follower_says_so(
         keeper = collector(api, cluster, [STAY])
         keeper.run_pass()
         cluster.write(job, "agent", "two, never read\n")
-        cluster.fail(job)  # the Job failed, and its pod is gone
+        cluster.fail(job, gone=True)  # the Job failed, and its pod is gone
         keeper = collector(api, cluster, [])  # the stay has closed
         keeper.run_pass()
         read = api.ws("GET", f"/items/{SEEDED}/log?dispatch=1", "viewer")
