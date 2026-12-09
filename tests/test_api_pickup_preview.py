@@ -15,10 +15,15 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pytest
+
 from sortyard.engine import Engine
+from sortyard.kernel.scheduler import Scheduler
 from sortyard.services import kernel
 from tests.api_harness import WS, Response
 from tests.pg import requires_postgres
@@ -460,22 +465,80 @@ def test_finding_an_item_with_no_open_stay_asks_nothing_as_the_observer_does(
     run(scenario, tmp_path)
 
 
+def asked(
+    monkeypatch: pytest.MonkeyPatch, w: World, slow: str, failing: str, holders: tuple[str, ...]
+) -> tuple[list[str], threading.Event]:
+    """The items whose scheduler call has returned without raising, each once per call (the
+    kernel service runs in this process, its scheduler on the engine's step threads).
+
+    The workflow records an item's queue state, then asks the scheduler in a separate activity,
+    so an item can read `admitted` with no slot while its ask is still to come. Two test-only
+    faults, as a busy runner can cause, make that ask land after the slots are freed unless the
+    test waits for it: `slow`'s first ask is held until every one of `holders` is withdrawn (at
+    most a few seconds), and `failing`'s first ask raises, so the engine retries it, and that
+    retry is held until the test has read the preview (the returned event; at most a few
+    seconds). An ask that lands after the slots are freed grants the item, ahead of the preview
+    or of the observer pass the test compares it with. The test waits for the asks themselves,
+    not for the state, and an ask that raised is not one: its retry is still to come."""
+    call = Scheduler.__call__
+    done: list[str] = []
+    asks: dict[str, int] = {}
+    lock = threading.Lock()
+    read = threading.Event()
+
+    def hold(until: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not until():
+            time.sleep(0.05)
+
+    def slowed(self: Scheduler, payload: Any) -> Any:
+        item = str(payload["item"])
+        with lock:
+            asks[item] = asks.get(item, 0) + 1
+            n = asks[item]
+        if item == failing and n == 1:
+            raise RuntimeError(f"test fault: {item}'s first scheduler ask fails")
+        if item == slow and n == 1:
+            hold(lambda: all(state(w, holder) == "withdrawn" for holder in holders))
+        if item == failing and n == 2:
+            hold(read.is_set)
+        # Only an ask that returns counts: one that raises is retried by the workflow engine,
+        # and that retry, still to come, could grant once the slots are freed.
+        result = call(self, payload)
+        with lock:
+            done.append(item)
+        return result
+
+    monkeypatch.setattr(Scheduler, "__call__", slowed)
+    return done, read
+
+
 def test_finding_once_its_stay_is_open_the_item_asks_first_again(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    holders = ("S1", "S2", "H1")
+
     async def scenario(w: World, service: Service) -> None:
+        done, read = asked(monkeypatch, w, slow="X", failing="B", holders=holders)
         # Both lanes full: S1 and S2 hold walwarden, H1 harbor.
         w.held |= {"H1", "X", "Z", "A2", "B"}
         admit(w, "H1", lane=HARBOR)
         await full_lane(w, service)
         await drive(w, service, lambda: state(w, "H1") == "building", "H1 building")
         # X, Z (waiting on X), A2 and B are admitted and record their open stays while every
-        # slot is held, so the scheduler, which each asks as it records, grants none of them.
+        # slot is held, so the scheduler, which each asks after it records, grants none of them.
+        # The test waits for those asks to have returned, not only for the recorded state: an
+        # ask still to come when the slots are freed would grant ahead of the preview.
+        waiting = ("X", "Z", "A2", "B")
         admit(w, "X")
         admit(w, "Z", "X")
         admit(w, "A2")
         admit(w, "B", lane=HARBOR)
-        await wait(w, queued(w, "X", "Z", "A2", "B"), "X, Z, A2 and B in their open stays")
+        await wait(
+            w,
+            lambda: queued(w, *waiting)() and set(waiting) <= set(done),
+            "X, Z, A2 and B in their open stays, each having asked the scheduler",
+        )
         # The slots are freed with no observer pass: nothing asks the scheduler meanwhile.
         for item in ("S1", "S2", "H1"):
             withdraw(w, item)
@@ -484,8 +547,9 @@ def test_finding_once_its_stay_is_open_the_item_asks_first_again(
             lambda: state(w, "S1") == state(w, "S2") == state(w, "H1") == "withdrawn",
             "S1, S2 and H1 withdrawn",
         )
-        assert not set(slotted(w)) & {"X", "Z", "A2", "B"}
+        assert not set(slotted(w)) & set(waiting)
         doc = shown(w)
+        read.set()
         # CASE 2: X, with its open stay, is granted first on walwarden (held-first), then A2;
         # B on harbor.
         assert claims(doc) == ["X", "A2", "B"]
