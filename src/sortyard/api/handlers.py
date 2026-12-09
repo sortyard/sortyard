@@ -1685,6 +1685,13 @@ def get_item_throughput(req: Request) -> Reply:
         }
         for d in dates
     ]
+    # The window's figures are over every merge in it, never a combination of daily ones.
+    merges = [hours for d in dates for hours in to_merge[d]]
+    window = {
+        "merged": len(merges),
+        "merge_hours_median": round(median(merges), 4) if merges else None,
+        "merge_hours_p90": round(nearest_rank(merges, 90), 4) if merges else None,
+    }
     return Reply(
         200,
         {
@@ -1692,6 +1699,7 @@ def get_item_throughput(req: Request) -> Reply:
             "days": days,
             "window_start": start.isoformat(),
             "computed_at": now.isoformat(),
+            "window": window,
             "daily": daily,
             "hours_by_state": dict(sorted(state_hours.items())),
             "oldest_open": dict(sorted(oldest.items())),

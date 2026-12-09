@@ -10,6 +10,7 @@ import operations from "./get-operations.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
+import throughputView from "../../../src/sortyard/console/views/throughput.json";
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
 const components = (extra: unknown[] = []) => ({
@@ -510,6 +511,140 @@ describe("the runtime's rules", () => {
     expect(() => bindingUrl({ path: "/p", operation: "getProject", params: { project_id: "p" } }, "w", {})).toThrow(/not an operation/);
   });
 });
+
+// The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
+// src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
+describe("the throughput view", () => {
+  const THROUGHPUT = { ...throughputView, builtin: true };
+  const days = (n: number, fill: (i: number) => Record<string, unknown>) =>
+    Array.from({ length: n }, (_, i) => ({
+      date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+      merged: 0,
+      withdrawn: 0,
+      escalations: 0,
+      merge_hours_median: null,
+      merge_hours_p90: null,
+      ...fill(i),
+    }));
+  const answer = (
+    n: number,
+    fill: (i: number) => Record<string, unknown>,
+    oldest: Record<string, unknown>,
+    window: Record<string, unknown> = { merged: 0, merge_hours_median: null, merge_hours_p90: null },
+  ) => ({
+    project_id: "proj-tp",
+    days: n,
+    window_start: "2026-12-01T00:00:00+00:00",
+    computed_at: "2026-12-14T12:00:00+00:00",
+    window,
+    daily: days(n, fill),
+    hours_by_state: {},
+    oldest_open: oldest,
+  });
+  function open(seeded: boolean) {
+    const fn = mockApi(THROUGHPUT, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [THROUGHPUT] });
+      if (u === "/v1/workspaces/ws-1/views/throughput") return Response.json(THROUGHPUT);
+      const m = /^\/v1\/workspaces\/ws-1\/item-throughput\?(.*)$/.exec(u);
+      if (!m) return undefined;
+      const q = new URLSearchParams(m[1]);
+      if (q.get("project_id") !== "proj-tp") return Response.json({ detail: "wrong project" }, { status: 403 });
+      const n = Number(q.get("days"));
+      if (!seeded) return Response.json(answer(n, () => ({}), {}));
+      const oldest = {
+        work: { item_id: "tp-open", state: "building", entered_at: "2026-12-10T00:00:00+00:00", age_seconds: 388800 },
+        need: { item_id: "tp-need", state: "escalated", entered_at: "2026-12-09T00:00:00+00:00", age_seconds: 475200 },
+        decision: { item_id: "tp-decide", state: "decision", entered_at: "2026-12-11T00:00:00+00:00", age_seconds: 302400 },
+      };
+      // Only the 14-day read is answered: a read of any other window is not the view's.
+      if (n !== 14) return Response.json({ detail: "not the view's window" }, { status: 400 });
+      // The window's merges: 12-01: 1 at 4 h; 12-02: 2 at a median of 9 h; 12-14 (today): 3 at
+      // 2.5 h. The window's own figures (6 merges, 5.5 h) are over all six, not today's.
+      const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 }, 13: { merged: 3, merge_hours_median: 2.5 } };
+      return Response.json(answer(n, (i) => seed[i] ?? {}, oldest, { merged: 6, merge_hours_median: 5.5, merge_hours_p90: 11 }));
+    });
+    history.replaceState(null, "", "/console/throughput/proj-tp");
+    const { container } = render(<App />);
+    return { fn, container };
+  }
+  const stat = (label: string) => screen.getByText(label).parentElement as HTMLElement;
+  // What a chart drew, read back from its SVG: each plotted point as [x-axis label, value]. The
+  // value is the point's height read on the chart's own y axis (its tick labels and their
+  // positions); the label is the x tick at the point's x, or for a bar chart, whose ticks are drawn
+  // for every other day, the day of the band (of `bands`, one per day of the window) it stands in.
+  const figure = (caption: string) => screen.getByText(caption, { selector: "figcaption" }).parentElement as HTMLElement;
+  const num = (el: Element, a: string) => Number(el.getAttribute(a));
+  function plotted(fig: HTMLElement, bands?: string[]): [string, number][] {
+    const ticks = (axis: string) => [...fig.querySelectorAll(`.recharts-${axis}-tick-labels text`)];
+    const ys = ticks("yAxis").map((t) => [num(t, "y"), Number(t.textContent)] as const);
+    const [[y0, v0], [y1, v1]] = [ys[0], ys[ys.length - 1]];
+    const value = (y: number) => Math.round((v0 + ((y - y0) * (v1 - v0)) / (y1 - y0)) * 100) / 100;
+    const xs = ticks("xAxis").map((t) => [num(t, "x"), t.textContent ?? ""] as const);
+    const at = (x: number) => xs.find(([tx]) => Math.abs(tx - x) < 1)?.[1] ?? `x=${x}`;
+    if (bands) {
+      const clip = fig.querySelector("clipPath rect") as Element;
+      const band = num(clip, "width") / bands.length;
+      return [...fig.querySelectorAll("path.recharts-rectangle")].map((r) => [
+        bands[Math.floor((num(r, "x") + num(r, "width") / 2 - num(clip, "x")) / band)],
+        value(num(r, "y")),
+      ]);
+    }
+    const d = fig.querySelector("path.recharts-line-curve")?.getAttribute("d") ?? "";
+    // The curve's points: the M point, then the end point of each C (cubic) segment.
+    const points = [...d.matchAll(/([MLC])([^MLC]*)/g)].map(([, , args]) => args.split(",").map(Number).slice(-2));
+    return points.map(([x, y]) => [at(x), value(y)]);
+  }
+  const window14 = Array.from({ length: 14 }, (_, i) => `2026-12-${String(i + 1).padStart(2, "0")}`);
+
+  test("opening /throughput/{project_id} renders the tiles and both charts from the seeded reads", async () => {
+    const { fn, container } = open(true);
+    expect(await screen.findByText("Throughput", { selector: "h1, h2, h3, h4" })).toBeTruthy();
+    // The tiles are the whole window's figures, from the same read both charts plot.
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days6"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days5.5");
+    expect(stat("Oldest open item in work").textContent).toContain("tp-open");
+    expect(stat("Oldest open item in work").textContent).toContain("2026-12-10T00:00:00+00:00");
+    expect(new Set(urls(fn).filter((u) => u.includes("/item-throughput")))).toEqual(
+      new Set(["/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=14"]),
+    );
+    await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+    await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
+    expect(screen.getByText("Merged")).toBeTruthy();
+    expect(screen.getByText("Median hours from admission to merge")).toBeTruthy();
+    // Both charts plot the 14-day window's seeded days and values, the earlier days' merges
+    // included.
+    const merges = figure("Merged");
+    expect(merges.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("2026-12-01");
+    expect(plotted(merges, window14)).toEqual([["2026-12-01", 1], ["2026-12-02", 2], ["2026-12-14", 3]]);
+    const mergeTime = figure("Median hours from admission to merge");
+    expect(plotted(mergeTime)).toEqual([["2026-12-01", 4], ["2026-12-02", 9], ["2026-12-14", 2.5]]);
+    // Each open state kind's oldest item has its tile.
+    for (const [label, item, at] of [
+      ["Oldest open item waiting on a person", "tp-need", "2026-12-09T00:00:00+00:00"],
+      ["Oldest open item awaiting a decision", "tp-decide", "2026-12-11T00:00:00+00:00"],
+    ]) {
+      expect(stat(label).textContent).toContain(item);
+      expect(stat(label).textContent).toContain(at);
+    }
+    expect(stat("Oldest open item in the queue").textContent).toBe("Oldest open item in the queue");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toContain("No data");
+  });
+
+  test("with no data it renders the empty state, not an error", async () => {
+    const { container } = open(false);
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days0"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days");
+    // No merge in the window: the median line has nothing to plot and says so.
+    await waitFor(() => expect(container.textContent).toContain("No data"));
+    expect(stat("Oldest open item in work").textContent).toBe("Oldest open item in work");
+    expect(stat("Oldest open item waiting on a person").textContent).toBe("Oldest open item waiting on a person");
+    expect(stat("Oldest open item awaiting a decision").textContent).toBe("Oldest open item awaiting a decision");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.querySelector(".recharts-line")).toBeNull();
+  });
+});
+
 
 // The built-in runs view (src/sortyard/console/views/runs.json, sy-console-view-runs), as the API
 // serves it: opened at its own route, its two listRuns bindings fill its tables.

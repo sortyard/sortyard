@@ -19,15 +19,19 @@ import pathlib
 import urllib.parse
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from importlib import resources
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from sortyard.api import permissions
+from sortyard.api import auth, permissions
+from sortyard.api.handlers import STATE_KINDS
 from sortyard.console import views
-from tests.api_harness import WS, Api, running_api
+from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import load
+from tests.api_harness import WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -395,6 +399,208 @@ def test_views_are_read_by_admin_operator_and_viewer_only(api: Api) -> None:
     for role in ("filer", "conductor", "build-worker", "sensor", "grooming-agent"):
         assert api.ws("GET", "/views", role).status == 403, role
         assert api.ws("GET", "/views/board", role).status == 403, role
+
+
+# --- the built-in throughput view (sy-console-view-throughput, owner intent I96) -------------
+
+THROUGHPUT_PROJECT = "proj-tp"
+
+
+def _resolve(data: dict[str, Any], pointer: str) -> Any:
+    """A data-model path read as the console reads it: JSON-pointer segments, list indexes."""
+    node: Any = data
+    for raw in pointer.strip("/").split("/"):
+        seg = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, list):
+            node = node[int(seg)] if seg.isdigit() and int(seg) < len(node) else None
+        elif isinstance(node, dict):
+            node = node.get(seg)
+        else:
+            return None
+    return node
+
+
+def _bound_reads(view: dict[str, Any], route: dict[str, str]) -> list[tuple[str, str]]:
+    """Each binding of a view as the console calls it: (data-model path, request path)."""
+    out = []
+    for b in view["spec"]["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET"
+        params = {
+            k: route[v[1:-1]] if isinstance(v, str) and v.startswith("{") else v
+            for k, v in b.get("params", {}).items()
+        }
+        path = op.path.replace("{workspace_id}", WS)
+        for name in list(params):
+            if "{" + name + "}" in path:
+                path = path.replace("{" + name + "}", str(params.pop(name)))
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        out.append((b["path"], path + (f"?{query}" if query else "")))
+    return out
+
+
+def _throughput_components() -> dict[str, dict[str, Any]]:
+    view = views.builtin_views()["throughput"]
+    return {c["id"]: c for c in view["spec"]["a2ui"][1]["updateComponents"]["components"]}
+
+
+def test_case_1_the_throughput_view_is_a_builtin_view_that_keeps_the_rules() -> None:
+    """CASE 1: throughput.json loads through the built-in view loader and validates: only
+    catalog components, and every binding is getItemThroughput, which a viewer may call."""
+    view = views.builtin_views()["throughput"]
+    assert (view["id"], view["builtin"]) == ("throughput", True)
+    assert view["spec"]["route"] == "/throughput/{project_id}"
+    assert views.errors(view["spec"]) == []
+    assert not any(e.startswith("throughput.json") for e in views.builtin_errors())
+    bindings = view["spec"]["bindings"]
+    assert bindings and {b["operation"] for b in bindings} == {"getItemThroughput"}
+    assert "viewer" in permissions.OPERATIONS["getItemThroughput"].roles
+    assert all(b["params"]["project_id"] == "{project_id}" for b in bindings)
+    kinds = sorted((c["component"], c.get("kind", "")) for c in _throughput_components().values())
+    assert ("Chart", "bar") in kinds and ("Chart", "line") in kinds
+    assert sum(1 for k, _ in kinds if k == "Stat") >= 3
+
+
+@requires_postgres
+def test_case_2_a_viewer_reads_the_throughput_view_and_its_bound_reads(api: Api) -> None:
+    """CASE 2: a viewer of P reads the view at its route with P's id; the reads it binds
+    return P's data, which fills the tiles and the charts."""
+
+    table = load(resources.files("sortyard.kernel").joinpath("item_states.toml").read_text())
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+
+    def item(name: str, *stays: tuple[str, datetime]) -> None:
+        ledger.create_item(tenant=WS, item=name, project=THROUGHPUT_PROJECT, title=name)
+        before = ""
+        for n, (state, at) in enumerate(stays, start=1):
+            s = table.state(state)
+            ledger.record(
+                {
+                    "item": name,
+                    "tenant": WS,
+                    "sequence": n,
+                    "state": state,
+                    "state_kind": s.kind,
+                    "lifecycle": s.lifecycle,
+                    "owner": s.owner,
+                    "limit": s.limit.text if s.limit else None,
+                    "reason": s.reason,
+                    "entered_at": at.isoformat(),
+                    "from_state": before or None,
+                    "from_kind": table.state(before).kind if before else None,
+                    "cause": "outcome" if before else "start",
+                }
+            )
+            before = state
+
+    now = datetime.now(UTC)
+    midnight = datetime(now.year, now.month, now.day, tzinfo=UTC)
+    span = min(timedelta(hours=2), (now - midnight) * 0.9)
+    item("tp-today", ("admitted", now - span), ("merged", now - span / 2))
+    back = midnight - timedelta(days=3)
+    item("tp-back", ("admitted", back + timedelta(hours=1)), ("merged", back + timedelta(hours=5)))
+    item("tp-open", ("admitted", back), ("building", back + timedelta(hours=1)))
+    # An open item waits on a person (escalated) and another on a decision: their own tiles.
+    item("tp-need", ("admitted", back), ("escalated", back + timedelta(hours=2)))
+    item("tp-decide", ("admitted", back), ("decision", back + timedelta(hours=3)))
+    # Another project's merge is not P's data.
+    ledger.create_item(tenant=WS, item="tp-elsewhere", project="proj-b", title="x")
+
+    got = api.ws("GET", "/views/throughput", "viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view["builtin"] is True and view["spec"]["route"] == "/throughput/{project_id}"
+
+    data: dict[str, Any] = {}
+    for path, request in _bound_reads(view, {"project_id": THROUGHPUT_PROJECT}):
+        reply = api.call("GET", request, "viewer")
+        assert reply.status == 200, (request, reply.body)
+        assert reply.body["project_id"] == THROUGHPUT_PROJECT
+        data[path.strip("/")] = reply.body
+    if datetime.fromisoformat(data["throughput"]["computed_at"]).date() != now.date():
+        pytest.skip("the test crossed UTC midnight between seeding and the call")
+    # One read fills the tiles and both charts: the same 14-day window.
+    assert list(data) == ["throughput"] and data["throughput"]["days"] == 14
+
+    c = _throughput_components()
+    # The tiles are the whole window's: today's merge and the one three days back, and the
+    # median over both merges (today's span/2 hours and 4 hours), not today's alone.
+    assert _resolve(data, c["merged"]["value"]["@path"]) == 2
+    median = _resolve(data, c["median"]["value"]["@path"])
+    assert median == pytest.approx((span.total_seconds() / 7200 + 4) / 2, abs=1e-3)
+    assert _resolve(data, c["oldest_work"]["value"]["@path"]) == "tp-open"
+    assert _resolve(data, c["oldest_queue"]["value"]["@path"]) is None  # none queued: blank
+    # Every open state kind the read returns has its tile: none is left out of the view.
+    assert table.state("escalated").kind == "need" and table.state("decision").kind == "decision"
+    assert set(data["throughput"]["oldest_open"]) == {"work", "need", "decision"}
+    tiles = {
+        k: c[i]
+        for k, i in [
+            ("queue", "oldest_queue"),
+            ("work", "oldest_work"),
+            ("need", "oldest_need"),
+            ("decision", "oldest_decision"),
+        ]
+    }
+    assert set(tiles) == set(STATE_KINDS) - {"terminal"}
+    assert {k: _resolve(data, t["value"]["@path"]) for k, t in tiles.items()} == {
+        "queue": None,
+        "work": "tp-open",
+        "need": "tp-need",
+        "decision": "tp-decide",
+    }
+    for kind, tile in tiles.items():
+        entered = _resolve(data, tile["delta"]["@path"])
+        assert entered == (data["throughput"]["oldest_open"].get(kind) or {}).get("entered_at")
+
+    merges = _resolve(data, c["merges"]["data"]["@path"])
+    by_day = {d[c["merges"]["x"]]: d[c["merges"]["y"]] for d in merges}
+    assert by_day[back.date().isoformat()] == 1 and by_day[now.date().isoformat()] == 1
+    assert sum(by_day.values()) == 2
+    times = _resolve(data, c["merge_time"]["data"]["@path"])
+    hours = {d[c["merge_time"]["x"]]: d[c["merge_time"]["y"]] for d in times}
+    assert hours[back.date().isoformat()] == 4
+    assert hours[(back + timedelta(days=1)).date().isoformat()] is None
+
+
+@requires_postgres
+def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_data(api: Api) -> None:
+    """CASE 4: a viewer confined to proj-b opens the view bound to P and gets the refusal
+    P's reads give that viewer anywhere, never P's numbers."""
+
+    api.insert(
+        "operator",
+        {
+            "id": "op-tp-viewer",
+            "workspace_id": WS,
+            "subject": "oidc|tp-viewer",
+            "display_name": "tp-viewer",
+            "state": "active",
+        },
+    )
+    rb = role_binding("rb-tp-viewer", "operator", "op-tp-viewer", "viewer")
+    rb["scope"] = {"kind": "project", "ref": "proj-b"}
+    api.insert("role_binding", rb)
+    with api.db() as conn:
+        token = auth.issue_operator_token(conn, rb["id"]).token
+
+    got = api.call("GET", f"/v1/workspaces/{WS}/views/throughput", token=token)
+    assert got.status == 200, got.body
+    other_read = api.call(
+        "GET", f"/v1/workspaces/{WS}/projects/{THROUGHPUT_PROJECT}/items", token=token
+    )
+    assert other_read.status == 403
+    reads = _bound_reads(got.body, {"project_id": THROUGHPUT_PROJECT})
+    assert reads
+    for _, request in reads:
+        refused = api.call("GET", request, token=token)
+        assert refused.status == 403, refused.body
+        assert refused.body["reason_code"] == other_read.body["reason_code"] == "project_scope"
+        assert "daily" not in refused.body and THROUGHPUT_PROJECT not in str(refused.body)
+    # Its own project's numbers it reads through the same view.
+    for _, request in _bound_reads(got.body, {"project_id": "proj-b"}):
+        own = api.call("GET", request, token=token)
+        assert own.status == 200 and own.body["project_id"] == "proj-b"
 
 
 # --- the runs view (sy-console-view-runs) ---------------------------------------------------
