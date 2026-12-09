@@ -652,7 +652,11 @@ def build(
         None
         if mask is None
         else LogCollector(
-            jobs=log_jobs or jobs, logs=JobLogs(connect), stays=items.open_stays, mask=mask
+            jobs=log_jobs or jobs,
+            logs=JobLogs(connect),
+            stays=items.open_stays,
+            mask=mask,
+            audit=launcher.audit_ended,
         )
     )
     exporter = None if tracer is None else TraceExporter(tracer, connect)

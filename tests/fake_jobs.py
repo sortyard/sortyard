@@ -131,6 +131,8 @@ class FakeCluster:
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
+    # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
+    unreadable: set[tuple[str, str]] = field(default_factory=set)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -413,21 +415,37 @@ class FakeCluster:
         container = query.get("container") or (names[0] if len(names) == 1 else "")
         if container not in names:
             return self._status(400, "BadRequest", f"container {container!r} is not valid")
-        if (pod_name, container) not in self.printed:
+        if (pod_name, container) not in self.printed and not self._began(pod, container):
             return self._status(400, "BadRequest", f"container {container!r} is waiting to start")
+        if (pod_name, container) in self.unreadable:  # the kubelet could not give it
+            return self._status(400, "BadRequest", f"container {container!r}: log not readable")
         since = query.get("sinceSeconds")
         if since is not None and not since.isdigit():
             return self._status(400, "BadRequest", "sinceSeconds: not a whole number")
         start = time.time() - int(since) if since is not None else None
         text = "".join(
             (f"{rfc3339(at)} " if query.get("timestamps") == "true" else "") + line
-            for at, line in self.printed[(pod_name, container)]
+            for at, line in self.printed.get((pod_name, container), ())
             if start is None or at >= start
         )
         limit = query.get("limitBytes")
         if limit is not None:
             text = text.encode()[: int(limit)].decode(errors="ignore")
         return 200, text
+
+    @staticmethod
+    def _began(pod: Mapping[str, Any], container: str) -> bool:
+        """Whether the pod's status says the container started (running or terminated): its
+        log is there, empty when it printed nothing, as the kubelet answers it."""
+        status = pod.get("status") or {}
+        for made in [
+            *(status.get("initContainerStatuses") or ()),
+            *(status.get("containerStatuses") or ()),
+        ]:
+            state = made.get("state") or {}
+            if made.get("name") == container and ("running" in state or "terminated" in state):
+                return True
+        return False
 
     def _create(self, resource: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         name = (body.get("metadata") or {}).get("name", "")

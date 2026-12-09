@@ -1954,6 +1954,12 @@ def _jobs_of(w: Any, item: str) -> list[str]:
     return [name for name in w.cluster.names("job") if name.startswith(prefix)]
 
 
+def _launched(w: Any, item: str) -> bool:
+    """The item's build Job is made with its brief and secret: its pod can start."""
+    names = _jobs_of(w, item)
+    return bool(names) and all(not w.cluster.unstartable(name) for name in names)
+
+
 def _withdraw(w: Any, token: str, item: str) -> None:
     from tests.test_credential_precedence import _as
 
@@ -2059,7 +2065,7 @@ def test_case_6_flow_no_start_no_use_and_a_record_outside_the_witness_is_no_use(
         await drive(
             w,
             service,
-            lambda: bool(_jobs_of(w, "TPR6-UNSTARTED")) and _left_building(w, "TPR6-FORGED"),
+            lambda: _launched(w, "TPR6-UNSTARTED") and _left_building(w, "TPR6-FORGED"),
             "one build accepted, the other ended",
         )
         _withdraw(w, folk["olivia"][1], "TPR6-UNSTARTED")
@@ -2100,7 +2106,7 @@ def test_case_7_flow_a_withdrawn_items_job_is_collected_from_every_pod_before_it
         alice, token = folk["alice"]
         w.held = {"TPR7"}
         _admit(w, token, "TPR7")
-        await drive(w, service, lambda: bool(_jobs_of(w, "TPR7")), "its build Job made")
+        await drive(w, service, lambda: _launched(w, "TPR7"), "its build Job made")
         (name,) = _jobs_of(w, "TPR7")
         dispatch = int(name.rsplit("-", 1)[1])
         w.cluster.write(name, "agent", "first pod: crashed\n")
@@ -2171,7 +2177,7 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
         await drive(
             w,
             service,
-            lambda: bool(_jobs_of(w, "TPR8-RUNNING")) and bool(_jobs_of(w, "TPR8-UNSTARTED")),
+            lambda: _launched(w, "TPR8-RUNNING") and _launched(w, "TPR8-UNSTARTED"),
             "both build Jobs made",
         )
         (name,) = _jobs_of(w, "TPR8-RUNNING")
@@ -2216,3 +2222,188 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
         assert _uses(w, running["id"], ("delete",)) == []  # not the exception: collected
 
     _scenario(tmp_path, body)
+
+
+def _item_row(connect: Any) -> None:
+    from tests.test_lane_worker import TENANT
+
+    with connect() as conn:  # the item the kept log is of
+        conn.execute(
+            "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+            " VALUES (%s, 'ITEM-1', 'proj-a', 't', 'medium')",
+            [TENANT],
+        )
+
+
+@requires_postgres
+def test_case_7_a_container_whose_final_log_cannot_be_read_keeps_its_job() -> None:
+    """R4: a Job that ended, whose push container's log the kubelet refuses (its node's logs
+    rotated or gone), is not collected: no path deletes it, however final its pod reads."""
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_collector(connect, launcher)
+            _item_row(connect)
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("built", pushed=HEAD))
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
+            w.cluster.unreadable.add((pod, "push"))
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is not None
+            assert name in launcher.collect_all(TENANT, "ITEM-1")
+            w.cluster.unreadable.clear()  # readable again: collected, then deleted
+            launcher.collect_all(TENANT, "ITEM-1")
+            assert launcher._jobs.get(name) is None
+
+
+def test_the_outcome_of_a_succeeded_job_is_its_succeeded_pods_never_a_failed_replicas() -> None:
+    """A Job that succeeded whose succeeded pod's push wrote nothing, while a failed replica's
+    push exited 0 with a report: the Job's result is the succeeded pod's (none: retried), and
+    the replica's report is kept by pod, for the audit only."""
+    from sortyard.lane.jobs import RESULT_CONTAINER, KubeJobs
+    from tests.fake_jobs import FakeCluster
+    from tests.test_jobs_contract import job, mint
+    from tests.test_lane_worker import HEAD, result
+
+    with FakeCluster() as cluster:
+        cluster.add_secret("deploy-token", {"DEPLOY_TOKEN": "v"})
+        cluster.add_secret("model-api-key", {"MODEL_API_KEY": "v"})
+        jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="1")
+        cluster.finish("sy-one-1", "")  # succeeded, push wrote nothing
+        first = cluster._pod_of("sy-one-1")
+        report = result("approved", head=HEAD)
+        done = {"terminated": {"exitCode": 0, "message": report}}
+        replica = _second_pod(cluster_world(cluster), "sy-one-1", "b", {"phase": "Failed"})
+        held = cluster.objects[("pod", replica["metadata"]["name"])]
+        held["status"] = {"phase": "Failed", **_statuses(first, push=done)}
+        read = jobs.results("sy-one-1")
+        assert read is not None and read.message == ""
+        assert [p.messages.get(RESULT_CONTAINER, "") for p in read.pods if p.phase == "Failed"] == [
+            report
+        ]
+
+
+def cluster_world(cluster: Any) -> Any:
+    """What `_second_pod` reads of a world: its cluster."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(cluster=cluster)
+
+
+@requires_postgres
+def test_case_8_a_failed_fresh_read_at_release_keeps_the_job_and_is_retried() -> None:
+    """R4: the release's own fresh read of the Job fails. That is collection not established,
+    not a refused delete: the Job is kept and read again (no `DeleteRefused`, which would end
+    the item's cleanup), and deleted by the next look."""
+    from sortyard.lane.jobs import JobsError
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("built", pushed=HEAD))
+            real = launcher._jobs._release
+            failed: list[str] = []
+
+            def fails(
+                job: str, collected: Any, failed: list[str] = failed, real: Any = real
+            ) -> Any:  # its fresh read answers an error once
+                if not failed:
+                    failed.append(job)
+                    raise JobsError(f"GET /apis/batch/v1/namespaces/lanes/jobs/{job} answered 500")
+                return real(job, collected)
+
+            launcher._jobs._release = fails
+            assert launcher.collect_all(TENANT, "ITEM-1") == [name]
+            assert failed == [name] and launcher._jobs.get(name) is not None
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            assert launcher._jobs.get(name) is None
+
+
+@requires_postgres
+def test_case_8_a_look_that_deletes_nothing_records_no_never_started_entry() -> None:
+    """CASE 8: a Job whose pod has not started, read by a look that deletes nothing (CI's,
+    merge's), is not recorded as deleted: the exception is recorded only by the delete."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (_w, launcher, _alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            launcher.collect_only(TENANT, "ITEM-1")
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            assert _audited(connect, TENANT, run, ("delete",)) == []
+            assert launcher._jobs.get(name) is not None
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            (deleted,) = _audited(connect, TENANT, run, ("delete",))
+            assert deleted["after"]["reason"] == "its pod never started"
+
+
+@requires_postgres
+def test_case_7_a_job_deleted_by_its_final_read_leaves_its_log_whole() -> None:
+    """R4 and the kept log: a sweep reads an ended Job's log to its end and deletes it before
+    any collector pass marked it; the collector then ends the dispatch's log whole, not
+    incomplete."""
+    from sortyard.kernel.store import JobLogs, read_log
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            collector = _with_collector(connect, launcher)
+            _item_row(connect)
+            assert launcher.launch(stay(1)) is None
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.write(name, "agent", "done\n")
+            w.cluster.finish(name, result("built", pushed=HEAD))
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(name) is None
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            with connect() as conn:
+                read = read_log(conn, TENANT, "ITEM-1", 1)
+            assert read.complete and not read.incomplete
+
+
+@requires_postgres
+def test_case_7_an_escalated_items_late_job_is_audited_by_the_log_collector() -> None:
+    """CASE 7: a Job of an item no worker, CI or merge look will come to again (escalated to a
+    person) pushes and ends: the log collector's pass, which reads every Job to its end
+    whatever its item's state, has its push and report recorded then."""
+    from sortyard import credential_precedence as cp
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.joblog import LogCollector
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _item_row(connect)
+            assert launcher.launch(stay(1)) is None
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            collector = LogCollector(
+                jobs=launcher._jobs,
+                logs=JobLogs(connect),
+                stays=lambda: [],
+                mask=lambda text: text,
+                audit=launcher.audit_ended,
+            )
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("built", pushed=HEAD))
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
+            assert launcher._jobs.get(name) is not None  # collected, nothing deleted

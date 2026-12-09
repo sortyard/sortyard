@@ -136,6 +136,8 @@ class PodResult:
     messages: dict[str, str] = field(default_factory=dict)
     exits: dict[str, int] = field(default_factory=dict)
     final: bool = False
+    #: Its phase as read (`Succeeded`, `Failed`, `Running`, `Pending`).
+    phase: str = ""
 
 
 class Jobs(Protocol):
@@ -505,6 +507,7 @@ class KubeJobs:
                     said,
                     codes,
                     _pod_final(pod),
+                    str(status.get("phase") or ""),
                 )
             )
         for result in read:
@@ -517,7 +520,16 @@ class KubeJobs:
                         exits[cname] = result.exits[cname]
                     elif cname in exits:
                         del exits[cname]
-        reporting = [r for r in read if _reports(r.messages.get(RESULT_CONTAINER, ""))]
+        # The Job's outcome is its succeeded pod's alone (a failed replica's report is kept by
+        # pod, for the audit, and never stands in for it); with none, the first that reported.
+        succeeded = [r for r in read if r.phase == "Succeeded"]
+        reporting = succeeded[:1] or [
+            r for r in read if _reports(r.messages.get(RESULT_CONTAINER, ""))
+        ]
+        if succeeded and RESULT_CONTAINER not in reporting[0].messages:
+            messages.pop(RESULT_CONTAINER, None)
+            exits.pop(RESULT_CONTAINER, None)
+            reporting = []
         if reporting:  # push's report, from the pod that wrote one, with that pod's exit
             messages[RESULT_CONTAINER] = reporting[0].messages[RESULT_CONTAINER]
             if RESULT_CONTAINER in reporting[0].exits:
@@ -562,9 +574,16 @@ class KubeJobs:
         whole delete (`Uncollected`), and the Job is kept, to be collected again. There is no
         other delete of a Job: what was collected is always given (R4)."""
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
-        # wait for the cluster's garbage collector.
-        self.delete_secret(name)
-        job = self._release(name, collected)
+        # wait for the cluster's garbage collector. Until the Job's pods are let go, a failure
+        # (a fresh read, a list, a patch) is collection not established: `Uncollected`, kept
+        # and read again; only a refused delete after that is a `JobsError` of its own.
+        try:
+            self.delete_secret(name)
+            job = self._release(name, collected)
+        except Uncollected:
+            raise
+        except JobsError as error:
+            raise Uncollected(f"{name} not let go, kept: {error}") from error
         if job is not None:  # only the Job read, never one made again under its name
             uid = (job.get("metadata") or {}).get("uid")
             options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}

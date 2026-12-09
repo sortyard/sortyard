@@ -174,9 +174,14 @@ class LogCollector:
         mask: Mask,
         budget: float = PASS_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        audit: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._jobs, self._logs, self._stays, self._mask = jobs, logs, stays, mask
         self._budget, self._clock = budget, clock
+        # Audits a Job that has ended from its containers' own results (tenant, item, Job;
+        # `Launcher.audit_ended`), asked before its log is marked read to its end: so a Job's
+        # push, report and use are recorded whatever the item's state (R4). None: not asked.
+        self._audit = audit
 
     def run_pass(self) -> int:
         """One pass; how many lines were kept."""
@@ -249,6 +254,8 @@ class LogCollector:
                 continue
             kept += read
             if ended:
+                if status is not None and self._audit is not None:
+                    self._audit(tenant, item, name)  # raises: not marked, read again
                 self._logs.drained(tenant, item, dispatch, name)
         if not stay_open and not running:  # a Job that outlived its stay is read until it ends
             drained = self._logs.state(tenant, item, dispatch).drained
@@ -278,9 +285,19 @@ class LogCollector:
         self._logs.open(tenant, item, dispatch)
         for pod in pods:
             reached: dict[str, Cursor] = {}
-            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=True, into=reached)
+            answered: set[str] = set()
+            read = self._read_pod(
+                tenant, item, dispatch, job, pod.name, final=True, into=reached, answered=answered
+            )
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
+            # Every container that ran (each has ended, its result read) had its log read: one
+            # whose read was refused (the kubelet could not give it) is not collected.
+            if not set(pod.messages) | set(pod.exits) <= answered:
+                return False
+        # Read to its end now: marked, so the collector, finding the Job gone, ends its log
+        # whole rather than incomplete.
+        self._logs.drained(tenant, item, dispatch, job)
         return True
 
     def _kept_to(
@@ -335,10 +352,12 @@ class LogCollector:
         *,
         final: bool,
         into: dict[str, Cursor] | None = None,
+        answered: set[str] | None = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
-        the last line read (whether the kept log took it or not)."""
+        the last line read (whether the kept log took it or not); `answered`, the containers
+        whose log was read."""
         key = f"{job}/{pod}"
         cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
@@ -349,6 +368,8 @@ class LogCollector:
         if read is None:
             return None
         kept = 0
+        if answered is not None:
+            answered |= set(read)
         for step, text in read.items():
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)

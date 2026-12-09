@@ -1926,11 +1926,20 @@ class Launcher:
         recorded = self._acted is not None or self._used is not None
         if recorded and stage in set(MODES.values()) and number.isdigit():
             self._audit(tenant, item, str(stage), int(number), name, status)
-            if status.unstarted and self._acted is not None:  # the one exception, recorded
-                attempt = attempt_of(name, job_name(tenant, item, int(number)))
-                unstarted = {"report": None, "pushed": None, "unstarted": True}
-                self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
         return bool(status.final), status, dispatch
+
+    def _deleted_unstarted(
+        self, tenant: str, item: str, name: str, held: Mapping[str, Any] | None
+    ) -> None:
+        """The one exception, recorded once its Job (`held`, as read before) was deleted
+        (`release`): its pod never started, so it was deleted with no result."""
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        if self._acted is None or stage not in set(MODES.values()) or not number.isdigit():
+            return
+        attempt = attempt_of(name, job_name(tenant, item, int(number)))
+        unstarted = {"report": None, "pushed": None, "unstarted": True}
+        self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
 
     def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
@@ -1969,7 +1978,9 @@ class Launcher:
           appeared or changed since keeps the Job.
 
         A read that fails is not a collection: kept (False). A delete the cluster refuses of a
-        Job collected already raises `JobsError` (nothing of it is lost)."""
+        Job collected already raises `JobsError` (nothing of it is lost). A Job whose pod never
+        started is recorded as such only here, once it was deleted: no look that deletes
+        nothing (`collect_only`, the log collector's) records it."""
         try:
             final, status, number = self._collected(tenant, item, job)
         except JobsError:  # not read: not collected
@@ -1985,9 +1996,15 @@ class Launcher:
             except JobsError:
                 return False
         try:
+            held = self._jobs.get(job) if status.unstarted else None
+        except JobsError:
+            return False
+        try:
             self._jobs.delete_collected(job, status)
         except Uncollected:  # a pod not collected as read: kept, collected again
             return False
+        if status.unstarted:  # the one exception: recorded once it was deleted, and only then
+            self._deleted_unstarted(tenant, item, job, held)
         return True
 
     def collect_only(self, tenant: str, item: str) -> None:
@@ -1999,6 +2016,15 @@ class Launcher:
         for job in self._jobs.earlier(item_label(tenant, item), 2**31):
             with suppress(JobsError):
                 self._collect(tenant, item, job)
+
+    def audit_ended(self, tenant: str, item: str, job: str) -> None:
+        """Audit the Job `job` of the item from its containers' own results, deleting nothing,
+        whatever the item's state (the log collector asks, for each Job it reads at its end:
+        an item escalated to a person has its late Job's push, report and use recorded then,
+        not only at a later worker, CI or merge look). Each audit is recorded once, however
+        many recorders see it at once, so it takes no item lock: the observer may hold it
+        while it brings a review's log up to date through the collector (`full_log`)."""
+        self._collect(tenant, item, job)
 
     def collect_all(self, tenant: str, item: str) -> list[str]:
         """The item's end: every Job of the item swept (`sweep`); the names kept, which the
