@@ -517,18 +517,22 @@ def test_case_2_a_viewer_reads_the_throughput_view_and_its_bound_reads(api: Api)
         assert reply.status == 200, (request, reply.body)
         assert reply.body["project_id"] == THROUGHPUT_PROJECT
         data[path.strip("/")] = reply.body
-    if datetime.fromisoformat(data["today"]["computed_at"]).date() != now.date():
+    if datetime.fromisoformat(data["throughput"]["computed_at"]).date() != now.date():
         pytest.skip("the test crossed UTC midnight between seeding and the call")
+    # One read fills the tiles and both charts: the same 14-day window.
+    assert list(data) == ["throughput"] and data["throughput"]["days"] == 14
 
     c = _throughput_components()
-    assert _resolve(data, c["merged"]["value"]["@path"]) == 1
+    # The tiles are the whole window's: today's merge and the one three days back, and the
+    # median over both merges (today's span/2 hours and 4 hours), not today's alone.
+    assert _resolve(data, c["merged"]["value"]["@path"]) == 2
     median = _resolve(data, c["median"]["value"]["@path"])
-    assert median == pytest.approx(span.total_seconds() / 7200, abs=1e-3)
+    assert median == pytest.approx((span.total_seconds() / 7200 + 4) / 2, abs=1e-3)
     assert _resolve(data, c["oldest_work"]["value"]["@path"]) == "tp-open"
     assert _resolve(data, c["oldest_queue"]["value"]["@path"]) is None  # none queued: blank
     # Every open state kind the read returns has its tile: none is left out of the view.
     assert table.state("escalated").kind == "need" and table.state("decision").kind == "decision"
-    assert set(data["window"]["oldest_open"]) == {"work", "need", "decision"}
+    assert set(data["throughput"]["oldest_open"]) == {"work", "need", "decision"}
     tiles = {
         k: c[i]
         for k, i in [
@@ -547,7 +551,7 @@ def test_case_2_a_viewer_reads_the_throughput_view_and_its_bound_reads(api: Api)
     }
     for kind, tile in tiles.items():
         entered = _resolve(data, tile["delta"]["@path"])
-        assert entered == (data["window"]["oldest_open"].get(kind) or {}).get("entered_at")
+        assert entered == (data["throughput"]["oldest_open"].get(kind) or {}).get("entered_at")
 
     merges = _resolve(data, c["merges"]["data"]["@path"])
     by_day = {d[c["merges"]["x"]]: d[c["merges"]["y"]] for d in merges}

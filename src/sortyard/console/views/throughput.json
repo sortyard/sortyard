@@ -13,31 +13,25 @@
             {"id": "root", "component": "Column", "children": ["title", "tiles", "merges_title", "merges", "merge_time_title", "merge_time"]},
             {"id": "title", "component": "Heading", "text": "Throughput", "level": 1},
             {"id": "tiles", "component": "Row", "children": ["merged", "median", "oldest_work", "oldest_queue", "oldest_need", "oldest_decision"]},
-            {"id": "merged", "component": "Stat", "label": "Merged today (UTC)", "value": {"@path": "/today/daily/0/merged"}},
-            {"id": "median", "component": "Stat", "label": "Median hours to merge today (UTC)", "value": {"@path": "/today/daily/0/merge_hours_median"}},
-            {"id": "oldest_work", "component": "Stat", "label": "Oldest open item in work", "value": {"@path": "/window/oldest_open/work/item_id"}, "delta": {"@path": "/window/oldest_open/work/entered_at"}},
-            {"id": "oldest_queue", "component": "Stat", "label": "Oldest open item in the queue", "value": {"@path": "/window/oldest_open/queue/item_id"}, "delta": {"@path": "/window/oldest_open/queue/entered_at"}},
-            {"id": "oldest_need", "component": "Stat", "label": "Oldest open item waiting on a person", "value": {"@path": "/window/oldest_open/need/item_id"}, "delta": {"@path": "/window/oldest_open/need/entered_at"}},
-            {"id": "oldest_decision", "component": "Stat", "label": "Oldest open item awaiting a decision", "value": {"@path": "/window/oldest_open/decision/item_id"}, "delta": {"@path": "/window/oldest_open/decision/entered_at"}},
+            {"id": "merged", "component": "Stat", "label": "Merged, last 14 UTC days", "value": {"@path": "/throughput/window/merged"}},
+            {"id": "median", "component": "Stat", "label": "Median hours from admission to merge, last 14 UTC days", "value": {"@path": "/throughput/window/merge_hours_median"}},
+            {"id": "oldest_work", "component": "Stat", "label": "Oldest open item in work", "value": {"@path": "/throughput/oldest_open/work/item_id"}, "delta": {"@path": "/throughput/oldest_open/work/entered_at"}},
+            {"id": "oldest_queue", "component": "Stat", "label": "Oldest open item in the queue", "value": {"@path": "/throughput/oldest_open/queue/item_id"}, "delta": {"@path": "/throughput/oldest_open/queue/entered_at"}},
+            {"id": "oldest_need", "component": "Stat", "label": "Oldest open item waiting on a person", "value": {"@path": "/throughput/oldest_open/need/item_id"}, "delta": {"@path": "/throughput/oldest_open/need/entered_at"}},
+            {"id": "oldest_decision", "component": "Stat", "label": "Oldest open item awaiting a decision", "value": {"@path": "/throughput/oldest_open/decision/item_id"}, "delta": {"@path": "/throughput/oldest_open/decision/entered_at"}},
             {"id": "merges_title", "component": "Heading", "text": "Merges per day, last 14 UTC days", "level": 2},
-            {"id": "merges", "component": "Chart", "kind": "bar", "data": {"@path": "/window/daily"}, "x": "date", "y": "merged", "label": "Merged", "xLabel": "Day (UTC)"},
+            {"id": "merges", "component": "Chart", "kind": "bar", "data": {"@path": "/throughput/daily"}, "x": "date", "y": "merged", "label": "Merged", "xLabel": "Day (UTC)"},
             {"id": "merge_time_title", "component": "Heading", "text": "Median time to merge, last 14 UTC days", "level": 2},
-            {"id": "merge_time", "component": "Chart", "kind": "line", "data": {"@path": "/window/daily"}, "x": "date", "y": "merge_hours_median", "label": "Median hours from admission to merge", "xLabel": "Day (UTC)"}
+            {"id": "merge_time", "component": "Chart", "kind": "line", "data": {"@path": "/throughput/daily"}, "x": "date", "y": "merge_hours_median", "label": "Median hours from admission to merge", "xLabel": "Day (UTC)"}
           ]
         }
       }
     ],
     "bindings": [
       {
-        "path": "/window",
+        "path": "/throughput",
         "operation": "getItemThroughput",
         "params": {"project_id": "{project_id}", "days": 14},
-        "refresh_seconds": 60
-      },
-      {
-        "path": "/today",
-        "operation": "getItemThroughput",
-        "params": {"project_id": "{project_id}", "days": 1},
         "refresh_seconds": 60
       }
     ]

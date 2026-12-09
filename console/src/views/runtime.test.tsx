@@ -526,11 +526,17 @@ describe("the throughput view", () => {
       merge_hours_p90: null,
       ...fill(i),
     }));
-  const answer = (n: number, fill: (i: number) => Record<string, unknown>, oldest: Record<string, unknown>) => ({
+  const answer = (
+    n: number,
+    fill: (i: number) => Record<string, unknown>,
+    oldest: Record<string, unknown>,
+    window: Record<string, unknown> = { merged: 0, merge_hours_median: null, merge_hours_p90: null },
+  ) => ({
     project_id: "proj-tp",
     days: n,
     window_start: "2026-12-01T00:00:00+00:00",
     computed_at: "2026-12-14T12:00:00+00:00",
+    window,
     daily: days(n, fill),
     hours_by_state: {},
     oldest_open: oldest,
@@ -550,10 +556,12 @@ describe("the throughput view", () => {
         need: { item_id: "tp-need", state: "escalated", entered_at: "2026-12-09T00:00:00+00:00", age_seconds: 475200 },
         decision: { item_id: "tp-decide", state: "decision", entered_at: "2026-12-11T00:00:00+00:00", age_seconds: 302400 },
       };
-      // The last day of each window is today: three merges today, a median of 2.5 h. The 14-day
-      // window also holds merges on its first two days (12-01: 1 at 4 h; 12-02: 2 at 9 h).
-      const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 } };
-      return Response.json(answer(n, (i) => (i === n - 1 ? { merged: 3, merge_hours_median: 2.5 } : n > 1 ? (seed[i] ?? {}) : {}), oldest));
+      // Only the 14-day read is answered: a read of any other window is not the view's.
+      if (n !== 14) return Response.json({ detail: "not the view's window" }, { status: 400 });
+      // The window's merges: 12-01: 1 at 4 h; 12-02: 2 at a median of 9 h; 12-14 (today): 3 at
+      // 2.5 h. The window's own figures (6 merges, 5.5 h) are over all six, not today's.
+      const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 }, 13: { merged: 3, merge_hours_median: 2.5 } };
+      return Response.json(answer(n, (i) => seed[i] ?? {}, oldest, { merged: 6, merge_hours_median: 5.5, merge_hours_p90: 11 }));
     });
     history.replaceState(null, "", "/console/throughput/proj-tp");
     const { container } = render(<App />);
@@ -591,18 +599,20 @@ describe("the throughput view", () => {
   test("opening /throughput/{project_id} renders the tiles and both charts from the seeded reads", async () => {
     const { fn, container } = open(true);
     expect(await screen.findByText("Throughput", { selector: "h1, h2, h3, h4" })).toBeTruthy();
-    await waitFor(() => expect(stat("Merged today (UTC)").textContent).toContain("3"));
-    expect(stat("Median hours to merge today (UTC)").textContent).toContain("2.5");
+    // The tiles are the whole window's figures, from the same read both charts plot.
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days6"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days5.5");
     expect(stat("Oldest open item in work").textContent).toContain("tp-open");
     expect(stat("Oldest open item in work").textContent).toContain("2026-12-10T00:00:00+00:00");
-    expect(urls(fn)).toContain("/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=14");
-    expect(urls(fn)).toContain("/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=1");
+    expect(new Set(urls(fn).filter((u) => u.includes("/item-throughput")))).toEqual(
+      new Set(["/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=14"]),
+    );
     await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
     await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
     expect(screen.getByText("Merged")).toBeTruthy();
     expect(screen.getByText("Median hours from admission to merge")).toBeTruthy();
     // Both charts plot the 14-day window's seeded days and values, the earlier days' merges
-    // included, not the one-day read the tiles take.
+    // included.
     const merges = figure("Merged");
     expect(merges.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("2026-12-01");
     expect(plotted(merges, window14)).toEqual([["2026-12-01", 1], ["2026-12-02", 2], ["2026-12-14", 3]]);
@@ -623,7 +633,8 @@ describe("the throughput view", () => {
 
   test("with no data it renders the empty state, not an error", async () => {
     const { container } = open(false);
-    await waitFor(() => expect(stat("Merged today (UTC)").textContent).toContain("0"));
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days0"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days");
     // No merge in the window: the median line has nothing to plot and says so.
     await waitFor(() => expect(container.textContent).toContain("No data"));
     expect(stat("Oldest open item in work").textContent).toBe("Oldest open item in work");

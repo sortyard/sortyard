@@ -287,6 +287,37 @@ def test_case_5_bad_days_or_no_project_is_400_and_an_empty_day_reads_zeros(api: 
     assert (body["hours_by_state"], body["oldest_open"]) == ({}, {})
 
 
+@requires_postgres
+def test_case_5_window_figures_over_all_merges_in_the_window(api: Api) -> None:
+    """CASE 5 (sy-console-view-throughput): `window` gives the merged count and the median
+    and p90 hours over all merges in the window, not a combination of daily medians: merges
+    of 2 h and 6 h on day 1 and 10 h on day 2 give merged 3, median 6 h, p90 10 h with
+    days=2; an empty window gives merged 0 and no percentiles."""
+    day2 = midnight()
+    day1 = day2 - timedelta(days=1)
+    items = Items(api)
+    items.item("w-2h", "proj-w", ("admitted", day1 + timedelta(hours=1)))
+    items.enter("w-2h", "merged", day1 + timedelta(hours=3))
+    items.item("w-6h", "proj-w", ("admitted", day1 + timedelta(hours=2)))
+    items.enter("w-6h", "merged", day1 + timedelta(hours=8))
+    # Admitted on day 1, merged on day 2: counted on the day it merged.
+    items.item("w-10h", "proj-w", ("admitted", day1 + timedelta(hours=14)))
+    items.enter("w-10h", "merged", day2)
+
+    body = throughput(api, "project_id=proj-w&days=2").body
+    same_day(body, day2)
+    assert body["window"] == {"merged": 3, "merge_hours_median": 6, "merge_hours_p90": 10}
+    # The daily figures differ: a median of the daily medians (4 and 10) would read 7.
+    assert [(d["merged"], d["merge_hours_median"]) for d in body["daily"]] == [(2, 4), (1, 10)]
+    # The window is cut by `days`: with days=1 only day 2's merge is in it.
+    today = throughput(api, "project_id=proj-w&days=1").body
+    same_day(today, day2)
+    assert today["window"] == {"merged": 1, "merge_hours_median": 10, "merge_hours_p90": 10}
+
+    empty = throughput(api, "project_id=proj-empty&days=7").body["window"]
+    assert empty == {"merged": 0, "merge_hours_median": None, "merge_hours_p90": None}
+
+
 #: A table a project adopts: its merge state is `landed` and its withdraw decision leads to a
 #: terminal state named `abandoned` (no state is named merged or withdrawn).
 ADOPTED: StateTable = load(
