@@ -41,27 +41,38 @@ def _unescape(seg: str) -> str:
 Node = tuple[dict[str, Any], str]
 
 
-def _deref(schema: dict[str, Any], doc: str = "openapi.json") -> Node:
-    """Follow "$ref" to the schema it names: a fragment in the same document ("#/..."), another
-    spec document ("task.schema.json") or a fragment of one ("common.schema.json#/$defs/id")."""
-    seen: set[tuple[str, str]] = set()
+def _ref_step(schema: dict[str, Any], doc: str) -> Node | None:
+    """The schema one "$ref" of this schema names: a fragment in the same document ("#/..."),
+    another spec document ("task.schema.json") or a fragment of one
+    ("common.schema.json#/$defs/id"); None when the schema has no "$ref"."""
     ref = schema.get("$ref")
-    while isinstance(ref, str):
-        target, _, fragment = ref.partition("#")
-        if target:
-            name = pathlib.PurePosixPath(doc).parent / target
-            doc = str(name)
-        if (doc, fragment) in seen:
-            raise KeyError(f"{ref} is a reference cycle")
-        seen.add((doc, fragment))
-        node: Any = _document(doc)
-        if fragment:
-            if not fragment.startswith("/"):
-                raise KeyError(f"{ref} is not a JSON Pointer reference")
-            for seg in fragment[1:].split("/"):
-                node = node[_unescape(seg)]
-        schema, ref = node, node.get("$ref")
-    return schema, doc
+    if not isinstance(ref, str):
+        return None
+    target, _, fragment = ref.partition("#")
+    if target:
+        doc = str(pathlib.PurePosixPath(doc).parent / target)
+    node: Any = _document(doc)
+    if fragment:
+        if not fragment.startswith("/"):
+            raise KeyError(f"{ref} is not a JSON Pointer reference")
+        for seg in fragment[1:].split("/"):
+            node = node[_unescape(seg)]
+    return node, doc
+
+
+def _deref(schema: dict[str, Any], doc: str = "openapi.json") -> Node:
+    """Follow "$ref" to the schema it names, through a chain of them."""
+    seen: set[tuple[int, str]] = set()
+    node: Node | None = (schema, doc)
+    while True:
+        assert node is not None
+        if (id(node[0]), node[1]) in seen:
+            raise KeyError(f"{node[0].get('$ref')} is a reference cycle")
+        seen.add((id(node[0]), node[1]))
+        nxt = _ref_step(*node)
+        if nxt is None:
+            return node
+        node = nxt
 
 
 def response_schema(operation_id: str) -> Node:
@@ -75,55 +86,76 @@ def response_schema(operation_id: str) -> Node:
     raise KeyError(f"no operation {operation_id}")
 
 
-def _parts(schema: dict[str, Any], doc: str) -> list[Node]:
-    """The schema and every part of its "allOf" (at any depth, each "$ref" followed), with the
-    document each sits in: a value holds every part, so a field any part declares is its field."""
+def _parts(nodes: list[Node]) -> list[Node]:
+    """Every declaration that applies to a value these schemas describe: each schema itself, the
+    target of its "$ref" (its sibling keywords kept: OpenAPI 3.1 reads both), and every part of
+    its "allOf", at any depth, with the document each sits in. A value holds every part, so a
+    field any part declares is its field."""
     out: list[Node] = []
-    todo = [(schema, doc)]
+    todo = list(nodes)
     while todo:
-        node = _deref(*todo.pop(0))
+        node = todo.pop(0)
         if any(node[0] is seen for seen, _ in out):
             continue
         out.append(node)
+        target = _ref_step(*node)
+        if target is not None:
+            todo.append(target)
         todo += [(part, node[1]) for part in node[0].get("allOf") or [] if isinstance(part, dict)]
     return out
 
 
-def field(node: Node, segments: list[str]) -> dict[str, Any]:
-    """The schema of a path under a response, by its declared properties (array items by index),
-    those of every part of an "allOf" included; a KeyError names a segment the response does not
-    declare. Every segment counts, an empty one ("/throughput//days") included: it names a
-    property called "", which no response declares."""
-    schema, doc = node
+def is_list(parts: list[Node]) -> bool:
+    """Whether a value these declarations describe is a list: any part says type array."""
+    for schema, _ in parts:
+        kind = schema.get("type")
+        if kind == "array" or (isinstance(kind, list) and "array" in kind):
+            return True
+    return False
+
+
+def declarations(node: Node, segments: list[str]) -> list[Node]:
+    """Every declaration of a path under a response, by its declared properties (array items by
+    index), every part of an "allOf" and the target and siblings of every "$ref" included, so two
+    parts declaring the same property each add their own child fields. A KeyError names a segment
+    the response does not declare. Every segment counts, an empty one ("/throughput//days")
+    included: it names a property called "", which no response declares."""
+    parts = _parts([node])
     for raw in segments:
         seg = _unescape(raw)
-        parts = _parts(schema, doc)
-        lists = [(s, d) for s, d in parts if s.get("type") == "array" and "items" in s]
-        if lists:
+        found: list[Node] = []
+        if is_list(parts):
             if not seg.isdigit():
                 raise KeyError(f"{seg!r} is not an index of a list")
-            schema, doc = lists[0][0]["items"], lists[0][1]
+            found = [(s["items"], d) for s, d in parts if isinstance(s.get("items"), dict)]
+            if not found:
+                raise KeyError(f"{seg!r} indexes a list whose items no part declares")
+            parts = _parts(found)
             continue
-        found: Node | None = None
         declared: set[str] = set()
         for part, part_doc in parts:
             props = part.get("properties") or {}
             declared |= set(props)
-            if seg in props:
-                found = (props[seg], part_doc)
-                break
+            if seg in props and isinstance(props[seg], dict):
+                found.append((props[seg], part_doc))
             # A map: its keys are the names propertyNames allows, each value additionalProperties.
             values = part.get("additionalProperties")
             names = (part.get("propertyNames") or {}).get("enum")
             if isinstance(values, dict) and names is not None:
                 declared |= set(names)
                 if seg in names:
-                    found = (values, part_doc)
-                    break
-        if found is None:
+                    found.append((values, part_doc))
+        if not found:
             raise KeyError(f"{seg!r} is not a field of {sorted(declared)}")
-        schema, doc = found
-    return _deref(schema, doc)[0]
+        parts = _parts(found)
+    return parts
+
+
+def field(node: Node, segments: list[str]) -> dict[str, Any]:
+    """The schema of a path under a response (its first declaration, "$ref" followed); see
+    declarations() for every part of it and the KeyError for an undeclared segment."""
+    first = declarations(node, segments)[0]
+    return _deref(*first)[0]
 
 
 def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, Any]]:
@@ -156,7 +188,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
     by_path = {b["path"]: b["operation"] for b in spec.get("bindings", [])}
     problems: list[str] = []
 
-    def check(where: str, pointer: Any, extra: list[str] = ()) -> dict[str, Any] | None:  # type: ignore[assignment]
+    def check(where: str, pointer: Any, extra: list[str] = ()) -> list[Node] | None:  # type: ignore[assignment]
         if not isinstance(pointer, str) or not pointer.startswith("/"):
             problems.append(f"{where}: {pointer!r}: not a data-model path")
             return None
@@ -166,7 +198,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 rest = pointer[len(bound) :]
                 segments = (rest.split("/")[1:] if rest else []) + list(extra)
                 try:
-                    return field(response_schema(op), segments)
+                    return declarations(response_schema(op), segments)
                 except KeyError as e:
                     shown = "/".join([pointer, *extra])
                     problems.append(f"{where}: {shown}: {op}: {e.args[0]}")
@@ -180,7 +212,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         rows = check(where, pointer)
         if rows is None:
             return
-        if rows.get("type") != "array":
+        if not is_list(rows):
             problems.append(f"{where}: {pointer}: is not a list")
             return
         for sel_where, sel in selectors:

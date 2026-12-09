@@ -1565,6 +1565,120 @@ def test_all_of_case_3_every_builtin_view_still_passes_the_shared_check(plain_ap
         assert view_fields.unbound_values(got.body["spec"]) == [], f.name
 
 
+# --- the shared check reads every declaration of a composed field (the fix round's findings:
+# allof-drops-nested-fields, allof-rejects-composed-arrays, allof-drops-ref-siblings) ----------
+#
+# No read's response composes a field this way today, so the read is a stand-in ("composed")
+# whose 200 schema the check is pointed at; the view, its bindings and the check are the real ones.
+
+_OBJECT_BASE = "common.schema.json#/$defs/object_base"
+_LEFT = {"properties": {"payload": {"type": "object", "properties": {"left": {"type": "string"}}}}}
+_RIGHT = {
+    "properties": {"payload": {"type": "object", "properties": {"right": {"type": "string"}}}}
+}
+_ROW = {"type": "object", "properties": {"right": {"type": "string"}, "n": {"type": "integer"}}}
+_COMPOSED_SCHEMAS: dict[str, dict[str, Any]] = {
+    # Two allOf branches each declare payload, with different child fields, in either order.
+    "nested left first": {"type": "object", "allOf": [_LEFT, _RIGHT]},
+    "nested right first": {"type": "object", "allOf": [_RIGHT, _LEFT]},
+    # rows' type and items declared by separate allOf branches.
+    "composed rows": {
+        "type": "object",
+        "properties": {"rows": {"allOf": [{"type": "array"}, {"items": _ROW}]}},
+    },
+    # A branch holding a $ref and sibling properties: both the target's and the siblings' count.
+    "ref siblings": {
+        "type": "object",
+        "allOf": [
+            {
+                "properties": {
+                    "payload": {
+                        "$ref": _OBJECT_BASE,
+                        "properties": {"right": {"type": "string"}},
+                    }
+                }
+            },
+            {"$ref": _OBJECT_BASE, "properties": {"extra": {"type": "string"}}},
+        ],
+    },
+}
+
+
+def _composed_view(*components: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "bindings": [{"path": "/data", "operation": "composed"}],
+        "a2ui": [
+            {"version": "v0.9", "createSurface": {"surfaceId": "s"}},
+            {"version": "v0.9", "updateComponents": {"surfaceId": "s", "components": components}},
+        ],
+    }
+
+
+def _text(pointer: str) -> dict[str, Any]:
+    return {"id": "t", "component": "Text", "text": {"@path": pointer}}
+
+
+@pytest.mark.parametrize(
+    ("schema", "pointer", "ok"),
+    [
+        ("nested left first", "/data/payload/left", True),
+        ("nested left first", "/data/payload/right", True),
+        ("nested left first", "/data/payload/neither", False),
+        ("nested right first", "/data/payload/left", True),
+        ("nested right first", "/data/payload/right", True),
+        ("nested right first", "/data/payload/neither", False),
+        ("composed rows", "/data/rows/0/right", True),
+        ("composed rows", "/data/rows/0/nope", False),
+        ("composed rows", "/data/rows/first", False),
+        ("ref siblings", "/data/payload/right", True),
+        ("ref siblings", "/data/payload/id", True),
+        ("ref siblings", "/data/payload/nope", False),
+        ("ref siblings", "/data/extra", True),
+        ("ref siblings", "/data/workspace_id", True),
+        ("ref siblings", "/data/nope", False),
+    ],
+)
+def test_composed_field_every_declaration_counts(
+    monkeypatch: pytest.MonkeyPatch, schema: str, pointer: str, ok: bool
+) -> None:
+    monkeypatch.setattr(
+        view_fields, "response_schema", lambda op: (_COMPOSED_SCHEMAS[schema], "openapi.json")
+    )
+    problems = view_fields.unbound_values(_composed_view(_text(pointer)))
+    if ok:
+        assert problems == []
+    else:
+        assert len(problems) == 1 and problems[0].startswith(f"t/text: {pointer}: composed: ")
+
+
+def test_composed_rows_are_a_list_to_a_table_and_a_chart(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        view_fields,
+        "response_schema",
+        lambda op: (_COMPOSED_SCHEMAS["composed rows"], "openapi.json"),
+    )
+    table = {
+        "id": "tbl",
+        "component": "Table",
+        "rows": {"@path": "/data/rows"},
+        "columns": [{"key": "right", "label": "Right"}],
+    }
+    chart = {
+        "id": "ch",
+        "component": "Chart",
+        "data": {"@path": "/data/rows"},
+        "x": "right",
+        "y": "n",
+    }
+    assert view_fields.unbound_values(_composed_view(table, chart)) == []
+    table["columns"] = [{"key": "nope", "label": "Nope"}]
+    chart["y"] = "nope"
+    assert view_fields.unbound_values(_composed_view(table, chart)) == [
+        "tbl/columns/0/key: /data/rows/0/nope: composed: 'nope' is not a field of ['n', 'right']",
+        "ch/y: /data/rows/0/nope: composed: 'nope' is not a field of ['n', 'right']",
+    ]
+
+
 # --- the overview view (sy-console-view-overview, owner intent I96) -------------------------
 #
 # A user opens /overview/{project_id}: the console reads the built-in view through getView and
