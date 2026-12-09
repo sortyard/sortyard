@@ -13,6 +13,7 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -30,6 +31,10 @@ Doc = dict[str, Any]
 
 #: The id pattern of common.schema.json#/$defs/id.
 ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+
+#: A control character (C0, DEL, C1): never part of any identifier, so a value carrying one is a
+#: malformed request (400), not a well-formed one the API cannot take (422).
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class ApiError(Exception):
@@ -83,6 +88,21 @@ def conflict(detail: str, reason_code: str) -> ApiError:
 
 def unprocessable(detail: str, reason_code: str = "invalid") -> ApiError:
     return ApiError(422, "Unprocessable Content", detail, reason_code)
+
+
+def is_id(value: object) -> bool:
+    """Whether `value` is an identifier: ID_PATTERN matched whole. The one place the API matches
+    ID_PATTERN (`$` alone also matches before a trailing newline, so re.match would pass "x\\n")."""
+    return isinstance(value, str) and re.fullmatch(ID_PATTERN, value) is not None
+
+
+def check_id(value: object, detail: str) -> None:
+    """Refuse `value` unless it is an identifier: a value carrying a control character (a
+    trailing newline, say) is malformed, 400; any other value outside the pattern, 422."""
+    if isinstance(value, str) and _CONTROL.search(value):
+        raise bad_request(detail)
+    if not is_id(value):
+        raise unprocessable(detail)
 
 
 def now() -> str:
