@@ -9,6 +9,7 @@ import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
+import throughputView from "../../../src/sortyard/console/views/throughput.json";
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
 const components = (extra: unknown[] = []) => ({
@@ -507,5 +508,78 @@ describe("the runtime's rules", () => {
       expect(paths[path]?.get?.["x-sortyard-roles"]).toContain("viewer");
     }
     expect(() => bindingUrl({ path: "/p", operation: "getProject", params: { project_id: "p" } }, "w", {})).toThrow(/not an operation/);
+  });
+});
+
+// The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
+// src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
+describe("the throughput view", () => {
+  const THROUGHPUT = { ...throughputView, builtin: true };
+  const days = (n: number, fill: (i: number) => Record<string, unknown>) =>
+    Array.from({ length: n }, (_, i) => ({
+      date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+      merged: 0,
+      withdrawn: 0,
+      escalations: 0,
+      merge_hours_median: null,
+      merge_hours_p90: null,
+      ...fill(i),
+    }));
+  const answer = (n: number, fill: (i: number) => Record<string, unknown>, oldest: Record<string, unknown>) => ({
+    project_id: "proj-tp",
+    days: n,
+    window_start: "2026-12-01T00:00:00+00:00",
+    computed_at: "2026-12-14T12:00:00+00:00",
+    daily: days(n, fill),
+    hours_by_state: {},
+    oldest_open: oldest,
+  });
+  function open(seeded: boolean) {
+    const fn = mockApi(THROUGHPUT, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [THROUGHPUT] });
+      if (u === "/v1/workspaces/ws-1/views/throughput") return Response.json(THROUGHPUT);
+      const m = /^\/v1\/workspaces\/ws-1\/item-throughput\?(.*)$/.exec(u);
+      if (!m) return undefined;
+      const q = new URLSearchParams(m[1]);
+      if (q.get("project_id") !== "proj-tp") return Response.json({ detail: "wrong project" }, { status: 403 });
+      const n = Number(q.get("days"));
+      if (!seeded) return Response.json(answer(n, () => ({}), {}));
+      const oldest = { work: { item_id: "tp-open", state: "building", entered_at: "2026-12-10T00:00:00+00:00", age_seconds: 388800 } };
+      // The last day of each window is today: three merges today, a median of 2.5 h.
+      return Response.json(
+        answer(n, (i) => (i === n - 1 ? { merged: 3, merge_hours_median: 2.5 } : i === 0 ? { merged: 1, merge_hours_median: 4 } : {}), oldest),
+      );
+    });
+    history.replaceState(null, "", "/console/throughput/proj-tp");
+    const { container } = render(<App />);
+    return { fn, container };
+  }
+  const stat = (label: string) => screen.getByText(label).parentElement as HTMLElement;
+
+  test("opening /throughput/{project_id} renders the tiles and both charts from the seeded reads", async () => {
+    const { fn, container } = open(true);
+    expect(await screen.findByText("Throughput", { selector: "h1, h2, h3, h4" })).toBeTruthy();
+    await waitFor(() => expect(stat("Merged today (UTC)").textContent).toContain("3"));
+    expect(stat("Median hours to merge today (UTC)").textContent).toContain("2.5");
+    expect(stat("Oldest open item in work").textContent).toContain("tp-open");
+    expect(stat("Oldest open item in work").textContent).toContain("2026-12-10T00:00:00+00:00");
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=14");
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=1");
+    await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+    await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
+    expect(screen.getByText("Merged")).toBeTruthy();
+    expect(screen.getByText("Median hours from admission to merge")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toContain("No data");
+  });
+
+  test("with no data it renders the empty state, not an error", async () => {
+    const { container } = open(false);
+    await waitFor(() => expect(stat("Merged today (UTC)").textContent).toContain("0"));
+    // No merge in the window: the median line has nothing to plot and says so.
+    await waitFor(() => expect(container.textContent).toContain("No data"));
+    expect(stat("Oldest open item in work").textContent).toBe("Oldest open item in work");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.querySelector(".recharts-line")).toBeNull();
   });
 });
