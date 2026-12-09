@@ -34,6 +34,22 @@ OPEN_KINDS = ("queue", "work", "need")
 
 _PINS_READY = False
 
+# Every open stay, oldest item first (admission position, every workspace together): what one
+# pass of the observer reads and asks each stay's owner about, in this order.
+_OPEN_STAYS = (
+    "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
+    "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
+    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position"
+)
+
+
+def open_stays(cursor: Any) -> list[dict[str, Any]]:
+    """`Items.open_stays` on `cursor` (a dict-row cursor), as a read inside the caller's
+    transaction: the pickup preview reads it from its own snapshot."""
+    return list(cursor.execute(_OPEN_STAYS, (list(OPEN_KINDS),)).fetchall())
+
 
 def pins_ready(conn: Conn) -> bool:
     """Whether the database holds what items pin (migration 0021: `sortyard.item_pin` and
@@ -237,14 +253,7 @@ class Items:
         """Every open stay, oldest item first, shaped as the owner's call was: tenant, item,
         state, owner, dispatch, attempt, action, detail; and `entered_at`, `deadline`."""
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
-            return cursor.execute(
-                "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
-                "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
-                " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
-                "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
-                " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
-                (list(OPEN_KINDS),),
-            ).fetchall()
+            return open_stays(cursor)
 
     def stay_open(self, tenant: str, item: str, dispatch: int) -> bool:
         """Whether the item's current stay is open and is the one of `dispatch`: a worker Job of

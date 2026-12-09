@@ -61,6 +61,7 @@ from sortyard.kernel.store import (
     log_dispatch,
     longest_check,
     merged_of,
+    open_stays,
     pins_ready,
     read_log,
     scope_of,
@@ -1361,10 +1362,12 @@ def get_pickup_preview(req: Request) -> Reply:
     """What the scheduler will grant next in a project, and why each queued item waits (I96,
     DESIGN section 6 view 2). A read of the kernel's own records (the queue, the slot grants and
     the lanes this deployment runs), all from one snapshot, through the scheduler's own order
-    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes as the observer's
-    passes ask); it writes nothing. Another project's items are never shown: a blocker there is
-    counted in its item's reason, not named, and its items holding or taking a lane's slots
-    count in that lane's free slots only (a lane's `held` counts this project's holders alone)."""
+    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes for the open
+    stays the scheduler owns, as the observer's passes ask: an item with no open stay yet keeps
+    its place in its lane's ranking but asks nothing); it writes nothing. Another project's
+    items are never shown: a blocker there is counted in its item's reason, not named, and its
+    items holding or taking a lane's slots count in that lane's free slots only (a lane's
+    `held` counts this project's holders alone)."""
     project_id, lane_id, claims = _preview_query(req)
     in_project_scope(req.principal, project_id)
     lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
@@ -1381,6 +1384,15 @@ def get_pickup_preview(req: Request) -> Reply:
             holders = cursor.execute(
                 _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
             ).fetchall()
+            # Who asks the scheduler: the observer's passes ask for every open stay the
+            # scheduler owns, oldest first. An item admitted moments ago whose workflow has not
+            # yet recorded a state keeps its place in its lane's ranking, but asks nothing
+            # until it records its open stay, so nothing is granted to it before then.
+            stays = [
+                (str(stay["tenant"]), str(stay["item"]))
+                for stay in open_stays(cursor)
+                if stay["owner"] == scheduler.SCHEDULER_OWNER
+            ]
         # The project queue's own order (link order: a blocker before what it blocks).
         place = {
             row["id"]: n for n, row in enumerate(ledger.queue(conn, req.workspace_id, project_id))
@@ -1392,16 +1404,16 @@ def get_pickup_preview(req: Request) -> Reply:
         shown = sorted(lane_names & set(lanes))
         free: dict[str, int] = {}
         ranked: dict[str, list[scheduler.Key]] = {}
-        asked: list[tuple[int, str, str]] = []
         for name in shown:
             free[name] = scheduler.free_slots(conn, lanes[name])
-            ranked[name] = []
-            for tenant, item, _, position in scheduler.ranking(conn, lanes[name], merged):
-                ranked[name].append((tenant, item))
-                asked.append((position, tenant, item))
+            ranked[name] = [
+                (tenant, item)
+                for tenant, item, _, _ in scheduler.ranking(conn, lanes[name], merged)
+            ]
         blockers = _preview_blockers(conn, req.workspace_id, [row["id"] for row in queued])
-    # The order the observer's passes get slots granted, every lane shown together.
-    order = scheduler.grant_order(ranked, [(tenant, item) for _, tenant, item in sorted(asked)])
+    # The order the observer's passes get slots granted, every lane shown together: they ask
+    # for the open stays (`stays`), and the scheduler grants from each lane's ranking.
+    order = scheduler.grant_order(ranked, stays)
     queue: list[Doc] = []
     for position, row in enumerate(queued):
         waits = blockers.get(row["id"], [])
