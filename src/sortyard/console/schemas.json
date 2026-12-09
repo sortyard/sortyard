@@ -39,6 +39,10 @@
    "after",
    "dispatch"
   ],
+  "getItemThroughput": [
+   "days",
+   "project_id"
+  ],
   "getItemTimeline": [],
   "getLane": [],
   "getMilestone": [],

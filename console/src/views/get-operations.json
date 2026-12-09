@@ -8,6 +8,7 @@
  "getItem": "/v1/workspaces/{workspace_id}/items/{item_id}",
  "getItemFindings": "/v1/workspaces/{workspace_id}/items/{item_id}/findings",
  "getItemLog": "/v1/workspaces/{workspace_id}/items/{item_id}/log",
+ "getItemThroughput": "/v1/workspaces/{workspace_id}/item-throughput",
  "getItemTimeline": "/v1/workspaces/{workspace_id}/items/{item_id}/timeline",
  "getLane": "/v1/workspaces/{workspace_id}/lanes/{lane_id}",
  "getPickupPreview": "/v1/workspaces/{workspace_id}/pickup-preview",
