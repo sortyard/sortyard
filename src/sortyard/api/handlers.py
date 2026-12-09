@@ -20,7 +20,7 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from psycopg import IsolationLevel, sql
@@ -2150,11 +2150,32 @@ RFC3339 = re.compile(
 _SINCE = "since is an RFC 3339 date-time with a zone offset"
 
 
+# The UTC days that ended with a leap second (IERS Bulletin C, 1972-06-30 to 2016-12-31; none
+# announced since): RFC 3339 allows second 60 only at the end of one of them.
+LEAP_SECOND_DAYS = frozenset(
+    date.fromisoformat(day)
+    for day in (
+        "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31",
+        "1977-12-31", "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30",
+        "1985-06-30", "1987-12-31", "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30",
+        "1994-06-30", "1995-12-31", "1997-06-30", "1998-12-31", "2005-12-31", "2008-12-31",
+        "2012-06-30", "2015-06-30", "2016-12-31",
+    )
+)  # fmt: skip
+
+
+class AfterAll(Exception):
+    """A `since` whose cutoff falls after the latest instant the server can represent: no stay
+    is at or after it."""
+
+
 def _since(raw: str | None) -> datetime | None:
     """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
     than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
-    the time asked; a leap second (:60) is the instant after the minute's last, as Postgres
-    reads it. Every field is checked against its range; nothing out of range is normalized."""
+    the time asked; a leap second (:60, only at the end of a UTC day in LEAP_SECOND_DAYS) is the
+    instant after the minute's last, as Postgres reads it. Every field is checked against its
+    range; nothing out of range is normalized. The offset is applied before rounding; a cutoff
+    after the latest representable instant raises AfterAll, one before the earliest is it."""
     if raw is None:
         return None
     found = RFC3339.fullmatch(raw)
@@ -2169,25 +2190,42 @@ def _since(raw: str | None) -> datetime | None:
         offset = timedelta(hours=off_hour, minutes=off_minute)
         if found["sign"] == "-":
             offset = -offset
-    # A leap second is the last second of a UTC day, 23:59:60Z, at whatever offset it is given.
-    in_utc = (hour * 60 + minute - offset // timedelta(minutes=1)) % (24 * 60)
-    if second > 60 or (second == 60 and in_utc != 23 * 60 + 59):
+    if second > 60:
         raise store.bad_request(_SINCE)
     fraction = found["fraction"] or ""
     micro = int(fraction[:6].ljust(6, "0"))
     finer = fraction[6:].strip("0") != ""
+    # Year 0000 is valid RFC 3339 but not a Python year: read it 400 years on (the Gregorian
+    # calendar repeats every 400 years, exactly 146097 days) and move the instant back after
+    # the offset is applied, so the local year never limits a UTC cutoff Python can hold.
+    date_text, shift = found["date"], timedelta(0)
+    if date_text.startswith("0000-"):
+        date_text, shift = "0400" + date_text[4:], timedelta(days=146097)
     try:
-        when = datetime.fromisoformat(found["date"]).replace(
+        local = datetime.fromisoformat(date_text).replace(
             hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
         )
     except ValueError:
         raise store.bad_request(_SINCE) from None
+    try:
+        when = local - offset - shift
+    except OverflowError:
+        # Past either end of Python's range; no leap second is near either end.
+        if second == 60:
+            raise store.bad_request(_SINCE) from None
+        if local.year > 5000:  # past the end, not the start
+            raise AfterAll from None
+        return datetime.min.replace(tzinfo=UTC)  # before every stay, as the instant asked is
     if second == 60:  # the leap second: the minute's end, its next instant in Postgres
-        when = when.replace(microsecond=0) + timedelta(seconds=1)
-        finer = False
-    elif finer:
-        when += timedelta(microseconds=1)
-    return when - offset
+        if (when.hour, when.minute) != (23, 59) or when.date() not in LEAP_SECOND_DAYS:
+            raise store.bad_request(_SINCE)
+        return when.replace(microsecond=0) + timedelta(seconds=1)
+    if finer:
+        try:
+            when += timedelta(microseconds=1)
+        except OverflowError:
+            raise AfterAll from None
+    return when
 
 
 @handles("listRuns")
@@ -2205,7 +2243,11 @@ def list_runs(req: Request) -> Reply:
     if raw_open not in (None, "true", "false"):
         raise store.bad_request("open is true or false")
     is_open = None if raw_open is None else raw_open == "true"
-    since = _since(req.query.get("since"))
+    try:
+        since = _since(req.query.get("since"))
+    except AfterAll:
+        store.Page.parse(req.query)  # a bad page is still refused
+        return Reply(200, {"items": [], "next_cursor": None})
     paging = store.Page.parse(req.query)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
