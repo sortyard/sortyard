@@ -1493,6 +1493,78 @@ def test_field_check_case_2_every_builtin_view_passes_the_shared_check(plain_api
         assert view_fields.unbound_values(got.body["spec"]) == [], f.name
 
 
+# --- the shared check reads allOf and createSurface (sy-console-view-delivery's review, finding 3;
+# sy-console-view-requests' review, finding 1) ----------------------------------------------------
+
+
+@requires_postgres
+def test_all_of_case_1_a_field_declared_through_all_of_passes_and_an_undeclared_one_fails(
+    plain_api: Api,
+) -> None:
+    """getTask's id is declared through task.schema.json's allOf (common.schema.json's
+    object_base): a view binding /task/id passes the shared check, /task/no_such_field fails it,
+    naming the component and the path."""
+    shipped = views.builtin_views()["throughput"]["spec"]
+    for view_id, pointer in (("task-id", "/task/id"), ("task-none", "/task/no_such_field")):
+        late = {"id": "late", "component": "Text", "text": {"@path": pointer}}
+        doc = _with_later_update(shipped, late)
+        task = {"path": "/task", "operation": "getTask", "params": {"task_id": "T-1"}}
+        doc["bindings"] = [*doc["bindings"], task]
+        assert views.errors(doc) == [], view_id
+        _store_view(plain_api, view_id, doc)
+    good = plain_api.ws("GET", "/views/task-id", "viewer")
+    assert good.status == 200, good.body
+    view_fields.check_bound_fields(good.body["spec"])
+    bad = plain_api.ws("GET", "/views/task-none", "viewer")
+    assert bad.status == 200, bad.body
+    with pytest.raises(AssertionError, match=r"late/text: /task/no_such_field: getTask: "):
+        view_fields.check_bound_fields(bad.body["spec"])
+
+
+def _with_inline_create(base: dict[str, Any], component: dict[str, Any]) -> dict[str, Any]:
+    """The view with the component given inline in its createSurface message."""
+    out = copy.deepcopy(base)
+    create = out["a2ui"][0]["createSurface"]
+    create["components"] = [*(create.get("components") or []), component]
+    return out
+
+
+@requires_postgres
+def test_all_of_case_2_a_create_surface_component_is_checked(plain_api: Api) -> None:
+    """A component inline in a createSurface message bound to a field /items does not have fails
+    the shared check; the same component bound to a real field passes."""
+    shipped = views.builtin_views()["requests"]["spec"]
+    assert any(b["path"] == "/items" for b in shipped["bindings"])
+    for view_id, pointer in (
+        ("inline-bad", "/items/field_that_does_not_exist"),
+        ("inline-good", "/items/next_cursor"),
+    ):
+        inline = {"id": "inline", "component": "Text", "text": {"@path": pointer}}
+        doc = _with_inline_create(shipped, inline)
+        assert views.errors(doc) == [], (view_id, views.errors(doc))
+        _store_view(plain_api, view_id, doc)
+    bad = plain_api.ws("GET", "/views/inline-bad", "viewer")
+    assert bad.status == 200, bad.body
+    assert bad.body["spec"]["a2ui"][0]["createSurface"]["components"][-1]["id"] == "inline"
+    with pytest.raises(
+        AssertionError, match=r"inline/text: /items/field_that_does_not_exist: listItems: "
+    ):
+        view_fields.check_bound_fields(bad.body["spec"])
+    good = plain_api.ws("GET", "/views/inline-good", "viewer")
+    assert good.status == 200, good.body
+    view_fields.check_bound_fields(good.body["spec"])
+
+
+@requires_postgres
+def test_all_of_case_3_every_builtin_view_still_passes_the_shared_check(plain_api: Api) -> None:
+    files = view_fields.builtin_view_files()
+    assert files
+    for f in files:
+        got = plain_api.ws("GET", f"/views/{f.stem}", "viewer")
+        assert got.status == 200, (f.name, got.body)
+        assert view_fields.unbound_values(got.body["spec"]) == [], f.name
+
+
 # --- the overview view (sy-console-view-overview, owner intent I96) -------------------------
 #
 # A user opens /overview/{project_id}: the console reads the built-in view through getView and

@@ -1,10 +1,11 @@
 """The field-check rule for console views, as one shared check (sy-console-view-delivery's review).
 
-Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json.
-The check walks every updateComponents message of the view's a2ui list, not only the first:
-each "@path" at any depth of any component (headers, empty messages, labels, rows, data), and
-the row-relative selectors over a bound list (a Table's column keys and link fields, a Chart's x
-and y of each point). Every view test uses this one walker, so no two walkers disagree.
+Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json:
+one the schema declares directly or through any part of an "allOf". The check walks every message
+of the view's a2ui list that carries components (createSurface and updateComponents), not only
+the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
+data), and the row-relative selectors over a bound list (a Table's column keys and link fields, a
+Chart's x and y of each point). Every view test uses this one walker, so no two walkers disagree.
 """
 
 from __future__ import annotations
@@ -74,30 +75,54 @@ def response_schema(operation_id: str) -> Node:
     raise KeyError(f"no operation {operation_id}")
 
 
+def _parts(schema: dict[str, Any], doc: str) -> list[Node]:
+    """The schema and every part of its "allOf" (at any depth, each "$ref" followed), with the
+    document each sits in: a value holds every part, so a field any part declares is its field."""
+    out: list[Node] = []
+    todo = [(schema, doc)]
+    while todo:
+        node = _deref(*todo.pop(0))
+        if any(node[0] is seen for seen, _ in out):
+            continue
+        out.append(node)
+        todo += [(part, node[1]) for part in node[0].get("allOf") or [] if isinstance(part, dict)]
+    return out
+
+
 def field(node: Node, segments: list[str]) -> dict[str, Any]:
-    """The schema of a path under a response, by its declared properties (array items by index);
-    a KeyError names a segment the response does not declare. Every segment counts, an empty one
-    ("/throughput//days") included: it names a property called "", which no response declares."""
+    """The schema of a path under a response, by its declared properties (array items by index),
+    those of every part of an "allOf" included; a KeyError names a segment the response does not
+    declare. Every segment counts, an empty one ("/throughput//days") included: it names a
+    property called "", which no response declares."""
     schema, doc = node
     for raw in segments:
         seg = _unescape(raw)
-        schema, doc = _deref(schema, doc)
-        if schema.get("type") == "array":
+        parts = _parts(schema, doc)
+        lists = [(s, d) for s, d in parts if s.get("type") == "array" and "items" in s]
+        if lists:
             if not seg.isdigit():
                 raise KeyError(f"{seg!r} is not an index of a list")
-            schema = schema["items"]
-        else:
-            props = schema.get("properties") or {}
+            schema, doc = lists[0][0]["items"], lists[0][1]
+            continue
+        found: Node | None = None
+        declared: set[str] = set()
+        for part, part_doc in parts:
+            props = part.get("properties") or {}
+            declared |= set(props)
             if seg in props:
-                schema = props[seg]
-                continue
+                found = (props[seg], part_doc)
+                break
             # A map: its keys are the names propertyNames allows, each value additionalProperties.
-            values = schema.get("additionalProperties")
-            names = (schema.get("propertyNames") or {}).get("enum")
-            if isinstance(values, dict) and names is not None and seg in names:
-                schema = values
-                continue
-            raise KeyError(f"{seg!r} is not a field of {sorted(props) or names or []}")
+            values = part.get("additionalProperties")
+            names = (part.get("propertyNames") or {}).get("enum")
+            if isinstance(values, dict) and names is not None:
+                declared |= set(names)
+                if seg in names:
+                    found = (values, part_doc)
+                    break
+        if found is None:
+            raise KeyError(f"{seg!r} is not a field of {sorted(declared)}")
+        schema, doc = found
     return _deref(schema, doc)[0]
 
 
@@ -115,11 +140,14 @@ def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, Any]]:
 
 
 def view_components(spec: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Every component of every updateComponents message of a view spec, in order."""
+    """Every component of every message of a view spec that carries components (createSurface
+    and updateComponents), in order."""
     for message in spec.get("a2ui", []):
-        body = message.get("updateComponents") if isinstance(message, dict) else None
-        if isinstance(body, dict):
-            yield from body.get("components", [])
+        if not isinstance(message, dict):
+            continue
+        for kind, body in message.items():
+            if kind != "version" and isinstance(body, dict):
+                yield from body.get("components") or []
 
 
 def unbound_values(spec: dict[str, Any]) -> list[str]:
