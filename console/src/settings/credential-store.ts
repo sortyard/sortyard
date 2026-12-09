@@ -35,6 +35,22 @@ export interface CredentialKind {
   kind: string;
   keys: string[];
   credentials: Credential[];
+  // Names removed from this kind (R3: a removal leaves a tombstone at a revision of its own):
+  // a new write of one gives that revision, or the API refuses it. Absent from an older API.
+  removed?: { name: string; revision: number }[];
+}
+
+/** The revision a write of `name` gives (R3): a set credential's, as listed with its value (a
+ * rotation), or a removed name's (adding it again); undefined for a name never written. The
+ * API stores a typed name as its slug (`slugifyCredentialName`), so it is matched as stored. */
+export function heldRevision(kinds: CredentialKind[] | null, kind: string, name: string): number | undefined {
+  const entry = (kinds ?? []).find((k) => k.kind === kind);
+  if (!entry) return undefined;
+  const names = new Set([name, slugifyCredentialName(name)]);
+  const listed = entry.credentials.find((c) => names.has(c.name));
+  if (listed?.set && typeof listed.revision === "number") return listed.revision;
+  const removed = (entry.removed ?? []).find((r) => names.has(r.name));
+  return typeof removed?.revision === "number" ? removed.revision : undefined;
 }
 
 export interface Notice {
@@ -224,9 +240,9 @@ export function setCredential(workspaceId: string, kind: string, name: string, f
     kind,
     name,
     () => {
-      // A rotation gives the revision of the value it replaces, as listed (R3).
-      const listed = (state.kinds ?? []).find((k) => k.kind === kind)?.credentials.find((c) => c.name === name);
-      const revision = listed?.set && typeof listed.revision === "number" ? listed.revision : undefined;
+      // A rotation gives the revision of the value it replaces, as listed, and adding a removed
+      // name again gives its tombstone's (R3).
+      const revision = heldRevision(state.kinds, kind, name);
       return apiSend<Credential>("PUT", path(workspaceId, kind, name), revision === undefined ? { files } : { files, revision });
     },
     `Saved ${name}.`,

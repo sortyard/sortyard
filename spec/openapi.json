@@ -19945,6 +19945,27 @@
                             "items": {
                               "$ref": "#/components/schemas/Credential"
                             }
+                          },
+                          "removed": {
+                            "type": "array",
+                            "description": "The credentials of this kind that were removed (R3: a removal leaves its slot as a tombstone, at a revision of its own), each with the revision a new write of that name gives as its `revision`: a write of a removed name that gives none, or another, is refused (409), so a late writer never re-creates a removed credential.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "revision"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -20070,7 +20091,7 @@
                   "revision": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listCredentials, read with the value). Required to write a credential that is set (a rotation, a keeper's refresh): without it the write is refused (409 `revision_required`), so no writer of a set value takes the current revision afresh. The write is a compare-and-set against it and is refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential that is not set (new, or removed).",
+                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listCredentials, read with the value). Required to write a credential that is set (a rotation, a keeper's refresh) or was removed (the removed name's `revision` under `removed`): without it the write is refused (409 `revision_required`), so no writer takes the current revision afresh and no late write re-creates a removed credential. The write is a compare-and-set against it and is refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential never written.",
                     "x-sortyard-api-defined": true
                   }
                 }
@@ -20170,7 +20191,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another workspace holds the credential's slot (reason `foreign_slot`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
+            "description": "Another workspace holds the credential's slot (reason `foreign_slot`), or the removal gave a `revision` that is no longer the slot's (reason `stale_revision`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20208,6 +20229,18 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
+        ],
+        "parameters": [
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The slot revision the remover read (the credential's `revision` in listCredentials). Given, the removal is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote the credential since (R3). Omitted, the removal takes effect whatever was written."
+          }
         ]
       }
     },
@@ -22752,6 +22785,34 @@
                               "string",
                               "null"
                             ]
+                          },
+                          "revision": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
+                          }
+                        }
+                      }
+                    },
+                    "removed": {
+                      "type": "array",
+                      "description": "The caller's removed personal credentials (tombstones, R3), each with the revision a new write of it gives as its `revision`.",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "revision"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 1
                           }
                         }
                       }
@@ -22859,6 +22920,12 @@
                       "minLength": 1
                     },
                     "x-sortyard-api-defined": true
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "x-sortyard-api-defined": true,
+                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listPersonalCredentials), or a removed one's (under `removed`). Required to write a credential that is set or was removed: without it the write is refused (409 `revision_required`). The write is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential never written."
                   }
                 }
               }
@@ -22924,6 +22991,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "revision": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
                     }
                   }
                 }
@@ -22988,6 +23062,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "revision": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
                     }
                   }
                 }
