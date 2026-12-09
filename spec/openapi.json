@@ -17625,6 +17625,221 @@
         "x-sortyard-mcp-tool": "list_item_runs"
       }
     },
+    "/v1/workspaces/{workspace_id}/runs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listRuns",
+        "summary": "The stays of one project's items, newest first",
+        "tags": [
+          "Work"
+        ],
+        "description": "Every stay (sortyard.item_run) of the items of one project, newest entered first, a page at a time: each named by its item (`item_id` and the item's `title`) and `sequence`, with its state, state kind, owner, dispatch, attempt, when it was entered and left, and its deadline. `open=true` keeps the stays not yet left (each item's current stay), `open=false` those that were; `state` keeps the stays in one state; `since` keeps those entered at or after it. A stay's detail, reason, limit and cause are not served here: an item's stays with their redacted detail are read through listItemRuns, and reviewer-written text only through the item's own reads (R7). A caller confined to a project reads only that project.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": true,
+            "description": "The project whose items' stays to list.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the stays in this state.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "open",
+            "in": "query",
+            "required": false,
+            "description": "true: only stays not yet left; false: only stays that were left.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "An RFC 3339 date-time with a zone offset: keep only the stays entered at or after it.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/cursor"
+          },
+          {
+            "$ref": "#/components/parameters/limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "item_id",
+                          "title",
+                          "sequence",
+                          "state",
+                          "state_kind",
+                          "owner",
+                          "dispatch",
+                          "attempt",
+                          "entered_at",
+                          "left_at",
+                          "deadline"
+                        ],
+                        "properties": {
+                          "item_id": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "title": {
+                            "description": "The item's title.",
+                            "type": "string"
+                          },
+                          "sequence": {
+                            "description": "The stay's place in its item's history, from 1.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "state": {
+                            "description": "The state of the stay.",
+                            "type": "string"
+                          },
+                          "state_kind": {
+                            "description": "queue, work, need, decision or terminal.",
+                            "type": "string"
+                          },
+                          "owner": {
+                            "description": "The service that owned the item in this stay; null in a terminal state.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "dispatch": {
+                            "description": "The dispatch of the stay's work; null for a stay with none.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "attempt": {
+                            "description": "The attempt of the stay's work; null for a stay with none.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "entered_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "left_at": {
+                            "description": "When the stay ended; null while it is open.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "deadline": {
+                            "description": "When the stay's limit runs out; null for a state with no limit.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    },
+                    "next_cursor": {
+                      "$ref": "#/components/schemas/NextCursor"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "filer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_runs"
+      }
+    },
     "/v1/workspaces/{workspace_id}/items/{item_id}/findings": {
       "parameters": [
         {

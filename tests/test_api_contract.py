@@ -251,7 +251,12 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
-    if op_id in ("getEffectiveDefinition", "listDefinitionVersions", "getDefinitionVersion"):
+    if op_id in (
+        "getEffectiveDefinition",
+        "listDefinitionVersions",
+        "getDefinitionVersion",
+        "listRuns",
+    ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
     if op_id == "getItemThroughput":
         path += "?project_id=proj-a&days=3"
@@ -444,6 +449,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
     ("listItemRuns", "grooming-agent", 200),
+    ("listRuns", "filer", 200),
     ("getItemFindings", "viewer", 200),
     ("getItemLog", "filer", 200),
     ("requestItemChange", "operator", 202),
@@ -512,6 +518,27 @@ RETARGET = {
 
 def test_the_scenario_covers_every_routed_operation() -> None:
     assert {op for op, _, _ in SCENARIO} == set(permissions.OPERATIONS)
+
+
+def test_list_runs_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 6 (sy-api-runs): listRuns is a spec read with its parameters and response, routed
+    in the permission table with the roles of listItemRuns."""
+    assert "listRuns" in SPEC_OPS
+    method, path, op = SPEC_OPS["listRuns"]
+    assert (method, path) == ("GET", "/v1/workspaces/{workspace_id}/runs")
+    named = {p.get("name") or p["$ref"].rsplit("/", 1)[-1] for p in op["parameters"]}
+    assert named == {"project_id", "state", "open", "since", "cursor", "limit"}
+    shape = op["responses"]["200"]["content"]["application/json"]["schema"]
+    stay = shape["properties"]["items"]["items"]["properties"]
+    assert set(stay) == {
+        "item_id", "title", "sequence", "state", "state_kind", "owner", "dispatch", "attempt",
+        "entered_at", "left_at", "deadline",
+    }  # fmt: skip
+    assert "next_cursor" in shape["properties"]
+    routed = permissions.OPERATIONS["listRuns"]
+    assert (routed.method, routed.path) == (method, path)
+    assert routed.roles == permissions.OPERATIONS["listItemRuns"].roles
+    assert set(op["x-sortyard-roles"]) == set(SPEC_OPS["listItemRuns"][2]["x-sortyard-roles"])
 
 
 def persisted(api: Api) -> dict[str, str]:

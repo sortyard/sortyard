@@ -100,6 +100,13 @@ _OPERATIONS = [
         "/items/{item_id}/runs",
         "admin operator viewer filer conductor grooming-agent",
     ),
+    # Stays across one project's items, newest first (sy-api-runs): no stay's detail (R7).
+    _op(
+        "listRuns",
+        "GET",
+        "/runs",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
     _op(
         "getItemFindings",
         "GET",

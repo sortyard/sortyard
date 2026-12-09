@@ -215,6 +215,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | implemented | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | implemented | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `listItemRuns` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/runs` | implemented | `list_item_runs` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
+| `listRuns` | GET | `/v1/workspaces/{workspace_id}/runs` | implemented | `list_runs` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `getItemFindings` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/findings` | implemented | `get_item_findings` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `getItemLog` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/log` | implemented | `get_item_log` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | implemented | `create_backlog_entry` | ✓ | ✓ |  | ✓ |  |  |  | ✓ |  |

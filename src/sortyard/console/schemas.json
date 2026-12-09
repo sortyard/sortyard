@@ -264,6 +264,14 @@
    "cursor",
    "limit"
   ],
+  "listRuns": [
+   "cursor",
+   "limit",
+   "open",
+   "project_id",
+   "since",
+   "state"
+  ],
   "listScorecardBatteries": [
    "cursor",
    "limit"
