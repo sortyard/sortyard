@@ -208,7 +208,7 @@ def _authorized(
             principal=principal,
             workspace_id=workspace_id,
             params=params,
-            query=dict(parse_qsl(query_string)),
+            query=dict(parse_qsl(query_string, keep_blank_values=True)),
             body=body,
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,

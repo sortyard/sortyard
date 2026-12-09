@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from importlib import resources
 from typing import Any
 
@@ -45,9 +45,9 @@ class Items:
         for state, at in stays:
             self.enter(item, state, at)
 
-    def enter(self, item: str, state: str, at: datetime) -> None:
+    def enter(self, item: str, state: str, at: datetime, table: StateTable = TABLE) -> None:
         sequence, before = self.last.get(item, (0, ""))
-        declared = TABLE.state(state)
+        declared = table.state(state)
         self.ledger.record(
             {
                 "item": item,
@@ -61,7 +61,7 @@ class Items:
                 "reason": declared.reason,
                 "entered_at": at.isoformat(),
                 "from_state": before or None,
-                "from_kind": TABLE.state(before).kind if before else None,
+                "from_kind": table.state(before).kind if before else None,
                 "cause": "outcome" if before else "start",
             }
         )
@@ -72,6 +72,20 @@ def midnight() -> datetime:
     """Today's start, UTC."""
     today = datetime.now(UTC).date()
     return datetime(today.year, today.month, today.day, tzinfo=UTC)
+
+
+def window_dates(body: Any) -> list[str]:
+    """The UTC days the response's own cutoff (computed_at) puts in its window, oldest first:
+    read from the response, never from a second clock read that may fall past midnight."""
+    today = datetime.fromisoformat(body["computed_at"]).astimezone(UTC).date()
+    return [(today - timedelta(days=n)).isoformat() for n in range(body["days"] - 1, -1, -1)]
+
+
+def same_day(body: Any, seeded: datetime) -> None:
+    """Skips a seeded case whose fixture was dated on one UTC day and called on the next (the
+    test crossed midnight between them): its days no longer line up with the window's."""
+    if datetime.fromisoformat(body["computed_at"]).astimezone(UTC).date() != seeded.date():
+        pytest.skip("the test crossed UTC midnight between seeding and the call")
 
 
 def throughput(api: Api, query: str, role: str = "viewer") -> Any:
@@ -109,6 +123,7 @@ def test_case_1_each_day_counts_merges_withdrawals_escalations_and_merge_hours(a
     reply = throughput(api, "project_id=proj-a&days=3")
     assert reply.status == 200, reply.body
     body = reply.body
+    same_day(body, day3)
     assert (body["project_id"], body["days"]) == ("proj-a", 3)
     daily = body["daily"]
     assert [d["date"] for d in daily] == [day.date().isoformat() for day in (day1, day2, day3)]
@@ -154,6 +169,7 @@ def test_case_2_hours_per_state_count_only_the_time_inside_the_window(api: Api) 
     )
 
     body = throughput(api, "project_id=proj-h&days=2").body
+    same_day(body, start + timedelta(days=1))
     assert body["window_start"] == start.isoformat()
     now = datetime.fromisoformat(body["computed_at"])
     open_hours = (now - (start + timedelta(hours=4))).total_seconds() / 3600
@@ -200,6 +216,7 @@ def test_case_4_another_projects_items_and_tokens_stay_out(api: Api) -> None:
     items.item("q-2", "proj-b", ("admitted", day - timedelta(hours=2)), ("escalated", day))
 
     p = throughput(api, "project_id=proj-a&days=1").body
+    same_day(p, day)
     assert (p["daily"][0]["merged"], p["daily"][0]["escalations"]) == (1, 0)
     assert p["daily"][0]["merge_hours_median"] == 1
     assert "need" not in p["oldest_open"]
@@ -246,16 +263,18 @@ def test_case_5_bad_days_or_no_project_is_400_and_an_empty_day_reads_zeros(api: 
         "project_id=proj-a&days=two",
         "days=3",
         "project_id=&days=3",
+        "project_id=proj-a&days=",
+        "project_id=proj-a&days",
+        "project_id=proj-a&days=+3",
     ):
         assert throughput(api, query).status == 400, query
     assert throughput(api, "project_id=proj-a&days=90").status == 200
     assert throughput(api, "project_id=proj-a&days=1").status == 200
 
     body = throughput(api, "project_id=proj-empty&days=4").body
-    today = datetime.now(UTC).date()
-    assert [d["date"] for d in body["daily"]] == [
-        date.fromordinal(today.toordinal() - n).isoformat() for n in (3, 2, 1, 0)
-    ]
+    assert [d["date"] for d in body["daily"]] == window_dates(body)
+    assert len(body["daily"]) == 4
+    assert body["window_start"] == body["daily"][0]["date"] + "T00:00:00+00:00"
     for d in body["daily"]:
         assert d == {
             "date": d["date"],
@@ -266,3 +285,104 @@ def test_case_5_bad_days_or_no_project_is_400_and_an_empty_day_reads_zeros(api: 
             "merge_hours_p90": None,
         }
     assert (body["hours_by_state"], body["oldest_open"]) == ({}, {})
+
+
+#: A table a project adopts: its merge state is `landed` and its withdraw decision leads to a
+#: terminal state named `abandoned` (no state is named merged or withdrawn).
+ADOPTED: StateTable = load(
+    resources.files("sortyard.kernel")
+    .joinpath("item_states.toml")
+    .read_text()
+    .replace('lifecycle = "merged"', "lifecycle = @merged@")
+    .replace('"merged"', '"landed"')
+    .replace("lifecycle = @merged@", 'lifecycle = "merged"')
+    .replace("[states.merged]", "[states.landed]")
+    .replace('withdraw = "withdrawn"', 'withdraw = "abandoned"')
+    .replace("[states.withdrawn]", "[states.abandoned]")
+)
+
+
+@requires_postgres
+def test_case_1_an_adopted_tables_merges_and_withdrawals_are_counted(api: Api) -> None:
+    """CASE 1 on a table the project adopted: a merge is a stay in one of the item's pinned
+    merged states, and a withdrawal is any other terminal stay, whatever the table names them."""
+    assert "landed" in ADOPTED.states and "abandoned" in ADOPTED.states
+    assert ADOPTED.state("landed").lifecycle == "merged"
+    assert ADOPTED.state("abandoned").kind == "terminal"
+    day = midnight()
+    items = Items(api)
+    for item, end in (("l-1", "landed"), ("a-1", "abandoned")):
+        items.ledger.create_item(tenant=WS, item=item, project="proj-t", title=item)
+        with api.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base,"
+                " needs, spec, merged_states) VALUES (%s, %s, 'example', 'o/r', 'main', '[]',"
+                " '{}', %s)",
+                (WS, item, ["landed"]),
+            )
+        items.enter(item, "admitted", day - timedelta(hours=3), ADOPTED)
+        items.enter(item, end, day, ADOPTED)
+
+    body = throughput(api, "project_id=proj-t&days=1").body
+    same_day(body, day)
+    (today,) = body["daily"]
+    assert (today["merged"], today["withdrawn"]) == (1, 1)
+    assert (today["merge_hours_median"], today["merge_hours_p90"]) == (3, 3)
+
+
+@pytest.fixture
+def new_york_api(monkeypatch: pytest.MonkeyPatch) -> Iterator[Api]:
+    """The API service with every database session in New York's time zone (libpq's PGTZ)."""
+    monkeypatch.setenv("PGTZ", "America/New_York")
+    yield from running_api()
+
+
+@requires_postgres
+def test_case_1_merge_hours_are_elapsed_time_whatever_the_session_time_zone(
+    new_york_api: Api,
+) -> None:
+    """CASE 1's hours from admission to merge are elapsed time: across New York's fall-back
+    (2026-11-01, 06:00 UTC), an admission at 01:50 EDT and a merge at 01:10 EST are 20 minutes
+    apart, also when the database's sessions run in that zone."""
+    api = new_york_api
+    with api.db() as conn:
+        (zone,) = conn.execute("SHOW timezone").fetchone()  # type: ignore[misc]
+    assert zone == "America/New_York"
+    admitted = datetime(2026, 11, 1, 5, 50, tzinfo=UTC)  # 01:50 EDT
+    merged = datetime(2026, 11, 1, 6, 10, tzinfo=UTC)  # 01:10 EST
+    items = Items(api)
+    items.item("dst", "proj-z", ("admitted", admitted), ("merged", merged))
+
+    body = throughput(api, "project_id=proj-z&days=90").body
+    (day,) = [d for d in body["daily"] if d["date"] == "2026-11-01"]
+    assert day["merged"] == 1
+    assert (day["merge_hours_median"], day["merge_hours_p90"]) == (0.3333, 0.3333)
+
+
+@requires_postgres
+def test_one_cutoff_nothing_entered_after_computed_at_is_counted(api: Api) -> None:
+    """The response is computed at one instant, its computed_at: a stay entered after it (a
+    transition committed while the response is read) is not counted in the day's totals, and
+    the stay it leaves is still the oldest open one of its kind."""
+    now = datetime.now(UTC)
+    items = Items(api)
+    items.item(
+        "late",
+        "proj-c",
+        ("admitted", now - timedelta(hours=2)),
+        ("merged", now + timedelta(minutes=30)),
+    )
+    items.item("esc", "proj-c", ("admitted", now - timedelta(hours=1)))
+    items.enter("esc", "escalated", now + timedelta(minutes=30))
+
+    body = throughput(api, "project_id=proj-c&days=2").body
+    computed = datetime.fromisoformat(body["computed_at"])
+    assert computed < now + timedelta(minutes=30)
+    assert [(d["merged"], d["withdrawn"], d["escalations"]) for d in body["daily"]] == [
+        (0, 0, 0),
+        (0, 0, 0),
+    ]
+    oldest = body["oldest_open"]
+    assert set(oldest) == {"queue"}
+    assert (oldest["queue"]["item_id"], oldest["queue"]["state"]) == ("late", "admitted")
+    assert datetime.fromisoformat(oldest["queue"]["entered_at"]) == now - timedelta(hours=2)

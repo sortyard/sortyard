@@ -1353,40 +1353,57 @@ def list_item_projects(req: Request) -> Reply:
 # that day's merges; the hours spent per state over the window; and, now, the oldest open item
 # of each state kind. Nothing here is cached or written.
 
-#: The states whose entry the daily counts count (the shipped table's terminal states).
-MERGED, WITHDRAWN = "merged", "withdrawn"
 #: An escalation is a stay entered in a state a person owns (the shipped table's escalated).
-ESCALATION_OWNER = "person"
+ESCALATION_OWNER = PERSON_OWNER
 
-_THROUGHPUT_ENTRIES = (
-    "SELECT r.item_id, r.state, r.owner, r.entered_at, f.entered_at AS admitted_at"
-    " FROM sortyard.item_run AS r"
-    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
-    " LEFT JOIN sortyard.item_run AS f"
+# The whole response is read by one statement, so by one snapshot of the ledger, and everything
+# in it is cut off at one instant, `now` (the response's computed_at): a stay entered after it is
+# not counted, and a stay left after it is still open. A merge is a stay entered in one of the
+# item's merged states (its pinned table's when items pin them, else the image's, as the
+# scheduler and the asks read them); a withdrawal is any other terminal stay (an item that ends
+# without merging, whatever its table names that state). Elapsed time is taken between
+# timestamptz values in SQL, so it never depends on the session's time zone.
+_THROUGHPUT = (
+    "WITH r AS ("
+    "  SELECT r.*, {merged} AS merged_states"
+    "  FROM sortyard.item_run AS r"
+    "  JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    "  {spec_join}"
+    "  WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "    AND r.entered_at <= %(now)s"
+    ")"
+    " SELECT 'entry' AS part, r.item_id, r.state, r.state_kind, r.entered_at AS at,"
+    "   r.state = ANY(r.merged_states) AS merged, r.owner = %(person)s AS escalation,"
+    "   extract(epoch FROM r.entered_at - coalesce(f.entered_at, r.entered_at))::float8 AS seconds"
+    " FROM r LEFT JOIN sortyard.item_run AS f"
     "   ON (f.workspace_id, f.item_id, f.sequence) = (r.workspace_id, r.item_id, 1)"
-    " WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s"
-    "   AND r.entered_at >= %(start)s AND r.entered_at < %(end)s"
-    "   AND (r.state IN (%(merged)s, %(withdrawn)s) OR r.owner = %(person)s)"
-)
-
-_THROUGHPUT_STATE_HOURS = (
-    "SELECT r.state, sum(extract(epoch FROM"
+    " WHERE r.entered_at >= %(start)s"
+    "   AND (r.state_kind = 'terminal' OR r.state = ANY(r.merged_states) OR r.owner = %(person)s)"
+    " UNION ALL"
+    " SELECT 'stay', NULL, r.state, NULL, NULL, NULL, NULL, sum(extract(epoch FROM"
     "   least(coalesce(r.left_at, %(now)s), %(now)s) - greatest(r.entered_at, %(start)s)"
-    " )) AS seconds"
-    " FROM sortyard.item_run AS r"
-    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
-    " WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s AND r.state_kind <> 'terminal'"
-    "   AND r.entered_at < %(now)s AND coalesce(r.left_at, %(now)s) > %(start)s"
-    " GROUP BY r.state ORDER BY r.state"
+    " ))::float8"
+    " FROM r WHERE r.state_kind <> 'terminal' AND coalesce(r.left_at, %(now)s) > %(start)s"
+    " GROUP BY r.state"
+    " UNION ALL"
+    " SELECT * FROM (SELECT DISTINCT ON (r.state_kind) 'oldest', r.item_id, r.state,"
+    "   r.state_kind, r.entered_at, NULL::boolean, NULL::boolean,"
+    "   extract(epoch FROM %(now)s - r.entered_at)::float8"
+    "   FROM r WHERE r.state_kind <> 'terminal' AND (r.left_at IS NULL OR r.left_at > %(now)s)"
+    "   ORDER BY r.state_kind, r.entered_at, r.item_id) AS o"
 )
 
-_THROUGHPUT_OLDEST = (
-    "SELECT DISTINCT ON (state_kind) id, state, state_kind, entered_at"
-    " FROM sortyard.item"
-    " WHERE workspace_id = %(ws)s AND project_id = %(project)s"
-    "   AND state_kind IS NOT NULL AND state_kind <> 'terminal' AND entered_at <= %(now)s"
-    " ORDER BY state_kind, entered_at, position"
-)
+
+def _throughput_query(pinned: bool) -> str:
+    """The throughput statement; the merged states are the item's pinned ones when items pin
+    them, else the image's."""
+    if pinned:
+        return _THROUGHPUT.format(
+            merged="COALESCE(s.merged_states, %(merged)s)",
+            spec_join="LEFT JOIN sortyard.item_spec AS s"
+            " ON (s.workspace_id, s.item_id) = (r.workspace_id, r.item_id)",
+        )
+    return _THROUGHPUT.format(merged="%(merged)s::text[]", spec_join="")
 
 
 def _hours(seconds: float) -> float:
@@ -1423,34 +1440,40 @@ def get_item_throughput(req: Request) -> Reply:
     now = now.astimezone(UTC)
     first = now.date() - timedelta(days=days - 1)
     start = datetime(first.year, first.month, first.day, tzinfo=UTC)
-    end = start + timedelta(days=days)
     args = {
         "ws": req.workspace_id,
         "project": project_id,
         "start": start,
-        "end": end,
         "now": now,
-        "merged": MERGED,
-        "withdrawn": WITHDRAWN,
+        "merged": merged_states(),
         "person": ESCALATION_OWNER,
     }
     dates = [first + timedelta(days=n) for n in range(days)]
     counts = {d: {"merged": 0, "withdrawn": 0, "escalations": 0} for d in dates}
     to_merge: dict[Any, list[float]] = {d: [] for d in dates}
+    state_hours: dict[str, float] = {}
+    oldest: dict[str, dict[str, Any]] = {}
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        entries = cursor.execute(_THROUGHPUT_ENTRIES, args).fetchall()
-        state_hours = cursor.execute(_THROUGHPUT_STATE_HOURS, args).fetchall()
-        oldest = cursor.execute(_THROUGHPUT_OLDEST, args).fetchall()
-    for row in entries:
-        day = row["entered_at"].astimezone(UTC).date()
-        if row["state"] == MERGED:
-            counts[day]["merged"] += 1
-            admitted = row["admitted_at"] or row["entered_at"]
-            to_merge[day].append((row["entered_at"] - admitted).total_seconds() / 3600)
-        elif row["state"] == WITHDRAWN:
-            counts[day]["withdrawn"] += 1
-        if row["owner"] == ESCALATION_OWNER:
-            counts[day]["escalations"] += 1
+        rows = cursor.execute(_throughput_query(pins_ready(req.conn)), args).fetchall()
+    for row in rows:
+        if row["part"] == "stay":
+            state_hours[row["state"]] = _hours(row["seconds"])
+        elif row["part"] == "oldest":
+            oldest[row["state_kind"]] = {
+                "item_id": row["item_id"],
+                "state": row["state"],
+                "entered_at": row["at"].astimezone(UTC).isoformat(),
+                "age_seconds": int(row["seconds"]),
+            }
+        else:
+            day = row["at"].astimezone(UTC).date()
+            if row["merged"]:
+                counts[day]["merged"] += 1
+                to_merge[day].append(row["seconds"] / 3600)
+            elif row["state_kind"] == "terminal":
+                counts[day]["withdrawn"] += 1
+            if row["escalation"]:
+                counts[day]["escalations"] += 1
     daily = [
         {
             "date": d.isoformat(),
@@ -1468,16 +1491,8 @@ def get_item_throughput(req: Request) -> Reply:
             "window_start": start.isoformat(),
             "computed_at": now.isoformat(),
             "daily": daily,
-            "hours_by_state": {r["state"]: _hours(float(r["seconds"])) for r in state_hours},
-            "oldest_open": {
-                r["state_kind"]: {
-                    "item_id": r["id"],
-                    "state": r["state"],
-                    "entered_at": r["entered_at"].isoformat(),
-                    "age_seconds": int((now - r["entered_at"]).total_seconds()),
-                }
-                for r in oldest
-            },
+            "hours_by_state": dict(sorted(state_hours.items())),
+            "oldest_open": dict(sorted(oldest.items())),
         },
     )
 
