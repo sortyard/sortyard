@@ -493,11 +493,13 @@ def sync_credentials(server: Server) -> bool:
     if workspace is None:
         return False
     from sortyard import credential_precedence
+    from sortyard.secrets.revision import Slots
 
     try:
         store_ = server.credential_store()
         with server.connect() as conn:
-            credential_precedence.sync_shared(conn, workspace, store_)
+            slots = Slots(store_, server.connect)
+            credential_precedence.sync_shared(conn, workspace, slots)
     except Exception as error:
         log.warning("the credential registry was not synced at start: %s", error)
         return False

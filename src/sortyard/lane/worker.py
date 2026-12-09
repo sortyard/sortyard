@@ -553,10 +553,10 @@ def attempt_of(name: str, first: str) -> int:
 class CredentialPool(Protocol):
     """The stored credentials Jobs run on, and which are out of capacity (SY-QUOTA-FAILOVER).
 
-    A credential is a mapping with `slot` (`<kind>/<name>`), `secret` and `key` (the Secret and
-    key that hold its one file), `file` (the file's name: an environment variable name, or a
-    file the template mounts) and `marker` (what changes when it is written again). Never a
-    value."""
+    A credential is a mapping with `slot` (`<kind>/<name>`), `ref` (the value object its slot
+    pointed at when chosen, R3: copied into the Job's own Secret at launch, `fetch`), `file`
+    (the file's name: an environment variable name, or a file the template mounts) and
+    `marker` (what changes when it is written again). Never a value."""
 
     def usable(
         self, kinds: Sequence[str], workspace: str | None = None
@@ -707,42 +707,33 @@ def names_model_credential(*names: str) -> bool:
     return False
 
 
-#: What a provider's API key or login looks like as a value (an `sk-` key of OpenAI or
-#: Anthropic, a Claude OAuth token, a Google key, a login document's token fields): a Secret
-#: key holding one is a model credential source, whatever its variable, Secret or key is called.
-MODEL_VALUE = re.compile(
-    r"^\s*(sk-|sess-|AIza)"
-    r"|\"(access_?token|refresh_?token|id_?token|accessToken|refreshToken|OPENAI_API_KEY"
-    r"|ANTHROPIC_API_KEY|claudeAiOauth)\""
-)
-
-#: Reads a Secret of the worker namespace whole (kernel-side): its keys' values, decoded; None
-#: when there is no such Secret (`sortyard.lane.jobs.KubeJobs.secret_values`).
-SecretReader = Callable[[str], "Mapping[str, str] | None"]
-#: Whether a Secret's key is known to hold no model credential (`clean_reader`).
+#: The labels of a Secret of the worker namespace, read as metadata only (never a value); None
+#: when there is no such Secret (`sortyard.lane.jobs.KubeJobs.secret_labels`).
+SecretLabels = Callable[[str], "Mapping[str, str] | None"]
+#: Whether a Secret's key may reach a Job given a model credential (`label_check`).
 Clean = Callable[[str, str], bool]
 
 
-def clean_reader(read: SecretReader) -> Clean:
+def label_check(read: SecretLabels) -> Clean:
     """The allow-list's last test of a Secret reference (R1), for an entry no reference rule
-    left off: whether ``secret``'s ``key`` was read here and holds no model credential by its
-    value, never by a name: a value shaped as a provider key or login (`MODEL_VALUE`) is one.
-    A Secret or key that cannot be read, or a value that is not text, is not known to hold
-    none, and does not pass. Only such entries' Secrets are read (a deploy token, trace
-    settings), each once per reader: never a Secret of the credential store, the `models`
-    Secret or any other a reference rule already knows for a model credential's."""
+    left off: whether the Secret carries no credential label (`sortyard.io/credential`, which
+    every credential Secret carries: R3), read as metadata only, never its value. A Secret
+    whose labels cannot be read is not known to be none, and does not pass; one that is not
+    there holds nothing a pod could start with. Each Secret is read once per check."""
+    from sortyard.secrets.kubernetes import LABEL
+
     cache: dict[str, Mapping[str, str] | None] = {}
+    unreadable: set[str] = set()
 
     def clean(secret: str, key: str) -> bool:
-        if secret not in cache:
+        if secret not in cache and secret not in unreadable:
             try:
                 cache[secret] = read(secret)
-            except Exception:  # unreadable: not known clean
-                cache[secret] = None
-        value = (cache[secret] or {}).get(key)
-        if value is None or "\ufffd" in value:
+            except Exception:  # unreadable: not known to be no credential's
+                unreadable.add(secret)
+        if secret in unreadable:
             return False
-        return not MODEL_VALUE.search(value)
+        return LABEL not in (cache[secret] or {})
 
     return clean
 
@@ -773,10 +764,9 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None
         return False
     if known_model_source(config, secret, key):
         return False
-    # The allow-list (R1): a Secret read passes only when its value was read here and holds no
-    # model credential (`clean_reader`): an alias SECONDARY_TOKEN of
-    # vendor-credentials/token holding an OpenAI key is left off, whatever it is called. With
-    # no reader, no Secret read is known clean, and none passes.
+    # The allow-list (R1): a Secret read passes only when the Secret is known to be no
+    # credential Secret, by its label (`label_check`), never by its value. With no check, no
+    # Secret read is known to be none, and none passes.
     return clean is not None and clean(secret, key)
 
 
@@ -1088,7 +1078,7 @@ def manifest(
     clean: Clean | None = None,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`. ``clean``:
-    the allow-list's test of a Secret reference (`clean_reader`), for a Job given a model
+    the allow-list's test of a Secret reference (`label_check`), for a Job given a model
     credential (`may_pass`).
 
     Three containers of the lane's worker image share the workspace. `clone` (an init
@@ -1115,10 +1105,16 @@ def manifest(
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
     if (chosen or {}).get(START_KEY):  # the key the agent's credential-use record is sealed with
         holds_token += envs({START_KEY_ENV: str((chosen or {})[START_KEY])})
-    # The stored credential the Job runs on, by reference to its Secret (never a copy): a variable
-    # of the kind's file name, which the lane secret of that name yields to, or a read-only file.
+    # The stored credential the Job runs on, from the Job's own Secret (`credential_secret`):
+    # the launcher copies into it, at launch, the very value object the credential was chosen
+    # on (R3: a value is never modified, and a pod cannot read another namespace's Secret). A
+    # variable of the kind's file name, which the lane secret of that name yields to, or a
+    # read-only file. (A choice made by an earlier release names a shared Secret and key.)
     credential = dict((chosen or {}).get("credential") or {})
-    ref = {"name": credential.get("secret"), "key": credential.get("key")}
+    if credential.get("ref"):
+        ref = {"name": credential_secret(name), "key": credential.get("file")}
+    else:
+        ref = {"name": credential.get("secret"), "key": credential.get("key")}
     as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
     stored = [{"name": credential["file"], "valueFrom": {"secretKeyRef": ref}}] if as_env else []
     # The write it was chosen on, and the seal the Secret holds when the pod starts, read after
@@ -1986,12 +1982,21 @@ class Launcher:
                 }
             return json.dumps(given)
 
-        self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
+        self._jobs.launch(
+            job,
+            brief=text,
+            token=mint,
+            stamp=str(int(self._clock())),
+            credential=self._credential_files,
+        )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
             facts["agent_seconds"] = made["agent_seconds"]
             self._traced.started(tenant, item, dispatch, attempt, name, facts)
+
+    def _credential_files(self, held: Mapping[str, Any]) -> dict[str, bytes] | None:
+        return chosen_value(getattr(self._credentials, "fetch", None), held)
 
     def _whole(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
         """A review's findings as its whole result has them, read from the Job's kept log when
@@ -2563,7 +2568,7 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    in_worker = WorkerProbe(jobs, config, choose=choose)
+    in_worker = WorkerProbe(jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None))
     return {
         SECRET: ForTenant(secret),
         SERVICE: service,
@@ -2581,10 +2586,32 @@ PROBE_WAIT = 40
 
 
 def secret_check(config: WorkerConfig, jobs: Any) -> Clean | None:
-    """`clean_reader` on the jobs port's Secret reads (`secret_values`); None (no Secret read
-    is known clean) for a port that cannot read a Secret."""
-    read = getattr(jobs, "secret_values", None)
-    return clean_reader(read) if callable(read) else None
+    """`label_check` on the jobs port's metadata reads of a Secret (`secret_labels`); None (no
+    Secret read is known to be none) for a port that cannot read one."""
+    read = getattr(jobs, "secret_labels", None)
+    return label_check(read) if callable(read) else None
+
+
+def chosen_value(
+    fetch: Callable[[str], Mapping[str, bytes]] | None, held: Mapping[str, Any]
+) -> dict[str, bytes] | None:
+    """The value the Job that is there (``held``) was chosen on (its record's `ref`, R3), read
+    from the store to be copied into the Job's own Secret (`credential_secret`); None when it
+    runs on none (or on a choice an earlier release made, by reference). A value that cannot be
+    read fails the launch (`JobsError`)."""
+    ref = (_kept(held).get("credential") or {}).get("ref")
+    if not ref or fetch is None:
+        return None
+    try:
+        return dict(fetch(str(ref)))
+    except Exception as error:  # the store's own errors name no value
+        raise JobsError(f"the Job's credential could not be read: {error}") from None
+
+
+def credential_secret(job: str) -> str:
+    """The Job's own Secret holding the stored credential it runs on (made at launch, owned by
+    the Job, immutable, labelled as a credential Secret)."""
+    return f"{job}-credential"
 
 
 def probe_job_name(tenant: str, item: str, dispatch: int) -> str:
@@ -2664,8 +2691,12 @@ class WorkerProbe:
         interval: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        fetch: Callable[[str], Mapping[str, bytes]] | None = None,
     ) -> None:
         self._jobs, self._config, self._choose = jobs, config, choose
+        # Reads the value a stored credential was chosen on, copied into the probe's own
+        # Secret at launch (`chosen_value`).
+        self._fetch = fetch
         self._wait, self._interval, self._sleep, self._clock = wait, interval, sleep, clock
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
@@ -2702,7 +2733,11 @@ class WorkerProbe:
 
         try:
             self._jobs.launch(
-                job, brief=json.dumps(made), token=lambda: "", stamp=datetime.now(UTC).isoformat()
+                job,
+                brief=json.dumps(made),
+                token=lambda: "",
+                stamp=datetime.now(UTC).isoformat(),
+                credential=lambda held: chosen_value(self._fetch, held),
             )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")

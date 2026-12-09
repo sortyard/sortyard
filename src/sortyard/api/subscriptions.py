@@ -44,9 +44,10 @@ from sortyard.api.subscription_ports import (
     DeviceCodeOff,
     Grant,
 )
-from sortyard.secrets import CredentialStore, CredentialStoreError, slots
+from sortyard.secrets import CredentialStoreError, slots
 from sortyard.secrets import revision as slot_revision
 from sortyard.secrets.capacity import marked
+from sortyard.secrets.revision import Slots
 
 FLOW_MINUTES = 15
 #: A Codex access token this close to its expiry, not refreshed for as long, is expiring (the
@@ -69,7 +70,7 @@ ENDED_KEPT = "1 hour"
 
 
 class _Ports(NamedTuple):
-    store: CredentialStore
+    store: Slots
     codex: CodexIssuer
     claude: ClaudeChannel | None
 
@@ -80,7 +81,7 @@ def _credentials(req: Request) -> _Ports:
     credential_workspace; another workspace: 404), the store opened once (else 503
     credential_store)."""
     access = credentials.credential_access(req)
-    store_ = credentials.open_store(access)
+    store_ = credentials.slots_of(req, access)
     if access.codex is None:
         raise ApiError(
             503,
@@ -133,7 +134,7 @@ _CLEARED = (
 )
 
 
-def _expire_lapsed(req: Request, store_: CredentialStore) -> None:
+def _expire_lapsed(req: Request, store_: Slots) -> None:
     """End the flows whose window has passed, and delete those that ended over an hour ago,
     but a flow whose write the store still holds (the store's revision of its slot is the
     flow's id): that flow is the record of whose the value is (`credential_precedence.
@@ -174,7 +175,7 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
-def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
+def _shared_only(req: Request, store_: Slots, slot: str) -> None:
     """A sign-in signs the workspace in: it never writes a personal credential's slot, nor a
     new one under a personal name's shape (SY-DEC-028 (3); credential_precedence). The early
     answer: the reservation (`reserve_shared`) decides again, under the slot's lock."""
@@ -211,7 +212,7 @@ def _typed_name(body: Doc) -> str:
     return slug
 
 
-def _not_shared(req: Request, store_: CredentialStore, slot: str) -> str | None:
+def _not_shared(req: Request, store_: Slots, slot: str) -> str | None:
     """Why a sign-in may not complete at ``slot`` (a personal credential's, another
     workspace's, or a personal name's shape), under the slot's write lock until the request's
     transaction ends; None when it may. Whose the slot is is decided by the store's revision
@@ -374,14 +375,11 @@ def poll_codex_sign_in(req: Request) -> Reply:
         # the revision the flow was given at its start (R3), in a savepoint of this request's
         # transaction: refused, or failed in the store, it moves nothing.
         with req.conn.transaction():
-            slot_revision.write(
-                req.connect or req.conn,
+            creds.store.write(
                 slot,
                 req.workspace_id,
                 row["revision"] or 0,  # a flow given none holds no revision: refused
-                lambda fence: creds.store.put(
-                    slot, {"auth.json": document}, revision=flow, fence=fence
-                ),
+                {"auth.json": document},
                 writer=flow,
             )
     except slot_revision.Refused as refused:
@@ -522,7 +520,7 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
-    claude_store = credentials.open_store(credentials.credential_access(req))
+    claude_store = credentials.slots_of(req, credentials.credential_access(req))
     _shared_only(req, claude_store, f"byos/claude/{name}")
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
@@ -582,8 +580,8 @@ def start_claude_sign_in(req: Request) -> Reply:
     return Reply(201, _claude_view(row))
 
 
-def _claude_store(req: Request) -> CredentialStore:
-    return credentials.open_store(credentials.credential_access(req))
+def _claude_store(req: Request) -> Slots:
+    return credentials.slots_of(req, credentials.credential_access(req))
 
 
 def _stored_at(req: Request, slot: str, flow_id: str) -> datetime | None:

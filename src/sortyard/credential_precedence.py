@@ -96,7 +96,8 @@ from sortyard import principals as p
 from sortyard.api import store
 from sortyard.api.store import Conn
 from sortyard.principals import ActingIdentity, Member, Resource, can
-from sortyard.secrets import CredentialStore, CredentialStoreError
+from sortyard.secrets import CredentialStoreError
+from sortyard.secrets.revision import Slots as CredentialStore
 from sortyard.secrets.slots import (
     NAME,
     default_name,
@@ -467,6 +468,7 @@ def set_credential(
     owner_id: str | None = None,
     expires_at: dt.datetime | None = None,
     connect: Callable[[], Any] | None = None,
+    revision: int | None = None,
 ) -> tuple[Credential, bool]:
     """Add or rotate a credential: a shared one (an owner's or admin's) or a personal one (its
     owner's: ``owner_id``, default the actor). The value, required, goes to ``secrets`` only;
@@ -480,7 +482,8 @@ def set_credential(
     therefore first committed as ``pending`` (registered, not usable), then its value written
     and the row made usable in a second transaction; a failed write leaves it pending, its slot
     still personal, and a retry rotates it. It runs its own transactions: never call it inside
-    one."""
+    one. ``revision``: the slot revision the writer read (R3), required when the slot holds a
+    value or was removed (`sortyard.secrets.revision.write`)."""
     if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
         raise RuntimeError("set_credential commits as it goes: call it outside a transaction")
     with conn.transaction():
@@ -530,9 +533,11 @@ def set_credential(
         # store write rolls this transaction back.
         _fenced_write(
             conn,
+            secrets,
             actor.workspace_id,
             slot,
-            lambda fence: secrets.put(slot, {k: v.encode() for k, v in files.items()}, fence=fence),
+            {k: v.encode() for k, v in files.items()},
+            held=revision,
             connect=connect,
         )
     return made, added
@@ -650,33 +655,27 @@ def remove_credential(
     )
     # Last, inside the transaction: the row (locked) is gone only once the value is. The
     # removal bumps the slot's revision and leaves a tombstone (R3).
-    _fenced_write(
-        conn,
-        actor.workspace_id,
-        credential_id,
-        lambda fence: secrets.remove(credential_id, fence=fence),
-        delete=True,
-        connect=connect,
-    )
+    _fenced_write(conn, secrets, actor.workspace_id, credential_id, None, connect=connect)
     return found
 
 
 def _fenced_write(
     conn: Conn,
+    secrets: CredentialStore,
     workspace_id: str,
     slot: str,
-    write: Callable[[Any], Any],
+    files: Mapping[str, bytes] | None,
     *,
-    delete: bool = False,
+    held: int | None = None,
     connect: Callable[[], Any] | None = None,
 ) -> None:
-    """A write of ``slot`` as a compare-and-set on its revision (`sortyard.secrets.revision.
-    write`), committed before the value is written when ``connect`` is given (a rollback of
-    ``conn`` after the store write leaves no earlier revision current): 409 when refused."""
+    """A write of ``slot`` (None: its removal) as the one compare-and-set on its revision
+    (`sortyard.secrets.revision.write`), on its own connection when ``connect`` is given: 409
+    when refused."""
     from sortyard.secrets import revision
 
     try:
-        revision.write(connect or conn, slot, workspace_id, None, write, delete=delete)
+        revision.write(connect or conn, secrets.store, slot, workspace_id, held, files)
     except revision.Refused as refused:
         raise store.conflict(str(refused), refused.code) from None
 
@@ -770,27 +769,12 @@ def adopt_revisions(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> Non
     earlier version registered to another workspace (by a newer audit entry, say) is moved to
     the flow's. A personal row is left as it is. Under the registry lock.
 
-    The slot's write fence (R3, `sortyard.credential_slot`) follows the same record: a row
-    seeded from a registry row that disagreed with the live value (migration 0030, or a slot
-    first fenced before this sync ran) is moved to the flow's workspace, by a write of the
-    fence that bumps its revision (any holder of the earlier one is refused), so the
-    workspace whose sign-in installed the value may rotate and remove it, and the workspace
-    the registry named wrongly may not. A tombstone is left as it is (the value is gone)."""
+    The slot's own row (R3, `sortyard.credential_slot`) needs no such move: the
+    compare-and-set that made a value live set its workspace, the writer's."""
     for slot, owner in revision_owners(conn, slots).items():
         conn.execute(
             "UPDATE sortyard.model_credential SET workspace_id = %s, updated_at = now()"
             " WHERE id = %s AND scope = 'workspace' AND workspace_id IS DISTINCT FROM %s",
-            [owner, slot, owner],
-        )
-        conn.execute(
-            "INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, deleted)"
-            " VALUES (%s, 1, %s, false) ON CONFLICT (slot) DO NOTHING",
-            [slot, owner],
-        )
-        conn.execute(
-            "UPDATE sortyard.credential_slot SET revision = revision + 1, workspace_id = %s,"
-            " writer = NULL, updated_at = now() WHERE slot = %s AND NOT deleted AND NOT writing"
-            " AND workspace_id IS DISTINCT FROM %s",
             [owner, slot, owner],
         )
 

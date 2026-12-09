@@ -44,7 +44,8 @@ FIRST = ["installation", "workspace"]
 # versions (migration 0022), what each item's trace is built from (migration 0027), and the
 # pull request a withdrawn item left open, closed with the reason (migration 0028), and model
 # credentials, their settings per stage and item, and run bindings (migration 0029), and each
-# credential slot's write revision (migration 0030).
+# credential slot's write revision and value pointer, and the values written (migration
+# 0032).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -63,6 +64,7 @@ INFRASTRUCTURE = {
     "provider_config",
     "sign_in_flow",
     "credential_slot",
+    "credential_value",
     "credential_status",
     "credential_capacity",
     "check_run_read",

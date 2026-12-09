@@ -11,9 +11,10 @@ A credential that holds only files of its kind's earlier format (`slots.RETIRED`
 the current file and fail for a reason that is not capacity. When every stored credential of the
 kinds is such, the choice is as if none is stored, not every one out of capacity.
 
-Only the kubernetes store can be read by a Job (its Secrets are referenced by `secretKeyRef`), so
-the kernel builds this pool with that store alone; with any other store Jobs keep their lane
-secrets.
+A slot is read through its pointer in the database (R3, `sortyard.secrets.revision.Slots`):
+each credential offered names the very value object it was chosen on (`ref`), which is never
+modified; the launcher copies that value into the Job's own Secret, so a Job runs on the value
+it was chosen on, or (the object collected meanwhile) on none.
 """
 
 from __future__ import annotations
@@ -30,10 +31,9 @@ from sortyard.credential_precedence import (
     get_credential,
     lock_for_read,
 )
-from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
-from sortyard.secrets.kubernetes import SEAL_FILE
-from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
+from sortyard.secrets.revision import Slots as CredentialStore
+from sortyard.secrets.slots import DEFAULT, RETIRED, keys_of
 from sortyard.secrets.store import RetiredCredential
 
 
@@ -45,13 +45,8 @@ class StoreCredentialPool:
     registry filtered under the registry's lock (`credential_precedence.lock_for_read`), so no
     write changes whose a listed value is in between.
 
-    A Job holds its credential by Secret name and key, which its pod resolves when it starts,
-    after the shared credential it was chosen on may have been removed and another (a personal
-    one, or another workspace's on a reassigned store) written at that name. So each credential
-    offered carries its write's `seal` (`secrets.kubernetes.SEALED`; a write made before writes
-    were sealed is sealed first, `seal`), and the Job runs only on that write
-    (sortyard.services.worker). One that cannot be sealed is not offered. A store with no seals
-    at all (no `seal`) offers its credentials as they are listed."""
+    Each credential offered names the value object its slot pointed at when listed (`ref`):
+    the launcher copies that value, never one written at the slot since."""
 
     def __init__(
         self,
@@ -66,6 +61,11 @@ class StoreCredentialPool:
     @property
     def store(self) -> CredentialStore:
         return self._store
+
+    def fetch(self, ref: str) -> Mapping[str, bytes]:
+        """The files of the value object ``ref`` a credential offered named (kernel-side: the
+        launcher copies them into the Job's own Secret)."""
+        return self._store.store.fetch(ref)
 
     def usable(
         self, kinds: Sequence[str], workspace: str | None = None
@@ -91,9 +91,6 @@ class StoreCredentialPool:
             # Job this pool launches is bound to no principal, so it never runs on one; nor on
             # another workspace's.
             found = {n: e for n, e in found.items() if f"{kind}/{n}" not in foreign}
-            # Each on its write's seal: a Job runs on the write it was chosen on, or not at all.
-            sealed = {n: self._sealed(f"{kind}/{n}", e) for n, e in found.items()}
-            found = {n: e for n, e in sealed.items() if e is not None}
             if kind in RETIRED:  # one with only the earlier format's file must sign in again
                 found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):
@@ -115,14 +112,14 @@ class StoreCredentialPool:
         the credential a stage run resolved to (`sortyard.credential_precedence`), whatever
         its scope, since the resolution decided the run may use it. (None, the time it is back)
         when it is out of capacity; (None, None) when the store holds none there, its write
-        cannot be sealed, it holds only a retired file, or the Job is of another workspace.
+        holds only a retired file, or the Job is of another workspace.
 
         The slot is the run's credential only while the registry still holds it as what the
         run resolved to: ``workspace``'s, of the run's recorded scope (``run``'s
         `credential_scope`), and, when personal, its principal's (`principal_id`); not pending
         nor revoked. A slot removed and registered again since (another workspace's, on a
         reassigned store, or another person's) is not offered. That check, the store's read
-        and the write's seal are made under the registry's lock (`lock_for_read`), so no write
+        are made under the registry's lock (`lock_for_read`), so no write
         lands between them: the Job runs on the write the run's owner holds, or on none."""
         if workspace is not None and self._workspace is not None and workspace != self._workspace:
             return None, None
@@ -132,8 +129,6 @@ class StoreCredentialPool:
             if not self._owned(conn, slot, workspace, run or {}):
                 return None, None
             entry: Mapping[str, Any] | None = self._stored([kind]).get(kind, {}).get(name)
-            if entry is not None:
-                entry = self._sealed(slot, entry)
         if entry is None or (kind in RETIRED and self._retired(slot)):
             return None, None
         out = out_of_capacity(self._connect, {slot: entry}, self._clock())
@@ -163,18 +158,6 @@ class StoreCredentialPool:
             for kind in dict.fromkeys(kinds)
         }
 
-    def _sealed(self, slot: str, entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
-        """``entry`` with its write's seal; a write made before writes were sealed is sealed
-        first. None when it cannot be (removed, or written again in between: the next look
-        tries again). A store with no seals answers ``entry`` as it is."""
-        seal = getattr(self._store, "seal", None)
-        if entry.get("seal") or seal is None:
-            return entry
-        # The listed write alone: a write since (another credential's, maybe) is not sealed
-        # here for this entry.
-        made = seal(slot, entry.get("generation") or None)
-        return None if made is None else {**entry, "generation": made, "seal": made}
-
     def _retired(self, slot: str) -> bool:
         """Whether the store says `slot` holds only files of its kind's earlier format. The
         value read is dropped at once. Any other failure of the read is raised, as a failure of
@@ -195,22 +178,17 @@ class StoreCredentialPool:
 
 
 def _offer(kind: str, name: str, entry: Mapping[str, Any]) -> Mapping[str, str]:
-    """How a Job is given the credential ``name`` of ``kind``: its Secret and key, its file,
-    its write's marker and seal. Never a value."""
+    """How a Job is given the credential ``name`` of ``kind``: the value object its slot points
+    at (`ref`, copied into the Job's own Secret at launch), its file, and its write's marker.
+    Never a value."""
     (file,) = keys_of(kind)
     return {
         "slot": f"{kind}/{name}",
-        "secret": secret_name(kind),
-        "key": data_key(name, file),
+        "ref": str(entry["generation"]),
         "file": file,
         "marker": marker_of(entry),
         # The scope captured at selection: every credential offered is the workspace's shared
         # one (personal and foreign ones are left out). A Job's use is recorded with it, never
         # the slot's scope at use.
         "scope": WORKSPACE,
-        **(
-            {"seal": str(entry["seal"]), "seal_key": data_key(name, SEAL_FILE)}
-            if entry.get("seal")
-            else {}
-        ),
     }

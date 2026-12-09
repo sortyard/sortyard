@@ -103,8 +103,11 @@ from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import Provider, WorkerConfig
+from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.secrets.revision import Slots
 from sortyard.secrets.slots import KINDS
+from sortyard.secrets.store import CredentialStoreError
 from sortyard.services import sign_in_launcher
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
@@ -368,9 +371,32 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     if not isinstance(jobs, KubeJobs):
         return None
     connect = functools.partial(psycopg.connect, settings.conninfo)
-    return StoreCredentialPool(
-        KubernetesCredentialStore(jobs), connect, workspace=settings.credential_workspace
-    )
+    slots = Slots(KubernetesCredentialStore(jobs), connect)  # each slot by its pointer (R3)
+    return StoreCredentialPool(slots, connect, workspace=settings.credential_workspace)
+
+
+async def credential_upkeep(
+    settings: Settings,
+    jobs: KubeJobs,
+    interval: float,
+    sleep: Callable[[float], Awaitable[Any]],
+) -> None:
+    """Each pass: carry over each value the earlier release stored in its shared Secret of a
+    kind (once, as a compare-and-set like any write: `revision.adopt`), then delete the value
+    objects no slot has pointed at for a while (`revision.collect`)."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    store = KubernetesCredentialStore(jobs)
+
+    def once() -> None:
+        revision.adopt(connect, store, store.legacy, settings.credential_workspace)
+        revision.collect(connect, store)
+
+    while True:
+        try:
+            await asyncio.to_thread(once)
+        except (CredentialStoreError, psycopg.Error) as error:
+            log.warning("credential upkeep: %s", error)
+        await sleep(interval)
 
 
 def finding_filer(settings: Settings) -> FindingFiler:
@@ -465,6 +491,12 @@ async def serve(
     )
     if launcher is not None:
         tasks.append(asyncio.create_task(launcher.run(settings.interval, sleep), name="sign-in"))
+    if isinstance(jobs, KubeJobs) and settings.credential_store == "kubernetes":
+        tasks.append(
+            asyncio.create_task(
+                credential_upkeep(settings, jobs, settings.interval, sleep), name="credentials"
+            )
+        )
     stopping: asyncio.Task[Any] = asyncio.create_task(stop.wait())
     log.info("sortyard-kernel serving lanes %s", sorted(settings.lanes))
     try:

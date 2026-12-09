@@ -37,7 +37,6 @@ itself at its deadline; a finished Job is removed by Kubernetes after ten minute
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import os
 import time
@@ -46,8 +45,7 @@ from typing import Any
 
 from sortyard.lane.jobs import METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets import CredentialStoreError, revision
-from sortyard.secrets.kubernetes import KubernetesCredentialStore, Staged
-from sortyard.secrets.store import StaleFence
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services.claude_signin import (
     ACTIVE,
     ADMITTING,
@@ -294,22 +292,25 @@ class SignInLauncher:
                         "the token carries a revision its sign-in was not given: refused",
                         "stale_revision",
                     )
-                # Committed before the value is written (`revision.write` on the connect
-                # callable): no rollback leaves the revision the token held current. The write
-                # names its flow: a store error after the bump committed leaves the token
-                # staged (not cleared below), and the next pass finishes this same write at the
-                # revision the bump took, unless anything wrote or removed the slot since.
+                # The one write path (R3): the token's own new value object, then one
+                # compare-and-set that moves the slot's pointer to it. The write names its
+                # flow, and its object is named from the flow and the revision it holds: a
+                # failure before the answer leaves the token staged (not cleared below), and
+                # the next pass finds the slot already pointing at that object one past the
+                # revision (done), or the compare-and-set not yet made (made now), unless
+                # anything wrote or removed the slot since (refused).
                 revision.write(
                     self._connect,
+                    store,
                     entry.slot,
                     row[0],
                     entry.revision,
-                    functools.partial(_publish, store, entry),
+                    entry.files,
                     writer=entry.flow,
                 )
             except revision.Refused as error:
                 refused = str(error)
-            except StaleFence as error:  # the value there outran it: refused, as above
+            except ValueError as error:  # not the kind's files: refused
                 refused = str(error)
             except CredentialStoreError as error:
                 raise JobsError(f"sign-in {entry.flow}: {error}") from None
@@ -332,13 +333,6 @@ class SignInLauncher:
             except JobsError as error:
                 log.warning("sign-in pass: %s", error)
             await sleep(interval)
-
-
-def _publish(
-    store: KubernetesCredentialStore, entry: Staged, fence: revision.Fence
-) -> dict[str, Any]:
-    """Write a staged token to its slot, under the fence its compare-and-set gave it."""
-    return store.put(entry.slot, entry.files, revision=entry.flow, fence=fence)
 
 
 def from_env(
