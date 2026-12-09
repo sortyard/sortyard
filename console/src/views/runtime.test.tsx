@@ -8,6 +8,7 @@ import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
+import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -740,5 +741,58 @@ describe("the built-in runs view", () => {
     const day = { path: "/d", operation: "listRuns", params: { project_id: "p", since: "{now-24h}" } };
     expect(bindingUrl(day, "w", {}, () => Date.parse("2026-12-09T00:00:00Z"))).toBe("/v1/workspaces/w/runs?project_id=p&since=2026-12-08T00%3A00%3A00.000Z");
     expect(() => bindingUrl({ ...day, params: { since: "{now-9000h}" } }, "w", {})).toThrow(BindingError);
+  });
+});
+
+// The built-in chains view (src/sortyard/console/views/chains.json, sy-console-view-chains), as the
+// API serves it: opened at /chains/{project_id}, its listItems state_kind=work binding fills its table.
+describe("the built-in chains view", () => {
+  const CHAINS_VIEW = { ...CHAINS, builtin: true };
+  const WORK = [
+    { id: "BUILD-7", title: "Being built", milestone_id: null, lane: "python", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
+    { id: "FIX-9", title: "Being fixed", milestone_id: null, lane: "web", repository: "o/r", state: "fixing", state_kind: "work", entered_at: "2026-12-08T02:00:00Z" },
+  ];
+  function mockChains(items: unknown[]) {
+    return mockApi(CHAINS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/chains") return Response.json(CHAINS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/")) return undefined;
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/p1/items?")) return Response.json({ detail: "wrong project" }, { status: 403 });
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("state_kind") === "work") return Response.json({ items, next_cursor: null });
+      return Response.json({ detail: "not the work read" }, { status: 400 });
+    });
+  }
+
+  test("/chains/{project_id} renders the project's items in work, each row linking to its item", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-09T02:00:00Z"));
+    const fn = mockChains(WORK);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    expect(await screen.findByText("Items in work")).toBeTruthy();
+    const table = await waitFor(() => {
+      const t = screen.getByRole("table");
+      expect(within(t).getByText("BUILD-7")).toBeTruthy();
+      return within(t);
+    });
+    for (const h of ["Item", "Title", "State", "Lane", "In state"]) expect(table.getByText(h)).toBeTruthy();
+    for (const text of ["Being built", "building", "python", "1h", "Being fixed", "fixing", "web", "1d"]) expect(table.getByText(text)).toBeTruthy();
+    expect(table.getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(table.getByText("FIX-9").closest("a")?.getAttribute("href")).toBe("#/items/FIX-9");
+    expect(table.queryByText(/owner/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/projects/p1/items?state_kind=work");
+  });
+
+  test("with no items in work it shows the empty state, not an error", async () => {
+    mockChains([]);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    expect(await screen.findByText("No items in work in this project")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(CHAINS.spec)).toEqual([]);
   });
 });
