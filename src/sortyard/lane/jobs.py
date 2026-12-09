@@ -463,7 +463,11 @@ class KubeJobs:
         # A container still running (or not yet terminated, an init container too) is not
         # final, whatever the pod's phase says: each pod is read with its containers' own
         # states, fresh (`_pod_final`).
-        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or (phase != RUNNING and held))
+        # Suspended, its controller makes no pod; a held Job is suspended here only once its
+        # every pod will never start (`_release`), and those are let go only as such: with none
+        # left it never had one that started, though its delete was refused after (R4).
+        quiet = phase != RUNNING or bool((job.get("spec") or {}).get("suspend"))
+        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or (quiet and held))
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.
         read: list[PodResult] = []
@@ -523,9 +527,7 @@ class KubeJobs:
         reason = (failed or [""])[0]
         # Its pod never starts, or it ended with no pod while its pods are held: it never had
         # one (the one exception, recorded as such by `Launcher._collect`).
-        unstarted = (bool(pods) and len(never) == len(pods)) or (
-            not pods and phase != RUNNING and held
-        )
+        unstarted = (bool(pods) and len(never) == len(pods)) or (not pods and quiet and held)
         return JobStatus(
             phase, message, exits, reason, messages, tuple(live), final, unstarted, tuple(read)
         )

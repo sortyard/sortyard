@@ -21,6 +21,8 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+import pytest
+
 from sortyard import principals as p
 from tests.pg import requires_postgres
 from tests.test_credential_precedence import (
@@ -1780,3 +1782,35 @@ def test_case_7_a_later_pods_push_is_recorded_though_an_earlier_pod_reported() -
             assert sorted(r["after"]["pod"] for r in reports) == sorted(
                 [first["metadata"]["name"], second["metadata"]["name"]]
             )
+
+
+@requires_postgres
+def test_case_8_a_never_started_job_whose_delete_was_refused_is_deleted_on_the_next_look() -> None:
+    """CASE 8 and R4, the one exception: a withdrawn item's Job whose pod never starts is
+    suspended and its pod let go, then the cluster refuses the Job's delete. The Job is left
+    suspended with no pod: its controller can add none and none that started was let go, so
+    the next look deletes it, with its never-started entry, and does not wait on it forever."""
+    from sortyard import credential_precedence as cp
+    from sortyard.lane.jobs import DeleteRefused
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.refuse[("DELETE", "job")] = 500
+            with pytest.raises(DeleteRefused):
+                launcher.collect_all(TENANT, "ITEM-1")
+            job = w.cluster.objects[("job", name)]
+            assert job["spec"].get("suspend") is True and not job["status"].get("conditions")
+            assert not [k for k in w.cluster.objects if k[0] == "pod"]  # let go, never started
+            del w.cluster.refuse[("DELETE", "job")]
+            assert launcher.collect_all(TENANT, "ITEM-1") == []
+            assert launcher._jobs.get(name) is None
+            run = cp.run_id_of(TENANT, "ITEM-1", "build", 1)
+            (deleted,) = _audited(connect, TENANT, run, ("delete",))
+            assert deleted["after"]["reason"] == "its pod never started"
+            assert _parties(deleted)[:3] == (WORKER, _principal(alice), None)
+            assert _audited(connect, TENANT, run, ("push", "use")) == []
