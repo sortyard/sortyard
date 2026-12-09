@@ -265,10 +265,10 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
                 return dataclasses.replace(found, head="f" * 40)
             return found
 
-        w.port.find_pull = moving  # type: ignore[method-assign]
+        setattr(w.port, "find_pull", moving)  # noqa: B010 (a stub in place of the method)
         look = ci.observe(checking)
         assert look.outcome is None and "moved" in look.detail["waiting"]
-        w.port.find_pull = real_find  # type: ignore[method-assign]
+        setattr(w.port, "find_pull", real_find)  # noqa: B010
         # Read again as conflicting: the conflict's finding, the red checks kept as evidence
         # only (no `failed`, which would ask the fix to reproduce them).
         conflicted = ci(checking)
