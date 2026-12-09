@@ -597,7 +597,12 @@ const MAX_ROWS = 500;
 type Col = { key: string; header: unknown; kind: string };
 type Row = Record<string, unknown>;
 
-const own = (row: Row, key: string): unknown => (Object.hasOwn(row, key) ? row[key] : undefined);
+const ownField = (row: unknown, key: string): unknown =>
+  typeof row === "object" && row !== null && !Array.isArray(row) && Object.hasOwn(row, key) ? (row as Row)[key] : undefined;
+// A row field by its key; a key the row does not hold that has "/" in it names a nested field
+// ("counts/queue": the row's counts object's queue), each step an own field of an object.
+const own = (row: Row, key: string): unknown =>
+  Object.hasOwn(row, key) || !key.includes("/") ? ownField(row, key) : key.split("/").reduce<unknown>((v, k) => ownField(v, k), row);
 const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
 
 // An age is a number of seconds (or an ISO time); anything else is shown as it came.

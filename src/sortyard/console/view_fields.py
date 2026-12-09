@@ -146,7 +146,9 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         problems.append(f"{where}: {pointer}: under no binding")
         return None
 
-    def check_list(where: str, pointer: Any, selectors: list[tuple[str, Any]]) -> None:
+    def check_list(
+        where: str, pointer: Any, selectors: list[tuple[str, Any]], nested: bool = False
+    ) -> None:
         rows = check(where, pointer)
         if rows is None:
             return
@@ -154,7 +156,16 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
             problems.append(f"{where}: {pointer}: is not a list")
             return
         for sel_where, sel in selectors:
-            check(sel_where, pointer, ["0", str(sel)])
+            key = str(sel)
+            if nested and "/" in key:
+                # A Table reads a key the row does not hold that has "/" in it as a nested field
+                # ("counts/queue": the row's counts object's queue), as the console's Table does.
+                held = len(problems)
+                if check(sel_where, pointer, ["0", key]) is None:
+                    del problems[held:]
+                    check(sel_where, pointer, ["0", *key.split("/")])
+                continue
+            check(sel_where, pointer, ["0", key])
 
     for c in view_components(spec):
         cid = c.get("id", "?")
@@ -166,7 +177,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 (f"{cid}/linkFields/{i}/field", f["field"])
                 for i, f in enumerate(c.get("linkFields", []))
             ]
-            check_list(f"{cid}/rows", c["rows"].get("@path"), sels)
+            check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
         elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):
             sels = [(f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if axis in c]
             check_list(f"{cid}/data", c["data"].get("@path"), sels)
