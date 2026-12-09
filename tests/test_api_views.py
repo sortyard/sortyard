@@ -469,7 +469,8 @@ def _record(books: Any, item: str, states: list[str], start: datetime) -> None:
 @pytest.fixture
 def runs_api() -> Iterator[Api]:
     """P holds BUILD (open, building, within the last day) and OLD (a stay three days ago);
-    Q holds ELSE (building). A viewer confined to Q is seeded as 'q-viewer'."""
+    Q holds ELSE (building). Viewers confined to P and to Q are seeded as 'p-viewer' and
+    'q-viewer'."""
     from sortyard.api import auth
     from sortyard.kernel.ledger import Ledger
     from tests.api_harness import role_binding
@@ -483,26 +484,32 @@ def runs_api() -> Iterator[Api]:
         _record(books, "OLD", ["admitted"], now - timedelta(days=3))
         _record(books, "BUILD", ["admitted", "building"], now - timedelta(hours=2))
         _record(books, "ELSE", ["admitted", "building"], now - timedelta(hours=1))
-        handle.insert(
-            "operator",
-            {
-                "id": "op-q-viewer",
-                "workspace_id": WS,
-                "subject": "oidc|q-viewer",
-                "display_name": "q-viewer",
-                "state": "active",
-            },
-        )
-        rb = role_binding("rb-q-viewer", "operator", "op-q-viewer", "viewer")
-        rb["scope"] = {"kind": "project", "ref": RUNS_Q}
-        handle.insert("role_binding", rb)
-        with handle.db() as conn:
-            handle.tokens["q-viewer"] = auth.issue_operator_token(conn, rb["id"]).token
+        for name, project in (("p-viewer", RUNS_P), ("q-viewer", RUNS_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
         yield handle
 
 
-def test_case_1_the_runs_view_loads_and_keeps_the_rules() -> None:
-    view = _runs_view()
+@requires_postgres
+def test_case_1_the_runs_view_loads_and_keeps_the_rules(runs_api: Api) -> None:
+    # The view as a viewer of P gets it at its route (getView), against the built-in loader's.
+    got = runs_api.ws("GET", "/views/runs", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == _runs_view()
     assert view["builtin"] is True and view["id"] == "runs"
     spec_ = view["spec"]
     assert spec_["route"] == "/runs/{project_id}"
@@ -536,15 +543,28 @@ def test_case_1_the_runs_view_loads_and_keeps_the_rules() -> None:
 def test_case_2_a_viewer_reads_the_runs_view_and_its_bindings_return_p_s_stays(
     runs_api: Api,
 ) -> None:
-    got = runs_api.ws("GET", "/views/runs", "viewer")
+    # A viewer confined to P: the view, then each binding the console reads at /runs/P.
+    got = runs_api.ws("GET", "/views/runs", "p-viewer")
     assert got.status == 200, got.body
     assert got.body == _runs_view()
     now = datetime.now(UTC)
     answers = {}
     for b in got.body["spec"]["bindings"]:
-        reply = runs_api.ws("GET", _binding_path(b, {"project_id": RUNS_P}, now), "viewer")
+        path = _binding_path(b, {"project_id": RUNS_P}, now)
+        reply = runs_api.ws("GET", path, "p-viewer")
         assert reply.status == 200, (b, reply.body)
+        assert reply.body["next_cursor"] is None
         answers[b["path"]] = reply.body["items"]
+        # The pages after the first, as the console reads them through next_cursor, hold the rest.
+        paged: list[Any] = []
+        cursor: str | None = ""
+        while cursor is not None:
+            more = f"&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else ""
+            page = runs_api.ws("GET", f"{path}&limit=1{more}", "p-viewer")
+            assert page.status == 200, (b, page.body)
+            paged += page.body["items"]
+            cursor = page.body["next_cursor"]
+        assert paged == answers[b["path"]], b
     opened = answers["/open"]
     assert [(r["item_id"], r["state"]) for r in opened] == [
         ("BUILD", "building"),

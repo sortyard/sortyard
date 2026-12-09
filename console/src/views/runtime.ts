@@ -163,6 +163,41 @@ export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<
   return query ? `${path}?${query}` : path;
 }
 
+/** The most pages of one list a binding reads at each read (MAX_PAGES × the API's page size). */
+export const MAX_PAGES = 20;
+
+/** The URL of the page after `cursor` of a list read at `url` (its other query values kept). */
+export function pageUrl(url: string, cursor: string): string {
+  const at = url.indexOf("?");
+  const query = new URLSearchParams(at < 0 ? "" : url.slice(at + 1));
+  query.set("cursor", cursor);
+  return `${at < 0 ? url : url.slice(0, at)}?${query.toString()}`;
+}
+
+const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } => isObject(v) && Array.isArray(v.items);
+
+/**
+ * A binding's whole answer: a list operation's answer ({items, next_cursor}) is read page after
+ * page through next_cursor, so the data model holds every item, not the first page's. After
+ * MAX_PAGES pages the answer keeps the last next_cursor, which the page shows as rows not read.
+ */
+export async function readAllPages(url: string, get: (url: string) => Promise<unknown>): Promise<unknown> {
+  const first = await get(url);
+  if (!isPage(first)) return first;
+  const items = [...first.items];
+  let next = first.next_cursor;
+  for (let pages = 1; typeof next === "string" && next !== "" && pages < MAX_PAGES; pages++) {
+    const page = await get(pageUrl(url, next));
+    if (!isPage(page)) throw new BindingError("a later page of the list is not a list");
+    items.push(...page.items);
+    next = page.next_cursor;
+  }
+  return { ...first, items, next_cursor: typeof next === "string" && next !== "" ? next : null };
+}
+
+/** Whether an answer is a list with more items than were read (its next_cursor is still set). */
+export const truncated = (v: unknown): boolean => isPage(v) && typeof v.next_cursor === "string" && v.next_cursor !== "";
+
 /** A binding's refresh period in ms, never under the minimum; null when it does not refresh. */
 export const refreshMs = (b: Binding): number | null =>
   typeof b.refresh_seconds === "number" ? Math.max(REFRESH_MIN_SECONDS, b.refresh_seconds) * 1000 : null;

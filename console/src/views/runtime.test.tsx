@@ -555,6 +555,42 @@ describe("the built-in runs view", () => {
     expect(reads).toContain(`/v1/workspaces/ws-1/runs?project_id=p1&since=${encodeURIComponent("2026-12-08T02:00:00.000Z")}`);
   });
 
+  // listRuns answers a page at a time (limit 50): the console reads every page through next_cursor,
+  // so stays past the first page are on screen, and a list longer than it reads says so.
+  test("stays past the first page are read through next_cursor and shown", async () => {
+    const many = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ ...STAYS[0], item_id: `OPEN-${from + i}` }));
+    const fn = mockApi(RUNS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/runs") return Response.json(RUNS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/runs?")) return undefined;
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      // Open stays: two pages. The last day: a page after every page, more than the console reads.
+      if (q.get("open") === "true")
+        return q.get("cursor") === "o:50" ? Response.json({ items: many(3, 50), next_cursor: null }) : Response.json({ items: many(50), next_cursor: "o:50" });
+      if (q.get("since")) {
+        const at = Number((q.get("cursor") ?? "o:0").slice(2));
+        return Response.json({ items: many(1, 1000 + at), next_cursor: `o:${at + 1}` });
+      }
+      return undefined;
+    });
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    const open = await waitFor(() => {
+      const t = screen.getAllByRole("table")[0];
+      expect(within(t).getByText("OPEN-52")).toBeTruthy();
+      return within(t);
+    });
+    expect(open.getByText("OPEN-0")).toBeTruthy();
+    expect(open.getAllByRole("link")).toHaveLength(53);
+    const reads = urls(fn).filter((u) => u.includes("open=true"));
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true&cursor=o%3A50");
+    // The last day's list never ends: the console stops at its page limit and says rows are missing.
+    const notice = await screen.findByText(/more rows than the first 20 pages/);
+    expect(notice.getAttribute("data-binding")).toBe("/day");
+    expect(within(screen.getAllByRole("table")[1]).getAllByRole("link")).toHaveLength(20);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   test("with no stays it shows the empty states, not an error", async () => {
     mockRuns([], []);
     history.replaceState(null, "", "/console/runs/p1");
