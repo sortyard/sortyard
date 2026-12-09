@@ -425,6 +425,13 @@ def test_replica_renders_the_deployment_topology_plus_the_engine_and_the_kernel(
         ("Secret", "sortyard-credential-byos-codex"),
         ("Secret", "sortyard-credential-byok-anthropic"),
         ("Secret", "sortyard-credential-byok-openai"),
+        # The credentials namespace each value is a Secret of its own in (R3), and the API's
+        # and the kernel's Roles there.
+        ("Namespace", "sortyard-credentials"),
+        ("Role", "sortyard-api-credentials"),
+        ("RoleBinding", "sortyard-api-credentials"),
+        ("Role", "sortyard-kernel-credentials"),
+        ("RoleBinding", "sortyard-kernel-credentials"),
     }
     # The API Deployment is the deployment's own, image tag aside.
     api_default = default[("Deployment", "sortyard-api")]
@@ -451,6 +458,10 @@ def test_replica_renders_the_deployment_topology_plus_the_engine_and_the_kernel(
     (namespace,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_JOBS_NAMESPACE"]
     assert namespace["value"] == "sortyard"
     c_replica["env"].remove(namespace)
+    # ... and the namespace each credential value is kept in (R3).
+    (values,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_CREDENTIALS_NAMESPACE"]
+    assert values["value"] == "sortyard-credentials"
+    c_replica["env"].remove(values)
     assert api_replica["spec"]["template"]["spec"].pop("serviceAccountName") == "sortyard-api"
     assert api_replica == api_default
     assert replica[("Service", "sortyard-api")] == default[("Service", "sortyard-api")]

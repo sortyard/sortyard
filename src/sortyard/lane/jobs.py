@@ -41,7 +41,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -68,6 +68,8 @@ SWEEPS = 5
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
+# RFC 6902: a list of operations, applied all or none; a failed `test` refuses the patch (422).
+JSON_PATCH = "application/json-patch+json"
 # On each worker Job's pod: held until the launcher has collected its containers' results and
 # lets it go (`KubeJobs.delete_collected`), so a pod that started is never removed with its
 # results unread (the Job's deadline, an eviction, the garbage collector), and a Job that has
@@ -140,12 +142,25 @@ class PodResult:
     phase: str = ""
 
 
+# Every credential Secret carries it (R1 recognises one by it, R3): a value of the credential
+# store, and a Job's own copy of the value it runs on.
+CREDENTIAL_LABEL = "sortyard.io/credential"
+
+
 class Jobs(Protocol):
     def launch(
-        self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
+        self,
+        job: Mapping[str, Any],
+        *,
+        brief: Any,
+        token: Callable[[], str],
+        stamp: str,
+        credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
-        stamped with `stamp` as its token's mint time.
+        stamped with `stamp` as its token's mint time. ``credential``, given the Job the cluster
+        holds, answers the stored credential's value it was chosen on (or None): copied into
+        the Job's own immutable Secret `<job>-credential`, labelled as a credential Secret.
 
         True when this call created the Job, false when it was already there. A `brief` that is a
         function (Job -> str) is given the Job the cluster holds, so a call that lost the race
@@ -312,6 +327,12 @@ class KubeJobs:
         self._core = f"/api/v1/namespaces/{namespace}"
         self._batch = f"/apis/batch/v1/namespaces/{namespace}"
 
+    def in_namespace(self, namespace: str) -> KubeJobs:
+        """The same client (server, credentials, TLS) on another namespace."""
+        return KubeJobs(
+            self.base_url, namespace, token=self.token, context=self.context, timeout=self._timeout
+        )
+
     @classmethod
     def in_cluster(
         cls,
@@ -336,7 +357,7 @@ class KubeJobs:
         self,
         method: str,
         path: str,
-        body: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         *,
         absent: int | tuple[int, ...] | None = None,
         accept: str = "application/json",
@@ -359,7 +380,7 @@ class KubeJobs:
         self,
         method: str,
         path: str,
-        body: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         *,
         absent: int | tuple[int, ...] | None = None,
         accept: str = "application/json",
@@ -394,7 +415,13 @@ class KubeJobs:
         return (self._call("GET", f"{path}?labelSelector={selector}") or {}).get("items") or ()
 
     def launch(
-        self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
+        self,
+        job: Mapping[str, Any],
+        *,
+        brief: Any,
+        token: Callable[[], str],
+        stamp: str,
+        credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
@@ -417,6 +444,22 @@ class KubeJobs:
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
             secret["stringData"] = {TOKEN_KEY: token()}
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
+        files = credential(current) if credential is not None else None
+        held = f"{name}-credential"
+        path = f"{self._core}/secrets/{held}"
+        if files and self._call("GET", path, absent=404, accept=METADATA_ONLY) is None:
+            # The value the Job was chosen on, copied (R3: a pod cannot read the credentials
+            # namespace, and the Job must run on that value, never on one written since):
+            # immutable, owned by the Job (deleted with it), labelled a credential Secret (R1).
+            copy: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+            copy["immutable"] = True
+            copy["metadata"] = {
+                "name": held,
+                "labels": {**labels, CREDENTIAL_LABEL: "true"},
+                "ownerReferences": [owner],
+            }
+            copy["data"] = {k: base64.b64encode(v).decode() for k, v in files.items()}
+            self._call("POST", f"{self._core}/secrets", copy, absent=409, accept=METADATA_ONLY)
         return created is not None
 
     def get(self, name: str) -> Mapping[str, Any] | None:
@@ -700,6 +743,29 @@ class KubeJobs:
         if found is None:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
+
+    def secret_labels(self, name: str) -> dict[str, str] | None:
+        """The labels of the Secret ``name`` in the worker namespace, read as metadata only
+        (never a value): what R1's allow-list decides an entry by; None when there is none."""
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
+        if found is None:
+            return None
+        return dict((found.get("metadata") or {}).get("labels") or {})
+
+    def secret_values(self, name: str) -> dict[str, str] | None:
+        """Every key of the Secret ``name`` in the worker namespace, decoded (kernel-side: what
+        a lane or template entry would give a Job's agent, read to decide whether it may, R1);
+        None when no Secret has the name."""
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404)
+        if found is None:
+            return None
+        out: dict[str, str] = {}
+        for key, value in (found.get("data") or {}).items():
+            try:
+                out[str(key)] = base64.b64decode(str(value)).decode()
+            except (ValueError, UnicodeDecodeError):
+                out[str(key)] = "\ufffd"  # not text: never known to hold no credential
+        return out
 
     def refresh_secret(self, name: str, token: str, stamp: str) -> bool:
         # The token replaced stays live at GitHub until it expires: it is kept, so that a later

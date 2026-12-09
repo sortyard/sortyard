@@ -114,6 +114,10 @@ class Exchange:
 @dataclass
 class FakeCluster:
     namespace: str = "lanes"
+    # The namespace credential values are kept in (R3, src/sortyard/secrets/kubernetes.py),
+    # served beside the worker namespace; its objects are `credential_values`.
+    credentials_namespace: str = "sortyard-credentials"
+    credential_values: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     token: str = "cluster-token"
     contract: Contract = field(default_factory=Contract)
     objects: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -126,6 +130,12 @@ class FakeCluster:
     # Of those reads, the ones of a Secret that is not a Job's own per-job secret (a lane's
     # secret, a stored credential): the launcher reads a per-job secret's tokens to revoke them.
     foreign_secret_reads: int = 0
+    # Reads of a lane's own Secret (not the product's: no `sortyard-` name, not the `models`
+    # Secret), by name: the launcher's R1 check reads the value of an entry no reference rule
+    # left off (a deploy token, trace settings) to see that it holds no model credential.
+    lane_secret_reads: list[str] = field(default_factory=list)
+    # Reads of a credential value in the credentials namespace (the launcher's copy, R3).
+    credential_value_reads: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
@@ -252,15 +262,31 @@ class FakeCluster:
             if headers.get("Content-Type", "").split(";")[0].strip() not in accepted:
                 self.violations.append(f"{what}: Content-Type {headers.get('Content-Type')!r}")
                 return self._status(415, "UnsupportedMediaType", "unsupported media type")
+        json_patch = headers.get("Content-Type", "").split(";")[0].strip() == JSON_PATCH
         if request is not None or method == "POST":
             errors = (
-                self.contract.errors(body_schema, request) if body_schema else ["a body was sent"]
+                # A JSON patch is a list of operations (RFC 6902), which the API server takes
+                # though the document's Patch is typed an object.
+                _json_patch_errors(request)
+                if json_patch and body_schema
+                else self.contract.errors(body_schema, request)
+                if body_schema
+                else ["a body was sent"]
             )
             if errors:
                 self.violations.append(f"{what}: request body: {errors}")
                 return self._status(422, "Invalid", "; ".join(errors))
         if where["namespace"] != self.namespace:
-            return self._status(404, "NotFound", "no such namespace")
+            if where["namespace"] != self.credentials_namespace:
+                return self._status(404, "NotFound", "no such namespace")
+            # The credentials namespace: the same API, on its own objects.
+            held, self.objects = self.objects, self.credential_values
+            space = self.namespace
+            self.namespace = self.credentials_namespace
+            try:
+                return self._operate(method, operation, where, query, headers, request)
+            finally:
+                self.objects, self.namespace = held, space
         resource = operation["operationId"].rsplit("Namespaced", 1)[1].lower()  # job, secret...
         if (method, resource) in self.refuse:
             return self._status(self.refuse[(method, resource)], "Forbidden", "refused by script")
@@ -273,12 +299,23 @@ class FakeCluster:
                 return self._status(406, "NotAcceptable", "not a media type the log is in")
             return self._log(name, query)
         if method == "POST":
-            return self._create(resource, request)
+            status, made = self._create(resource, request)
+            if status < 300 and headers.get("Accept") == METADATA_ONLY:
+                return status, {
+                    "kind": PARTIAL,
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": copy.deepcopy(made["metadata"]),
+                }
+            return status, made
         if operation["operationId"].startswith("list"):
             return 200, self._list(resource, query.get("labelSelector", ""))
         current = self.objects.get((resource, name))
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
+        if method in ("PATCH", "PUT") and resource == "secret" and current.get("immutable"):
+            # An immutable Secret's data is never changed (the API server refuses it).
+            self.violations.append(f"{what}: a write of immutable Secret {name}")
+            return self._status(422, "Invalid", "field is immutable when `immutable` is set")
         if method == "DELETE":
             # A uid precondition, as the API server holds it: 409 Conflict on another object;
             # and a resourceVersion one: 409 Conflict on another version of the object.
@@ -291,6 +328,48 @@ class FakeCluster:
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
+        if method == "PATCH" and json_patch:
+            # A JSON patch (RFC 6902) of a Secret's labels, annotations and data, as the API
+            # server applies it: every operation or none; a failed `test` (or a removal of what
+            # is not there) refuses the patch, 422.
+            merged = copy.deepcopy(current)
+            for op in request:
+                part, _, key = op["path"].lstrip("/").rpartition("/")
+                key = key.replace("~1", "/").replace("~0", "~")
+                owner: dict[str, Any] = merged if part == "data" else merged["metadata"]
+                field = "data" if part == "data" else part.removeprefix("metadata/")
+                if part not in ("data", "metadata/labels", "metadata/annotations"):
+                    self.violations.append(f"{what}: the patch is not one the fake applies")
+                    return self._status(422, "Invalid", "patch refused")
+                values: dict[str, Any] | None = owner.get(field)
+                if op["op"] == "test":
+                    if (values or {}).get(key) != op.get("value"):
+                        return self._status(422, "Invalid", f"test failed at {op['path']}")
+                elif op["op"] in ("add", "replace"):
+                    if values is None or (op["op"] == "replace" and key not in values):
+                        return self._status(422, "Invalid", f"no such path {op['path']}")
+                    values[key] = op["value"]
+                elif op["op"] == "remove":
+                    if values is None or key not in values:
+                        return self._status(422, "Invalid", f"no such path {op['path']}")
+                    del values[key]
+                else:
+                    self.violations.append(f"{what}: the patch is not one the fake applies")
+                    return self._status(422, "Invalid", "patch refused")
+            if self.contract.errors("io.k8s.api.core.v1.Secret", merged):
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            self._serial += 1
+            merged["metadata"]["resourceVersion"] = str(self._serial)
+            self.objects[(resource, name)] = merged
+            if headers.get("Accept") == METADATA_ONLY:
+                return 200, {
+                    "kind": PARTIAL,
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": copy.deepcopy(merged["metadata"]),
+                }
+            self.secret_data_answers += 1
+            return 200, copy.deepcopy(merged)
         if method == "PATCH" and resource == "pod":
             # A JSON merge patch of a Pod's finalizers only, as the version read: a pod marked
             # for deletion goes once none is left. Anything else in a patch is refused.
@@ -396,10 +475,19 @@ class FakeCluster:
                     "apiVersion": "meta.k8s.io/v1",
                     "metadata": copy.deepcopy(current["metadata"]),
                 }
+            if self.namespace == self.credentials_namespace:
+                # A credential value read by the launcher to copy it into a Job's own Secret
+                # (R3): the one value read the kernel makes, counted apart.
+                self.credential_value_reads += 1
+                return 200, copy.deepcopy(current)
             self.secret_data_reads += 1
             owners = current["metadata"].get("ownerReferences") or ()
-            if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
-                self.foreign_secret_reads += 1  # not a Job's own per-job secret
+            if any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+                pass  # a Job's own per-job secret
+            elif not name.startswith("sortyard-") and name != "models":
+                self.lane_secret_reads.append(name)
+            else:
+                self.foreign_secret_reads += 1  # a stored credential, the product's own
         return 200, copy.deepcopy(current)
 
     def _log(self, pod_name: str, query: dict[str, str]) -> tuple[int, Any]:
@@ -769,6 +857,24 @@ def rfc3339(at: float) -> str:
     return whole.strftime("%Y-%m-%dT%H:%M:%S") + (f".{fraction}" if fraction else "") + "Z"
 
 
+JSON_PATCH = "application/json-patch+json"
+
+
+def _json_patch_errors(request: Any) -> list[str]:
+    """How ``request`` is not an RFC 6902 patch of the operations the fake applies."""
+    if not isinstance(request, list) or not request:
+        return ["a JSON patch is a non-empty list of operations"]
+    errors = []
+    for i, op in enumerate(request):
+        if not isinstance(op, dict) or op.get("op") not in ("test", "add", "replace", "remove"):
+            errors.append(f"operation {i}: not a test, add, replace or remove")
+        elif not isinstance(op.get("path"), str) or not op["path"].startswith("/"):
+            errors.append(f"operation {i}: no JSON pointer")
+        elif op["op"] != "remove" and "value" not in op:
+            errors.append(f"operation {i}: no value")
+    return errors
+
+
 def _merge(target: dict[str, Any] | None, patch: dict[str, Any]) -> dict[str, Any]:
     """One level of an RFC 7386 merge: a null value removes the key, any other sets it."""
     merged = dict(target or {})
@@ -791,6 +897,10 @@ def add_credential_secrets(cluster: FakeCluster, annotations: dict[str, str] | N
         made["labels"] = {LABEL: "true"}
         if annotations:
             made["annotations"] = dict(annotations)
+    # The Claude sign-in's staging Secret, as the chart makes it with sign-in on: empty.
+    from sortyard.secrets.kubernetes import STAGING
+
+    cluster.add_secret(STAGING, {})
 
 
 def collect_delete(jobs: Any, name: str) -> None:

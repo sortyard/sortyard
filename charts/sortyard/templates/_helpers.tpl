@@ -198,6 +198,12 @@ effort-flag = {{ toJson . }}
 {{- end }}
 credentials = {{ toJson . }}
 {{- end }}
+{{- with $p.envFrom }}
+{{- if not (kindIs "slice" .) }}
+{{- fail (printf "kernel.worker.providers.%s.envFrom must be a list of Secret names" $name) }}
+{{- end }}
+env-from = {{ toJson . }}
+{{- end }}
 {{- with $p.credentialPaths }}
 credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not $first }},{{ end }} {{ toJson $kind }} = {{ toJson $path }}{{ $first = false }}{{ end }} }
 {{- end }}
@@ -289,4 +295,12 @@ so only the same entry twice overlaps).
       - key: {{ $key | toString | quote }}
         path: {{ $key | toString | quote }}
 {{- end }}
+{{- end -}}
+
+{{- /*
+The namespace credential values are kept in (R3: each value a Secret of its own, never
+modified; src/sortyard/secrets/kubernetes.py). Only the API and the kernel have rights there.
+*/ -}}
+{{- define "sortyard.credentials.namespace" -}}
+{{- .Values.kernel.credentials.namespace | default "sortyard-credentials" -}}
 {{- end -}}

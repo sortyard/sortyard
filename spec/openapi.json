@@ -19945,6 +19945,27 @@
                             "items": {
                               "$ref": "#/components/schemas/Credential"
                             }
+                          },
+                          "removed": {
+                            "type": "array",
+                            "description": "The credentials of this kind that were removed (R3: a removal leaves its slot as a tombstone, at a revision of its own), each with the revision a new write of that name gives as its `revision`: a write of a removed name that gives none, or another, is refused (409), so a late writer never re-creates a removed credential.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "revision"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -20066,6 +20087,12 @@
                       "minLength": 1
                     },
                     "x-sortyard-api-defined": true
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listCredentials, read with the value). Required to write a credential that is set (a rotation, a keeper's refresh) or was removed (the removed name's `revision` under `removed`): without it the write is refused (409 `revision_required`), so no writer takes the current revision afresh and no late write re-creates a removed credential. The write is a compare-and-set against it and is refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential never written.",
+                    "x-sortyard-api-defined": true
                   }
                 }
               }
@@ -20127,6 +20154,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "security": [
@@ -20161,7 +20191,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A sign-in of this credential is pending (reason `sign_in_pending`): its writer may still write the slot. Cancel the sign-in or poll it to its end, then remove the credential. Nothing was removed.",
+            "description": "Another workspace holds the credential's slot (reason `foreign_slot`), the removal gave a `revision` that is no longer the slot's (reason `stale_revision`), or gave none for a credential that holds a value (reason `revision_required`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20199,6 +20229,18 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
+        ],
+        "parameters": [
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The slot revision the remover read (the credential's `revision` in listCredentials or listSubscriptions). The removal is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote the credential since (R3). Required while the credential holds a value (409 `revision_required` without it), so a removal sent against an old listing never removes a value written since. A credential with no value yet that this workspace holds (a first sign-in under way) is removed with none: its tombstone refuses that sign-in's store and launch."
+          }
         ]
       }
     },
@@ -20338,6 +20380,13 @@
                                       "format": "date-time"
                                     }
                                   }
+                                },
+                                "revision": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "description": "The credential slot's revision (R3) as read with the value: what a removal (`removeCredential`'s `revision`) or a rotation of this value gives back."
                                 }
                               }
                             }
@@ -22743,6 +22792,34 @@
                               "string",
                               "null"
                             ]
+                          },
+                          "revision": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
+                          }
+                        }
+                      }
+                    },
+                    "removed": {
+                      "type": "array",
+                      "description": "The caller's removed personal credentials (tombstones, R3), each with the revision a new write of it gives as its `revision`.",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "revision"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 1
                           }
                         }
                       }
@@ -22850,6 +22927,12 @@
                       "minLength": 1
                     },
                     "x-sortyard-api-defined": true
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "x-sortyard-api-defined": true,
+                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listPersonalCredentials), or a removed one's (under `removed`). Required to write a credential that is set or was removed: without it the write is refused (409 `revision_required`). The write is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential never written."
                   }
                 }
               }
@@ -22915,6 +22998,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "revision": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
                     }
                   }
                 }
@@ -22979,6 +23069,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "revision": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The credential slot's revision (R3) as read with the value: what a rotation of it gives back as its `revision`. Null when the slot was never written."
                     }
                   }
                 }
@@ -23063,6 +23160,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "security": [
@@ -23080,6 +23180,18 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
+        ],
+        "parameters": [
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The slot revision the remover read (the credential's `revision` in listPersonalCredentials). Required while the credential holds a value (409 `revision_required` without it); refused (409 `stale_revision`) when anything wrote it since (R3)."
+          }
         ]
       }
     },
@@ -24031,6 +24143,13 @@
                 "format": "date-time"
               }
             }
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The credential slot's write revision (R3) as read with the listed value: what a rotation or a refresh of this value gives back as its `revision`. While another write of the slot is in flight it is the value's own (which that write makes stale), never one ahead of the value. Null when the slot was never written through the revision fence."
           }
         }
       },

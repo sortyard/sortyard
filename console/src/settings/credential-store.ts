@@ -15,6 +15,9 @@ export interface Credential {
   // Whether Jobs can run on it now: exhausted after a Job on it ran out of quota, until its
   // reset (SY-DEC-031). Absent from an API that predates it.
   capacity?: { state: "ok" | "exhausted"; until: string | null };
+  // The slot revision the listed value was written at (R3): a rotation gives it back, and is
+  // refused when anything wrote or removed the credential since. Absent from an older API.
+  revision?: number | null;
 }
 
 /** "out of quota until 3:40 PM" (viewer local time; the date too when it is not today), or
@@ -32,6 +35,22 @@ export interface CredentialKind {
   kind: string;
   keys: string[];
   credentials: Credential[];
+  // Names removed from this kind (R3: a removal leaves a tombstone at a revision of its own):
+  // a new write of one gives that revision, or the API refuses it. Absent from an older API.
+  removed?: { name: string; revision: number }[];
+}
+
+/** The revision a write of `name` gives (R3): a set credential's, as listed with its value (a
+ * rotation), or a removed name's (adding it again); undefined for a name never written. The
+ * API stores a typed name as its slug (`slugifyCredentialName`), so it is matched as stored. */
+export function heldRevision(kinds: CredentialKind[] | null, kind: string, name: string): number | undefined {
+  const entry = (kinds ?? []).find((k) => k.kind === kind);
+  if (!entry) return undefined;
+  const names = new Set([name, slugifyCredentialName(name)]);
+  const listed = entry.credentials.find((c) => names.has(c.name));
+  if (listed?.set && typeof listed.revision === "number") return listed.revision;
+  const removed = (entry.removed ?? []).find((r) => names.has(r.name));
+  return typeof removed?.revision === "number" ? removed.revision : undefined;
 }
 
 export interface Notice {
@@ -220,7 +239,12 @@ export function setCredential(workspaceId: string, kind: string, name: string, f
     workspaceId,
     kind,
     name,
-    () => apiSend<Credential>("PUT", path(workspaceId, kind, name), { files }),
+    () => {
+      // A rotation gives the revision of the value it replaces, as listed, and adding a removed
+      // name again gives its tombstone's (R3).
+      const revision = heldRevision(state.kinds, kind, name);
+      return apiSend<Credential>("PUT", path(workspaceId, kind, name), revision === undefined ? { files } : { files, revision });
+    },
     `Saved ${name}.`,
     "saved",
   );
@@ -233,7 +257,11 @@ export function removeCredential(workspaceId: string, kind: string, name: string
     kind,
     name,
     async () => {
-      await apiSend<undefined>("DELETE", path(workspaceId, kind, name));
+      // The removal gives the revision listed with the value it removes (R3): one sent
+      // against an old listing never removes a value written since.
+      const revision = heldRevision(state.kinds, kind, name);
+      const query = revision === undefined ? "" : `?revision=${revision}`;
+      await apiSend<undefined>("DELETE", `${path(workspaceId, kind, name)}${query}`);
       return null;
     },
     `Removed ${name}.`,
