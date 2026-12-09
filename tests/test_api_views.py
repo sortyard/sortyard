@@ -80,6 +80,17 @@ def components(doc: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def every_component(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The components of every updateComponents message, in order (a later message's component
+    with an id already declared replaces it, as the console applies it)."""
+    return [
+        c
+        for m in doc["a2ui"]
+        if "updateComponents" in m
+        for c in m["updateComponents"]["components"]
+    ]
+
+
 # --- the rules ------------------------------------------------------------------------------
 
 
@@ -1295,7 +1306,8 @@ def _bound_fields(spec_: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
                 yield from paths(v)
 
     out: list[tuple[str, str, list[str]]] = []
-    for c in components(spec_):
+    # Every updateComponents message: a later one can replace a shown component's bindings.
+    for c in every_component(spec_):
         out += [(c["id"], *split(p)) for p in paths(c)]
         if c["component"] == "Table":
             op, rows = split(c["rows"]["@path"])
@@ -1635,7 +1647,7 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
         for c in catalog["$defs"].values()
         if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
     }
-    shown = [c["component"] for c in components(spec_)]
+    shown = [c["component"] for c in every_component(spec_)]
     assert set(shown) <= names and {"Table", "Stat"} <= set(shown), shown
     # The bindings: listItemProjects, getItemThroughput and listItems, each a GET a viewer may call.
     ops = {"listItemProjects", "getItemThroughput", "listItems"}
@@ -1655,7 +1667,7 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     assert updates
     _check_bound_fields(spec_)
     # The projects table: each project's open items by state kind, rows linking to its overview.
-    by_id = {c["id"]: c for c in components(spec_)}
+    by_id = {c["id"]: c for c in every_component(spec_)}
     projects = by_id["projects"]
     assert projects["rows"] == {"@path": "/projects/items"}
     assert [c["key"] for c in projects["columns"]] == [
@@ -1669,7 +1681,15 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     assert projects["linkFields"] == [{"name": "project_id", "field": "project_id"}]
     # The tiles: merges today, and the oldest open item of each state kind.
     assert by_id["merged_today"]["value"] == {"@path": "/today/window/merged"}
+    # One tile per kind (a Card around a Column), so the item, its state and its age stay together.
+    tiles = [f"oldest_{kind}_tile" for kind in ("queue", "work", "need", "decision")]
+    assert by_id["tiles"]["children"] == ["merged_today", *tiles]
     for kind in ("queue", "work", "need", "decision"):
+        card = by_id[f"oldest_{kind}_tile"]
+        assert (card["component"], card["child"]) == ("Card", f"oldest_{kind}_group")
+        group = by_id[f"oldest_{kind}_group"]
+        assert group["component"] == "Column"
+        assert group["children"] == [f"oldest_{kind}", f"oldest_{kind}_age"]
         tile, age = by_id[f"oldest_{kind}"], by_id[f"oldest_{kind}_age"]
         assert tile["value"] == {"@path": f"/today/oldest_open/{kind}/item_id"}
         assert tile["delta"] == {"@path": f"/today/oldest_open/{kind}/state"}
@@ -1700,6 +1720,24 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     breaks("need", lambda c: c["linkFields"].append({"name": "o", "field": "owner"}))
     breaks("decision", lambda c: c.update(empty={"@path": "/decision/no_such_field"}))
 
+    # A later updateComponents message the catalog accepts is checked as the first is: one that
+    # replaces a shown tile or table with a field its read lacks is found.
+    def breaks_later(component: dict[str, Any], match: str) -> None:
+        doc = copy.deepcopy(spec_)
+        later = {"surfaceId": "overview", "components": [component]}
+        doc["a2ui"].append({"version": "1.0", "updateComponents": later})
+        assert views.errors(doc) == [], views.errors(doc)
+        with pytest.raises(AssertionError, match=match):
+            _check_bound_fields(doc)
+
+    merged = {**by_id["merged_today"], "value": {"@path": "/today/window/nonexistent"}}
+    breaks_later(merged, "merged_today.*nonexistent")
+    need = copy.deepcopy(by_id["need"])
+    need["columns"].append({"key": "owner", "header": "O", "kind": "text"})
+    breaks_later(need, "need.*owner")
+    age = {**by_id["oldest_work_age"], "value": {"@path": "/today/oldest_open/work/stale"}}
+    breaks_later(age, "oldest_work_age.*stale")
+
 
 @requires_postgres
 def test_overview_case_2_the_bound_reads_return_p_s_rows(overview_api: Api) -> None:
@@ -1711,7 +1749,7 @@ def test_overview_case_2_the_bound_reads_return_p_s_rows(overview_api: Api) -> N
         "/need": 200,
     }, {p: r.body for p, r in replies.items()}
     answers = {p: r.body for p, r in replies.items()}
-    by_id = {c["id"]: c for c in components(view["spec"])}
+    by_id = {c["id"]: c for c in every_component(view["spec"])}
 
     def rows(table: str) -> list[dict[str, Any]]:
         got = resolve(answers, by_id[table]["rows"]["@path"])

@@ -1046,7 +1046,6 @@ describe("the built-in delivery view", () => {
   });
 });
 
-
 // The built-in overview view (src/sortyard/console/views/overview.json, sy-console-view-overview):
 // opened at /overview/{project_id}, its four bindings fill the projects table, the tiles and the
 // tables of items awaiting a decision and waiting on a person.
@@ -1082,26 +1081,21 @@ describe("the built-in overview view", () => {
     "/v1/workspaces/ws-1/projects/p1/items?state_kind=need",
   ];
   const EMPTY = { projects: [], merged: 0, oldest: {}, items: [] };
-  function mockOverview(data: typeof SEEDED) {
-    // Each binding read the mock answers: the test waits for all four to be answered and read.
-    // Reads are kept by URL: the shell's project picker reads item-projects too, so that URL is
-    // answered twice (the picker's read and the binding's) before the view's data is all in.
-    const answered = new Map<string, Promise<unknown>[]>();
-    let current = "";
-    const reply = (body: unknown, status = 200) => {
-      const r = Response.json(body, { status });
-      answered.set(current, [...(answered.get(current) ?? []), r.clone().text()]);
-      return r;
-    };
+  type Data = typeof SEEDED;
+  // The API as the view reads it. `answer` changes what every later read returns; `answeredWith`
+  // lists the bound URLs answered with a given data set.
+  function mockOverview(first: Data) {
+    let data = first;
+    const answered: { url: string; data: Data }[] = [];
     const fn = mockApi(OVERVIEW_VIEW, (u) => {
-      current = u;
       if (u === "/v1/workspaces/ws-1/views/overview") return Response.json(OVERVIEW_VIEW);
       const url = new URL(u, "http://x");
       const q = url.searchParams;
-      if (url.pathname === "/v1/workspaces/ws-1/item-projects") return reply({ items: data.projects });
+      if (BOUND.includes(u)) answered.push({ url: u, data });
+      if (url.pathname === "/v1/workspaces/ws-1/item-projects") return Response.json({ items: data.projects });
       if (url.pathname === "/v1/workspaces/ws-1/item-throughput") {
-        if (q.get("project_id") !== "p1" || q.get("days") !== "1") return reply({ detail: "not the view's read" }, 403);
-        return reply({
+        if (q.get("project_id") !== "p1" || q.get("days") !== "1") return Response.json({ detail: "not the view's read" }, { status: 403 });
+        return Response.json({
           project_id: "p1", days: 1, window_start: "2026-12-09T00:00:00+00:00", computed_at: "2026-12-09T12:00:00+00:00",
           window: { merged: data.merged, merge_hours_median: null, merge_hours_p90: null },
           daily: [{ date: "2026-12-09", merged: data.merged, withdrawn: 0, escalations: 0, merge_hours_median: null, merge_hours_p90: null }],
@@ -1110,18 +1104,13 @@ describe("the built-in overview view", () => {
       }
       if (url.pathname === "/v1/workspaces/ws-1/projects/p1/items") {
         const kind = q.get("state_kind");
-        return reply({ items: data.items.filter((i) => kind === null || i.state_kind === kind), next_cursor: null });
+        return Response.json({ items: data.items.filter((i) => kind === null || i.state_kind === kind), next_cursor: null });
       }
       return undefined;
     });
-    const settled = async () => {
-      await waitFor(() => expect(BOUND.map((u) => answered.get(u)?.length ?? 0)).toEqual([2, 1, 1, 1]));
-      await act(async () => {
-        await Promise.all([...answered.values()].flat());
-        for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
-      });
-    };
-    return { fn, settled };
+    const answer = (next: Data) => void (data = next);
+    const answeredWith = (d: Data) => new Set(answered.filter((a) => a.data === d).map((a) => a.url));
+    return { fn, answer, answeredWith };
   }
   const cellsOf = (table: HTMLElement, header: string) => {
     const heads = within(table).getAllByRole("columnheader").map((h) => h.textContent ?? "");
@@ -1139,37 +1128,36 @@ describe("the built-in overview view", () => {
     need: "Oldest open item waiting on a person",
     decision: "Oldest open item awaiting a decision",
   };
-  const AGE = (kind: keyof typeof LABELS) => `Seconds in its state, oldest ${LABELS[kind].replace("Oldest open item ", "")}`;
-  function expectReads(fn: ReturnType<typeof mockApi>) {
-    for (const u of BOUND) expect(urls(fn)).toContain(u);
-  }
+  const AGE = "Seconds in its state";
+  // A kind's tile: the card holding its oldest item, that item's state and its age together.
+  const tile = (kind: keyof typeof LABELS) => {
+    const card = stat(LABELS[kind]).closest(".rounded-lg.border");
+    expect(card).not.toBeNull();
+    return card as HTMLElement;
+  };
+  const bodyRows = (table: HTMLElement) => within(table).getAllByRole("row").slice(1).map((r) => r.textContent);
 
-  test("/overview/{project_id} renders the projects' counts, the tiles and both tables, rows linking where stated", async () => {
-    const { fn, settled } = mockOverview(SEEDED);
-    history.replaceState(null, "", "/console/overview/p1");
-    const { container } = render(<App />);
-    expect(await screen.findByText("Open items by project")).toBeTruthy();
-    await waitFor(() => expect(screen.getAllByRole("table")).toHaveLength(3));
-    await settled();
-    expectReads(fn);
-    const [projects, decision, need] = screen.getAllByRole("table");
+  // What the seeded reads show once the console applied all four of them: every assertion names
+  // a value only its own read's answer carries, so this holds only after each was applied.
+  function expectSeeded() {
+    const tables = screen.getAllByRole("table");
+    expect(tables).toHaveLength(3);
+    const [projects, decision, need] = tables;
     expect(cellsOf(projects, "Project")).toEqual(["p1", "p2"]);
     expect(cellsOf(projects, "Queue")).toEqual(["3", "0"]);
     expect(cellsOf(projects, "Work")).toEqual(["2", "5"]);
     expect(cellsOf(projects, "Need")).toEqual(["1", "0"]);
     expect(cellsOf(projects, "Decision")).toEqual(["4", "0"]);
     expect(within(projects).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/overview/p1", "#/overview/p2"]);
-    // The tiles: today's merges, and each kind's oldest open item with its state and age.
+    // The tiles: today's merges, and each kind's oldest open item with its state and age, in one tile.
     expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)7");
     for (const [kind, id, state, age] of [
       ["queue", "Q-1", "admitted", "90000"],
       ["work", "W-1", "building", "43200"],
       ["need", "N-1", "escalated", "172800"],
       ["decision", "D-1", "decision", "259200"],
-    ] as const) {
-      expect(stat(LABELS[kind]).textContent).toBe(`${LABELS[kind]}${id}${state}`);
-      expect(stat(AGE(kind)).textContent).toBe(`${AGE(kind)}${age}`);
-    }
+    ] as const)
+      expect(tile(kind).textContent).toBe(`${LABELS[kind]}${id}${state}${AGE}${age}`);
     // The decision and need tables: the project's items of that kind, rows linking to the item.
     expect(cellsOf(decision, "Item")).toEqual(["D-1", "D-2"]);
     expect(cellsOf(decision, "Title")).toEqual(["Pick a design", "Choose a name"]);
@@ -1183,28 +1171,42 @@ describe("the built-in overview view", () => {
     expect(cellsOf(need, "Lane")).toEqual(["python"]);
     expect(cellsOf(need, "Entered")).toEqual(["2026-12-07T00:00:00Z"]);
     expect(within(need).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/N-1"]);
+  }
+
+  test("/overview/{project_id} renders the projects' counts, the tiles and both tables, rows linking where stated", async () => {
+    const { answeredWith } = mockOverview(SEEDED);
+    history.replaceState(null, "", "/console/overview/p1");
+    const { container } = render(<App />);
+    expect(await screen.findByText("Open items by project")).toBeTruthy();
+    // Waits until what is on screen is every seeded read applied (each value is its read's own).
+    await waitFor(expectSeeded);
+    expect([...answeredWith(SEEDED)].sort()).toEqual([...BOUND].sort());
     expect(screen.queryByRole("alert")).toBeNull();
     expect(container.textContent).not.toContain("W-1Being built");
   });
 
   test("with no data each table and each tile shows its empty state, not an error", async () => {
-    const { fn, settled } = mockOverview(EMPTY);
+    // The first reads answer the seeded data; every refresh after them answers no data. The
+    // empty states are then what the empty answers, once applied, show: the seeded rows and
+    // values they replace are gone, so no empty state can be the view before an answer landed.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { answer, answeredWith } = mockOverview(SEEDED);
     history.replaceState(null, "", "/console/overview/p1");
     const { container } = render(<App />);
-    expect(await screen.findByText("Open items by project")).toBeTruthy();
-    await settled();
-    expectReads(fn);
-    // After the reads settled: each table holds only its empty message.
-    const [projects, decision, need] = screen.getAllByRole("table");
-    expect(within(projects).getAllByRole("row").slice(1).map((r) => r.textContent)).toEqual(["No projects with items yet"]);
-    expect(within(decision).getAllByRole("row").slice(1).map((r) => r.textContent)).toEqual(["No items waiting on a decision"]);
-    expect(within(need).getAllByRole("row").slice(1).map((r) => r.textContent)).toEqual(["No items waiting on a person"]);
-    // Each tile: its label alone (nothing open of that kind), and no merge today.
-    expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)0");
-    for (const kind of ["queue", "work", "need", "decision"] as const) {
-      expect(stat(LABELS[kind]).textContent).toBe(LABELS[kind]);
-      expect(stat(AGE(kind)).textContent).toBe(AGE(kind));
-    }
+    await waitFor(expectSeeded);
+    answer(EMPTY);
+    // Every binding refreshes within 60 s (30 s for the tables, 60 s for the tiles).
+    await act(async () => void vi.advanceTimersByTime(60000));
+    await waitFor(() => {
+      expect([...answeredWith(EMPTY)].sort()).toEqual([...BOUND].sort());
+      const [projects, decision, need] = screen.getAllByRole("table");
+      expect(bodyRows(projects)).toEqual(["No projects with items yet"]);
+      expect(bodyRows(decision)).toEqual(["No items waiting on a decision"]);
+      expect(bodyRows(need)).toEqual(["No items waiting on a person"]);
+      // Each tile: its labels alone (nothing open of that kind), and no merge today.
+      expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)0");
+      for (const kind of ["queue", "work", "need", "decision"] as const) expect(tile(kind).textContent).toBe(`${LABELS[kind]}${AGE}`);
+    });
     expect(screen.queryByRole("alert")).toBeNull();
     expect(container.textContent).not.toMatch(/HTTP \d|unavailable|cannot be shown/i);
   });
