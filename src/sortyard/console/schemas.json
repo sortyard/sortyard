@@ -1476,8 +1476,8 @@
      "type": "object"
     },
     "RowRoute": {
-     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment.",
-     "pattern": "^/(overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*$",
+     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, or the item destination /items/{name}; each placeholder is filled from a row field (linkFields) as one percent-encoded path segment.",
+     "pattern": "^/((overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|items/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
      "type": "string"
     },
     "Stat": {

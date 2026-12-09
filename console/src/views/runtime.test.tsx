@@ -7,6 +7,7 @@ import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
+import RUNS from "../../../src/sortyard/console/views/runs.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 
@@ -507,5 +508,66 @@ describe("the runtime's rules", () => {
       expect(paths[path]?.get?.["x-sortyard-roles"]).toContain("viewer");
     }
     expect(() => bindingUrl({ path: "/p", operation: "getProject", params: { project_id: "p" } }, "w", {})).toThrow(/not an operation/);
+  });
+});
+
+// The built-in runs view (src/sortyard/console/views/runs.json, sy-console-view-runs), as the API
+// serves it: opened at its own route, its two listRuns bindings fill its tables.
+describe("the built-in runs view", () => {
+  const RUNS_VIEW = { ...RUNS, builtin: true };
+  const STAYS = [
+    { item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 2, entered_at: "2026-12-09T01:00:00Z", left_at: null, deadline: "2026-12-09T01:30:00Z" },
+  ];
+  const DAY = [...STAYS, { ...STAYS[0], sequence: 1, state: "admitted", owner: "kernel", dispatch: null, attempt: null, left_at: "2026-12-09T01:00:00Z", deadline: null }];
+  function mockRuns(open: unknown[], day: unknown[]) {
+    return mockApi(RUNS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/runs") return Response.json(RUNS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/runs?")) return undefined;
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      if (q.get("open") === "true") return Response.json({ items: open, next_cursor: null });
+      if (q.get("since")) return Response.json({ items: day, next_cursor: null });
+      return undefined;
+    });
+  }
+
+  test("/runs/{project_id} renders the open stays and the last day's, each row linking to its item", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-09T02:00:00Z"));
+    const fn = mockRuns(STAYS, DAY);
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    expect(await screen.findByText("Open stays")).toBeTruthy();
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[1]).getByText("admitted")).toBeTruthy();
+      return t;
+    });
+    const open = within(tables[0]);
+    for (const text of ["building", "worker", "4", "2", "2026-12-09T01:30:00Z"]) expect(open.getByText(text)).toBeTruthy();
+    expect(open.getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(within(tables[1]).getAllByText("BUILD-7").map((a) => a.closest("a")?.getAttribute("href"))).toEqual(["#/items/BUILD-7", "#/items/BUILD-7"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The last day is the day before the read, in the URL the console sends.
+    const reads = urls(fn).filter((u) => u.includes("/runs?"));
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true");
+    expect(reads).toContain(`/v1/workspaces/ws-1/runs?project_id=p1&since=${encodeURIComponent("2026-12-08T02:00:00.000Z")}`);
+  });
+
+  test("with no stays it shows the empty states, not an error", async () => {
+    mockRuns([], []);
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    expect(await screen.findByText("No open stays in this project")).toBeTruthy();
+    expect(await screen.findByText("No stays in the last day")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules, and {now-<hours>h} is filled at each read", () => {
+    expect(viewErrors(RUNS.spec)).toEqual([]);
+    const day = { path: "/d", operation: "listRuns", params: { project_id: "p", since: "{now-24h}" } };
+    expect(bindingUrl(day, "w", {}, () => Date.parse("2026-12-09T00:00:00Z"))).toBe("/v1/workspaces/w/runs?project_id=p&since=2026-12-08T00%3A00%3A00.000Z");
+    expect(() => bindingUrl({ ...day, params: { since: "{now-9000h}" } }, "w", {})).toThrow(BindingError);
   });
 });

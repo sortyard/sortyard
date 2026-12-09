@@ -9,6 +9,9 @@ import GET_OPERATIONS from "./get-operations.json";
 export const REFRESH_MIN_SECONDS = 5;
 const CATALOG = new Set(REGISTRY.map((e) => e.name));
 const PLACEHOLDER = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+/** A relative instant, "{now-24h}": that many hours before each read (sortyard/console/views.py NOW_AGO). */
+const NOW_AGO = /^\{now-([1-9][0-9]{0,3})h\}$/;
+const NOW_AGO_MAX_HOURS = 8760;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The template's parameter names, in order ("/projects/{project_id}" → ["project_id"]). */
@@ -123,17 +126,25 @@ export class BindingError extends Error {}
 
 /**
  * The URL a binding reads: its GET operation's path with the workspace and the binding's params
- * (literals, or "{name}" taken from the route parameters) filled in; params the path does not take
+ * (literals, "{name}" taken from the route parameters, or "{now-<hours>h}": that long before now)
+ * filled in; params the path does not take
  * go in the query string. Throws BindingError when the binding names no GET operation or a route
  * parameter the page does not have.
  */
-export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<string, string>): string {
+export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<string, string>, now: () => number = Date.now): string {
   const ops = GET_OPERATIONS as Record<string, string>;
   const template = Object.hasOwn(ops, b.operation) ? ops[b.operation] : undefined;
   if (!template) throw new BindingError(`${b.operation} is not an operation the console can read`);
   const values: Record<string, string> = { workspace_id: workspaceId };
   for (const [k, v] of Object.entries(b.params ?? {})) {
     if (k === "workspace_id") throw new BindingError("the workspace is never a binding parameter");
+    // "{now-<hours>h}" is filled at each read, so a refreshing binding keeps its window current.
+    const ago = typeof v === "string" ? NOW_AGO.exec(v)?.[1] : undefined;
+    if (ago !== undefined) {
+      if (Number(ago) > NOW_AGO_MAX_HOURS) throw new BindingError(`${v} is more than ${NOW_AGO_MAX_HOURS} hours`);
+      values[k] = new Date(now() - Number(ago) * 3_600_000).toISOString();
+      continue;
+    }
     const ref = typeof v === "string" ? PLACEHOLDER.exec(v)?.[1] : undefined;
     if (ref !== undefined && !Object.hasOwn(routeParams, ref)) throw new BindingError(`the route has no parameter ${ref}`);
     values[k] = ref !== undefined ? routeParams[ref] : String(v);
