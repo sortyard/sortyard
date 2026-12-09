@@ -9,6 +9,7 @@ import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
 import PICKUP from "../../../src/sortyard/console/views/pickup.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
+import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -833,5 +834,101 @@ describe("the built-in runs view", () => {
     const day = { path: "/d", operation: "listRuns", params: { project_id: "p", since: "{now-24h}" } };
     expect(bindingUrl(day, "w", {}, () => Date.parse("2026-12-09T00:00:00Z"))).toBe("/v1/workspaces/w/runs?project_id=p&since=2026-12-08T00%3A00%3A00.000Z");
     expect(() => bindingUrl({ ...day, params: { since: "{now-9000h}" } }, "w", {})).toThrow(BindingError);
+  });
+});
+
+
+// The built-in delivery view (src/sortyard/console/views/delivery.json, sy-console-view-delivery),
+// as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
+// getItemThroughput its chart of merges per day.
+describe("the built-in delivery view", () => {
+  const DELIVERY_VIEW = { ...DELIVERY, builtin: true };
+  const stay = (over: Record<string, unknown>) => ({
+    item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
+    dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
+  });
+  const MERGED = [
+    stay({ item_id: "SHIP-1", title: "Shipped change", sequence: 3, state: "merged", state_kind: "terminal", owner: null, entered_at: "2026-12-08T10:00:00Z" }),
+    stay({ item_id: "SHIP-2", title: "Another shipped change", sequence: 4, state: "merged", state_kind: "terminal", owner: null, entered_at: "2026-12-07T09:00:00Z" }),
+  ];
+  const OPEN = [stay({ item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 1, entered_at: "2026-12-09T01:00:00Z" })];
+  const daily = (merged: Record<string, number>) =>
+    Array.from({ length: 14 }, (_, i) => {
+      const date = `2026-12-${String(i + 1).padStart(2, "0")}`;
+      return { date, merged: merged[date] ?? 0, withdrawn: 0, escalations: 0, merge_hours_median: null, merge_hours_p90: null };
+    });
+  function mockDelivery(merged: unknown[], open: unknown[], days: unknown[]) {
+    return mockApi(DELIVERY_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/delivery") return Response.json(DELIVERY_VIEW);
+      const url = new URL(u, "http://x");
+      const q = url.searchParams;
+      if (url.pathname === "/v1/workspaces/ws-1/item-throughput") {
+        if (q.get("project_id") !== "p1" || q.get("days") !== "14") return Response.json({ detail: "not the view's read" }, { status: 403 });
+        return Response.json({ project_id: "p1", days: 14, window_start: "2026-12-01T00:00:00+00:00", computed_at: "2026-12-14T12:00:00+00:00", window: { merged: 0, merge_hours_median: null, merge_hours_p90: null }, daily: days, hours_by_state: {}, oldest_open: {} });
+      }
+      if (url.pathname !== "/v1/workspaces/ws-1/runs") return undefined;
+      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      if (q.get("state") === "merged") return Response.json({ items: merged, next_cursor: null });
+      if (q.get("open") === "true") return Response.json({ items: open, next_cursor: null });
+      return undefined;
+    });
+  }
+  const cellsOf = (table: HTMLElement, header: string) => {
+    const heads = within(table).getAllByRole("columnheader").map((h) => h.textContent ?? "");
+    const at = heads.findIndex((h) => h.includes(header));
+    expect(at).toBeGreaterThanOrEqual(0);
+    return within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => within(r).getAllByRole("cell")[at].textContent);
+  };
+
+  test("/delivery/{project_id} renders the merged items, the open stays and merges per day, rows linking to their items", async () => {
+    const fn = mockDelivery(MERGED, OPEN, daily({ "2026-12-07": 1, "2026-12-08": 1 }));
+    history.replaceState(null, "", "/console/delivery/p1");
+    const { container } = render(<App />);
+    expect(await screen.findByText("Merged items")).toBeTruthy();
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[0]).getByText("SHIP-2")).toBeTruthy();
+      expect(within(t[1]).getByText("BUILD-7")).toBeTruthy();
+      return t;
+    });
+    const [merged, open] = tables;
+    expect(cellsOf(merged, "Item")).toEqual(["SHIP-1", "SHIP-2"]);
+    expect(cellsOf(merged, "Title")).toEqual(["Shipped change", "Another shipped change"]);
+    expect(cellsOf(merged, "State")).toEqual(["merged", "merged"]);
+    expect(cellsOf(merged, "Merged at")).toEqual(["2026-12-08T10:00:00Z", "2026-12-07T09:00:00Z"]);
+    expect(cellsOf(open, "Item")).toEqual(["BUILD-7"]);
+    expect(cellsOf(open, "Title")).toEqual(["Being built"]);
+    expect(cellsOf(open, "State")).toEqual(["building"]);
+    expect(cellsOf(open, "Entered")).toEqual(["2026-12-09T01:00:00Z"]);
+    expect(within(merged).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/SHIP-1", "#/items/SHIP-2"]);
+    expect(within(open).getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    // The chart of merges per day draws one bar per day with a merge.
+    await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+    await waitFor(() => expect(container.querySelectorAll("path.recharts-rectangle").length).toBe(2));
+    expect(screen.getByText("Merged", { selector: "figcaption" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    const reads = urls(fn);
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&state=merged");
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true");
+    expect(reads).toContain("/v1/workspaces/ws-1/item-throughput?project_id=p1&days=14");
+  });
+
+  test("with no data each table shows its empty state, not an error", async () => {
+    mockDelivery([], [], []);
+    history.replaceState(null, "", "/console/delivery/p1");
+    const { container } = render(<App />);
+    expect(await screen.findByText("No merged items in this project")).toBeTruthy();
+    expect(await screen.findByText("No open stays in this project")).toBeTruthy();
+    await waitFor(() => expect(container.textContent).toContain("No data"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.querySelector(".recharts-bar")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(DELIVERY.spec)).toEqual([]);
   });
 });
