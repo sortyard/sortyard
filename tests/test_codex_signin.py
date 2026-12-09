@@ -25,16 +25,41 @@ import pytest
 
 from sortyard.api import auth
 from sortyard.lane.jobs import KubeJobs
-from sortyard.secrets.kubernetes import REVISION, KubernetesCredentialStore
+from sortyard.secrets import revision
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.fake_codex import ACCOUNT, EMAIL, FakeCodex
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
+from tests.test_api_credentials import removal
 
 pytestmark = requires_postgres
 
 START = "/credentials/byos/codex/sign-in"
-CODEX_SECRET = "sortyard-credential-byos-codex"
+
+
+def stored(api: Api, cluster: FakeCluster, name: str) -> str | None:
+    """The auth.json the Codex credential ``name`` holds now (R3): the value object its slot
+    points at in the database, read from the credentials namespace; None when it holds none."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT pointer FROM sortyard.credential_slot WHERE slot = %s",
+            [f"byos/codex/{name}"],
+        ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    value = cluster.credential_values[("secret", row[0])]
+    assert value["immutable"] is True
+    return base64.b64decode(value["data"]["auth.json"]).decode()
+
+
+def writer_of(api: Api, name: str) -> str | None:
+    """The writer that named itself on the slot's last write (a sign-in's flow id)."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT writer FROM sortyard.credential_slot WHERE slot = %s", [f"byos/codex/{name}"]
+        ).fetchone()
+    return None if row is None else row[0]
 
 
 @pytest.fixture(scope="module")
@@ -126,14 +151,14 @@ def test_a_sign_in_completes_on_poll_and_writes_auth_json_without_answering_a_to
     pending = poll(api, flow["flow_id"])
     assert pending.status == 200 and pending.body["state"] == "pending", pending.body
     assert pending.body["user_code"] == flow["user_code"]
-    assert "default.auth.json" not in cluster.get("secret", CODEX_SECRET).get("data", {})
+    assert stored(api, cluster, "default") is None
     # The person approves the code; the next poll exchanges the grant and writes auth.json.
     codex.approve(flow["user_code"])
     done = poll(api, flow["flow_id"])
     assert done.status == 200, done.body
     assert done.body["state"] == "complete" and done.body["reason"] == f"signed in as {EMAIL}"
     assert "user_code" not in done.body and "verification_url" not in done.body
-    written = json.loads(cluster.secret_value(CODEX_SECRET, "default.auth.json"))
+    written = json.loads(stored(api, cluster, "default") or "")
     (issued,) = codex.issued
     assert written["auth_mode"] == "chatgpt" and written["OPENAI_API_KEY"] is None
     assert written["tokens"] == {
@@ -271,12 +296,12 @@ def test_an_operator_signs_codex_in_and_removes_it(api: Api) -> None:
     codex.approve(started.body["user_code"])
     done = poll(api, flow, "operator")
     assert done.status == 200 and done.body["state"] == "complete", done.body
-    assert "op-codex.auth.json" in cluster.get("secret", CODEX_SECRET).get("data", {})
+    assert stored(api, cluster, "op-codex") is not None
     carries_no_token(api, started.body, pending.body, done.body)
     # The operator removes the subscription it signed in.
-    removed = api.ws("DELETE", "/credentials/byos/codex/op-codex", "operator")
+    removed = api.ws("DELETE", removal(api, "/credentials/byos/codex/op-codex"), "operator")
     assert removed.status == 204, removed.body
-    assert "op-codex.auth.json" not in cluster.get("secret", CODEX_SECRET).get("data", {})
+    assert stored(api, cluster, "op-codex") is None
     # And cancels a sign-in of its own.
     again = start(api, "op-codex", "operator")
     assert again.status == 201, again.body
@@ -288,17 +313,21 @@ def test_an_operator_signs_codex_in_and_removes_it(api: Api) -> None:
 def test_a_credential_set_another_way_is_unknown_and_a_newer_write_retires_the_sign_in_status(
     api: Api,
 ) -> None:
-    cluster, codex = fakes(api)
+    _, codex = fakes(api)
     # A credential the store holds that no sign-in here wrote: nothing is known of it.
     assert api.cluster is not None
     started = start(api, "rotated")
     codex.approve(started.body["user_code"])
     assert poll(api, started.body["flow_id"]).body["state"] == "complete"
-    # Rotated some other way later (a direct write with a newer stamp).
-    secret = cluster.objects[("secret", CODEX_SECRET)]
-    secret["metadata"]["labels"]["updated-at.sortyard.io/rotated"] = "4102444800"  # 2100
-    del secret["metadata"]["labels"][REVISION + "rotated"]
-    secret.setdefault("data", {})["rotated.auth.json"] = base64.b64encode(b"{}").decode()
+    # Rotated some other way later: a write of the credential through the API, with the
+    # revision listed (R3), by no sign-in.
+    (kind,) = [
+        k for k in api.ws("GET", "/credentials", "admin").body["kinds"] if k["kind"] == "byos/codex"
+    ]
+    (listed,) = [c for c in kind["credentials"] if c["name"] == "rotated"]
+    body = {"files": {"auth.json": "{}"}, "revision": listed["revision"]}
+    assert api.ws("PUT", "/credentials/byos/codex/rotated", "admin", body).status == 200
+    assert writer_of(api, "rotated") is None
     listed = api.ws("GET", "/subscriptions", "viewer").body
     (codex_item,) = [i for i in listed["items"] if i["provider"] == "codex"]
     (rotated,) = [c for c in codex_item["credentials"] if c["name"] == "rotated"]
@@ -343,9 +372,8 @@ def test_a_poll_that_wrote_the_credential_and_failed_is_finished_by_the_next_wit
         failed = api.ws("GET", f"{START}/{started.body['flow_id']}", "admin")
         assert failed.status == 500, failed.body
         assert len(codex.issued) == exchanges + 1
-        assert cluster.secret_value(CODEX_SECRET, "retry.auth.json")
-        labels = cluster.get("secret", CODEX_SECRET)["metadata"]["labels"]
-        assert labels[REVISION + "retry"] == started.body["flow_id"]
+        assert stored(api, cluster, "retry")
+        assert writer_of(api, "retry") == started.body["flow_id"]
         # The slot's owner committed with the flow, before the write: the rollback of the poll
         # that wrote it leaves the value the workspace's, for no other workspace to take.
         with api.db() as conn:
@@ -398,7 +426,18 @@ def test_a_rotation_within_the_second_retires_the_sign_in_status(api: Api) -> No
     (before,) = [c for c in codex_credentials(api) if c["name"] == "quick"]
     assert before["state"] == "valid" and before["signed_in_as"] == EMAIL
     client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-    KubernetesCredentialStore(client).put("byos/codex/quick", {"auth.json": b"{}"})
+    # A write of the store's own, the compare-and-set on the slot's revision (R3), at once.
+    with api.db() as conn:
+        held = revision.current(conn, "byos/codex/quick")
+        assert held is not None
+        revision.write(
+            conn,
+            KubernetesCredentialStore(client),
+            "byos/codex/quick",
+            WS,
+            held.revision,
+            {"auth.json": b"{}"},
+        )
     (after,) = [c for c in codex_credentials(api) if c["name"] == "quick"]
     assert after["state"] == "unknown" and after["signed_in_as"] is None, after
 
@@ -410,7 +449,7 @@ def test_an_incomplete_token_answer_fails_without_touching_a_working_credential(
     started = start(api, "keep")
     codex.approve(started.body["user_code"])
     assert polled(api, started.body["flow_id"])["state"] == "complete"
-    working = cluster.secret_value(CODEX_SECRET, "keep.auth.json")
+    working = stored(api, cluster, "keep")
     again = start(api, "keep")
     codex.approve(again.body["user_code"])
     codex.partial = True
@@ -419,7 +458,7 @@ def test_an_incomplete_token_answer_fails_without_touching_a_working_credential(
     finally:
         codex.partial = False
     assert failed["state"] == "failed" and "refresh token" in failed["reason"], failed
-    assert cluster.secret_value(CODEX_SECRET, "keep.auth.json") == working
+    assert stored(api, cluster, "keep") == working
 
 
 def test_a_cut_short_answer_keeps_the_flow_pending_and_a_kept_grant_is_exchanged_later(

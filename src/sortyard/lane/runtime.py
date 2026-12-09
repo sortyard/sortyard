@@ -238,6 +238,7 @@ def build(
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
+    resolved_run: worker.ResolvedRun | None = None,
     credential_use: worker.CredentialUse | None = None,
     worker_acts: worker.WorkerActs | None = None,
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
@@ -262,7 +263,9 @@ def build(
     made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
     (`worker.CredentialUse`); none: none recorded.
     `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
-    stay's run (`worker.WorkerActs`); none: none recorded."""
+    stay's run (`worker.WorkerActs`); none: none recorded.
+    `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -303,6 +306,7 @@ def build(
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
+        resolved=resolved_run,
         used=credential_use,
         acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),

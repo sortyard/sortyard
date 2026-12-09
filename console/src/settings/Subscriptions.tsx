@@ -389,7 +389,7 @@ function ProviderCard({
                 canEdit={canEdit && !flow && !starting}
                 onSignIn={() => void begin(c.name)}
                 onRemove={async () => {
-                  await remove(workspaceId, provider, c.name);
+                  await remove(workspaceId, provider, c.name, c.revision);
                   setRemoved((r) => new Set(r).add(c.name));
                   setOutcome({ ok: true, text: `Removed ${c.name}.` });
                   await reload();

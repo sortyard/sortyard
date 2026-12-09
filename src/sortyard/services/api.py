@@ -488,16 +488,29 @@ def sync_credentials(server: Server) -> bool:
     """Register the credential workspace's shared credentials the store holds in the resolver's
     registry (`credential_precedence.sync_shared`): those stored before it, or by a sign-in
     whose records were not finished. Each credential listing does it again; a store or a
-    database that does not answer now is logged and left to the next."""
+    database that does not answer now is logged and left to the next.
+
+    First, with a store that kept the earlier release's values (the kubernetes store's shared
+    Secrets), each is carried over to a value of its own, once (`revision.adopt`, R3): the
+    kernel does it too, but an installation with the API alone has no kernel, and its
+    credentials would read as not set until then."""
     workspace = server.config.credential_workspace
     if workspace is None:
         return False
     from sortyard import credential_precedence
+    from sortyard.secrets import revision
+    from sortyard.secrets.revision import Slots
 
     try:
         store_ = server.credential_store()
+        legacy = getattr(store_, "legacy", None)
+        names = getattr(store_, "legacy_names", None)
+        writers = getattr(store_, "legacy_writers", None)
+        if callable(legacy) and callable(names) and callable(writers):
+            revision.adopt(server.connect, store_, legacy, workspace, names, writers)
         with server.connect() as conn:
-            credential_precedence.sync_shared(conn, workspace, store_)
+            slots = Slots(store_, server.connect)
+            credential_precedence.sync_shared(conn, workspace, slots)
     except Exception as error:
         log.warning("the credential registry was not synced at start: %s", error)
         return False
