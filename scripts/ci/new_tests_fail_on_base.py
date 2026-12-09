@@ -81,7 +81,10 @@ def last(text: str) -> str:
 
 def check(base: str, head: str = "HEAD") -> tuple[bool, list[str]]:
     """Whether the change between `base` and `head` passes, and what was found."""
-    touched = [p for p in diff(base, head, "ACDMRT") if p.startswith(CODE)]
+    # Shipped code: under CODE and not a test file (console/ holds both code and Vitest files).
+    touched = [
+        p for p in diff(base, head, "ACDMRT") if p.startswith(CODE) and not matches(p, VITESTS)
+    ]
     added = diff(base, head, "AMR")
     pytests = [p for p in added if matches(p, PYTESTS)]
     vitests = [p for p in added if matches(p, VITESTS)]

@@ -186,6 +186,23 @@ def test_code_changed_with_no_test_fails_and_a_change_of_no_code_is_not_held(
     assert status == 0 and "touches no shipped code" in said, said
 
 
+def test_a_change_of_console_tests_alone_is_not_held_and_console_code_is(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Tests alone are not held, wherever the test file lives: a change of only a console Vitest
+    file (console/src/**/*.test.tsx) touches no shipped code, though console/ holds code (seen on
+    sortyard#314, 12-09: a strengthened chart test was held and could not pass). A change of
+    console code is still held."""
+    repo, base = repo_with_base(tmp_path)
+    change(repo, {"console/src/views/runtime.test.tsx": "it('draws', () => {});\n"})
+    status, said = judge(repo, base)
+    assert status == 0 and "touches no shipped code" in said, said
+    repo2, base2 = repo_with_base(tmp_path / "code")
+    change(repo2, {"console/src/views/runtime.ts": "export const x = 1;\n"})
+    status, said = judge(repo2, base2)
+    assert status == 1 and "no test file" in said, said
+
+
 def test_a_vitest_run_counts_only_a_test_that_failed_or_a_file_that_would_not_load(
     tmp_path: pathlib.Path,
 ) -> None:
