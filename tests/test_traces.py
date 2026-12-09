@@ -52,6 +52,13 @@ BUILD_STATS = {
     "cache_read_tokens": 40000,
     "max_turns": 40,
     "max_tool_calls": 200,
+    # The agent's shell commands by class, never their text (lead direction 2026-12-08).
+    "cmd_pytest_all_calls": 2,
+    "cmd_pytest_all_seconds": 610,
+    "cmd_pytest_files_calls": 5,
+    "cmd_pytest_files_seconds": 95,
+    "cmd_git_calls": 9,
+    "cmd_git_seconds": 3,
 }
 # What a stats file may hold beside its numbers, none of which may leave the Job.
 JUNK = {"note": SECRET, "cost_usd": 1.5, "cache_write_tokens": -1, "turns_left": 4}
