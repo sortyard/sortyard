@@ -181,30 +181,53 @@ const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } =>
  * page through next_cursor, so the data model holds every item, not the first page's. After
  * `maxPages` pages (MAX_PAGES unless the viewer asked for more) the answer keeps the last
  * next_cursor, which the page shows as rows not read, and from which the viewer can read on
- * (readMorePages).
+ * (readMorePages). `read.pages` counts the pages it read.
  */
-export async function readAllPages(url: string, get: (url: string) => Promise<unknown>, maxPages: number = MAX_PAGES): Promise<unknown> {
+export async function readAllPages(
+  url: string,
+  get: (url: string) => Promise<unknown>,
+  maxPages: number = MAX_PAGES,
+  read: { pages: number } = { pages: 0 },
+): Promise<unknown> {
   const first = await get(url);
   if (!isPage(first)) return first;
-  return readOn(url, get, first, [...first.items], first.next_cursor, maxPages - 1);
+  read.pages++;
+  return readOn(url, get, first, [...first.items], first.next_cursor, maxPages - 1, read);
 }
 
 /**
  * The answer `prev` (a list read at `url` that stopped at its page limit) with up to `maxPages`
  * more pages read on from its retained next_cursor, through the same GET read: its rows first,
- * then the new ones, and the last next_cursor kept again when the list goes on.
+ * then the new ones, and the last next_cursor kept again when the list goes on. `read.pages`
+ * counts the pages it read.
  */
-export async function readMorePages(url: string, get: (url: string) => Promise<unknown>, prev: unknown, maxPages: number = MAX_PAGES): Promise<unknown> {
+export async function readMorePages(
+  url: string,
+  get: (url: string) => Promise<unknown>,
+  prev: unknown,
+  maxPages: number = MAX_PAGES,
+  read: { pages: number } = { pages: 0 },
+): Promise<unknown> {
   if (!isPage(prev)) return prev;
-  return readOn(url, get, prev, [...prev.items], prev.next_cursor, maxPages);
+  return readOn(url, get, prev, [...prev.items], prev.next_cursor, maxPages, read);
 }
 
-async function readOn(url: string, get: (url: string) => Promise<unknown>, first: object, items: unknown[], next: unknown, pagesLeft: number): Promise<unknown> {
+async function readOn(
+  url: string,
+  get: (url: string) => Promise<unknown>,
+  first: object,
+  items: unknown[],
+  next: unknown,
+  pagesLeft: number,
+  // How many pages this call read (the caller's count of pages a refresh reads again).
+  read: { pages: number } = { pages: 0 },
+): Promise<unknown> {
   for (let left = pagesLeft; typeof next === "string" && next !== "" && left > 0; left--) {
     const page = await get(pageUrl(url, next));
     if (!isPage(page)) throw new BindingError("a later page of the list is not a list");
     items.push(...page.items);
     next = page.next_cursor;
+    read.pages++;
   }
   return { ...first, items, next_cursor: typeof next === "string" && next !== "" ? next : null };
 }
