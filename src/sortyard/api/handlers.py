@@ -172,8 +172,7 @@ def validate(model: type[models.Model], doc: Any, workspace_id: str) -> Doc:
     if violations:
         raise unprocessable("; ".join(violations), "schema")
     for key in ("id", "workspace_id"):
-        if not re.fullmatch(store.ID_PATTERN, str(doc.get(key, ""))):
-            raise unprocessable(f"{key} is not a valid id")
+        store.check_id(doc.get(key, ""), f"{key} is not a valid id")
     if doc["workspace_id"] != workspace_id:
         raise unprocessable("workspace_id must be the workspace in the path", "wrong_workspace")
     return decoded.to_dict()
@@ -1348,7 +1347,7 @@ def _preview_query(req: Request) -> tuple[str, str | None, int]:
     project_id = req.query.get("project_id")
     if project_id is None:
         raise store.bad_request("project_id is required")
-    if not re.fullmatch(store.ID_PATTERN, project_id):
+    if not store.is_id(project_id):
         raise store.bad_request("project_id is not an identifier")
     raw = req.query.get("claims", str(PREVIEW_CLAIMS))
     if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= PREVIEW_CLAIMS_MAX:
@@ -3235,10 +3234,10 @@ def amended_inputs(body: Doc) -> Doc:
             raise unprocessable("priority is out of range")
     if "blocked_by" in asked:
         links = asked["blocked_by"]
-        if not isinstance(links, list) or not all(
-            isinstance(each, str) and re.fullmatch(store.ID_PATTERN, each) for each in links
-        ):
+        if not isinstance(links, list):
             raise unprocessable("blocked_by must be a list of ids")
+        for each in links:
+            store.check_id(each, "blocked_by must be a list of ids")
         asked["blocked_by"] = sorted(set(links))
     return asked
 
@@ -3569,10 +3568,9 @@ def admission_request(body: Doc) -> AdmissionRequest:
             raise unprocessable(f"{key} must be a list of strings")
     if not isinstance(body["spec"], dict):
         raise unprocessable("spec must be an object")
-    if not re.fullmatch(store.ID_PATTERN, text["id"]):
-        raise unprocessable("id is not a valid id")
-    if not all(re.fullmatch(store.ID_PATTERN, each) for each in lists["blocked_by"]):
-        raise unprocessable("blocked_by must be a list of ids")
+    store.check_id(text["id"], "id is not a valid id")
+    for each in lists["blocked_by"]:
+        store.check_id(each, "blocked_by must be a list of ids")
     return text, lists, body["spec"]
 
 
@@ -3844,10 +3842,10 @@ def backlog_fields(body: Doc) -> Doc:
             fields[key] = value
     if "blocked_by" in body:
         value = body["blocked_by"]
-        if not isinstance(value, list) or not all(
-            isinstance(each, str) and re.fullmatch(store.ID_PATTERN, each) for each in value
-        ):
+        if not isinstance(value, list):
             raise unprocessable("blocked_by must be a list of ids")
+        for each in value:
+            store.check_id(each, "blocked_by must be a list of ids")
         fields["blocked_by"] = sorted(set(value))
     return fields
 
@@ -4009,7 +4007,8 @@ def create_backlog_entry(req: Request) -> Reply:
     required = ["id", "project_id", "title", "spec"]
     closed(body, {"id", "project_id", "source", *_BACKLOG_EDITABLE}, required)
     entry_id = non_empty_string(body, "id")
-    if not re.fullmatch(store.ID_PATTERN, entry_id) or not admission.ref_safe(entry_id):
+    store.check_id(entry_id, "id is not a valid item id")
+    if not admission.ref_safe(entry_id):
         raise unprocessable("id is not a valid item id")
     project_id = non_empty_string(body, "project_id")
     asked: Doc = {
@@ -4158,6 +4157,8 @@ def admit_backlog_entry(req: Request) -> Reply:
                 if key == "needs"
                 else f"{key} must be a non-empty string"
             )
+    # The entry's id is the item's: checked as admitItem's id before it is looked up.
+    store.check_id(req.params["backlog_entry_id"], "id is not a valid id")
     entry = load_entry(req, lock=True)
     if entry["state"] == "dropped":
         raise conflict("a dropped entry is not admitted", "state")
