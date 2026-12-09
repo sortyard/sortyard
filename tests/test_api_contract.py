@@ -255,6 +255,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "getEffectiveDefinition",
         "listDefinitionVersions",
         "getDefinitionVersion",
+        "getPickupPreview",
         "listRuns",
     ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
@@ -444,6 +445,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
     ("listProjectAsks", "grooming-agent", 200),
+    ("getPickupPreview", "viewer", 200),
     ("listItems", "viewer", 200),
     ("getItemThroughput", "conductor", 200),
     ("getItem", "conductor", 200),
