@@ -20,11 +20,17 @@ from typing import Any
 
 from tests.api_harness import WS, Response
 from tests.pg import requires_postgres
+from tests.runtime_harness import LANE as LANE_FILE
 from tests.runtime_harness import Service, World, drive, world
 
 pytestmark = requires_postgres
 
 LANE = "walwarden"
+#: A second lane, of one slot, on the same repository (CASE 2's grants across lanes).
+HARBOR = "harbor"
+HARBOR_FILE = LANE_FILE.replace(f'lane = "{LANE}"', f'lane = "{HARBOR}"').replace(
+    "slots = 2", "slots = 1"
+)
 
 
 def preview(w: World, query: str = "project_id=proj-a", role: str = "viewer") -> Response:
@@ -88,7 +94,8 @@ def records(w: World) -> dict[str, list[str]]:
 
 def run(scenario: Callable[[World, Service], Awaitable[None]], tmp_path: pathlib.Path) -> None:
     async def main() -> None:
-        async with world(tmp_path, adopted=None) as w:  # the shipped table
+        # The shipped table, and a second lane.
+        async with world(tmp_path, adopted=None, more_lanes={HARBOR: HARBOR_FILE}) as w:
             service = Service(w)
             try:
                 await scenario(w, service)
@@ -187,6 +194,21 @@ def test_case_1_the_preview_gives_each_queued_item_its_reason_and_the_slot_holde
         assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 0}]
         assert doc["next_claims"] == []
 
+        # E, admitted before F, is amended to wait on F: the preview keeps the project queue's
+        # order (link order: F before E), as getProjectQueue gives it.
+        admit(w, "E")
+        admit(w, "F")
+        await drive(w, service, queued(w, "E", "F"), "E and F queued")
+        body = {"reason": "E needs F", "blocked_by": ["F"]}
+        assert w.api.ws("POST", "/items/E/inputs", "operator", body).status == 200
+        doc = shown(w)
+        order = [q["item_id"] for q in doc["queue"]]
+        queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer")
+        assert queue.status == 200, queue.body
+        assert order == [q["id"] for q in queue.body["items"] if q["id"] in order]
+        assert order.index("F") < order.index("E")
+        assert ("E", "held-dependency", ["F"]) in reasons(doc)
+
     run(scenario, tmp_path)
 
 
@@ -205,16 +227,62 @@ def test_case_2_next_claims_are_the_order_the_scheduler_grants(tmp_path: pathlib
         await drive(w, service, lambda: len(slotted(w)) == len(before) + 2, "two grants")
         assert slotted(w)[len(before) :] == claims(doc)
 
-        # A slot is freed while A waits: A is eligible and the one claim, and is granted.
+        # A slot is freed while A and A2 wait: both are eligible (a slot is free, so neither
+        # is lane-full), A is the one claim, and is granted; then A2's lane is full.
         admit(w, "A")
-        await drive(w, service, queued(w, "A"), "A queued")
+        admit(w, "A2")
+        await drive(w, service, queued(w, "A", "A2"), "A and A2 queued")
         assert ("A", "lane-full", []) in reasons(shown(w))
         withdraw(w, "X")
         await wait(w, lambda: state(w, "X") == "withdrawn", "X withdrawn")
         doc = shown(w)
-        assert reasons(doc) == [("Z", "held-dependency", ["Y"]), ("A", "eligible", [])]
+        assert reasons(doc) == [  # link order: Z after Y, which holds a slot
+            ("A", "eligible", []),
+            ("A2", "eligible", []),
+            ("Z", "held-dependency", ["Y"]),
+        ]
+        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 1}]
         assert claims(doc) == ["A"]
         await drive(w, service, lambda: "A" in slotted(w), "A granted")
+        assert ("A2", "lane-full", []) in reasons(shown(w))
+
+    run(scenario, tmp_path)
+
+
+def test_case_2_next_claims_across_lanes_are_the_order_the_observer_gets_them_granted(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def scenario(w: World, service: Service) -> None:
+        # Both lanes full; then A1 and A2 queued on walwarden and B1, admitted after them, on
+        # harbor; then every slot is freed.
+        w.held |= {"H1"}
+        admit(w, "H1", lane=HARBOR)
+        await full_lane(w, service)
+        await drive(w, service, lambda: state(w, "H1") == "building", "H1 building")
+        admit(w, "A1")
+        admit(w, "A2")
+        admit(w, "B1", lane=HARBOR)
+        await drive(w, service, queued(w, "A1", "A2", "B1"), "A1, A2 and B1 queued")
+        for item in ("S1", "S2", "H1"):
+            withdraw(w, item)
+        await wait(
+            w,
+            lambda: state(w, "S1") == state(w, "S2") == state(w, "H1") == "withdrawn",
+            "S1, S2 and H1 withdrawn",
+        )
+        doc = shown(w)
+        assert doc["lanes"] == [
+            {"lane": HARBOR, "slots": 1, "free": 1},
+            {"lane": LANE, "slots": 2, "free": 2},
+        ]
+        # One pass asks in admission order: A1 is granted, then A2 (now first of its lane),
+        # then B1.
+        assert claims(doc) == ["A1", "A2", "B1"]
+        assert [c["lane"] for c in doc["next_claims"]] == [LANE, LANE, HARBOR]
+        assert claims(shown(w, f"project_id=proj-a&lane_id={HARBOR}")) == ["B1"]
+        before = slotted(w)
+        await drive(w, service, lambda: len(slotted(w)) == len(before) + 3, "three grants")
+        assert slotted(w)[len(before) :] == claims(doc)
 
     run(scenario, tmp_path)
 
@@ -225,9 +293,14 @@ def test_case_3_claims_bounds_the_next_claims(tmp_path: pathlib.Path) -> None:
         assert claims(shown(w)) == ["Y", "X"]
         assert claims(shown(w, "project_id=proj-a&claims=1")) == ["Y"]
         assert claims(shown(w, "project_id=proj-a&claims=50")) == ["Y", "X"]
-        for bad in ("0", "51", "-1", "ten", "1.5"):
+        for bad in ("0", "51", "-1", "ten", "1.5", ""):
             reply = preview(w, f"project_id=proj-a&claims={bad}")
             assert reply.status == 400, (bad, reply.status, reply.body)
+        # Malformed or empty parameters are refused, never echoed nor taken as omitted.
+        for query in ("project_id=bad%20id", "project_id=", "", "project_id=proj-a&lane_id="):
+            reply = preview(w, query)
+            assert reply.status == 400, (query, reply.status, reply.body)
+        assert preview(w, "project_id=proj-a&lane_id=no-such-lane").status == 404
 
     run(scenario, tmp_path)
 

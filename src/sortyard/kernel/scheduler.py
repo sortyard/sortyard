@@ -38,7 +38,7 @@ yet gets no reply; whoever observes open stays asks again (`sortyard.kernel.obse
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
@@ -62,7 +62,7 @@ FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
 def _ready(pinned: bool) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
     return (
-        "SELECT i.workspace_id, i.id, i.state_kind FROM sortyard.item AS i"
+        "SELECT i.workspace_id, i.id, i.state_kind, i.position FROM sortyard.item AS i"
         " JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
@@ -94,19 +94,51 @@ def free_slots(conn: Conn, lane: Lane) -> int:
     return max(0, lane.slots - int(held[0]))
 
 
-def ranking(conn: Conn, lane: Lane, merged: list[str]) -> list[tuple[str, str, str | None]]:
-    """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind)
-    that its free slots take, in the order they are granted (held-first, then admission
-    order). A ready item past the free slots is not in it. It writes nothing; the scheduler
-    grants the first of it to an item that asks, under the lane's lock, and the pickup preview
-    (getPickupPreview) shows it."""
+Key = tuple[str, str]  # (workspace, item)
+
+
+def ranking(conn: Conn, lane: Lane, merged: list[str]) -> list[tuple[str, str, str | None, int]]:
+    """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind,
+    admission position) that its free slots take, in the order they are granted (held-first,
+    then admission order). A ready item past the free slots is not in it. It writes nothing;
+    the scheduler grants the first of it to an item that asks, under the lane's lock, and the
+    pickup preview (getPickupPreview) shows it."""
     values = {
         "lane": lane.name,
         "merged": merged,
         "window": FIRST_RECORD_WINDOW,
         "free": free_slots(conn, lane),
     }
-    return [(row[0], row[1], row[2]) for row in conn.execute(_ready(pins_ready(conn)), values)]
+    rows = conn.execute(_ready(pins_ready(conn)), values)
+    return [(row[0], row[1], row[2], int(row[3])) for row in rows]
+
+
+def takes(ranked: Sequence[Key], key: Key) -> bool:
+    """Whether the scheduler grants `key` a slot when it asks, its lane ranked `ranked`: only
+    the first of the ranking is granted (held-first holds whichever asks first)."""
+    return bool(ranked) and (ranked[0][0], ranked[0][1]) == key
+
+
+def grant_order(ranked: Mapping[str, Sequence[Key]], asks: Sequence[Key]) -> list[Key]:
+    """The order in which passes of the observer get slots granted, as a read: each pass asks
+    for every item in `asks` order (the observer's: admission position, every lane together),
+    and the scheduler grants one that it `takes` from its lane's ranking. A grant takes the
+    item out of its lane's ranking and one of the lane's free slots, which the ranking was cut
+    to, and changes no held count, so the rest keep their order. Passes go on until one grants
+    nothing. It writes nothing; the pickup preview (getPickupPreview) shows it."""
+    left = {lane: [(key[0], key[1]) for key in keys] for lane, keys in ranked.items()}
+    lane_of = {key: lane for lane, keys in left.items() for key in keys}
+    order: list[Key] = []
+    granted = True
+    while granted:
+        granted = False
+        for asker in asks:
+            key = (asker[0], asker[1])
+            lane = lane_of.get(key)
+            if lane is not None and takes(left[lane], key):
+                order.append(left[lane].pop(0))
+                granted = True
+    return order
 
 
 def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
@@ -142,13 +174,11 @@ class Scheduler:
             if granted is not None:
                 return DISPATCHED
             ranked = ranking(conn, lane, self._merged)
-            keys = [row[:2] for row in ranked]
-            if (tenant, item) not in keys:
-                return None
+            keys = [(row[0], row[1]) for row in ranked]
             # Held-first holds whichever asks first: an item ranked after another ready one is
             # not dispatched, however many slots are free, and nothing is granted ahead of its
             # ask (a grant is a dispatch: one taken ahead would be dispatched out of order).
-            if keys.index((tenant, item)) > 0:
+            if not takes(keys, (tenant, item)):
                 return None
             grant(conn, tenant, item, lane.name)
         return DISPATCHED
