@@ -825,9 +825,10 @@ def _operation_spec(operation_id: str) -> dict[str, Any]:
 
 def _schema_at(schema: dict[str, Any], pointer: str) -> dict[str, Any] | None:
     """The response-schema node a data-model pointer below a binding names: object properties
-    by name, array items by index (or a Table's rows as a whole); None where it names no field."""
+    by name, array items by index; None where it names no field."""
     node = schema
-    for seg in [s for s in pointer.split("/") if s]:
+    for raw in [s for s in pointer.split("/") if s]:
+        seg = raw.replace("~1", "/").replace("~0", "~")
         if node.get("type") == "array":
             if not seg.isdigit():
                 return None
@@ -839,28 +840,53 @@ def _schema_at(schema: dict[str, Any], pointer: str) -> dict[str, Any] | None:
     return node
 
 
-def _chains_bound_fields(view: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """Every value the view shows: (binding operation, pointer below the binding, field)."""
-    bindings = {b["path"]: b["operation"] for b in view["spec"]["bindings"]}
-    out: list[tuple[str, str, str]] = []
+def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, str]]:
+    """Every {"@path": ...} at any depth of a component: (where it sits, the pointer)."""
+    if isinstance(value, dict):
+        if "@path" in value:
+            yield where, value["@path"]
+        for k, v in value.items():
+            if k != "@path":
+                yield from _path_bindings(v, f"{where}/{k}")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _path_bindings(v, f"{where}/{i}")
 
-    def split(pointer: str) -> tuple[str, str]:
+
+def _unbound_values(view: dict[str, Any]) -> list[str]:
+    """Every value the view shows that is not a field of its bound read's 200 response schema in
+    spec/openapi.json: each data-model path at any depth of any component (headers, empty
+    states, text, rows), and each Table's row fields (column keys and link fields) against the
+    items of the list its rows name. Empty when every shown value is a response field."""
+    bindings = {b["path"]: b["operation"] for b in view["spec"]["bindings"]}
+    problems: list[str] = []
+
+    def node_for(pointer: str) -> dict[str, Any] | None:
         for path, operation in bindings.items():
             if pointer == path or pointer.startswith(path + "/"):
-                return operation, pointer[len(path) :]
-        raise AssertionError(f"{pointer} is bound to no read")
+                response = _operation_spec(operation)["responses"]["200"]["content"]
+                return _schema_at(response["application/json"]["schema"], pointer[len(path) :])
+        return None
 
-    for c in components(view["spec"]):
-        for key, value in c.items():
-            if isinstance(value, dict) and "@path" in value and key != "rows":
-                op, below = split(value["@path"])
-                out.append((op, below, ""))
-        if c["component"] == "Table":
-            op, below = split(c["rows"]["@path"])
-            fields = [col["key"] for col in c["columns"]]
-            fields += [f["field"] for f in c.get("linkFields", [])]
-            out += [(op, below, f) for f in fields]
-    return out
+    for message in view["spec"]["a2ui"]:
+        for c in message.get("updateComponents", {}).get("components", []):
+            for where, pointer in _path_bindings(c, c["id"]):
+                if node_for(pointer) is None:
+                    problems.append(f"{where}: {pointer}")
+            if c["component"] != "Table":
+                continue
+            rows = node_for(c["rows"]["@path"])
+            if rows is None or rows.get("type") != "array":
+                problems.append(f"{c['id']}/rows: {c['rows']['@path']} is not a list")
+                continue
+            fields = rows["items"].get("properties", {})
+            for i, col in enumerate(c["columns"]):
+                if col["key"] not in fields:
+                    problems.append(f"{c['id']}/columns/{i}/key: {col['key']}")
+            for i, link in enumerate(c.get("linkFields", [])):
+                if link["field"] not in fields:
+                    problems.append(f"{c['id']}/linkFields/{i}/field: {link['field']}")
+    return problems
 
 
 @pytest.fixture
@@ -944,17 +970,8 @@ def test_case_1_the_chains_view_validates_and_binds_only_response_fields(
     ]
     assert "viewer" in permissions.OPERATIONS["listItems"].roles
     assert permissions.OPERATIONS["listItems"].method == "GET"
-    # Every bound value is a field of the read's 200 response schema in spec/openapi.json.
-    bound = _chains_bound_fields(view)
-    assert bound
-    for operation, below, field in bound:
-        response = _operation_spec(operation)["responses"]["200"]["content"]["application/json"]
-        node = _schema_at(response["schema"], below)
-        assert node is not None, (operation, below)
-        if field:
-            assert node.get("type") == "array", (operation, below)
-            assert field in node["items"]["properties"], (operation, below, field)
-    assert sorted({f for _, _, f in bound}) == ["entered_at", "id", "lane", "state", "title"]
+    # Every bound value, at any depth, is a field of the read's 200 response schema.
+    assert _unbound_values(view) == []
     # No owner or age: they are not fields of listItems.
     table = next(c for c in components(spec_) if c["component"] == "Table")
     assert [col["key"] for col in table["columns"]] == [
@@ -968,22 +985,27 @@ def test_case_1_the_chains_view_validates_and_binds_only_response_fields(
     assert table["route"] == "/items/{id}"
     assert table["linkFields"] == [{"name": "id", "field": "id"}]
     assert table["columns"][0]["kind"] == "link"
-    # The check catches a field the read lacks.
-    broken = copy.deepcopy(view)
-    next(c for c in components(broken["spec"]) if c["component"] == "Table")["columns"].append(
-        {"key": "owner", "header": "Owner", "kind": "text"}
+
+    # The check catches every value the read lacks, wherever in the view it is bound.
+    def broken(change: Any) -> list[str]:
+        doc = copy.deepcopy(view)
+        change(next(c for c in components(doc["spec"]) if c["component"] == "Table"), doc)
+        return _unbound_values(doc)
+
+    assert broken(lambda t, _: t["columns"].append({"key": "owner", "header": "O", "kind": "text"}))
+    assert broken(lambda t, _: t["columns"][1].update(header={"@path": "/work/missing"}))
+    assert broken(lambda t, _: t.update(empty={"@path": "/work/items/0/owner"}))
+    assert broken(lambda t, _: t["linkFields"][0].update(field="owner"))
+    assert broken(lambda t, _: t.update(rows={"@path": "/work/next_cursor"}))
+    assert broken(lambda t, _: t.update(rows={"@path": "/elsewhere/items"}))
+    assert broken(
+        lambda _, d: components(d["spec"]).append(
+            {"id": "x", "component": "Text", "text": {"@path": "/work/items/0/age"}}
+        )
     )
-    lacks = [
-        f
-        for op, below, f in _chains_bound_fields(broken)
-        if f
-        and f
-        not in _schema_at(
-            _operation_spec(op)["responses"]["200"]["content"]["application/json"]["schema"],
-            below,
-        )["items"]["properties"]  # type: ignore[index]
-    ]
-    assert lacks == ["owner"]
+    # A path that is a field (a row's title) passes, wherever it is bound.
+    title = {"@path": "/work/items/0/title"}
+    assert broken(lambda t, _: t["columns"][1].update(header=title)) == []
 
 
 @requires_postgres

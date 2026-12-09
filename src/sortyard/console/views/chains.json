@@ -21,7 +21,7 @@
                 {"key": "title", "header": "Title", "kind": "text"},
                 {"key": "state", "header": "State", "kind": "state"},
                 {"key": "lane", "header": "Lane", "kind": "text"},
-                {"key": "entered_at", "header": "In state", "kind": "age"}
+                {"key": "entered_at", "header": "Entered", "kind": "text"}
               ],
               "route": "/items/{id}",
               "linkFields": [{"name": "id", "field": "id"}],
