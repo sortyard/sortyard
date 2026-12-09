@@ -206,12 +206,17 @@ def test_up_in_an_existing_cluster_labels_its_namespace_and_installs_the_publish
     log.touch()
     record = f'echo "$(basename "$0") $*" >> {log}'
     stubs = {
-        # `get namespace` (is it there?) fails until a `create -f -`, whose input is recorded;
-        # then the label reads true. Every other call succeeds and prints nothing.
+        # `get namespace` (is it there?) is NotFound until a `create -f -`, whose input is
+        # recorded; then each reads its role. Every other call succeeds and prints nothing.
         "kubectl": f"""{record}
 case "$*" in
   *"create -f -"*) cat >> {log}; touch {tmp_path}/made ;;
-  *"get namespace"*jsonpath*) [ -e {tmp_path}/made ] && echo true ;;
+  *"get namespace"*jsonpath*)
+    [ -e {tmp_path}/made ] || {{ echo 'Error from server (NotFound): not found' >&2; exit 1; }}
+    case "$*" in
+      *"namespace sortyard-smoke-credentials "*) printf 'credentials|sortyard-smoke|u2' ;;
+      *) printf 'true||u1' ;;
+    esac ;;
   *"get namespace"*|*"get secret"*) exit 1 ;;
   # Whatever is piped in (a key, a manifest) is read to its end, as kubectl does; otherwise
   # the writer can meet a closed pipe and the script dies of SIGPIPE before the smoke test.
@@ -279,7 +284,9 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         f'echo "kubectl $*" >> {log}\n'
         f'case "$*" in *"delete --raw"*) cat >> {log}; echo >> {log} ;; esac\n'
         # As kubectl prints jsonpath: no final newline.
-        "printf 'true 1234-uid'"
+        'case "$*" in *"namespace sortyard-smoke-credentials "*)'
+        " printf 'credentials|sortyard-smoke|5678-uid' ;;"
+        " *) printf 'true||1234-uid' ;; esac"
     )
     (tmp_path / "labelled").mkdir()
     path = bare_path(tmp_path / "labelled", stubs)
@@ -290,7 +297,9 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         c.startswith("helm --kube-context some-cluster --namespace sortyard-smoke uninstall")
         for c in calls
     ), calls
-    (delete,) = [c for c in calls if " delete " in c]
+    # The replica's credential namespace (labelled as its store) is deleted first, the same way.
+    credentials, delete = [c for c in calls if " delete " in c]
+    assert "--raw /api/v1/namespaces/sortyard-smoke-credentials -f -" in credentials
     assert delete.startswith(
         "kubectl --context some-cluster --namespace sortyard-smoke delete "
         "--raw /api/v1/namespaces/sortyard-smoke -f -"
