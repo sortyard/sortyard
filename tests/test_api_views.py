@@ -968,6 +968,253 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_stays(
     assert own.status == 200 and [r["item_id"] for r in own.body["items"]] == ["ELSE"]
 
 
+# --- the chains view (sy-console-view-chains, owner intent I96) --------------------------------
+#
+# A user opens /chains/{project_id} in the console: it reads the built-in view through getView,
+# fills its one binding (listItems state_kind=work) from the route and reads it as the viewer.
+# Every value the view shows is named against listItems' response schema in spec/openapi.json.
+
+CHAINS_P, CHAINS_Q = "proj-ch", "proj-chq"
+
+
+def _operation_spec(operation_id: str) -> dict[str, Any]:
+    doc = json.loads((ROOT / "spec" / "openapi.json").read_text())
+    for methods in doc["paths"].values():
+        for method, op in methods.items():
+            if isinstance(op, dict) and op.get("operationId") == operation_id:
+                assert method == "get", operation_id
+                return op
+    raise AssertionError(f"no operation {operation_id}")
+
+
+def _schema_at(schema: dict[str, Any], pointer: str) -> dict[str, Any] | None:
+    """The response-schema node a data-model pointer below a binding names: object properties
+    by name, array items by index; None where it names no field."""
+    node = schema
+    for raw in [s for s in pointer.split("/") if s]:
+        seg = raw.replace("~1", "/").replace("~0", "~")
+        if node.get("type") == "array":
+            if not seg.isdigit():
+                return None
+            node = node["items"]
+        elif seg in node.get("properties", {}):
+            node = node["properties"][seg]
+        else:
+            return None
+    return node
+
+
+def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, str]]:
+    """Every {"@path": ...} at any depth of a component: (where it sits, the pointer)."""
+    if isinstance(value, dict):
+        if "@path" in value:
+            yield where, value["@path"]
+        for k, v in value.items():
+            if k != "@path":
+                yield from _path_bindings(v, f"{where}/{k}")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _path_bindings(v, f"{where}/{i}")
+
+
+def _unbound_values(view: dict[str, Any]) -> list[str]:
+    """Every value the view shows that is not a field of its bound read's 200 response schema in
+    spec/openapi.json: each data-model path at any depth of any component (headers, empty
+    states, text, rows), and each Table's row fields (column keys and link fields) against the
+    items of the list its rows name. Empty when every shown value is a response field."""
+    bindings = {b["path"]: b["operation"] for b in view["spec"]["bindings"]}
+    problems: list[str] = []
+
+    def node_for(pointer: str) -> dict[str, Any] | None:
+        for path, operation in bindings.items():
+            if pointer == path or pointer.startswith(path + "/"):
+                response = _operation_spec(operation)["responses"]["200"]["content"]
+                return _schema_at(response["application/json"]["schema"], pointer[len(path) :])
+        return None
+
+    for message in view["spec"]["a2ui"]:
+        for c in message.get("updateComponents", {}).get("components", []):
+            for where, pointer in _path_bindings(c, c["id"]):
+                if node_for(pointer) is None:
+                    problems.append(f"{where}: {pointer}")
+            if c["component"] != "Table":
+                continue
+            rows = node_for(c["rows"]["@path"])
+            if rows is None or rows.get("type") != "array":
+                problems.append(f"{c['id']}/rows: {c['rows']['@path']} is not a list")
+                continue
+            fields = rows["items"].get("properties", {})
+            for i, col in enumerate(c["columns"]):
+                if col["key"] not in fields:
+                    problems.append(f"{c['id']}/columns/{i}/key: {col['key']}")
+            for i, link in enumerate(c.get("linkFields", [])):
+                if link["field"] not in fields:
+                    problems.append(f"{c['id']}/linkFields/{i}/field: {link['field']}")
+    return problems
+
+
+@pytest.fixture
+def chains_api() -> Iterator[Api]:
+    """P holds BUILD (building, lane 'python'), FIX (fixing) and WAIT (admitted, in the queue);
+    Q holds ELSE (building). Viewers confined to P and to Q are 'p-viewer' and 'q-viewer'."""
+    from tests.verify_table import verify_table
+
+    for handle in running_api():
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        now = datetime.now(UTC)
+        seeded = (
+            ("BUILD", CHAINS_P, "Being built", ["admitted", "building"], "python"),
+            ("WAIT", CHAINS_P, "Waiting", ["admitted"], "python"),
+            ("FIX", CHAINS_P, "Being fixed", ["admitted", "building", "fixing"], "web"),
+            ("ELSE", CHAINS_Q, "Another project", ["admitted", "building"], "python"),
+        )
+        for item, project, title, states, lane in seeded:
+            books.create_item(tenant=WS, item=item, project=project, title=title)
+            with handle.db() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository,"
+                    " base, needs, spec, merged_states) VALUES (%s, %s, %s, 'o/r', 'main', '[]',"
+                    " '{}', %s)",
+                    (WS, item, lane, ["merged"]),
+                )
+            _record(books, item, states, now - timedelta(hours=2))
+        assert verify_table().state("building").kind == "work"
+        assert verify_table().state("fixing").kind == "work"
+        assert verify_table().state("admitted").kind == "queue"
+        for name, project in (("p-viewer", CHAINS_P), ("q-viewer", CHAINS_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+@requires_postgres
+def test_case_1_the_chains_view_validates_and_binds_only_response_fields(
+    chains_api: Api,
+) -> None:
+    # The built-in loader has it, and a viewer of P reads the same view through getView.
+    assert not any(e.startswith("chains.json") for e in views.builtin_errors())
+    got = chains_api.ws("GET", "/views/chains", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == views.builtin_views()["chains"]
+    assert (view["id"], view["builtin"]) == ("chains", True)
+    spec_ = view["spec"]
+    assert spec_["route"] == "/chains/{project_id}"
+    assert views.errors(spec_) == []
+    # Only catalog components.
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = {c["component"] for c in components(spec_)}
+    assert shown <= names and "Table" in shown, shown
+    # One binding: listItems of the route's project, items in work, which a viewer may call.
+    assert spec_["bindings"] == [
+        {
+            "path": "/work",
+            "operation": "listItems",
+            "params": {"project_id": "{project_id}", "state_kind": "work"},
+            "refresh_seconds": 30,
+        }
+    ]
+    assert "viewer" in permissions.OPERATIONS["listItems"].roles
+    assert permissions.OPERATIONS["listItems"].method == "GET"
+    # Every bound value, at any depth, is a field of the read's 200 response schema.
+    assert _unbound_values(view) == []
+    # No owner or age: they are not fields of listItems.
+    table = next(c for c in components(spec_) if c["component"] == "Table")
+    assert [col["key"] for col in table["columns"]] == [
+        "id",
+        "title",
+        "state",
+        "lane",
+        "entered_at",
+    ]
+    # Each row links to its item.
+    assert table["route"] == "/items/{id}"
+    assert table["linkFields"] == [{"name": "id", "field": "id"}]
+    assert table["columns"][0]["kind"] == "link"
+
+    # The check catches every value the read lacks, wherever in the view it is bound.
+    def broken(change: Any) -> list[str]:
+        doc = copy.deepcopy(view)
+        change(next(c for c in components(doc["spec"]) if c["component"] == "Table"), doc)
+        return _unbound_values(doc)
+
+    assert broken(lambda t, _: t["columns"].append({"key": "owner", "header": "O", "kind": "text"}))
+    assert broken(lambda t, _: t["columns"][1].update(header={"@path": "/work/missing"}))
+    assert broken(lambda t, _: t.update(empty={"@path": "/work/items/0/owner"}))
+    assert broken(lambda t, _: t["linkFields"][0].update(field="owner"))
+    assert broken(lambda t, _: t.update(rows={"@path": "/work/next_cursor"}))
+    assert broken(lambda t, _: t.update(rows={"@path": "/elsewhere/items"}))
+    assert broken(
+        lambda _, d: components(d["spec"]).append(
+            {"id": "x", "component": "Text", "text": {"@path": "/work/items/0/age"}}
+        )
+    )
+    # A path that is a field (a row's title) passes, wherever it is bound.
+    title = {"@path": "/work/items/0/title"}
+    assert broken(lambda t, _: t["columns"][1].update(header=title)) == []
+
+
+@requires_postgres
+def test_case_2_the_chains_view_s_bound_read_returns_p_s_items_in_work(chains_api: Api) -> None:
+    got = chains_api.ws("GET", "/views/chains", "p-viewer")
+    assert got.status == 200, got.body
+    data: dict[str, Any] = {}
+    now = datetime.now(UTC)
+    for b in got.body["spec"]["bindings"]:
+        reply = chains_api.ws("GET", _binding_path(b, {"project_id": CHAINS_P}, now), "p-viewer")
+        assert reply.status == 200, (b, reply.body)
+        data[b["path"].strip("/")] = reply.body
+    table = next(c for c in components(got.body["spec"]) if c["component"] == "Table")
+    rows = _resolve(data, table["rows"]["@path"])
+    keys = [col["key"] for col in table["columns"]]
+    shown = [{k: r[k] for k in keys} for r in rows]
+    # P's items in work, in creation order: not WAIT (in the queue), not Q's ELSE.
+    assert [(r["id"], r["title"], r["state"], r["lane"]) for r in shown] == [
+        ("BUILD", "Being built", "building", "python"),
+        ("FIX", "Being fixed", "fixing", "web"),
+    ]
+    for r in shown:
+        entered = datetime.fromisoformat(r["entered_at"])
+        assert now - timedelta(hours=3) < entered < now
+
+
+@requires_postgres
+def test_case_4_a_chains_viewer_of_another_project_gets_its_refusal_not_p_s_items(
+    chains_api: Api,
+) -> None:
+    got = chains_api.ws("GET", "/views/chains", "q-viewer")
+    assert got.status == 200, got.body
+    now = datetime.now(UTC)
+    refusal = chains_api.ws("GET", f"/projects/{CHAINS_P}/items", "q-viewer")
+    assert refusal.status == 403 and refusal.body["reason_code"] == "project_scope"
+    for b in got.body["spec"]["bindings"]:
+        reply = chains_api.ws("GET", _binding_path(b, {"project_id": CHAINS_P}, now), "q-viewer")
+        assert (reply.status, reply.body) == (403, refusal.body), b
+        assert "BUILD" not in json.dumps(reply.body) and "FIX" not in json.dumps(reply.body)
+    # Its own project it reads through the same view.
+    for b in got.body["spec"]["bindings"]:
+        own = chains_api.ws("GET", _binding_path(b, {"project_id": CHAINS_Q}, now), "q-viewer")
+        assert own.status == 200 and [r["id"] for r in own.body["items"]] == ["ELSE"]
+
+
 # --- the delivery view (sy-console-view-delivery, owner intent I96) -------------------------
 #
 # A user opens /delivery/{project_id}: the console reads the built-in view through getView and

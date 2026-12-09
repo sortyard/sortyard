@@ -9,6 +9,7 @@ import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
 import PICKUP from "../../../src/sortyard/console/views/pickup.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
+import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
@@ -837,6 +838,77 @@ describe("the built-in runs view", () => {
   });
 });
 
+// The built-in chains view (src/sortyard/console/views/chains.json, sy-console-view-chains), as the
+// API serves it: opened at /chains/{project_id}, its listItems state_kind=work binding fills its table.
+describe("the built-in chains view", () => {
+  const CHAINS_VIEW = { ...CHAINS, builtin: true };
+  const WORK = [
+    { id: "BUILD-7", title: "Being built", milestone_id: null, lane: "python", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
+    { id: "FIX-9", title: "Being fixed", milestone_id: null, lane: "web", repository: "o/r", state: "fixing", state_kind: "work", entered_at: "2026-12-08T02:00:00Z" },
+  ];
+  // Each listItems state_kind=work read of p1 answers the next of `answers` (the last one after).
+  function mockChains(...answers: unknown[][]) {
+    let reads = 0;
+    return mockApi(CHAINS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/chains") return Response.json(CHAINS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/")) return undefined;
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/p1/items?")) return Response.json({ detail: "wrong project" }, { status: 403 });
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("state_kind") !== "work") return Response.json({ detail: "not the work read" }, { status: 400 });
+      const items = answers[Math.min(reads++, answers.length - 1)];
+      return Response.json({ items, next_cursor: null });
+    });
+  }
+  // The table as a user reads it: each body row as {header: cell text}, by the header above it.
+  function tableRows(): Record<string, string>[] {
+    const [head, ...body] = within(screen.getByRole("table")).getAllByRole("row");
+    const headers = within(head).getAllByRole("columnheader").map((h) => h.textContent ?? "");
+    return body
+      .map((r) => within(r).queryAllByRole("cell").map((c) => c.textContent ?? ""))
+      .filter((cells) => cells.length === headers.length)
+      .map((cells) => Object.fromEntries(headers.map((h, i) => [h, cells[i]])));
+  }
+  const SHOWN = [
+    { Item: "BUILD-7", Title: "Being built", State: "building", Lane: "python", Entered: "2026-12-09T01:00:00Z" },
+    { Item: "FIX-9", Title: "Being fixed", State: "fixing", Lane: "web", Entered: "2026-12-08T02:00:00Z" },
+  ];
+
+  test("/chains/{project_id} renders the project's items in work, each row linking to its item", async () => {
+    const fn = mockChains(WORK);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    expect(await screen.findByText("Items in work")).toBeTruthy();
+    // Each item's values sit under their own headers, entered_at as the read gives it (not an age).
+    await waitFor(() => expect(tableRows()).toEqual(SHOWN));
+    const table = within(screen.getByRole("table"));
+    expect(table.getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(table.getByText("FIX-9").closest("a")?.getAttribute("href")).toBe("#/items/FIX-9");
+    expect(table.queryByText(/owner|age/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/projects/p1/items?state_kind=work");
+  });
+
+  test("with no items in work it shows the empty state, not an error", async () => {
+    // The first read answers the items; the refresh 30 s later answers none. The empty state is
+    // what the empty answer, once applied, shows: the rows it replaced are gone.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fn = mockChains(WORK, []);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    await waitFor(() => expect(tableRows()).toEqual(SHOWN));
+    expect(screen.queryByText("No items in work in this project")).toBeNull();
+    await act(async () => void vi.advanceTimersByTime(30000));
+    await waitFor(() => expect(screen.getByText("No items in work in this project")).toBeTruthy());
+    expect(urls(fn).filter((u) => u === "/v1/workspaces/ws-1/projects/p1/items?state_kind=work")).toHaveLength(2);
+    expect(tableRows()).toEqual([]);
+    expect(screen.queryByText("BUILD-7")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(CHAINS.spec)).toEqual([]);
+  });
+});
 
 // The built-in delivery view (src/sortyard/console/views/delivery.json, sy-console-view-delivery),
 // as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
