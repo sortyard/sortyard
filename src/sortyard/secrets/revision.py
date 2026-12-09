@@ -11,9 +11,15 @@ on the slot's row (`sortyard.credential_slot`, locked FOR UPDATE):
   the API reads it here, under the row's lock, in the transaction that writes;
 - the row's workspace, when it has one, must be the writer's: another workspace's write is
   refused at write time, whatever creation times or listings say;
-- the row's revision then moves up by one, before the store is written, in the same
-  transaction: a failed store write rolls the bump back, and no two writes of a slot cross,
-  since every one holds the row's lock while it writes.
+- the row's revision then moves up by one, and that bump is committed before the store is
+  written (given the database's connect callable): the store is not in the database's
+  transaction, so a store write that took effect is never left under an earlier revision by a
+  rollback. The value is then written in a transaction that holds the row's lock and finds it
+  still at the revision just committed, so no two writes of a slot cross.
+
+A Claude sign-in's start records the revision the slot was at when it was accepted (`observe`),
+and its launch is issued a revision only while the slot is still at it (`issue`'s expected). A
+slot's row is first made held by the workspace the registry says holds the value already there.
 
 A removal (`delete=True`) bumps the revision too and leaves the row as a tombstone (`deleted`,
 no workspace): it is never deleted, and its revision never goes down (a trigger refuses
@@ -66,12 +72,16 @@ def current(conn: Conn, slot: str) -> Slot | None:
 
 
 def _locked(conn: Conn, slot: str) -> Slot:
-    # A slot never written through here starts at revision 1, held by nobody (a value stored
-    # before migration 0030, or none at all).
+    # A slot never written through here starts at revision 1, held by the workspace the
+    # registry (`sortyard.model_credential`, one row per slot) says the value already there is
+    # (a value stored before migration 0030): never unowned while a workspace holds it, so
+    # another workspace's sign-in queued under an earlier release cannot claim it. With no
+    # registry row it is held by nobody.
     conn.execute(
         "INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, deleted)"
-        " VALUES (%s, 1, NULL, false) ON CONFLICT (slot) DO NOTHING",
-        [slot],
+        " VALUES (%s, 1, (SELECT workspace_id FROM sortyard.model_credential WHERE slot = %s),"
+        " false) ON CONFLICT (slot) DO NOTHING",
+        [slot, slot],
     )
     row = conn.execute(
         "SELECT slot, revision, workspace_id, deleted FROM sortyard.credential_slot"
@@ -79,6 +89,13 @@ def _locked(conn: Conn, slot: str) -> Slot:
         [slot],
     ).fetchone()
     return Slot(*row)
+
+
+def observe(conn: Conn, slot: str) -> int:
+    """The slot's revision as it is now (its row made first, owner seeded: `_locked`), in
+    ``conn``'s transaction: what a sign-in's start is accepted against. Its launch is issued a
+    revision only while the slot is still at this one (`issue`'s ``expected``)."""
+    return _locked(conn, slot).revision
 
 
 def _check_owner(found: Slot, workspace_id: str) -> None:
@@ -99,18 +116,26 @@ def _bump(conn: Conn, found: Slot, workspace_id: str | None, deleted: bool) -> i
     return int(row[0])
 
 
-def issue(conn: Conn, slot: str, workspace_id: str) -> int:
+def issue(conn: Conn, slot: str, workspace_id: str, expected: int | None = None) -> int:
     """Give a sign-in of ``workspace_id`` its revision of ``slot``, once, at its launch: the
     slot's revision moves up by one and is the sign-in's from now on; the slot is held by the
     workspace (Refused when another holds it). Any write after this one (a removal, a rotation,
-    another sign-in's issue) moves it again, and the sign-in's store is refused."""
+    another sign-in's issue) moves it again, and the sign-in's store is refused.
+
+    ``expected``: the revision the slot was at when the sign-in was accepted (`observe`, at its
+    start); the issue is refused unless the slot is still at it, so a start accepted before a
+    removal, a rotation or another workspace's write is never given a revision after it."""
     found = _locked(conn, slot)
+    if expected is not None and expected != found.revision:
+        raise Refused(
+            STALE.format(slot=slot, held=expected, current=found.revision), "stale_revision"
+        )
     _check_owner(found, workspace_id)
     return _bump(conn, found, workspace_id, found.deleted)
 
 
 def write(
-    conn: Conn,
+    conn: Conn | Callable[[], Any],
     slot: str,
     workspace_id: str,
     held: int | None,
@@ -119,13 +144,51 @@ def write(
     delete: bool = False,
 ) -> tuple[T, int]:
     """Write ``slot`` by ``store_write`` as a compare-and-set against ``held`` (None: the
-    writer's revision is the one read here, under the lock), in ``conn``'s transaction: the
-    answer of the store write and the slot's new revision. Refused (nothing written) when
-    ``held`` is not the slot's revision or another workspace holds the slot. ``delete``: a
-    removal, which leaves a tombstone."""
-    found = _locked(conn, slot)
+    writer's revision is the one read here, under the lock): the answer of the store write and
+    the slot's new revision. Refused (nothing written) when ``held`` is not the slot's revision
+    or another workspace holds the slot. ``delete``: a removal, which leaves a tombstone.
+
+    The store (a Kubernetes Secret) is not in the database's transaction: a store write that
+    took effect stays when a transaction around it rolls back. So the compare-and-set and its
+    bump are committed before the value is written, on a connection of their own (``conn`` is
+    the database's connect callable), and the value is written in a second transaction that
+    holds the slot's row locked and finds it still at the revision the first committed (else
+    Refused: another write came first). Whatever the caller's transaction does after, every
+    holder of an earlier revision is refused from the moment the value can be there. A plain
+    connection (tests, a caller with no connect) does both in its own transaction."""
+    if not callable(conn) or hasattr(conn, "execute"):
+        found = _locked(conn, slot)
+        _check(found, slot, workspace_id, held)
+        new = _bump(conn, found, None if delete else workspace_id, delete)
+        return store_write(), new
+    connect = conn
+    with connect() as own, own.transaction():
+        found = _locked(own, slot)
+        _check(found, slot, workspace_id, held)
+        new = _bump(own, found, None if delete else workspace_id, delete)
+    with connect() as own, own.transaction():
+        now = _locked(own, slot)
+        if now.revision != new:
+            raise Refused(STALE.format(slot=slot, held=new, current=now.revision), "stale_revision")
+        return store_write(), new
+
+
+def _check(found: Slot, slot: str, workspace_id: str, held: int | None) -> None:
     if held is not None and held != found.revision:
         raise Refused(STALE.format(slot=slot, held=held, current=found.revision), "stale_revision")
     _check_owner(found, workspace_id)
-    new = _bump(conn, found, None if delete else workspace_id, delete)
-    return store_write(), new
+
+
+def refresh(
+    connect: Conn | Callable[[], Any],
+    slot: str,
+    workspace_id: str,
+    held: int,
+    store_write: Callable[[], T],
+) -> tuple[T, int]:
+    """A keeper's refresh of ``slot``: the revision it read when the refresh began (``held``,
+    required) and its workspace, compare-and-set at the write (`write`). Refused when anything
+    wrote or removed the slot since, or another workspace holds it."""
+    if not isinstance(held, int) or isinstance(held, bool) or held < 1:
+        raise Refused(STALE.format(slot=slot, held=held, current="?"), "stale_revision")
+    return write(connect, slot, workspace_id, held, store_write)

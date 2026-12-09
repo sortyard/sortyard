@@ -38,3 +38,17 @@ CREATE TRIGGER credential_slot_monotonic BEFORE UPDATE OR DELETE ON sortyard.cre
 -- The revision a sign-in flow was given, once, at its launch (Claude: by the kernel service
 -- before it creates the Job; Codex: when the API starts the flow).
 ALTER TABLE sortyard.sign_in_flow ADD COLUMN revision bigint;
+
+-- The revision a Claude sign-in's slot was at when its start was accepted (by the API, under
+-- the slot's lock): the kernel service issues the flow its revision only while the slot is
+-- still at this one (`revision.issue`'s expected), so a start accepted before a removal, a
+-- rotation or another workspace's write never gets a revision after it. A flow started under
+-- an earlier release has none and is never issued one: it is started again.
+ALTER TABLE sortyard.sign_in_flow ADD COLUMN start_revision bigint;
+
+-- Every slot the registry already holds starts here held by the registry's workspace (a value
+-- stored before this migration): a sign-in of another workspace is refused at its issue.
+INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, deleted)
+SELECT slot, 1, workspace_id, false FROM sortyard.model_credential
+WHERE slot ~ '^[a-z]+/[a-z]+/[a-z0-9][a-z0-9-]*$'
+ON CONFLICT (slot) DO NOTHING;

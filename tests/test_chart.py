@@ -1760,7 +1760,7 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     tmp_path: pathlib.Path,
 ) -> None:
     """With kernel.signIn.image: the channel Secret, the sign-in Job's service account whose
-    Role reaches only the channel (get, patch) and the Claude credential (patch), the API's
+    Role reaches only the channel (get, patch) and the staging Secret (patch), the API's
     Role on the channel too (and still no Job rights), and the kernel told the image and the
     account. Without it: none of that."""
     for namespace in ("", "lanes"):
@@ -1785,10 +1785,20 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
             {
                 "apiGroups": [""],
                 "resources": ["secrets"],
-                "resourceNames": ["sortyard-credential-byos-claude"],
+                "resourceNames": ["sortyard-sign-in-claude-staged"],
                 "verbs": ["patch"],
             },
         ]
+        # The Job stages its token apart from every credential Secret (R3): no credential
+        # Secret is any rule's.
+        assert not [
+            name
+            for rule in role["rules"]
+            for name in rule["resourceNames"]
+            if name.startswith("sortyard-credential-")
+        ]
+        staging = on[("Secret", "sortyard-sign-in-claude-staged")]
+        assert staging["metadata"]["namespace"] == where and "data" not in staging
         binding = on[("RoleBinding", "sy-sortyard-sign-in")]
         assert binding["subjects"] == [
             {"kind": "ServiceAccount", "name": "sy-sortyard-sign-in", "namespace": where}

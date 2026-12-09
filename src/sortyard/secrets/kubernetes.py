@@ -15,8 +15,9 @@ them to null, and other names in the Secret are untouched. The fence of every wr
 slot's revision in the database (R3, `sortyard.secrets.revision`): a write is made only inside
 its compare-and-set. Each merge patch carries the resourceVersion of the Secret read just before
 it too, so a request that lands late, after anything else was written there, is refused rather
-than restoring what it carried (`_patch`). A sign-in Job never writes a slot: it stages its
-token (`stage`), which the kernel service stores under the compare-and-set.
+than restoring what it carried (`_patch`). A sign-in Job never writes a slot, nor may its account
+patch any credential Secret: it stages its token in the staging Secret (`stage`, `STAGING`),
+which the kernel service stores under the compare-and-set.
 
 A merge patch is not an apply and carries no annotation, so no `last-applied-configuration`
 copy of a value is ever made. Every call but `read` asks for metadata only
@@ -34,6 +35,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import time
 from collections.abc import Callable, Mapping
@@ -64,25 +66,33 @@ GENERATION = "generation.sortyard.io/"
 SEALED = "sealed.sortyard.io/"
 SEAL_FILE = "sortyard-seal"
 # A sign-in Job's token, staged (R3): the Job may not write a slot itself, since its write
-# could not be a compare-and-set on the slot's revision in the database. It stages the token
-# under `<name>.sortyard-staged` (one JSON document: its flow, the revision it was given at
-# launch and the files), and the kernel service stores it (`sign_in_launcher`) only as a
-# compare-and-set against that revision (`sortyard.secrets.revision.write`), then clears it.
-# A worker mounts a credential by its keys alone, so a staged token is never mounted.
-STAGED_FILE = "sortyard-staged"
+# could not be a compare-and-set on the slot's revision in the database. It stages the token in
+# a Secret of its own (`STAGING`), apart from every credential Secret: the Job's account may
+# patch that Secret alone and no credential Secret, so no Job (of this image or an earlier one,
+# whatever its flow's state) can write a live credential. Each flow stages under its own key
+# (its flow id: one JSON document holding the slot, the flow, the revision it was given at
+# launch and the files), so a late stage of one flow never overwrites another's. The kernel
+# service stores it (`sign_in_launcher`) only as a compare-and-set against that revision
+# (`sortyard.secrets.revision.write`), then clears it. No worker mounts the staging Secret.
+STAGING = "sortyard-sign-in-claude-staged"
+STAGED_FILE = "sortyard-staged"  # the key an earlier release staged under, in a credential Secret
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
+_FLOW_KEY = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 
 @dataclass(frozen=True)
 class Staged:
-    """A sign-in Job's staged token (`STAGED_FILE`): the slot, the flow, the revision the Job
-    was given (0 when the document is unreadable: never current) and the files."""
+    """A sign-in Job's staged token (`STAGING`): the slot, the flow, the revision the Job
+    was given (0 when the document is unreadable: never current), the files, and the key and
+    Secret it was staged under."""
 
     slot: str
     flow: str
     revision: int
     files: dict[str, bytes]
     raw: str
+    key: str = ""
+    secret: str = STAGING
 
 
 class KubernetesCredentialStore:
@@ -182,59 +192,69 @@ class KubernetesCredentialStore:
         return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
 
     def stage(self, slot: str, files: dict[str, bytes], flow: str, revision: int) -> None:
-        """A sign-in Job's token for ``slot`` (`STAGED_FILE`), with the flow it serves and the
-        revision it was given at launch: one merge patch of one data key (the Job may not read
-        the Secret). It is not a write of the slot: the kernel service stores it, or refuses
-        it, by the slot's revision in the database."""
-        kind, name = split(slot)
+        """A sign-in Job's token for ``slot``, with the flow it serves and the revision it was
+        given at launch, under the flow's own key of the staging Secret (`STAGING`): one merge
+        patch of one data key (the Job may not read the Secret, nor write any credential
+        Secret). It is not a write of the slot: the kernel service stores it, or refuses it,
+        by the slot's revision in the database."""
+        kind, _ = split(slot)
         if set(files) != set(keys_of(kind)):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
+        if not _FLOW_KEY.fullmatch(flow):
+            raise ValueError("a sign-in flow id is letters, digits and dashes")
         document = json.dumps(
             {
+                "slot": slot,
                 "flow": flow,
                 "revision": revision,
                 "files": {k: base64.b64encode(v).decode() for k, v in files.items()},
             }
         )
-        patch = {
-            "data": {data_key(name, STAGED_FILE): base64.b64encode(document.encode()).decode()}
-        }
-        path = f"{self._path}/{secret_name(kind)}"
+        patch = {"data": {flow: base64.b64encode(document.encode()).decode()}}
+        path = f"{self._path}/{STAGING}"
         if (
             self._call("PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH)
             is None
         ):
-            raise CredentialStoreError(f"credential Secret {secret_name(kind)} does not exist")
+            raise CredentialStoreError(f"the sign-in staging Secret {STAGING} does not exist")
 
     def staged(self, kind: str) -> list[Staged]:
-        """The sign-in tokens staged in ``kind``'s Secret (kernel-side; it reads the data)."""
-        found = self._call("GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
-        suffix = "." + STAGED_FILE
+        """The sign-in tokens of ``kind`` staged (kernel-side; it reads the data): each flow's
+        in the staging Secret, and any an earlier release staged in the credential Secret."""
         out: list[Staged] = []
+        found = self._call("GET", f"{self._path}/{STAGING}", absent=404) or {}
         for key, raw in sorted((found.get("data") or {}).items()):
-            if not key.endswith(suffix) or not raw:
+            if not raw:
                 continue
-            name = key.removesuffix(suffix)
             try:
                 doc = json.loads(base64.b64decode(raw))
                 files = {k: base64.b64decode(v) for k, v in doc["files"].items()}
-                held = int(doc["revision"])
-                flow = str(doc["flow"])
+                held, flow, slot = int(doc["revision"]), str(doc["flow"]), str(doc["slot"])
+                if flow != key or split(slot)[0] != kind:
+                    if split(slot)[0] != kind and flow == key:
+                        continue  # another kind's
+                    raise ValueError(key)
             except (ValueError, KeyError, TypeError, AttributeError):
-                files, held, flow = {}, 0, ""
-            out.append(Staged(f"{kind}/{name}", flow, held, files, raw))
+                files, held, flow, slot = {}, 0, key, f"{kind}/{key.lower()}"[:80]
+            out.append(Staged(slot, flow, held, files, raw, key, STAGING))
+        legacy = self._call("GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
+        suffix = "." + STAGED_FILE
+        for key, raw in sorted((legacy.get("data") or {}).items()):
+            if key.endswith(suffix) and raw:
+                # An earlier release's: never stored (its revision is no flow's here); cleared.
+                name = key.removesuffix(suffix)
+                out.append(Staged(f"{kind}/{name}", "", 0, {}, raw, key, secret_name(kind)))
         return out
 
     def unstage(self, staged: Staged) -> None:
-        """Clear ``staged``, only while the Secret still holds that very document (a JSON patch
-        that tests it first): a token staged since is left for its own turn."""
-        kind, name = split(staged.slot)
-        key = "/data/" + data_key(name, STAGED_FILE).replace("~", "~0").replace("/", "~1")
+        """Clear ``staged``, only while its Secret still holds that very document (a JSON patch
+        that tests it first): a token staged since under that key is left for its own turn."""
+        key = "/data/" + staged.key.replace("~", "~0").replace("/", "~1")
         ops = [{"op": "test", "path": key, "value": staged.raw}, {"op": "remove", "path": key}]
         try:
             self._client._call(
                 "PATCH",
-                f"{self._path}/{secret_name(kind)}",
+                f"{self._path}/{staged.secret}",
                 ops,
                 absent=(404, 422),
                 accept=METADATA_ONLY,

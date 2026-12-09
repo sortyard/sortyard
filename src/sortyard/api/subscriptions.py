@@ -268,6 +268,14 @@ def start_codex_sign_in(req: Request) -> Reply:
     except CodexError as error:
         raise ApiError(503, "Service Unavailable", str(error), "provider") from None
     flow_id = "codex-" + secrets.token_hex(12)
+    # The locks every credential write takes, in their one order (the registry's, shared; the
+    # slot's advisory lock; then the slot's revision row), before the revision row is locked
+    # here: a rotation or a removal takes them in this order too, so neither waits on the other
+    # holding the next one.
+    credential_precedence.lock_for_write(req.conn)
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:byos/codex/{name}",)
+    )
     # The flow's revision of its slot, given once, here (R3): its store is a compare-and-set
     # against it, refused once anything else wrote or removed the slot since.
     given = _issue(req, f"byos/codex/{name}")
@@ -324,6 +332,14 @@ def poll_codex_sign_in(req: Request) -> Reply:
         if (taken := _not_shared(req, creds.store, slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
             return Reply(200, _view(_end(req, flow, "failed", reason), url))
+        # Read again under the slot's lock: a removal or rotation since leaves nothing.
+        try:
+            still = creds.store.describe(slot).get("revision") == flow
+        except CredentialStoreError as error:
+            raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+        if not still or not _holds_flow_write(req, slot, row):
+            reason = "the credential was removed or written again before this sign-in finished"
+            return Reply(200, _view(_end(req, flow, "failed", reason), url))
         return Reply(200, _view(_complete(req, row, slot, None), url))
     try:
         if row["authorization_code"] is None:
@@ -359,7 +375,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
         # transaction: refused, or failed in the store, it moves nothing.
         with req.conn.transaction():
             slot_revision.write(
-                req.conn,
+                req.connect or req.conn,
                 slot,
                 req.workspace_id,
                 row["revision"] or 0,  # a flow given none holds no revision: refused
@@ -372,6 +388,21 @@ def poll_codex_sign_in(req: Request) -> Reply:
         reason = f"signed in, but the credential store refused the write: {error}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     return Reply(200, _view(_complete(req, row, slot, claims), url))
+
+
+def _holds_flow_write(req: Request, slot: str, row: Doc) -> bool:
+    """Whether the slot's revision in the database is still the one this flow's own write
+    moved it to (the revision it was given, plus one) and not a tombstone: nothing wrote or
+    removed the slot since (R3). Read under the slot's lock."""
+    found = slot_revision.current(req.conn, slot)
+    given = row.get("revision")
+    return (
+        found is not None
+        and given is not None
+        and not found.deleted
+        and found.revision == given + 1
+        and found.workspace_id == req.workspace_id
+    )
 
 
 def _issue(req: Request, slot: str) -> int:
@@ -428,7 +459,8 @@ def cancel_codex_sign_in(req: Request) -> Reply:
 # image, and the API holds no rights on Jobs: the API records the flow and asks for it on the
 # channel Secret, the kernel service starts the sign-in Job (services/sign_in_launcher.py), and
 # the Job (services/claude_signin.py) reports the URL there, takes the code from there, and
-# writes the token to the credential store itself. The token never passes through the API. One
+# stages the token, which the kernel service stores under the slot's revision (R3). The token
+# never passes through the API. One
 # Claude flow at a time in a release, since there is one channel.
 
 #: A setup-token is valid for a year (the legacy record of what the CLI mints).
@@ -524,10 +556,17 @@ def start_claude_sign_in(req: Request) -> Reply:
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
     assert row is not None
-    # The Job writes the store directly, later: the slot is the workspace's from now on, so no
-    # other workspace takes it before the Job's write lands (SY-DEC-028 (3)).
+    # The kernel service stores the Job's token later: the slot is the workspace's from now on,
+    # so no other workspace takes it before that write lands (SY-DEC-028 (3)).
     credential_precedence.reserve_shared(
         req.conn, req.workspace_id, f"byos/claude/{name}", claude_store
+    )
+    # The slot's revision this start is accepted against, read under the slot's lock (R3): the
+    # kernel service issues the flow its revision only while the slot is still at it, so a
+    # removal, rotation or other write that lands before the launch refuses the flow's launch.
+    req.conn.execute(
+        "UPDATE sortyard.sign_in_flow SET start_revision = %s WHERE flow_id = %s",
+        (slot_revision.observe(req.conn, f"byos/claude/{name}"), flow_id),
     )
     try:
         # The channel is taken only while no Job serves it: a cancelled flow's Job holds it
@@ -573,6 +612,12 @@ def poll_claude_sign_in(req: Request) -> Reply:
     if stored is not None:
         if (taken := _not_shared(req, _claude_store(req), slot)) is not None:
             reason = f"signed in, but the credential is not the workspace's: {taken}"
+            return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+        # Read again under the slot's lock (`_not_shared` took it): a removal or a rotation
+        # that committed since the read above leaves nothing of this flow's to complete.
+        stored = _stored_at(req, slot, row["flow_id"])
+        if stored is None or not _holds_flow_write(req, slot, row):
+            reason = "the credential was removed or written again before this sign-in finished"
             return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
         credential_precedence.register_shared(req.conn, req.workspace_id, slot)
         record_status(

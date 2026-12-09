@@ -8,7 +8,8 @@ worker namespace, reads the channel's metadata every pass and:
 - for a `requested` flow, creates the Job `sortyard-sign-in-<flow>` from the sign-in image
   (SORTYARD_SIGN_IN_IMAGE: a worker image that holds the claude CLI) under the sign-in service
   account (SORTYARD_SIGN_IN_SERVICE_ACCOUNT, which may get and patch the channel and patch the
-  byos/claude credential Secret, nothing else) and marks the flow `starting`;
+  staging Secret `sortyard-sign-in-claude-staged`, and no credential Secret) and marks the
+  flow `starting`;
 - for a `cancelled` flow, deletes its Job and marks it `stopped`;
 - for a flow whose Job ended without saying how (its deadline, an eviction), marks it
   `failed`;
@@ -247,17 +248,20 @@ class SignInLauncher:
         already, or another workspace holds the slot."""
         with self._connect() as conn, conn.transaction():
             row = conn.execute(
-                "SELECT workspace_id, revision FROM sortyard.sign_in_flow"
-                " WHERE flow_id = %s AND provider = 'claude' AND state = 'pending' FOR UPDATE",
-                [flow],
+                "SELECT workspace_id, revision, start_revision FROM sortyard.sign_in_flow"
+                " WHERE flow_id = %s AND provider = 'claude' AND state = 'pending'"
+                " AND 'byos/claude/' || name = %s FOR UPDATE",
+                [flow, slot],
             ).fetchone()
-            if row is None or row[1] is not None:
+            if row is None or row[1] is not None or row[2] is None:
                 raise revision.Refused(
-                    "this sign-in is not pending, or was given its revision already: start the"
-                    " sign-in again",
+                    "this sign-in is not pending, was given its revision already, or was"
+                    " started under an earlier release: start the sign-in again",
                     "stale_revision",
                 )
-            given = revision.issue(conn, slot, row[0])
+            # Bound to the slot as its start was accepted (`start_revision`, read under the
+            # slot's lock by the API): a removal, rotation or any other write since refuses it.
+            given = revision.issue(conn, slot, row[0], expected=row[2])
             conn.execute(
                 "UPDATE sortyard.sign_in_flow SET revision = %s WHERE flow_id = %s"
                 " AND revision IS NULL",
@@ -276,26 +280,28 @@ class SignInLauncher:
         for entry in staged:
             refused: str | None = None
             try:
-                with self._connect() as conn, conn.transaction():
+                with self._connect() as conn:
                     row = conn.execute(
                         "SELECT workspace_id, revision FROM sortyard.sign_in_flow"
                         " WHERE flow_id = %s AND provider = 'claude'"
                         " AND 'byos/claude/' || name = %s",
                         [entry.flow, entry.slot],
                     ).fetchone()
-                    given = row[1] if row is not None else None
-                    if row is None or given is None or given != entry.revision:
-                        raise revision.Refused(
-                            "the token carries a revision its sign-in was not given: refused",
-                            "stale_revision",
-                        )
-                    revision.write(
-                        conn,
-                        entry.slot,
-                        row[0],
-                        entry.revision,
-                        functools.partial(store.put, entry.slot, entry.files, revision=entry.flow),
+                given = row[1] if row is not None else None
+                if row is None or given is None or given != entry.revision:
+                    raise revision.Refused(
+                        "the token carries a revision its sign-in was not given: refused",
+                        "stale_revision",
                     )
+                # Committed before the value is written (`revision.write` on the connect
+                # callable): no rollback leaves the revision the token held current.
+                revision.write(
+                    self._connect,
+                    entry.slot,
+                    row[0],
+                    entry.revision,
+                    functools.partial(store.put, entry.slot, entry.files, revision=entry.flow),
+                )
             except revision.Refused as error:
                 refused = str(error)
             except CredentialStoreError as error:

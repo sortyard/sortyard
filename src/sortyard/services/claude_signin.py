@@ -12,10 +12,11 @@ time):
   as metadata only;
 - the API writes the person's code into the Secret's data (`code`, state `verifying`); the Job
   reads it, clears it, and types it into the CLI;
-- the token the CLI prints, read only as a whole line, is staged in the credential store's
-  Secret (`KubernetesCredentialStore.stage`, `byos/claude/<name>`'s staged key, with its flow
-  and the revision it holds): never into an annotation, a log line, the termination message or
-  anything the API reads.
+- the token the CLI prints, read only as a whole line, is staged in the staging Secret
+  (`KubernetesCredentialStore.stage`, `sortyard-sign-in-claude-staged`, under the flow's own
+  key, with its slot and the revision it holds; the Job's account may write no credential
+  Secret): never into an annotation, a log line, the termination message or anything the API
+  reads.
 
 Every write to the channel, by the API, the kernel service or the Job, is conditional (`swap`):
 on what the channel says (its flow and state) and on the version read, so writes never cross.

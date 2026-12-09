@@ -701,3 +701,7 @@ def add_credential_secrets(cluster: FakeCluster, annotations: dict[str, str] | N
         made["labels"] = {LABEL: "true"}
         if annotations:
             made["annotations"] = dict(annotations)
+    # The Claude sign-in's staging Secret, as the chart makes it with sign-in on: empty.
+    from sortyard.secrets.kubernetes import STAGING
+
+    cluster.add_secret(STAGING, {})

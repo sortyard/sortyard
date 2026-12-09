@@ -164,6 +164,8 @@ def _entry(
         "updated_by": writers.get(f"{kind}/{name}"),
         "status": found.get("status"),
         "capacity": capacity_of((out or {}).get(f"{kind}/{name}")),
+        # The slot's write revision (R3): what a refresh begun now gives back to be fenced by.
+        "revision": found.get("slot_revision"),
     }
 
 
@@ -186,9 +188,19 @@ def list_credentials(req: Request) -> Reply:
     _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
     # Neither a personal credential nor another workspace's is this workspace's to see.
     foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, every)
+    revisions = dict(
+        req.conn.execute(
+            "SELECT slot, revision FROM sortyard.credential_slot WHERE slot = ANY(%s)",
+            (list(every),),
+        ).fetchall()
+    )
     kinds = []
     for kind in KINDS:
-        shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in foreign]
+        shared = [
+            {**f, "slot_revision": revisions.get(f"{kind}/{f['name']}")}
+            for f in listed[kind]
+            if f.get("set") and f"{kind}/{f['name']}" not in foreign
+        ]
         entries = [_entry(kind, f, writers, out) for f in shared]
         kinds.append({"kind": kind, "keys": list(keys_of(kind)), "credentials": entries})
     return Reply(200, {"kinds": kinds})
@@ -204,8 +216,17 @@ def set_credential(req: Request) -> Reply:
     body = object_body(req)
     # The problems below never echo what was sent: a misplaced value (as a property name, too)
     # would land in them.
-    if set(body) != {"files"}:
-        raise unprocessable('the body must be {"files": {...}} and nothing else', "credential_body")
+    if set(body) - {"revision"} != {"files"}:
+        raise unprocessable(
+            'the body must be {"files": {...}} and, for a refresh, "revision"', "credential_body"
+        )
+    # A refresh (a keeper's) gives the slot revision it read when it began (R3): its write is a
+    # compare-and-set against that revision, refused (409 stale_revision) when anything wrote
+    # or removed the slot since. A person's own write gives none: it is fenced by the revision
+    # read under the slot's lock as it writes.
+    held = body.get("revision")
+    if "revision" in body and (not isinstance(held, int) or isinstance(held, bool) or held < 1):
+        raise unprocessable("revision must be the slot's revision, an integer", "credential_body")
     files = body["files"]
     keys = keys_of(kind)
     if not isinstance(files, dict) or set(files) != set(keys):
@@ -253,12 +274,13 @@ def set_credential(req: Request) -> Reply:
     # The resolver's registry (sortyard.credential_precedence): a workspace-shared credential.
     credential_precedence.register_shared(req.conn, req.workspace_id, slot)
     # The write is a compare-and-set on the slot's revision (R3), in this transaction.
-    written, _ = fenced(
+    written, now = fenced(
         req,
         slot,
         lambda: _call(lambda: credentials.put(slot, {k: v.encode() for k, v in files.items()})),
+        held=held,
     )
-    found = {"name": name, **written}
+    found = {"name": name, **written, "slot_revision": now}
     return Reply(200 if existed else 201, _entry(kind, found, {slot: req.actor}))
 
 
@@ -310,14 +332,21 @@ def remove_credential(req: Request) -> Reply:
 
 
 def fenced(
-    req: Request, slot: str, store_write: Callable[[], Any], *, delete: bool = False
+    req: Request,
+    slot: str,
+    store_write: Callable[[], Any],
+    *,
+    delete: bool = False,
+    held: int | None = None,
 ) -> tuple[Any, int]:
-    """A write of ``slot`` from the API, as a compare-and-set on its revision (R3) in the
-    request's transaction (`sortyard.secrets.revision.write`): 409 when another workspace
-    holds the slot."""
+    """A write of ``slot`` from the API, as a compare-and-set on its revision (R3,
+    `sortyard.secrets.revision.write`), committed before the value is written (on a connection
+    of its own: a rollback of the request after the store write never leaves an earlier
+    revision current): 409 when another workspace holds the slot, or ``held`` (a refresh's) is
+    not the slot's revision."""
     try:
         return slot_revision.write(
-            req.conn, slot, req.workspace_id, None, store_write, delete=delete
+            req.connect or req.conn, slot, req.workspace_id, held, store_write, delete=delete
         )
     except slot_revision.Refused as refused:
         raise store.conflict(str(refused), refused.code) from None

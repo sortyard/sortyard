@@ -25,6 +25,7 @@ Codex fakes.
 
 from __future__ import annotations
 
+import base64
 import json
 import pathlib
 import sys
@@ -37,8 +38,8 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
-from sortyard.lane.jobs import JobsError, KubeJobs
-from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
+from sortyard.secrets.kubernetes import STAGING, KubernetesCredentialStore
 from sortyard.services.claude_signin import CHANNEL, Channel, notes_of, swap
 from sortyard.services.sign_in_launcher import job_name
 from tests.api_harness import OTHER_WS, WS, Api, running_api
@@ -73,8 +74,16 @@ def _stored(api: Api, name: str) -> bytes | None:
 
 
 def _staged(api: Api, name: str) -> bool:
+    """Whether a token for ``name`` is staged, in the staging Secret or the credential one."""
     data = cluster_of(api).get("secret", CLAUDE_SECRET).get("data") or {}
-    return f"{name}.sortyard-staged" in data
+    if f"{name}.sortyard-staged" in data:
+        return True
+    staging = cluster_of(api).get("secret", STAGING).get("data") or {}
+    return any(
+        json.loads(base64.b64decode(raw))["slot"] == f"byos/claude/{name}"
+        for raw in staging.values()
+        if raw
+    )
 
 
 def _slot(api: Api, slot: str) -> tuple[int, str | None, bool] | None:
@@ -138,7 +147,7 @@ def _late_store(api: Api, flow: str, name: str, held: int, token: bytes) -> None
 
 
 class _HeldWrite:
-    """A sign-in Job's client whose PATCH of the Claude credential Secret (its staged token) is
+    """A sign-in Job's client whose PATCH of the staging Secret (its staged token) is
     held in flight: the request (as sent) is kept, the Job waits until `go`, then its client
     times out. The cluster gets the request only when `land` sends it, late, as it was sent."""
 
@@ -152,7 +161,7 @@ class _HeldWrite:
 
         class Held(KubeJobs):
             def _call(self, method: str, path: str, body: Any = None, **kw: Any) -> Any:
-                if method == "PATCH" and path.endswith(f"/secrets/{CLAUDE_SECRET}"):
+                if method == "PATCH" and path.endswith(f"/secrets/{STAGING}"):
                     held.sent.append((path, body, kw))
                     held.arrived.set()
                     held.go.wait(30)
@@ -170,11 +179,16 @@ class _HeldWrite:
 def _run_held_job(api: Api, held: _HeldWrite, flow: str, name: str) -> Any:
     """The sign-in Job (claude_signin.run) against the fake CLI, on `held`'s client, holding
     the revision the kernel service gave it (its Job's environment)."""
+    return _run_job_on(api, held.client(), flow, name)
+
+
+def _run_job_on(api: Api, jobs: Any, flow: str, name: str) -> Any:
+    """The sign-in Job (claude_signin.run) against the fake CLI, on the client ``jobs``, holding
+    the revision the kernel service gave it (its Job's environment); no kernel pass after it."""
     from sortyard.services import claude_signin
     from tests import fake_claude_cli
 
     ended: list[Any] = []
-    jobs = held.client()
     given = given_revision(cluster_of(api), flow)
 
     def job() -> None:
@@ -431,9 +445,9 @@ def test_case_4_another_workspaces_signin_cannot_write_the_slot_whatever_its_row
     with api.db() as conn:
         conn.execute(
             "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
-            " expires_at, created_by, created_at) VALUES (%s, %s, 'claude', %s, 'pending',"
-            " now() + interval '15 minutes', %s, now() + interval '1 day')",
-            [OTHER_WS, flow, name, Jsonb(SYSTEM)],
+            " expires_at, created_by, created_at, start_revision) VALUES (%s, %s, 'claude',"
+            " %s, 'pending', now() + interval '15 minutes', %s, now() + interval '1 day', %s)",
+            [OTHER_WS, flow, name, Jsonb(SYSTEM), held[0]],
         )
     swap(client(cluster), lambda n: True, {"flow": flow, "name": name, "state": "requested"})
     launcher(cluster).pass_once()
@@ -451,6 +465,337 @@ def test_case_4_another_workspaces_signin_cannot_write_the_slot_whatever_its_row
     assert _stored(api, name) == mine and not _staged(api, name)
     assert _slot(api, slot) == held
     _end_flow(api, flow)
+
+
+# --- Round 2: the reviewed paths, through their entry points -----------------------------------
+
+
+def _account_client(cluster: Any, tmp_path: pathlib.Path) -> Any:
+    """A client with exactly the rights the chart gives the sign-in Job's service account (its
+    rendered Role): any Secret request the Role does not allow is answered 403, as the API
+    server answers it."""
+    from tests.test_chart import SIGN_IN_IMAGE, kernel_values, keyed, render
+
+    rules = keyed(render(*kernel_values(tmp_path, signIn={"image": SIGN_IN_IMAGE})))[
+        ("Role", "sy-sortyard-sign-in")
+    ]["rules"]
+    verbs = {"GET": "get", "PATCH": "patch", "PUT": "update", "DELETE": "delete", "POST": "create"}
+
+    class Account(KubeJobs):
+        def _call(self, method: str, path: str, body: Any = None, **kw: Any) -> Any:
+            if "/secrets" in path:
+                name = path.rsplit("/secrets", 1)[1].strip("/")
+                if not any(
+                    name in rule.get("resourceNames", ()) and verbs[method] in rule["verbs"]
+                    for rule in rules
+                ):
+                    raise JobsError(f"{method} {path} failed: 403 Forbidden")
+            return super()._call(method, path, body, **kw)
+
+    return Account(cluster.url, cluster.namespace, token=lambda: cluster.token)
+
+
+@requires_postgres
+def test_case_2_no_sign_in_job_on_its_account_can_write_the_live_credential(
+    api: Api, tmp_path: pathlib.Path
+) -> None:
+    """The sign-in Job runs on the chart's sign-in account. A sign-in of this release signs in
+    on it (it stages its token, which the kernel service stores). A Job of an earlier image,
+    which writes the credential Secret itself, is still running when the credential is
+    removed: its write, landing after the removal answered 204, is refused by the cluster
+    (the account may not write any credential Secret), and the slot stays removed."""
+
+    name, cluster = "r2-account", cluster_of(api)
+    flow = _started(api, name)
+    account = _account_client(cluster, tmp_path)
+    thread, ended = _run_job_on(api, account, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]
+    launcher(cluster).pass_once()
+    assert poll(api, flow)["state"] == "complete"
+    assert _stored(api, name) is not None
+
+    later = _started(api, name)
+    assert api.ws("DELETE", f"/credentials/byos/claude/{name}", "admin").status == 204
+    # The earlier image's Job: its own merge patch of the credential Secret, on the same
+    # account, landing after the removal.
+    late = base64.b64encode(b"sk-ant-oat01-earlier-image").decode()
+    with pytest.raises(JobsError, match="403"):
+        account._call(
+            "PATCH",
+            f"{account._core}/secrets/{CLAUDE_SECRET}",
+            {"data": {f"{name}.{KEY}": late}},
+            absent=404,
+            accept=METADATA_ONLY,
+            content=MERGE_PATCH,
+        )
+    launcher(cluster).pass_once()
+    assert _stored(api, name) is None
+    assert _slot(api, f"byos/claude/{name}")[1:] == (None, True)  # type: ignore[index]
+    _end_flow(api, later)
+
+
+@requires_postgres
+@pytest.mark.parametrize("pause", ["before-the-pass", "after-admitting"])
+def test_case_3_a_start_accepted_before_a_removal_is_never_launched_after_it(
+    api: Api, monkeypatch: pytest.MonkeyPatch, pause: str
+) -> None:
+    """A Claude sign-in is started (201) and the credential is removed (204) before the kernel
+    service launches the flow: either before its pass, or while the pass has marked the flow
+    admitting and not yet issued its revision. The pass gives the flow no revision and starts
+    no Job; the caller's poll says it failed; the slot stays removed."""
+    from sortyard.services import sign_in_launcher
+
+    name, cluster = f"r2-late-{pause}", cluster_of(api)
+    _signed_in(api, name)
+    started = api.ws("POST", START, "admin", {"name": name})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    path = f"/credentials/byos/claude/{name}"
+    if pause == "before-the-pass":
+        assert api.ws("DELETE", path, "admin").status == 204
+    else:
+        real = sign_in_launcher.SignInLauncher._issue
+
+        def paused(self: Any, flow_id: str, slot: str) -> int:
+            assert notes_of(cluster.get("secret", CHANNEL))["state"] == "admitting"
+            assert api.ws("DELETE", path, "admin").status == 204
+            return real(self, flow_id, slot)
+
+        monkeypatch.setattr(sign_in_launcher.SignInLauncher, "_issue", paused)
+    removed = None if pause == "after-admitting" else _slot(api, f"byos/claude/{name}")
+    launcher(cluster).pass_once()
+    monkeypatch.undo()
+    assert job_name(flow) not in cluster.names("job")
+    assert _flow_revision(api, flow) is None
+    tomb = _slot(api, f"byos/claude/{name}")
+    assert tomb is not None and tomb[1:] == (None, True)
+    if removed is not None:
+        assert tomb == removed
+    got = poll(api, flow)
+    assert got["state"] == "failed", got
+    assert _stored(api, name) is None
+    # A token the flow's Job could only have staged with no revision: refused all the same.
+    _late_store(api, flow, name, tomb[0], b"sk-ant-oat01-late")
+    assert _stored(api, name) is None
+
+
+@requires_postgres
+def test_case_1_a_rotation_whose_request_rolls_back_after_its_store_write_still_fences(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sign-in is launched (it holds the slot's revision). The credential is rotated, and the
+    rotation's request fails after the store took the new value (500: its transaction rolls
+    back). The slot's revision has moved all the same: the sign-in's store is refused, and
+    the rotated value stays."""
+    from sortyard.api import credentials as api_credentials
+
+    name, cluster = "r2-rollback", cluster_of(api)
+    _signed_in(api, name)
+    flow = _started(api, name)
+    given = given_revision(cluster, flow)
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise psycopg.OperationalError("forced failure after the store write")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(api_credentials, "_entry", fail)
+        body = {"files": {KEY: "sk-ant-oat01-rotated"}}
+        assert api.ws("PUT", f"/credentials/byos/claude/{name}", "admin", body).status == 500
+    assert _stored(api, name) == b"sk-ant-oat01-rotated"
+    assert _slot(api, f"byos/claude/{name}")[0] > given  # type: ignore[index]
+    _late_store(api, flow, name, given, b"sk-ant-oat01-stale")
+    assert _stored(api, name) == b"sk-ant-oat01-rotated"
+    _end_flow(api, flow)
+
+
+@requires_postgres
+def test_case_4_a_slot_stored_before_the_revision_existed_is_held_by_its_registered_owner(
+    api: Api,
+) -> None:
+    """A Claude credential of this workspace stored before the slot revisions existed (in the
+    store and the registry, with no revision row). Workspace B's sign-in, queued under the
+    earlier release (no start revision), is never launched; one accepted at the slot's
+    current revision is refused by the slot's owner; the value stays this workspace's."""
+    name, cluster = "r2-legacy", cluster_of(api)
+    slot = f"byos/claude/{name}"
+    KubernetesCredentialStore(client(cluster)).put(slot, {KEY: b"sk-ant-oat01-workspace-a"})
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot, pending)"
+            " VALUES (%s, %s, 'workspace', NULL, 'claude', 'subscription', %s, %s, false)",
+            [slot, WS, name, slot],
+        )
+    assert _slot(api, slot) is None
+    for n, start in enumerate((None, 1)):
+        flow = f"claude-r2-legacy-{n}"
+        with api.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name,"
+                " state, expires_at, created_by, start_revision) VALUES (%s, %s, 'claude', %s,"
+                " 'pending', now() + interval '15 minutes', %s, %s)",
+                [OTHER_WS, flow, name, Jsonb(SYSTEM), start],
+            )
+        swap(client(cluster), lambda n: True, {"flow": flow, "name": name, "state": "requested"})
+        launcher(cluster).pass_once()
+        notes = notes_of(cluster.get("secret", CHANNEL))
+        assert notes["state"] == "failed", notes
+        assert job_name(flow) not in cluster.names("job")
+        assert _flow_revision(api, flow) is None
+        _end_flow(api, flow)
+    assert notes["reason"].endswith("is held by another workspace: this write is refused")
+    # Refused, nothing moved: the slot's row (if kept) is held by the registered workspace.
+    assert _slot(api, slot) in (None, (1, WS, False))
+    assert _stored(api, name) == b"sk-ant-oat01-workspace-a"
+
+
+@requires_postgres
+def test_case_2_a_refresh_holding_an_earlier_revision_is_refused_after_a_removal(
+    api: Api,
+) -> None:
+    """A keeper refreshes a credential through the credential API with the revision it read
+    when it began (the listing's `revision`): it lands while that is current; once the
+    credential is removed, its refresh with the revision it held is refused (409
+    stale_revision) and the credential stays removed."""
+    path, slot = "/credentials/byok/anthropic/r2-refresh", "byok/anthropic/r2-refresh"
+    assert api.ws("PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-1"}}).status == 201
+
+    def listed() -> int:
+        got = api.ws("GET", "/credentials", "admin")
+        (kind,) = [k for k in got.body["kinds"] if k["kind"] == "byok/anthropic"]
+        (entry,) = [c for c in kind["credentials"] if c["name"] == "r2-refresh"]
+        return int(entry["revision"])
+
+    held = listed()
+    refreshed = api.ws(
+        "PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-2"}, "revision": held}
+    )
+    assert refreshed.status == 200, refreshed.body
+    assert refreshed.body["revision"] == listed() > held
+    late = refreshed.body["revision"]
+    stale = api.ws("PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-x"}, "revision": held})
+    assert stale.status == 409 and stale.body["reason_code"] == "stale_revision", stale.body
+    assert api.ws("DELETE", path, "admin").status == 204
+    tomb = _slot(api, slot)
+    refused = api.ws(
+        "PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-late"}, "revision": late}
+    )
+    assert refused.status == 409 and refused.body["reason_code"] == "stale_revision", refused.body
+    assert _slot(api, slot) == tomb and tomb is not None and tomb[2]
+    data = cluster_of(api).get("secret", "sortyard-credential-byok-anthropic").get("data") or {}
+    assert "r2-refresh.ANTHROPIC_API_KEY" not in data
+    bad = api.ws("PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "s"}, "revision": "1"})
+    assert bad.status == 422, bad.body
+
+
+@requires_postgres
+def test_case_2_a_late_stage_of_an_earlier_flow_never_overwrites_a_newer_flows_token(
+    api: Api,
+) -> None:
+    """An earlier sign-in's Job, launched and then ended, stages its token late: after a newer
+    sign-in's Job staged its own and before the kernel service's pass. The newer token is
+    stored; the earlier one is refused."""
+    name, cluster = "r2-two-stages", cluster_of(api)
+    first = _started(api, name)
+    early = given_revision(cluster, first)
+    _end_flow(api, first)
+    second = _started(api, name)
+    thread, ended = _run_job_on(api, client(cluster), second, name)
+    until(lambda: poll(api, second).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{second}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]
+    KubernetesCredentialStore(client(cluster)).stage(
+        f"byos/claude/{name}", {KEY: b"sk-ant-oat01-earlier"}, first, early
+    )
+    launcher(cluster).pass_once()
+    from tests import fake_claude_cli
+
+    assert _stored(api, name) == fake_claude_cli.TOKEN.encode()
+    assert poll(api, second)["state"] == "complete"
+    assert not _staged(api, name)
+
+
+@requires_postgres
+def test_case_1_a_codex_start_and_a_rotation_at_once_both_answer(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex sign-in starts while the same credential is rotated: the rotation's request
+    arrives just as the start has been given its revision. Both answer (no 500): the
+    rotation waits for the start, and then moves the revision past the flow's."""
+    from sortyard.api import subscriptions
+
+    name = "r2-order"
+    path = f"/credentials/byos/codex/{name}"
+    assert api.ws("PUT", path, "admin", {"files": {"auth.json": '{"a":1}'}}).status == 201
+    real = subscriptions._issue
+    answers: list[int] = []
+
+    def issued(req: Any, slot: str) -> int:
+        given = real(req, slot)
+        body = {"files": {"auth.json": '{"a":2}'}}
+        rotation = threading.Thread(
+            target=lambda: answers.append(api.ws("PUT", path, "admin", body).status),
+            daemon=True,
+        )
+        rotation.start()
+        rotation.join(timeout=1.0)  # the rotation takes the locks it can, and waits
+        return given
+
+    monkeypatch.setattr(subscriptions, "_issue", issued)
+    started = api.ws("POST", CODEX, "admin", {"name": name})
+    monkeypatch.undo()
+    until(lambda: answers)
+    assert started.status == 201, started.body
+    assert answers == [200]
+    flow = started.body["flow_id"]
+    assert _slot(api, f"byos/codex/{name}")[0] > _flow_revision(api, flow)  # type: ignore[index,operator]
+    api.ws("DELETE", f"{CODEX}/{flow}", "admin")
+
+
+@requires_postgres
+def test_case_2_a_poll_crossing_a_removal_never_completes_the_removed_sign_in(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Claude sign-in's token is stored, and its poll has read the store when the credential
+    is removed (204). The poll does not complete the flow, nor register the credential again:
+    it answers failed, and the credential stays removed and unlisted."""
+    from sortyard.api import subscriptions
+
+    name, cluster = "r2-poll", cluster_of(api)
+    flow = _started(api, name)
+    thread, ended = run_job(cluster, flow, name)
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]
+    launcher(cluster).pass_once()  # stored; the flow's poll has not seen it yet
+    real = subscriptions._not_shared
+    removed: list[int] = []
+
+    def crossing(req: Any, store_: Any, slot: str) -> Any:
+        if not removed:
+            removed.append(api.ws("DELETE", f"/credentials/{slot}", "admin").status)
+        return real(req, store_, slot)
+
+    monkeypatch.setattr(subscriptions, "_not_shared", crossing)
+    got = poll(api, flow)
+    monkeypatch.undo()
+    assert removed == [204]
+    assert got["state"] == "failed", got
+    assert _stored(api, name) is None
+    with api.db() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sortyard.model_credential WHERE slot = %s", [f"byos/claude/{name}"]
+            ).fetchone()
+            is None
+        )
+    listed = api.ws("GET", "/credentials", "admin").body
+    assert name not in json.dumps(listed)
 
 
 # --- CASE 5 -----------------------------------------------------------------------------------
@@ -951,6 +1296,9 @@ ALIASES: dict[str, Alias] = {
         (),
         (),
     ),
+    # A lane alias of an OpenAI key in a Secret and key no other mapping reads (no canonical
+    # OPENAI_API_KEY mapping to openai/api-key): nothing of the deployment's mappings says so.
+    "lane-alias-unmapped-openai": ("LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, (), ()),
     # A lane alias of an OpenAI key under an OpenAI key's own name in a Secret of any naming.
     "lane-alias-keyed-openai": (
         "LLM_KEY",

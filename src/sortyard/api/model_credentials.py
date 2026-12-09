@@ -101,6 +101,7 @@ def set_personal_credential(req: Request) -> Reply:
             name=name,
             files=body["files"],
             secrets=secrets,
+            connect=req.connect,
         )
     return Reply(201 if added else 200, _shown(made))
 
@@ -111,7 +112,7 @@ def remove_personal_credential(req: Request) -> Reply:
     provider, kind, name = _target(req)
     slot = cp.slot_of(cp.PERSONAL, member.principal_id, provider, kind, name, req.workspace_id)
     secrets = open_store(credential_access(req))
-    cp.remove_credential(req.conn, member, None, slot, secrets=secrets)
+    cp.remove_credential(req.conn, member, None, slot, secrets=secrets, connect=req.connect)
     return Reply(204)
 
 

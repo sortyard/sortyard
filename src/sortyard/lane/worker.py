@@ -76,6 +76,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any, Protocol
 
 from sortyard.kernel import policy as policies
@@ -673,6 +674,26 @@ def known_model_source(config: WorkerConfig, secret: str, key: str | None = None
     return (secret, key) in sources
 
 
+#: Words that name a model credential, its provider or an API key: a lane or template
+#: variable, Secret or key whose name holds one is a model credential source, wherever the
+#: deployment's own mappings put it (`names_model_credential`).
+MODEL_WORDS = frozenset({"anthropic", "openai", "claude", "codex", "llm", "gpt", "apikey"})
+
+
+def names_model_credential(*names: str) -> bool:
+    """Whether any of ``names`` (a variable, a Secret, a key) names a model credential: holds a
+    word of `MODEL_WORDS`, or `api` followed by `key` (API_KEY, api-key, apiKey), whatever
+    separates its words. `model` alone does not (model-trace-settings)."""
+    for name in names:
+        spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+        words = [w for w in re.split(r"[^a-z0-9]+", spaced) if w]
+        if MODEL_WORDS & set(words):
+            return True
+        if any(a == "api" and b == "key" for a, b in pairwise(words)):
+            return True
+    return False
+
+
 def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
     model credential (R1): the one rule, on what the entry reads, never on what it is called
@@ -691,7 +712,13 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any]) -> bool:
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
         return True  # a plain value, or a field or ConfigMap reference: no Secret read
-    return not known_model_source(config, str(ref.get("name", "")), str(ref.get("key", "")))
+    secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
+    # A Secret read passes only when nothing about it is a model credential's: not a source
+    # this deployment is known to keep one in, and neither its variable, its Secret nor its key
+    # names one (an alias LLM_KEY of openai/api-key, mapped nowhere else).
+    if names_model_credential(str(entry.get("name", "")), secret, key):
+        return False
+    return not known_model_source(config, secret, key)
 
 
 def standing_in(variable: str) -> frozenset[str]:

@@ -466,6 +466,7 @@ def set_credential(
     secrets: CredentialStore,
     owner_id: str | None = None,
     expires_at: dt.datetime | None = None,
+    connect: Callable[[], Any] | None = None,
 ) -> tuple[Credential, bool]:
     """Add or rotate a credential: a shared one (an owner's or admin's) or a personal one (its
     owner's: ``owner_id``, default the actor). The value, required, goes to ``secrets`` only;
@@ -532,6 +533,7 @@ def set_credential(
             actor.workspace_id,
             slot,
             lambda: secrets.put(slot, {k: v.encode() for k, v in files.items()}),
+            connect=connect,
         )
     return made, added
 
@@ -619,6 +621,7 @@ def remove_credential(
     credential_id: str,
     *,
     secrets: CredentialStore,
+    connect: Callable[[], Any] | None = None,
 ) -> Credential:
     """Remove a credential: a shared one is an owner's or admin's to remove, a personal one its
     owner's alone. A pin naming it is `pin_missing` from then on. Its value is removed from
@@ -648,20 +651,32 @@ def remove_credential(
     # Last, inside the transaction: the row (locked) is gone only once the value is. The
     # removal bumps the slot's revision and leaves a tombstone (R3).
     _fenced_write(
-        conn, actor.workspace_id, credential_id, lambda: secrets.remove(credential_id), delete=True
+        conn,
+        actor.workspace_id,
+        credential_id,
+        lambda: secrets.remove(credential_id),
+        delete=True,
+        connect=connect,
     )
     return found
 
 
 def _fenced_write(
-    conn: Conn, workspace_id: str, slot: str, write: Callable[[], Any], *, delete: bool = False
+    conn: Conn,
+    workspace_id: str,
+    slot: str,
+    write: Callable[[], Any],
+    *,
+    delete: bool = False,
+    connect: Callable[[], Any] | None = None,
 ) -> None:
-    """A write of ``slot`` as a compare-and-set on its revision, in ``conn``'s transaction
-    (`sortyard.secrets.revision.write`): 409 when it is refused."""
+    """A write of ``slot`` as a compare-and-set on its revision (`sortyard.secrets.revision.
+    write`), committed before the value is written when ``connect`` is given (a rollback of
+    ``conn`` after the store write leaves no earlier revision current): 409 when refused."""
     from sortyard.secrets import revision
 
     try:
-        revision.write(conn, slot, workspace_id, None, write, delete=delete)
+        revision.write(connect or conn, slot, workspace_id, None, write, delete=delete)
     except revision.Refused as refused:
         raise store.conflict(str(refused), refused.code) from None
 

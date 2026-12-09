@@ -314,8 +314,24 @@ metadata:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: sign-in
 ---
-# The sign-in Job's own account: it reads and writes the channel and writes the Claude
-# credential, through a merge patch of its Secret. Nothing else.
+# Where the sign-in Job stages the token it got (R3; src/sortyard/secrets/kubernetes.py
+# `STAGING`), one key per flow: never a credential Secret. The kernel service stores a staged
+# token in its credential slot only as a compare-and-set on the slot's revision in the
+# database, and clears it. No worker mounts it, and the API has no right on it.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: sortyard-sign-in-claude-staged
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sign-in
+---
+# The sign-in Job's own account: it reads and writes the channel and stages its token in the
+# staging Secret, through a merge patch. Nothing else: it has no right on any credential
+# Secret, so no sign-in Job (of this image or an earlier one, whatever became of its flow)
+# writes a live credential.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -340,7 +356,7 @@ rules:
     verbs: ["get", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: ["sortyard-credential-byos-claude"]
+    resourceNames: ["sortyard-sign-in-claude-staged"]
     verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
