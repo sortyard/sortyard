@@ -39,12 +39,13 @@ from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets.kubernetes import FENCE, STAGING, KubernetesCredentialStore
+from sortyard.secrets import kubernetes as kubernetes_store
+from sortyard.secrets.kubernetes import STAGING, KubernetesCredentialStore
 from sortyard.services.claude_signin import CHANNEL, Channel, notes_of, swap
 from sortyard.services.sign_in_launcher import job_name
 from tests.api_harness import OTHER_WS, WS, Api, running_api
 from tests.fake_claude_cli import TOKEN as fake_claude_token
-from tests.fences import seed
+from tests.fences import plant
 from tests.pg import requires_postgres
 from tests.test_claude_signin import (
     CLAUDE_SECRET,
@@ -643,9 +644,7 @@ def test_case_4_a_slot_stored_before_the_revision_existed_is_held_by_its_registe
     current revision is refused by the slot's owner; the value stays this workspace's."""
     name, cluster = "r2-legacy", cluster_of(api)
     slot = f"byos/claude/{name}"
-    KubernetesCredentialStore(client(cluster)).put(
-        slot, {KEY: b"sk-ant-oat01-workspace-a"}, fence=seed(slot)
-    )
+    plant(KubernetesCredentialStore(client(cluster)), slot, {KEY: b"sk-ant-oat01-workspace-a"})
     with api.db() as conn:
         conn.execute(
             "INSERT INTO sortyard.model_credential"
@@ -1215,7 +1214,7 @@ def _c4_world(
     jobs_store = KubernetesCredentialStore(client(w.cluster))
     for slot, value in values.items():
         (key,) = keys_of(slot.rpartition("/")[0])
-        jobs_store.put(slot, {key: value.encode()}, fence=seed(slot))
+        plant(jobs_store, slot, {key: value.encode()})
 
 
 def _stopped_by_pin(w: Any, token: str, item: str) -> None:
@@ -1878,11 +1877,12 @@ def test_case_4_a_fence_seeded_for_the_wrong_workspace_follows_the_live_values_s
             [slot, OTHER_WS],
         )
     # The value the sign-in wrote, named by its flow (the store's record of whose it is).
-    KubernetesCredentialStore(client(cluster)).put(
-        slot, {KEY: b"sk-ant-oat01-workspace-a"}, flow, fence=seed(slot)
+    plant(
+        KubernetesCredentialStore(client(cluster)), slot, {KEY: b"sk-ant-oat01-workspace-a"}, flow
     )
     # Written before writes were fenced: no fence on the value.
-    del cluster.objects[("secret", CLAUDE_SECRET)]["metadata"]["labels"][f"{FENCE}{name}"]
+    fence_label = getattr(kubernetes_store, "FENCE", "fence.sortyard.io/") + name
+    cluster.objects[("secret", CLAUDE_SECRET)]["metadata"]["labels"].pop(fence_label, None)
     rotated = api.ws(
         "PUT", f"/credentials/{slot}", "admin", _rotation(api, slot, {KEY: "sk-ant-oat01-a2"})
     )

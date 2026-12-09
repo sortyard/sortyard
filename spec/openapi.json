@@ -19611,7 +19611,7 @@
                   "revision": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "A refresh's: the slot revision (the credential's `revision`) the writer read when it began. The write is a compare-and-set against it and is refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). Omitted: a person's own write, fenced by the revision read as it writes.",
+                    "description": "The slot revision listed with the value this write replaces (the credential's `revision` in listCredentials, read with the value). Required to write a credential that is set (a rotation, a keeper's refresh): without it the write is refused (409 `revision_required`), so no writer of a set value takes the current revision afresh. The write is a compare-and-set against it and is refused (409 `stale_revision`) when anything wrote or removed the credential since (R3). May be omitted only for a credential that is not set (new, or removed).",
                     "x-sortyard-api-defined": true
                   }
                 }
@@ -23471,7 +23471,7 @@
               "integer",
               "null"
             ],
-            "description": "The credential slot's write revision (R3): what a refresh gives back as its `revision`. Null when the slot was never written through the revision fence."
+            "description": "The credential slot's write revision (R3) as read with the listed value: what a rotation or a refresh of this value gives back as its `revision`. While another write of the slot is in flight it is the value's own (which that write makes stale), never one ahead of the value. Null when the slot was never written through the revision fence."
           }
         }
       },
