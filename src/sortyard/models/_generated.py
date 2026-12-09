@@ -290,9 +290,15 @@ class AuditLogEntry(Model):
     #: The acting identity the actor is, when it acts through one; null when the principal acts
     #: directly. Absent on entries written before two-party audit.
     acting_identity_id: str | None | Unset = UNSET
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the entry is on
+    #: behalf of the principal that run is bound to. Absent on an entry no run applies to.
+    run_id: str | None | Unset = UNSET
     channel: Literal["ui", "api", "mcp", "system"]
     #: read: a read of a protected resource; it names the resource and carries none of its content.
-    action: Literal["create", "update", "delete", "read"]
+    #: use: a stage run's use of a model credential; it names the credential by id and scope, never
+    #: its value. push, report: a stage run's worker Job pushed its work, or reported its result, as
+    #: the Job's own result says.
+    action: Literal["create", "update", "delete", "read", "use", "push", "report"]
     object: AuditLogEntryObject
     before: dict[str, Any] | None
     after: dict[str, Any] | None
@@ -704,6 +710,9 @@ class Event(Model):
     #: The acting identity the actor is, when it acts through one; null when the principal acts
     #: directly. Absent on entries written before two-party audit.
     acting_identity_id: str | None | Unset = UNSET
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the Event is on
+    #: behalf of the principal that run is bound to. Absent on an Event no run applies to.
+    run_id: str | None | Unset = UNSET
     object: EventObject
     transition: EventTransition
     facts: dict[str, Any]

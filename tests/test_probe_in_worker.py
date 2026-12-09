@@ -45,7 +45,7 @@ from sortyard.lane.worker import (
     probe_job_name,
     probes,
 )
-from tests.fake_jobs import FakeCluster
+from tests.fake_jobs import FakeCluster, collect_delete, collect_delete_earlier
 from tests.gap_registry import InMemoryGapRegistry
 
 TENANT, ITEM = "noncelogic", "rove-demo-frames-refresh"
@@ -208,7 +208,7 @@ def test_a_set_naming_tool_ssh_on_an_image_with_no_ssh_is_a_gap_before_any_build
         assert container["image"] == LANE.worker_image.reference
         assert w.cluster.names("job") == [probe_job]
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-        jobs.delete_earlier(item_label(TENANT, ITEM), 2)
+        collect_delete_earlier(jobs, item_label(TENANT, ITEM), 2)
         assert w.cluster.names("job") == []
 
         # The image gains ssh: the next dispatch's probe passes and the item is ready.
@@ -380,8 +380,8 @@ def test_a_probe_leaves_a_secret_of_its_job_s_name_it_does_not_own(tmp_path: pat
         preflight, _ = w.preflight(with_set(["tool:git"]))
         assert check(preflight)["outcome"] == "ready"
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-        jobs.delete_earlier(item_label(TENANT, ITEM), 2)
-        jobs.delete(name)
+        collect_delete_earlier(jobs, item_label(TENANT, ITEM), 2)
+        collect_delete(jobs, name)
         assert w.cluster.names("job") == []
         assert name in w.cluster.names("secret")  # not the Job's: left as it was
 

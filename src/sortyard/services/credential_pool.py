@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sortyard.credential_precedence import foreign_slots, lock_for_read
+from sortyard.credential_precedence import WORKSPACE, foreign_slots, lock_for_read
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
 from sortyard.secrets.kubernetes import SEAL_FILE
@@ -107,6 +107,10 @@ class StoreCredentialPool:
                     "key": data_key(name, file),
                     "file": file,
                     "marker": marker_of(listed[slot]),
+                    # The scope captured at selection: every credential listed is the
+                    # workspace's shared one (personal and foreign ones are left out above).
+                    # A Job's use is recorded with it, never the slot's scope at use.
+                    "scope": WORKSPACE,
                     **(
                         {"seal": str(listed[slot]["seal"]), "seal_key": data_key(name, SEAL_FILE)}
                         if listed[slot].get("seal")
