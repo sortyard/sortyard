@@ -720,7 +720,7 @@ def label_check(read: SecretLabels) -> Clean:
     every credential Secret carries: R3), read as metadata only, never its value. A Secret
     whose labels cannot be read is not known to be none, and does not pass; one that is not
     there holds nothing a pod could start with. Each Secret is read once per check."""
-    from sortyard.secrets.kubernetes import LABEL
+    from sortyard.lane.jobs import CREDENTIAL_LABEL as LABEL
 
     cache: dict[str, Mapping[str, str] | None] = {}
     unreadable: set[str] = set()
@@ -2500,8 +2500,10 @@ def _left(deadline: Any, now: float) -> float | None:
 
 
 def _kept(job: Mapping[str, Any]) -> dict[str, Any]:
-    """What a Job was made to run: argv, secrets, provider and model."""
-    return dict(json.loads(job["metadata"].get("annotations", {}).get(CHOSEN, "{}")))
+    """What a Job was made to run: argv, secrets, provider and model; {} for a Job made with
+    no choice (a probe of a lane with no agent chosen records `null`)."""
+    found = json.loads(job["metadata"].get("annotations", {}).get(CHOSEN, "{}"))
+    return dict(found) if isinstance(found, Mapping) else {}
 
 
 def made_with(job: Mapping[str, Any]) -> dict[str, Any]:
