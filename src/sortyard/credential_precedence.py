@@ -96,7 +96,8 @@ from sortyard import principals as p
 from sortyard.api import store
 from sortyard.api.store import Conn
 from sortyard.principals import ActingIdentity, Member, Resource, can
-from sortyard.secrets import CredentialStore, CredentialStoreError
+from sortyard.secrets import CredentialStoreError
+from sortyard.secrets.revision import Slots as CredentialStore
 from sortyard.secrets.slots import (
     NAME,
     default_name,
@@ -466,6 +467,8 @@ def set_credential(
     secrets: CredentialStore,
     owner_id: str | None = None,
     expires_at: dt.datetime | None = None,
+    connect: Callable[[], Any] | None = None,
+    revision: int | None = None,
 ) -> tuple[Credential, bool]:
     """Add or rotate a credential: a shared one (an owner's or admin's) or a personal one (its
     owner's: ``owner_id``, default the actor). The value, required, goes to ``secrets`` only;
@@ -479,7 +482,8 @@ def set_credential(
     therefore first committed as ``pending`` (registered, not usable), then its value written
     and the row made usable in a second transaction; a failed write leaves it pending, its slot
     still personal, and a retry rotates it. It runs its own transactions: never call it inside
-    one."""
+    one. ``revision``: the slot revision the writer read (R3), required when the slot holds a
+    value or was removed (`sortyard.secrets.revision.write`)."""
     if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
         raise RuntimeError("set_credential commits as it goes: call it outside a transaction")
     with conn.transaction():
@@ -525,8 +529,17 @@ def set_credential(
             before=None if added or before is None else before.body(),
             after=made.body(),
         )
-        # Last, under the row's lock: a failed store write rolls this transaction back.
-        secrets.put(slot, {k: v.encode() for k, v in files.items()})
+        # Last, under the row's lock, as a compare-and-set on the slot's revision (R3): a failed
+        # store write rolls this transaction back.
+        _fenced_write(
+            conn,
+            secrets,
+            actor.workspace_id,
+            slot,
+            {k: v.encode() for k, v in files.items()},
+            held=revision,
+            connect=connect,
+        )
     return made, added
 
 
@@ -571,6 +584,9 @@ def _slot_held(
     shared slot nothing is registered at was last written by another workspace (a value stored
     before the registry, migration 0029: `unregistered_foreign`), which is that workspace's."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
+    # A shared row registered to another workspace than the one whose sign-in wrote the value
+    # (the store's revision names its flow) is that workspace's first (`adopt_revisions`).
+    adopt_revisions(conn, _listed(secrets, slot))
     before = get_credential(conn, slot, lock=True)
     if before is not None and (before.workspace_id, before.scope, before.owner_id) != (
         actor.workspace_id,
@@ -610,12 +626,16 @@ def remove_credential(
     credential_id: str,
     *,
     secrets: CredentialStore,
+    connect: Callable[[], Any] | None = None,
+    revision: int | None = None,
 ) -> Credential:
     """Remove a credential: a shared one is an owner's or admin's to remove, a personal one its
     owner's alone. A pin naming it is `pin_missing` from then on. Its value is removed from
     ``secrets`` (required) before the registry row goes: a personal value left in the store
     without its row would be taken for a shared credential (the kernel's pool, `sync_shared`).
-    A failed removal rolls the row back; a failed commit leaves a row with no value, unusable."""
+    A failed removal rolls the row back; a failed commit leaves a row with no value, unusable.
+    ``revision``: the slot revision the remover read (R3), required when the slot holds a
+    value: the removal is a compare-and-set against it."""
     lock_for_write(conn)
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
@@ -636,33 +656,36 @@ def remove_credential(
         before=found.body(),
         after=None,
     )
-    # Last, inside the transaction: the row (locked) is gone only once the value is.
-    secrets.remove(credential_id)
+    # Last, inside the transaction: the row (locked) is gone only once the value is. The
+    # removal bumps the slot's revision and leaves a tombstone (R3).
+    _fenced_write(
+        conn, secrets, actor.workspace_id, credential_id, None, held=revision, connect=connect
+    )
     return found
 
 
-#: The one refusal of a removal while a sign-in may still write the slot.
-SIGNING_IN = (
-    "{slot!r} is being signed in: a sign-in that may still write it is running; cancel it or"
-    " poll it to its end, then remove the credential"
-)
+def _fenced_write(
+    conn: Conn,
+    secrets: CredentialStore,
+    workspace_id: str,
+    slot: str,
+    files: Mapping[str, bytes] | None,
+    *,
+    held: int | None = None,
+    connect: Callable[[], Any] | None = None,
+) -> None:
+    """A write of ``slot`` (None: its removal) as the one compare-and-set on its revision
+    (`sortyard.secrets.revision.write`), in ``conn``'s transaction, so the slot moves with the
+    registry row and its audit or not at all; the new value's record is committed first on a
+    connection of its own (``connect``, else the store's), so an object a rollback leaves is
+    collected. 409 when refused."""
+    from sortyard.secrets import revision
 
-
-def check_no_sign_in(conn: Conn, slot: str) -> None:
-    """Refuse removing the credential at ``slot`` while a sign-in flow for it is pending (409
-    `sign_in_pending`): its writer (a Claude sign-in's Job, which writes the store directly, in
-    no transaction of the API's) may still write there, and the slot's registry row is what
-    keeps that write the workspace's. A flow ends only once its write can no longer land (the
-    channel cancelled, or the write found), so the slot is kept reserved through the write.
-    Under the slot's lock. One answer whoever's flow it is."""
-    store_kind, _, name = slot.rpartition("/")
-    live = conn.execute(
-        "SELECT 1 FROM sortyard.sign_in_flow WHERE state = 'pending'"
-        " AND 'byos/' || provider || '/' || name = %s LIMIT 1",
-        [f"{store_kind}/{name}"],
-    ).fetchone()
-    if live is not None:
-        raise store.conflict(SIGNING_IN.format(slot=slot), "sign_in_pending")
+    own = connect or getattr(secrets, "_connect", None)
+    try:
+        revision.write(conn, secrets.store, slot, workspace_id, held, files, connect=own)
+    except revision.Refused as refused:
+        raise store.conflict(str(refused), refused.code) from None
 
 
 def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:
@@ -702,7 +725,15 @@ def foreign_slots(
         " WHERE scope = 'personal' OR workspace_id IS DISTINCT FROM %s",
         [workspace_id],
     ).fetchall()
-    return frozenset(r[0] for r in rows) | unregistered_foreign(conn, workspace_id, stored)
+    found = {r[0] for r in rows} | unregistered_foreign(conn, workspace_id, stored)
+    # The store's revision naming a sign-in flow decides over the registry row too (one
+    # registered from an audit entry before the revision was read, by an earlier version).
+    for slot, owner in revision_owners(conn, stored).items():
+        if owner != workspace_id:
+            found.add(slot)
+        elif slot not in personal_slots(conn):
+            found.discard(slot)
+    return frozenset(found)
 
 
 #: Slots with what the store reports of each one's last write: its `revision` (a sign-in's flow
@@ -723,6 +754,39 @@ def revisions_of(slots: Iterable[str] | Mapping[str, Any]) -> dict[str, str | No
     return found
 
 
+def revision_owners(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> dict[str, str]:
+    """Of ``slots`` (as `Revisions`), the workspace of the sign-in flow each one's stored
+    revision names (that flow's Job wrote the value): the exact match that decides whose the
+    value is, over any registry row and the times of any other record (`recorded_writers`)."""
+    revisions = {k: v for k, v in revisions_of(slots).items() if v}
+    if not revisions:
+        return {}
+    candidates = sorted(revisions)
+    rows = conn.execute(
+        "SELECT s.slot, f.workspace_id FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
+        " JOIN sortyard.sign_in_flow f ON f.flow_id = s.revision"
+        " AND 'byos/' || f.provider || '/' || f.name = s.slot",
+        [candidates, [revisions[slot] for slot in candidates]],
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def adopt_revisions(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> None:
+    """Make the registry's workspace-shared row of each of ``slots`` (as `Revisions`) the
+    workspace whose sign-in flow the stored revision names (`revision_owners`): a row an
+    earlier version registered to another workspace (by a newer audit entry, say) is moved to
+    the flow's. A personal row is left as it is. Under the registry lock.
+
+    The slot's own row (R3, `sortyard.credential_slot`) needs no such move: the
+    compare-and-set that made a value live set its workspace, the writer's."""
+    for slot, owner in revision_owners(conn, slots).items():
+        conn.execute(
+            "UPDATE sortyard.model_credential SET workspace_id = %s, updated_at = now()"
+            " WHERE id = %s AND scope = 'workspace' AND workspace_id IS DISTINCT FROM %s",
+            [owner, slot, owner],
+        )
+
+
 def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> dict[str, str]:
     """Of ``slots`` the registry has no row for (a value stored before the registry, migration
     0029), the workspace that last wrote each, by the newest record of it: an add, rotation or
@@ -730,26 +794,29 @@ def recorded_writers(conn: Conn, slots: Iterable[str] | Mapping[str, Any]) -> di
     sign-in wrote one), or the sign-in flow whose write the store holds there: the store's
     revision of the slot's last write (``slots`` as `Revisions`) is that flow's id. A flow is
     no record of a write by itself: a pending, expired or cancelled one wrote nothing, and one
-    whose write was written over since is not the last writer. A slot with no record, or whose
-    newest record is its removal, is absent. On a tie the record of the workspace that sorts
-    last wins."""
+    whose write was written over since is not the last writer. That exact match decides the
+    slot whatever the times of other records: the store says the value is that flow's write,
+    and a flow's time is when it started, not when its Job wrote (an audit entry of another
+    workspace made in between is older than the value). Otherwise the newest record decides; a
+    slot with no record, or whose newest record is its removal, is absent. On a tie the record
+    of the workspace that sorts last wins."""
     revisions = revisions_of(slots)
     candidates = sorted(revisions)
     if not candidates:
         return {}
     rows = conn.execute(
         "SELECT DISTINCT ON (r.slot) r.slot, r.workspace_id, r.wrote FROM ("
-        " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id,"
+        " SELECT a.doc -> 'object' ->> 'id' AS slot, a.workspace_id, false AS exact,"
         " (a.doc ->> 'ts')::timestamptz AS at, a.action IS DISTINCT FROM 'delete' AS wrote"
         " FROM sortyard.audit_log a WHERE a.doc -> 'object' ->> 'kind' = 'credential'"
         " AND a.doc -> 'object' ->> 'id' = ANY(%s) AND a.action IN ('create', 'update', 'delete')"
         " UNION ALL"
-        " SELECT s.slot, f.workspace_id, f.created_at, true"
+        " SELECT s.slot, f.workspace_id, true, f.created_at, true"
         " FROM unnest(%s::text[], %s::text[]) AS s (slot, revision)"
         " JOIN sortyard.sign_in_flow f ON f.flow_id = s.revision"
         " AND 'byos/' || f.provider || '/' || f.name = s.slot"
         ") r WHERE NOT EXISTS (SELECT 1 FROM sortyard.model_credential c WHERE c.id = r.slot)"
-        " ORDER BY r.slot, r.at DESC, r.workspace_id DESC",
+        " ORDER BY r.slot, r.exact DESC, r.at DESC, r.workspace_id DESC",
         [candidates, candidates, [revisions[slot] for slot in candidates]],
     ).fetchall()
     return {r[0]: r[1] for r in rows if r[2]}
@@ -767,16 +834,23 @@ def unregistered_foreign(
     )
 
 
-def foreign_slot(
-    conn: Conn, workspace_id: str, slot: str, revision: str | None = None
-) -> str | None:
+def foreign_slot(conn: Conn, workspace_id: str, slot: str, revision: str | None) -> str | None:
     """Why ``slot`` is not ``workspace_id``'s to write or remove as a shared credential: it is
     registered as a personal credential, or as another workspace's (a backing store reused
     after the credential workspace changed); None when it is not. One answer for each: which
-    of the two, and whether a value is stored there, is not the workspace's to learn."""
+    of the two, and whether a value is stored there, is not the workspace's to learn.
+
+    ``revision`` is the store's revision of the value at ``slot`` as read under the slot's
+    lock (None: nothing stored, or no revision): every caller states it, read at the point of
+    its write, since the flow it names decides over any registry row (`revision_owners`)."""
     row = conn.execute(
         "SELECT scope, workspace_id FROM sortyard.model_credential WHERE id = %s", [slot]
     ).fetchone()
+    # The store's revision naming a sign-in flow decides whose the value is, over the
+    # registry's row (`revision_owners`): never another workspace's, whatever it registered.
+    owner = revision_owners(conn, {slot: revision}).get(slot)
+    if owner is not None and (row is None or row[0] == WORKSPACE):
+        return None if owner == workspace_id else NOT_SHARED.format(slot=slot)
     if row is None and not unregistered_foreign(conn, workspace_id, {slot: revision}):
         return None
     if row is not None and (row[0] == WORKSPACE and row[1] == workspace_id):
@@ -792,7 +866,7 @@ NOT_SHARED = (
 
 
 def check_shared_slot(
-    conn: Conn, workspace_id: str, slot: str, *, stored: bool, revision: str | None = None
+    conn: Conn, workspace_id: str, slot: str, *, stored: bool, revision: str | None
 ) -> None:
     """Refuse a workspace operation (the credential API, a subscription sign-in) on ``slot``
     when the registry holds it as a personal credential or as another workspace's, or, for a
@@ -834,7 +908,7 @@ def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
     return _credential(row)
 
 
-def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | None = None) -> None:
+def reserve_shared(conn: Conn, workspace_id: str, slot: str, secrets: CredentialStore) -> None:
     """Reserve ``slot`` for the workspace-shared credential a sign-in will write there (a
     Claude sign-in's Job, or a Codex sign-in's poll, writes the store after the flow was
     started, in a transaction of its own): registered as the
@@ -843,14 +917,16 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | Non
     workspace changed) registers it in between and has its value written over. A slot the
     registry holds as another's is refused (`NOT_SHARED`); one already the workspace's is kept as
     it is. `sync_shared` keeps a reservation while a sign-in of its name is on record, and drops
-    it after. Under the registry lock (shared) and the slot's, until the transaction ends.
-    ``revision`` is the store's of the value stored there (`recorded_writers`)."""
+    it after. Under the registry lock (shared) and the slot's, until the transaction ends; the
+    store's revision of the value at ``slot`` (`foreign_slot`) is read from ``secrets`` under
+    them."""
     store_kind, _, name = slot.rpartition("/")
     if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name):
         raise store.unprocessable(f"{slot!r} is no workspace credential slot", "credential_slot")
     provider, kind = OF_STORE_KIND[store_kind]
     lock_for_write(conn)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
+    revision = locked_revision(secrets, slot)
     # One another workspace last wrote, unregistered (stored before the registry), is not
     # reserved over: its value would be written over.
     if foreign_slot(conn, workspace_id, slot, revision) is not None:
@@ -863,6 +939,17 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str, revision: str | Non
     )
     if foreign_slot(conn, workspace_id, slot, revision) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
+
+
+def locked_revision(secrets: CredentialStore, slot: str) -> str | None:
+    """The store's revision of the value at ``slot`` (None when none is stored), read by a
+    caller holding the slot's lock: what `foreign_slot` decides by. 503 when the store fails."""
+    try:
+        found = secrets.describe(slot)
+    except CredentialStoreError as error:
+        raise store.ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+    revision = found.get("revision") if found.get("set") else None
+    return revision if isinstance(revision, str) and revision else None
 
 
 def claim_shared(
@@ -944,8 +1031,11 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
     commits) is never between its read of the store and its registration or bulk delete."""
     with conn.transaction():
         lock_for_read(conn)
-        taken = foreign_slots(conn, workspace_id)
         revisions = stored_revisions(secrets)
+        # A row registered to another workspace than the one whose sign-in wrote the value
+        # (the store's revision names its flow) is that workspace's.
+        adopt_revisions(conn, revisions)
+        taken = foreign_slots(conn, workspace_id)
         stored = sorted(slot for slot in revisions if slot not in taken)
         # A value stored before the registry (migration 0029) is the workspace's only when the
         # newest record of it says this workspace wrote it (or there is none): one another
@@ -1301,6 +1391,37 @@ def record_stage_run(
                 run_id=run_id,
             )
     return run, resolve_run(conn, run.id, secrets=secrets)
+
+
+def resolved_runs(
+    connect: Callable[[], Any],
+) -> Callable[[str, str, str, int], dict[str, Any] | None]:
+    """The launcher's `resolved` (sortyard.lane.worker): what the run of a stay (tenant, item,
+    stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
+    `credential_id`, `credential_scope`, `credential_step`, `credential_reason` and the bound
+    `principal_id`; None when
+    the stay has no run, or it was never resolved."""
+
+    def resolved(tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT credential_id, credential_scope, credential_step, credential_reason,"
+                " principal_id FROM sortyard.run_binding WHERE id = %s"
+                " AND resolved_at IS NOT NULL",
+                [run_id_of(tenant, item, stage, dispatch)],
+            ).fetchone()
+        if row is None:
+            return None
+        keys = (
+            "credential_id",
+            "credential_scope",
+            "credential_step",
+            "credential_reason",
+            "principal_id",
+        )
+        return dict(zip(keys, row, strict=True))
+
+    return resolved
 
 
 #: The service account a stage run's worker Job acts as (the `sortyard-worker` entry point):

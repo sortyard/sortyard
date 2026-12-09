@@ -238,6 +238,9 @@ spec:
             {{- end }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
+            # Where each credential value is kept, a Secret of its own (R3).
+            - name: SORTYARD_CREDENTIALS_NAMESPACE
+              value: {{ include "sortyard.credentials.namespace" . | quote }}
             {{- with $k.credentialStore }}
             # The API's credential store, so a kernel-side read opens the store the API writes.
             - name: SORTYARD_CREDENTIAL_STORE

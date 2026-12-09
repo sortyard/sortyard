@@ -797,6 +797,30 @@ def check_create_replay_after_edits(api: Api) -> None:
         assert persisted(api) == before, "a createBacklogEntry replay changed the store"
 
 
+def listed_revision(api: Api, role: str, path: str) -> str:
+    """A removal's ``path`` with the revision its listing gives the credential (R3)."""
+    if "/principals/" in path:
+        listing, _, rest = path.rpartition("/credentials/")
+        got = api.call("GET", f"{listing}/credentials", role)
+        provider, kind, name = rest.split("/")
+        found = [
+            c["revision"]
+            for c in got.body.get("items", [])
+            if (c["provider"], c["kind"], c["name"]) == (provider, kind, name)
+        ]
+    else:
+        base, _, rest = path.partition("/credentials/")
+        got = api.call("GET", f"{base}/credentials", "admin")
+        kind, _, name = rest.rpartition("/")
+        found = [
+            c["revision"]
+            for k in got.body.get("kinds", [])
+            for c in k["credentials"]
+            if (k["kind"], c["name"]) == (kind, name)
+        ]
+    return f"{path}?revision={found[0]}" if found and found[0] else path
+
+
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     flow = claude = ""
@@ -812,6 +836,8 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
             continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
+        if op_id in ("removeCredential", "removePersonalCredential"):
+            path = listed_revision(api, role, path)
         rows = stored_rows(api) if method == "POST" else {}
         r = api.call(method, path, role, body)
         assert r.status == expect, (op_id, r.status, r.body)

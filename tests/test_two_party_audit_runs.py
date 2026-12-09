@@ -159,16 +159,24 @@ def _worker_did(
     return did
 
 
-def _used(w: Any, item: str, pid: str, identity: Any, run: Any, credential: str) -> dict[str, Any]:
+def _used(
+    w: Any,
+    item: str,
+    pid: str,
+    identity: Any,
+    run: Any,
+    credential: str,
+    scope: str = "workspace",
+) -> dict[str, Any]:
     """The one credential use recorded on the run: of ``credential`` (the stored credential the
     run's Job was made with and whose agent ran on it, per the Job's own result), by id and
-    workspace scope, never its value, by the worker's service account on behalf of the run's
+    ``scope``, never its value, by the worker's service account on behalf of the run's
     principal, with its identity and the run: an AuditLog entry and its Event."""
     (use,) = _uses(w, run["id"])
     both = (WORKER, _principal(pid), identity, run["id"])
     assert _parties(use) == both and _parties(use["event"]) == both, use
     assert use["object"] == {"kind": "credential", "id": credential}
-    named = {"credential_id": credential, "credential_scope": "workspace"}
+    named = {"credential_id": credential, "credential_scope": scope}
     assert {k: use["after"][k] for k in named} == named
     assert {k: use["event"]["facts"][k] for k in named} == named
     assert (use["after"]["item_id"], use["after"]["attempt"]) == (item, 0)
@@ -305,6 +313,7 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
         check,
         until=("building", "reviewing", "fixing"),
         review="review-nitpick",
+        stored=True,
     )
 
 
@@ -312,11 +321,12 @@ def test_case_3_automatic_transitions_record_the_inherited_binding(tmp_path: Any
 def test_case_4_a_credential_use_records_the_credential_the_job_ran_on_with_both_parties(
     tmp_path: Any,
 ) -> None:
-    """CASE 4: Alice's personal key is what her build run resolves to, but the kernel's Jobs
-    run on the workspace's stored credentials only: the use recorded on her run is of the
-    credential its Job was made with and ran on (the workspace's Claude subscription), by id
-    and scope, never its value, by the worker's service account on behalf of Alice, through
-    her acting identity, with the run. No use of her key is recorded: resolved is not used."""
+    """CASE 4: Alice's personal key is what her build run resolves to, and her build's Job is
+    made with that credential alone (R1: a Job's environment holds exactly the credential
+    resolved for its stage): the use recorded on her run is of the credential its Job was made
+    with and ran on (her key, personal scope), by id and scope, never its value, by the
+    worker's service account on behalf of Alice, through her acting identity, with the run.
+    No use of the workspace's subscription is recorded: offered is not used."""
     folk: People = {}
     ids: dict[str, str] = {}
 
@@ -332,10 +342,10 @@ def test_case_4_a_credential_use_records_the_credential_the_job_ran_on_with_both
     def check(w: Any) -> None:
         alice, token = folk["alice"]
         build = _first(w, token, "TPR4")
-        assert build["credential_id"] == folk["mine"][0]  # resolved, not what the Job ran on
-        use = _used(w, "TPR4", alice, ids["one"], build, "byos/claude/team")
+        assert build["credential_id"] == folk["mine"][0]  # resolved, and what the Job ran on
+        use = _used(w, "TPR4", alice, ids["one"], build, folk["mine"][0], "personal")
         assert use["after"]["provider"] == "claude"
-        assert folk["mine"][0] not in json.dumps(_uses(w, build["id"]))
+        assert "byos/claude/team" not in json.dumps(_uses(w, build["id"]))
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"), stored=True)
 
@@ -1822,12 +1832,9 @@ def _failover_chain(w: Any, launcher: Any, stay: Any, first: str, n: int) -> lis
     next stored credential. The Jobs' names, in order; the last one runs."""
     from datetime import UTC, datetime
 
-    from sortyard.lane.jobs import KubeJobs
-    from sortyard.secrets.kubernetes import KubernetesCredentialStore
     from tests.test_lane_worker import result
 
-    client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-    store = KubernetesCredentialStore(client, clock=lambda: w.now)
+    store = w.pool.store  # the world's store (tests.fences.Planted)
     for spare in range(n):
         store.put(f"byok/anthropic/spare{spare}", {"ANTHROPIC_API_KEY": b"sk-SPARE"})
     chain = [first]
