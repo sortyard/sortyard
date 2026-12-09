@@ -377,7 +377,11 @@ def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dic
 
 
 def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
-    """`result` with the agent's `stats`, when there are some and they fit its budget."""
+    """`result` with the agent's `stats`, when there are some and they fit its budget. When
+    they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
+    before they were added; when that does not fit either, no stats."""
+    if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
+        stats = {key: value for key, value in stats.items() if not key.startswith("cmd_")}
     if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         return result
     if isinstance(result, Whole):  # the whole result stays beside it, for `main` to print

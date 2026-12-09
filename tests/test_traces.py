@@ -602,6 +602,14 @@ def test_stats_fit_the_termination_message() -> None:
     failed = {"outcome": "failed", "reason": "x" * 500}
     assert worker._with_stats(failed, most)["stats"] == most
     assert len(worker._fit(worker._with_stats(failed, most))) <= worker.RESULT_BUDGET
+    # Where the command-class numbers would not fit beside the others, they go first, and the
+    # others are kept as they were before those were added.
+    base = {k: v for k, v in most.items() if not k.startswith("cmd_")}
+    tight = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": ""}]}
+    room = worker.RESULT_BUDGET - len(worker._fit(worker._with_stats(tight, base)))
+    tight["findings"][0]["text"] = "y" * room
+    assert worker._with_stats(tight, base)["stats"] == base  # base stats alone just fit
+    assert worker._with_stats(tight, most)["stats"] == base  # the cmd_* ones go first
     full = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": "y" * 2700}]}
     assert "stats" not in worker._with_stats(full, most)
     assert telemetry.clean_stats({"turns": True, "tool_calls": 2.0, "compactions": 10**13}) == {}
