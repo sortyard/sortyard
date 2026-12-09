@@ -1758,6 +1758,88 @@ def list_item_runs(req: Request) -> Reply:
     return Reply(200, {"items": runs})
 
 
+# Stays across the items of one project (listRuns, sy-api-runs): what a dashboard lists of
+# runs, newest first. Each stay is named by its item and place and carries its state, owner,
+# dispatch, attempt and times, never its detail, reason, limit or cause: reviewer-written text
+# is read only through the item's own reads (R7), and none of these columns holds any.
+_RUNS = (
+    "SELECT r.item_id, i.title, r.sequence, r.state, r.state_kind, r.owner, r.dispatch,"
+    "       r.attempt, r.entered_at, r.left_at, r.deadline"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " WHERE r.workspace_id = %s AND i.project_id = %s"
+    "   AND (%s::text IS NULL OR r.state = %s::text)"
+    "   AND (%s::boolean IS NULL OR (r.left_at IS NULL) = %s::boolean)"
+    "   AND (%s::timestamptz IS NULL OR r.entered_at >= %s::timestamptz)"
+    " ORDER BY r.entered_at DESC, r.item_id DESC, r.sequence DESC LIMIT %s OFFSET %s"
+)
+#: An RFC 3339 date-time: a date, a time and a zone offset (or Z), seconds' fractions allowed.
+RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?"
+    r"([Zz]|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
+def _since(raw: str | None) -> datetime | None:
+    if raw is None:
+        return None
+    try:
+        if not RFC3339.fullmatch(raw):
+            raise ValueError(raw)
+        head, dot, rest = raw.partition(".")
+        if dot:  # Python reads at most microseconds: keep six digits of the fraction
+            digits = re.match(r"[0-9]+", rest)
+            assert digits is not None
+            raw = f"{head}.{digits.group()[:6]:0<6}{rest[digits.end() :]}"
+        return datetime.fromisoformat(raw.upper().replace("Z", "+00:00"))
+    except ValueError:
+        raise store.bad_request("since is an RFC 3339 date-time with a zone offset") from None
+
+
+@handles("listRuns")
+def list_runs(req: Request) -> Reply:
+    """The stays of one project's items, newest first and a page at a time; `open`, `state` and
+    `since` keep some. A stay's detail is never served here (R7): the item reads serve it."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    state = req.query.get("state") or None
+    raw_open = req.query.get("open")
+    if raw_open not in (None, "true", "false"):
+        raise store.bad_request("open is true or false")
+    is_open = None if raw_open is None else raw_open == "true"
+    since = _since(req.query.get("since"))
+    paging = store.Page.parse(req.query)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            _RUNS,
+            (
+                req.workspace_id,
+                project_id,
+                state,
+                state,
+                is_open,
+                is_open,
+                since,
+                since,
+                paging.limit + 1,
+                paging.offset,
+            ),
+        ).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+        }
+        for row in rows[: paging.limit]
+    ]
+    more = len(rows) > paging.limit
+    return Reply(200, {"items": runs, "next_cursor": paging.cursor_after(len(runs), more)})
+
+
 # An item's findings, round by round (getItemFindings; the plan's R1, the owner's convergence
 # signal: open findings should fall round on round to zero). Read from the item's stays: a
 # review's findings are the detail of the fixing stay it sent the item to, a verify round's report
