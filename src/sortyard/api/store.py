@@ -257,13 +257,17 @@ class Parties:
     actor: Doc
     on_behalf_of: Doc
     acting_identity_id: str | None = None
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1); None when no
+    #: run applies, and then the field is left out.
+    run_id: str | None = None
 
     def fields(self) -> Doc:
-        return {
+        both: Doc = {
             "actor": self.actor,
             "on_behalf_of": self.on_behalf_of,
             "acting_identity_id": self.acting_identity_id,
         }
+        return both if self.run_id is None else {**both, "run_id": self.run_id}
 
 
 def _filled(party: Any) -> bool:
@@ -282,6 +286,7 @@ def parties(
     actor: Doc,
     on_behalf_of: Doc | None = None,
     acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Parties:
     """Both parties of a write by ``actor``; refused (`EmptyParty`) if either is empty.
 
@@ -296,7 +301,7 @@ def parties(
         on_behalf_of = _on_behalf_of(conn, workspace_id, actor)
     if not _filled(on_behalf_of):
         raise EmptyParty(f"an audit write by {actor!r} names no principal it acts for")
-    return Parties(dict(actor), dict(on_behalf_of), acting_identity_id)
+    return Parties(dict(actor), dict(on_behalf_of), acting_identity_id, run_id)
 
 
 #: The authenticated caller of the request being answered: its actor and the principal it is on
@@ -354,10 +359,11 @@ def append_event(
     refs: Sequence[str] = (),
     on_behalf_of: Doc | None = None,
     acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
     """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
     (`parties`), and is refused, unwritten, without them."""
-    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id)
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
     event: Doc = {
         "id": new_id("evt"),
         "workspace_id": workspace_id,
@@ -387,10 +393,12 @@ def audit(
     *,
     on_behalf_of: Doc | None = None,
     acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
     """Write one AuditLog entry. It carries both parties (`parties`): with either empty it is
-    refused and nothing is written."""
-    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id)
+    refused and nothing is written. ``run_id`` names the stage run a service account acted on
+    (SY-DEC-028 (4).1)."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
     entry: Doc = {
         "id": new_id("audit"),
         "workspace_id": workspace_id,
@@ -423,10 +431,14 @@ def record(
     facts: Doc | None = None,
     refs: Sequence[str] = (),
     channel: str = "api",
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
     """A mutation's paper trail: the AuditLog entry and the ledger Event, both with the same
-    two parties. Returns the Event."""
-    both = parties(conn, workspace_id, actor)
+    two parties (and the stage run a service account acted on, ``run_id``). Returns the
+    Event."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
     entry = audit(
         conn,
         workspace_id,
@@ -440,6 +452,7 @@ def record(
         channel,
         on_behalf_of=both.on_behalf_of,
         acting_identity_id=both.acting_identity_id,
+        run_id=both.run_id,
     )
     return append_event(
         conn,
@@ -454,6 +467,7 @@ def record(
         refs=[f"audit-log:{entry['id']}", *refs],
         on_behalf_of=both.on_behalf_of,
         acting_identity_id=both.acting_identity_id,
+        run_id=both.run_id,
     )
 
 
