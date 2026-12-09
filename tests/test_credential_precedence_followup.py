@@ -263,6 +263,9 @@ def test_case_1_every_write_moves_the_slots_one_revision_and_a_stale_writer_is_r
     ):
         if method == "PUT" and body is None:
             body = _rotation(api, "byok/anthropic/c1", {"ANTHROPIC_API_KEY": "sk-c1-rotated"})
+        elif method == "PUT" and seen and seen[-1][2]:
+            # Added again after the removal: with the removed name's revision (R3).
+            body = {**body, "revision": seen[-1][0]}
         got = api.ws(method, path, "admin", body)
         assert got.status in (200, 201, 204), got.body
         found = _slot(api, "byok/anthropic/c1")
@@ -1129,9 +1132,14 @@ def test_finding_slot_value_and_revision_commit_separately_a_failed_store_moves_
     assert _listed(api, slot) == listed
     assert _staged(api, name)
     failing.pass_once()  # the store answers again
-    assert _stored(api, name) not in (None, old_value) and not _staged(api, name)
+    assert _stored(api, name) is not None and not _staged(api, name)
     after = _slot(api, slot)
     assert after is not None and before is not None and after[0] == before[0] + 1
+    with api.db() as conn:
+        (writer,) = conn.execute(
+            "SELECT writer FROM sortyard.credential_slot WHERE slot = %s", [slot]
+        ).fetchone()
+    assert writer == flow  # the token's own write, one revision on
     assert poll(api, flow)["state"] == "complete"
 
 

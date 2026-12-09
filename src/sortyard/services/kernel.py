@@ -388,7 +388,9 @@ async def credential_upkeep(
     store = KubernetesCredentialStore(jobs)
 
     def once() -> None:
-        revision.adopt(connect, store, store.legacy, settings.credential_workspace)
+        revision.adopt(
+            connect, store, store.legacy, settings.credential_workspace, store.legacy_names
+        )
         revision.collect(connect, store)
 
     while True:

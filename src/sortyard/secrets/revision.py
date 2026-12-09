@@ -39,7 +39,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import secrets as _secrets
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -455,19 +455,31 @@ def adopt(
     store: CredentialStore,
     legacy: Callable[[str], Mapping[str, Mapping[str, bytes] | None]],
     workspace_id: str | None,
+    names: Callable[[str], Iterable[str]] | None = None,
 ) -> list[str]:
     """Carry each value the earlier release stored (in its shared Secret of the kind, read by
     ``legacy``) over to a value of its own, once, by a compare-and-set like any write, at the
     revision read under the slot's lock: only a slot still marked `legacy`, or one with no row
     at all (stored there and never registered). A slot written or removed since is left alone.
-    The slots carried over."""
+    The slots carried over. ``names`` (optional): the names the earlier release's Secret of a
+    kind holds, read without the values; when none of them, and no slot marked `legacy`,
+    needs carrying over, the values are not read at all."""
     from sortyard.secrets.slots import KINDS
 
     done: list[str] = []
     for kind in KINDS:
-        found = legacy(kind)
         with connect() as conn:
             marked = {f.slot: f for f in rows(conn, kind)}
+        if names is not None:
+            wanted = [
+                n
+                for n in names(kind)
+                if (row := marked.get(f"{kind}/{n}")) is None
+                or (row.legacy and row.pointer is None and not row.deleted)
+            ]
+            if not wanted and not any(row.legacy for row in marked.values()):
+                continue
+        found = legacy(kind)
         for name, files in found.items():
             slot = f"{kind}/{name}"
             row = marked.get(slot)

@@ -167,6 +167,27 @@ class KubernetesCredentialStore:
         labels = ((found or {}).get("metadata") or {}).get("labels") or {}
         return str(labels[STATUS_LABEL]) if labels.get(STATUS_LABEL) else None
 
+    def legacy_names(self, kind: str) -> list[str]:
+        """The names the earlier release's shared Secret of ``kind`` holds a credential under
+        (its stamps), read as metadata only: what `revision.adopt` decides whether it must read
+        the values at all by."""
+        found = (
+            self._call(
+                self._client,
+                "GET",
+                f"{self._path}/{secret_name(kind)}",
+                absent=404,
+                accept=METADATA_ONLY,
+            )
+            or {}
+        )
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        return sorted(
+            label.removeprefix(STAMP)
+            for label, stamp in labels.items()
+            if label.startswith(STAMP) and _iso(stamp) is not None
+        )
+
     def legacy(self, kind: str) -> dict[str, dict[str, bytes] | None]:
         """What the earlier release's shared Secret of ``kind`` holds (kernel-side, once per
         slot, to carry it over): each named credential's files, or None when it holds only an

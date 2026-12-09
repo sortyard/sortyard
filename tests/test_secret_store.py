@@ -290,8 +290,12 @@ def test_the_earlier_releases_values_are_carried_over_once_and_a_retired_one_nev
     assert slots.read("byos/claude/unregistered") == {"CLAUDE_CODE_OAUTH_TOKEN": b"tok2"}
     assert slots.read("byos/claude/rewritten") == {"CLAUDE_CODE_OAUTH_TOKEN": b"new"}
     assert slots.describe("byos/claude/retired")["set"] is False
-    # Once: a second pass carries nothing, and the legacy marks are cleared.
+    # Once: a second pass carries nothing, and the legacy marks are cleared; told the names
+    # (metadata only), it reads no value at all.
     assert revision.adopt(db, store, store.legacy, WS) == []
+    reads = cluster.secret_data_reads
+    assert revision.adopt(db, store, store.legacy, WS, store.legacy_names) == []
+    assert cluster.secret_data_reads == reads
     with db() as conn:
         marked = conn.execute(
             "SELECT slot FROM sortyard.credential_slot WHERE legacy AND slot LIKE 'byos/claude/%'"
