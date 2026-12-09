@@ -201,6 +201,14 @@ def test_a_change_of_console_tests_alone_is_not_held_and_console_code_is(
     change(repo2, {"console/src/views/runtime.ts": "export const x = 1;\n"})
     status, said = judge(repo2, base2)
     assert status == 1 and "no test file" in said, said
+    # A shipped console file renamed to a test path is code removed: held, not exempt.
+    repo3, base3 = repo_with_base(tmp_path / "rename")
+    change(repo3, {"console/src/views/shown.ts": "export const shown = 1;\n"})
+    base3 = git(repo3, "rev-parse", "HEAD")
+    git(repo3, "mv", "console/src/views/shown.ts", "console/src/views/shown.test.ts")
+    git(repo3, "commit", "-qm", "rename")
+    status, said = judge(repo3, base3)
+    assert status == 1 and "touches no shipped code" not in said, said
 
 
 def test_a_vitest_run_counts_only_a_test_that_failed_or_a_file_that_would_not_load(

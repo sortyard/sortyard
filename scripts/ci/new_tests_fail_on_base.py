@@ -52,7 +52,9 @@ def git(*args: str, cwd: pathlib.Path | None = None) -> str:
 
 
 def diff(base: str, head: str, which: str) -> list[str]:
-    out = git("diff", "--name-only", f"--diff-filter={which}", f"{base}...{head}")
+    # No rename detection: a rename is its deletion and its addition, so a shipped file moved to
+    # a test path still counts as shipped code changed.
+    out = git("diff", "--name-only", "--no-renames", f"--diff-filter={which}", f"{base}...{head}")
     return [line for line in out.splitlines() if line]
 
 
