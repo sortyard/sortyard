@@ -365,7 +365,9 @@ def test_no_css_class_comes_only_from_a_test_file() -> None:
         for p in [*src.rglob("*"), CONSOLE / "index.html"]
         if p.is_file() and p not in tests and p.suffix in {".ts", ".tsx", ".css", ".html"}
     ]
-    words = lambda paths: {w for p in paths for w in re.findall(r"[a-z][a-z0-9-]*", p.read_text())}  # noqa: E731
+    def words(paths: list[Path]) -> set[str]:
+        return {w for p in paths for w in re.findall(r"[a-z][a-z0-9-]*", p.read_text())}
+
     only_in_tests = words(tests) - words(sources)
     css = "".join(p.read_text() for p in (STATIC / "assets").glob("*.css"))
     emitted = {w for w in only_in_tests if re.search(r"\." + re.escape(w) + r"\s*\{", css)}
