@@ -16343,7 +16343,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Computed from sortyard.item_run of one project on every call; nothing is stored or cached. The window is the last `days` UTC days, today included: from midnight UTC `days - 1` days before today to now, the response's `computed_at`: the whole response is read from one snapshot of the ledger and cut off at that one instant (a stay entered after it is not counted; a stay left after it is still open). `daily` lists every day of the window, oldest first, a day with nothing in it included with zeros: `merged` counts the items that entered one of their merged states that day (the states of the item's pinned state table whose lifecycle is merged, else the image table's), `withdrawn` the items that entered any other terminal state that day (an item that ended without merging, whatever its table names that state), `escalations` the stays entered that day in a state a person owns (the shipped table's `escalated`). `merge_hours_median` and `merge_hours_p90` are over the elapsed hours (independent of any time zone) from admission (the item's first recorded stay) to merge of the items merged that day: the median is the middle value, or the mean of the two middle values for an even count; p90 is nearest-rank (the value at rank ceil(0.9 n), counting from 1, of the sorted hours). Both are null on a day with no merge. `hours_by_state` sums, per state, each stay's hours inside the window only: a stay that began before the window counts from its start, an open stay counts to now; terminal states are not counted. `oldest_open` names, per state kind, the open (not terminal) item that has been longest in its current state, with its age in that state; a kind with no open item is absent. Only items of this workspace and of `project_id` are counted; a token confined to another project is refused (403). A query parameter given with an empty value (`days=`) is validated as given, never read as absent.",
+        "description": "Computed from sortyard.item_run of one project on every call; nothing is stored or cached. The window is the last `days` UTC days, today included: from midnight UTC `days - 1` days before today to now, the response's `computed_at`: the whole response is read from one snapshot of the ledger and cut off at that one instant (a stay entered after it is not counted; a stay left after it is still open). `daily` lists every day of the window, oldest first, a day with nothing in it included with zeros: `merged` counts the items that entered one of their merged states that day (the states of the item's pinned state table whose lifecycle is merged, else the image table's), `withdrawn` the items that entered any other terminal state that day (an item that ended without merging, whatever its table names that state), `escalations` the stays entered that day in a state a person owns (the shipped table's `escalated`). `merge_hours_median` and `merge_hours_p90` are over the elapsed hours (independent of any time zone) from admission (the item's first recorded stay) to merge of the items merged that day: the median is the middle value, or the mean of the two middle values for an even count; p90 is nearest-rank (the value at rank ceil(0.9 n), counting from 1, of the sorted hours). Both are null on a day with no merge. `window` gives the same three figures over the whole window: `merged` counts every merge in it, and `merge_hours_median` and `merge_hours_p90` are computed (as above) over the hours of all of the window's merges together, never combined from the daily figures; both are null when the window has no merge. `hours_by_state` sums, per state, each stay's hours inside the window only: a stay that began before the window counts from its start, an open stay counts to now; terminal states are not counted. `oldest_open` names, per state kind, the open (not terminal) item that has been longest in its current state, with its age in that state; a kind with no open item is absent. Only items of this workspace and of `project_id` are counted; a token confined to another project is refused (403). A query parameter given with an empty value (`days=`) is validated as given, never read as absent.",
         "parameters": [
           {
             "name": "project_id",
@@ -16380,6 +16380,7 @@
                     "days",
                     "window_start",
                     "computed_at",
+                    "window",
                     "daily",
                     "hours_by_state",
                     "oldest_open"
@@ -16402,6 +16403,36 @@
                       "description": "Now, as the numbers were computed: the window's end.",
                       "type": "string",
                       "format": "date-time"
+                    },
+                    "window": {
+                      "description": "The whole window's merges: how many, and the median and p90 hours from admission to merge over all of them (not combined from the daily figures). The percentiles are null when nothing merged in the window.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "merged",
+                        "merge_hours_median",
+                        "merge_hours_p90"
+                      ],
+                      "properties": {
+                        "merged": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "merge_hours_median": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "merge_hours_p90": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        }
+                      }
                     },
                     "daily": {
                       "type": "array",
