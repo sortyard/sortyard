@@ -639,6 +639,11 @@ describe("the throughput view", () => {
     hours_by_state: {},
     oldest_open: oldest,
   });
+  // The seeded window's merges, by day index (see open): 12-01: 1 at 4 h; 12-02: 2 at a median of
+  // 9 h; 12-14 (today): 3 at 2.5 h.
+  const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 }, 13: { merged: 3, merge_hours_median: 2.5 } };
+  // getItemThroughput's seeded daily[], as the 14-day read answers it.
+  const seededDaily = days(14, (i) => seed[i] ?? {}) as { date: string; merged: number }[];
   function open(seeded: boolean) {
     const fn = mockApi(THROUGHPUT, (u) => {
       if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [THROUGHPUT] });
@@ -658,7 +663,6 @@ describe("the throughput view", () => {
       if (n !== 14) return Response.json({ detail: "not the view's window" }, { status: 400 });
       // The window's merges: 12-01: 1 at 4 h; 12-02: 2 at a median of 9 h; 12-14 (today): 3 at
       // 2.5 h. The window's own figures (6 merges, 5.5 h) are over all six, not today's.
-      const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 }, 13: { merged: 3, merge_hours_median: 2.5 } };
       return Response.json(answer(n, (i) => seed[i] ?? {}, oldest, { merged: 6, merge_hours_median: 5.5, merge_hours_p90: 11 }));
     });
     history.replaceState(null, "", "/console/throughput/proj-tp");
@@ -668,31 +672,50 @@ describe("the throughput view", () => {
   const stat = (label: string) => screen.getByText(label).parentElement as HTMLElement;
   // What a chart drew, read back from its SVG: each plotted point as [x-axis label, value]. The
   // value is the point's height read on the chart's own y axis (its tick labels and their
-  // positions); the label is the x tick at the point's x, or for a bar chart, whose ticks are drawn
-  // for every other day, the day of the band (of `bands`, one per day of the window) it stands in.
+  // positions); the label is the x tick at the point's x. A bar chart's ticks are drawn for every
+  // other day only, so a bar's day is read by `bars` from the bar itself (its tooltip), not here.
   const figure = (caption: string) => screen.getByText(caption, { selector: "figcaption" }).parentElement as HTMLElement;
   const num = (el: Element, a: string) => Number(el.getAttribute(a));
-  function plotted(fig: HTMLElement, bands?: string[]): [string, number][] {
-    const ticks = (axis: string) => [...fig.querySelectorAll(`.recharts-${axis}-tick-labels text`)];
-    const ys = ticks("yAxis").map((t) => [num(t, "y"), Number(t.textContent)] as const);
+  // A value on the chart's own y axis, from the drawn y position (its tick labels and their positions).
+  function yScale(fig: HTMLElement) {
+    const ys = [...fig.querySelectorAll(".recharts-yAxis-tick-labels text")].map((t) => [num(t, "y"), Number(t.textContent)] as const);
     const [[y0, v0], [y1, v1]] = [ys[0], ys[ys.length - 1]];
-    const value = (y: number) => Math.round((v0 + ((y - y0) * (v1 - v0)) / (y1 - y0)) * 100) / 100;
-    const xs = ticks("xAxis").map((t) => [num(t, "x"), t.textContent ?? ""] as const);
+    return (y: number) => Math.round((v0 + ((y - y0) * (v1 - v0)) / (y1 - y0)) * 100) / 100;
+  }
+  function plotted(fig: HTMLElement): [string, number][] {
+    const value = yScale(fig);
+    const xs = [...fig.querySelectorAll(".recharts-xAxis-tick-labels text")].map((t) => [num(t, "x"), t.textContent ?? ""] as const);
     const at = (x: number) => xs.find(([tx]) => Math.abs(tx - x) < 1)?.[1] ?? `x=${x}`;
-    if (bands) {
-      const clip = fig.querySelector("clipPath rect") as Element;
-      const band = num(clip, "width") / bands.length;
-      return [...fig.querySelectorAll("path.recharts-rectangle")].map((r) => [
-        bands[Math.floor((num(r, "x") + num(r, "width") / 2 - num(clip, "x")) / band)],
-        value(num(r, "y")),
-      ]);
-    }
     const d = fig.querySelector("path.recharts-line-curve")?.getAttribute("d") ?? "";
     // The curve's points: the M point, then the end point of each C (cubic) segment.
     const points = [...d.matchAll(/([MLC])([^MLC]*)/g)].map(([, , args]) => args.split(",").map(Number).slice(-2));
     return points.map(([x, y]) => [at(x), value(y)]);
   }
-  const window14 = Array.from({ length: 14 }, (_, i) => `2026-12-${String(i + 1).padStart(2, "0")}`);
+  // Each bar a bar chart drew, as [its day, its value], both read from the chart: the pointer is put
+  // over the bar's middle and the day is the label of the tooltip the chart shows there; the value
+  // is the bar's drawn height on the chart's y axis, and the tooltip's value must agree with it.
+  // Nothing here assigns a day by the bar's position.
+  async function bars(fig: HTMLElement): Promise<[string, number][]> {
+    const value = yScale(fig);
+    const surface = fig.querySelector(".recharts-surface") as Element;
+    const drawn: [string, number][] = [];
+    for (const r of fig.querySelectorAll("path.recharts-rectangle")) {
+      const x = num(r, "x") + num(r, "width") / 2;
+      const y = num(r, "y") + num(r, "height") / 2;
+      fireEvent.mouseMove(surface, { clientX: x, clientY: y });
+      const tip = await waitFor(() => {
+        const t = fig.querySelector(".recharts-tooltip-wrapper .grid") as HTMLElement | null;
+        expect(t?.textContent ?? "").not.toBe("");
+        return t as HTMLElement;
+      });
+      const day = (tip.firstElementChild as HTMLElement).textContent ?? "";
+      const height = value(num(r, "y"));
+      expect([day, Number(tip.querySelector(".font-mono")?.textContent)]).toEqual([day, height]);
+      drawn.push([day, height]);
+      fireEvent.mouseLeave(surface);
+    }
+    return drawn;
+  }
 
   test("opening /throughput/{project_id} renders the tiles and both charts from the seeded reads", async () => {
     const { fn, container } = open(true);
@@ -712,8 +735,11 @@ describe("the throughput view", () => {
     // Both charts plot the 14-day window's seeded days and values, the earlier days' merges
     // included.
     const merges = figure("Merged");
-    expect(merges.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("2026-12-01");
-    expect(plotted(merges, window14)).toEqual([["2026-12-01", 1], ["2026-12-02", 2], ["2026-12-14", 3]]);
+    // Every seeded day with merges is a bar at that day with that height: (day, value) pairs read
+    // from the drawn chart, against the seeded daily[].date and daily[].merged.
+    const merging = seededDaily.filter((d) => d.merged > 0).map((d) => [d.date, d.merged]);
+    expect(merging).toEqual([["2026-12-01", 1], ["2026-12-02", 2], ["2026-12-14", 3]]);
+    expect(await bars(merges)).toEqual(merging);
     const mergeTime = figure("Median hours from admission to merge");
     expect(plotted(mergeTime)).toEqual([["2026-12-01", 4], ["2026-12-02", 9], ["2026-12-14", 2.5]]);
     // Each open state kind's oldest item has its tile.
