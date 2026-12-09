@@ -154,13 +154,21 @@ _ENDED = (
     "   WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
     " ORDER BY i.entered_at LIMIT %s"
 )
-_RUNNING = (  # items still running that moved, or had a Job end, within RECENT
+_RUNNING = (  # items still running with a finished span not sent, the longest waiting first
     "SELECT i.workspace_id, i.id FROM sortyard.item AS i"
-    " WHERE i.state_kind <> 'terminal' AND (i.entered_at > now() - %s::interval"
+    " WHERE i.state_kind <> 'terminal' AND (EXISTS (SELECT 1 FROM sortyard.item_run AS r"
+    "     WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
+    "     AND r.sequence < (SELECT max(l.sequence) FROM sortyard.item_run AS l"
+    "       WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id))"
+    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
+    "         'stay:' || r.sequence)))"
     "   OR EXISTS (SELECT 1 FROM sortyard.trace_job AS j"
-    "     WHERE (j.workspace_id, j.item_id) = (i.workspace_id, i.id)"
-    "     AND j.ended_at > now() - %s::interval))"
-    " ORDER BY i.entered_at DESC LIMIT %s"
+    "     WHERE (j.workspace_id, j.item_id) = (i.workspace_id, i.id) AND j.ended_at IS NOT NULL"
+    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
+    "         'job:' || j.dispatch || ':' || j.attempt))))"
+    " ORDER BY i.entered_at LIMIT %s"
 )
 _RUNS = (
     "SELECT r.sequence, r.state, r.state_kind, r.owner, r.dispatch, r.entered_at, r.cause,"
@@ -191,9 +199,7 @@ class TraceExporter:
                     return 0
                 ended = conn.execute(_ENDED, (RECENT, PASS_ITEMS)).fetchall()
                 running = (
-                    conn.execute(_RUNNING, (RECENT, RECENT, PASS_ITEMS)).fetchall()
-                    if parts_ready(conn)
-                    else []
+                    conn.execute(_RUNNING, (PASS_ITEMS,)).fetchall() if parts_ready(conn) else []
                 )
         except Exception as error:
             log.warning("trace pass failed: %s", type(error).__name__)
@@ -248,6 +254,8 @@ class TraceExporter:
             jobs = conn.execute(_JOBS, (tenant, item)).fetchall()
             if facts is None or not runs:
                 return 0
+            if not ended and runs[-1][2] == "terminal":
+                return 0  # it ended since it was picked: its last spans go with its root
             if ended:
                 marked = conn.execute(
                     "INSERT INTO sortyard.trace_sent (workspace_id, item_id) VALUES (%s, %s)"
@@ -274,10 +282,13 @@ class TraceExporter:
     @staticmethod
     def _parts(runs: list[Any], jobs: list[Any], ended: bool) -> set[str]:
         """The parts of the trace that have ended: each stay the item has left, and each Job
-        attempt seen to end (when the item has ended, every attempt)."""
+        attempt seen to end (when the item has ended, every attempt). A running item's Job
+        whose stay was not read yet (recorded after the stays were read) waits for a later
+        pass, so it is never sent without its parent."""
         parts = {f"stay:{run[0]}" for run in runs[:-1]}
+        read = {run[0] for run in runs}
         for dispatch, attempt, _started, _job, finished, _outcome, _result in jobs:
-            if ended or finished is not None:
+            if ended or (finished is not None and dispatch in read):
                 parts.add(f"job:{dispatch}:{attempt}")
         return parts
 
