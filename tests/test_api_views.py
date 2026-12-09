@@ -31,6 +31,7 @@ from sortyard.api.handlers import STATE_KINDS
 from sortyard.console import views
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import load
+from tests import view_fields
 from tests.api_harness import WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
 
@@ -977,80 +978,11 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_stays(
 CHAINS_P, CHAINS_Q = "proj-ch", "proj-chq"
 
 
-def _operation_spec(operation_id: str) -> dict[str, Any]:
-    doc = json.loads((ROOT / "spec" / "openapi.json").read_text())
-    for methods in doc["paths"].values():
-        for method, op in methods.items():
-            if isinstance(op, dict) and op.get("operationId") == operation_id:
-                assert method == "get", operation_id
-                return op
-    raise AssertionError(f"no operation {operation_id}")
-
-
-def _schema_at(schema: dict[str, Any], pointer: str) -> dict[str, Any] | None:
-    """The response-schema node a data-model pointer below a binding names: object properties
-    by name, array items by index; None where it names no field."""
-    node = schema
-    for raw in [s for s in pointer.split("/") if s]:
-        seg = raw.replace("~1", "/").replace("~0", "~")
-        if node.get("type") == "array":
-            if not seg.isdigit():
-                return None
-            node = node["items"]
-        elif seg in node.get("properties", {}):
-            node = node["properties"][seg]
-        else:
-            return None
-    return node
-
-
-def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, str]]:
-    """Every {"@path": ...} at any depth of a component: (where it sits, the pointer)."""
-    if isinstance(value, dict):
-        if "@path" in value:
-            yield where, value["@path"]
-        for k, v in value.items():
-            if k != "@path":
-                yield from _path_bindings(v, f"{where}/{k}")
-    elif isinstance(value, list):
-        for i, v in enumerate(value):
-            yield from _path_bindings(v, f"{where}/{i}")
-
-
 def _unbound_values(view: dict[str, Any]) -> list[str]:
     """Every value the view shows that is not a field of its bound read's 200 response schema in
-    spec/openapi.json: each data-model path at any depth of any component (headers, empty
-    states, text, rows), and each Table's row fields (column keys and link fields) against the
-    items of the list its rows name. Empty when every shown value is a response field."""
-    bindings = {b["path"]: b["operation"] for b in view["spec"]["bindings"]}
-    problems: list[str] = []
-
-    def node_for(pointer: str) -> dict[str, Any] | None:
-        for path, operation in bindings.items():
-            if pointer == path or pointer.startswith(path + "/"):
-                response = _operation_spec(operation)["responses"]["200"]["content"]
-                return _schema_at(response["application/json"]["schema"], pointer[len(path) :])
-        return None
-
-    for message in view["spec"]["a2ui"]:
-        for c in message.get("updateComponents", {}).get("components", []):
-            for where, pointer in _path_bindings(c, c["id"]):
-                if node_for(pointer) is None:
-                    problems.append(f"{where}: {pointer}")
-            if c["component"] != "Table":
-                continue
-            rows = node_for(c["rows"]["@path"])
-            if rows is None or rows.get("type") != "array":
-                problems.append(f"{c['id']}/rows: {c['rows']['@path']} is not a list")
-                continue
-            fields = rows["items"].get("properties", {})
-            for i, col in enumerate(c["columns"]):
-                if col["key"] not in fields:
-                    problems.append(f"{c['id']}/columns/{i}/key: {col['key']}")
-            for i, link in enumerate(c.get("linkFields", [])):
-                if link["field"] not in fields:
-                    problems.append(f"{c['id']}/linkFields/{i}/field: {link['field']}")
-    return problems
+    spec/openapi.json, by the one shared check (tests/view_fields.py): every updateComponents
+    message, each data-model path at any depth and each Table's row fields."""
+    return view_fields.unbound_values(view["spec"])
 
 
 @pytest.fixture
@@ -1223,91 +1155,15 @@ def test_case_4_a_chains_viewer_of_another_project_gets_its_refusal_not_p_s_item
 # response schema in spec/openapi.json, and these tests check that from the spec itself.
 
 DELIVERY_P, DELIVERY_Q = "proj-b", "proj-a"
-OPENAPI: dict[str, Any] = json.loads((ROOT / "spec" / "openapi.json").read_text())
 
 
 def _delivery_view() -> dict[str, Any]:
     return views.builtin_views()["delivery"]
 
 
-def _response_schema(operation_id: str) -> dict[str, Any]:
-    for item in OPENAPI["paths"].values():
-        for op in item.values():
-            if isinstance(op, dict) and op.get("operationId") == operation_id:
-                schema = op["responses"]["200"]["content"]["application/json"]["schema"]
-                return _deref(schema)
-    raise KeyError(operation_id)
-
-
-def _deref(schema: dict[str, Any]) -> dict[str, Any]:
-    ref = schema.get("$ref")
-    while isinstance(ref, str) and ref.startswith("#/"):
-        node: Any = OPENAPI
-        for seg in ref[2:].split("/"):
-            node = node[seg]
-        schema, ref = node, node.get("$ref")
-    return schema
-
-
-def _field(schema: dict[str, Any], segments: list[str]) -> dict[str, Any]:
-    """The schema of a path under a response, by its declared properties (array items by index);
-    a KeyError names a segment the response does not declare."""
-    for seg in segments:
-        schema = _deref(schema)
-        if schema.get("type") == "array" and seg.isdigit():
-            schema = schema["items"]
-        else:
-            props = schema.get("properties") or {}
-            if seg not in props:
-                raise KeyError(f"{seg} is not a field of {sorted(props)}")
-            schema = props[seg]
-    return _deref(schema)
-
-
-def _bound_fields(spec_: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
-    """Every value the view shows: (component id, operation, path under that read's response).
-    Every "@path" anywhere in a component, nested properties included (a column's header, a
-    table's empty message, a chart's labels); and the row-relative selectors over a bound list:
-    a Table's column keys and link fields, a Chart's x and y of each point."""
-    by_path = {b["path"]: b["operation"] for b in spec_["bindings"]}
-
-    def split(pointer: Any) -> tuple[str, list[str]]:
-        assert isinstance(pointer, str) and pointer.startswith("/"), pointer
-        for bound, op in by_path.items():
-            if pointer == bound or pointer.startswith(bound + "/"):
-                return op, [s for s in pointer[len(bound) :].split("/") if s]
-        raise AssertionError(f"{pointer} is under no binding")
-
-    def paths(value: Any) -> Iterator[Any]:
-        if isinstance(value, dict):
-            if "@path" in value:
-                yield value["@path"]
-            for v in value.values():
-                yield from paths(v)
-        elif isinstance(value, list):
-            for v in value:
-                yield from paths(v)
-
-    out: list[tuple[str, str, list[str]]] = []
-    for c in components(spec_):
-        out += [(c["id"], *split(p)) for p in paths(c)]
-        if c["component"] == "Table":
-            op, rows = split(c["rows"]["@path"])
-            keys = [col["key"] for col in c["columns"]]
-            keys += [f["field"] for f in c.get("linkFields", [])]
-            out += [(c["id"], op, [*rows, "0", k]) for k in keys]
-        elif c["component"] == "Chart":
-            op, data = split(c["data"]["@path"])
-            out += [(c["id"], op, [*data, "0", c[axis]]) for axis in ("x", "y")]
-    return out
-
-
 def _check_bound_fields(spec_: dict[str, Any]) -> None:
-    for cid, op_id, path in _bound_fields(spec_):
-        try:
-            _field(_response_schema(op_id), path)
-        except KeyError as e:
-            raise AssertionError(f"{cid}: {op_id} {'/'.join(path)}: {e}") from None
+    """The one shared field check (tests/view_fields.py), over every updateComponents message."""
+    view_fields.check_bound_fields(spec_)
 
 
 #: When the delivery fixture seeded its stays (the times the reads must return).
@@ -1515,3 +1371,59 @@ def test_delivery_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_ro
     assert all(r.status == 200 for r in own.values()), {p: r.body for p, r in own.items()}
     assert [r["item_id"] for r in own["/merged"].body["items"]] == ["ELSE"]
     assert sum(d["merged"] for d in own["/throughput"].body["daily"]) == 1
+
+
+# --- the field-check rule, one shared check (sy-console-view-delivery's review findings) ---------
+# Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json.
+# One check (tests/view_fields.py) walks every updateComponents message of a view, and every
+# built-in view file is checked by it here, as a viewer reads it through getView.
+
+
+@pytest.fixture
+def plain_api() -> Iterator[Api]:
+    """An API with no stored views: every built-in view is served as shipped."""
+    yield from running_api()
+
+
+@requires_postgres
+def test_field_check_case_1_a_later_message_s_bad_path_fails_the_shared_check(api: Api) -> None:
+    got = api.ws("GET", "/views/throughput", "viewer")
+    assert got.status == 200, got.body
+    spec_ = got.body["spec"]
+    view_fields.check_bound_fields(spec_)
+    # A second updateComponents message, catalog-valid, binding a path the read lacks.
+    later: dict[str, Any] = {
+        "version": "1.0",
+        "updateComponents": {
+            "surfaceId": spec_["a2ui"][0]["createSurface"]["surfaceId"],
+            "components": [
+                {"id": "late", "component": "Text", "text": {"@path": "/throughput/no_such_field"}}
+            ],
+        },
+    }
+    bad = copy.deepcopy(spec_)
+    bad["a2ui"].append(later)
+    assert views.errors(bad) == []
+    with pytest.raises(AssertionError, match=r"late/text: /throughput/no_such_field"):
+        view_fields.check_bound_fields(bad)
+    # The same message binding only paths the first message binds passes.
+    first = [p for c in components(spec_) for _, p in view_fields._path_bindings(c, "")]
+    assert first
+    good = copy.deepcopy(spec_)
+    later["updateComponents"]["components"][0]["text"] = {"@path": first[0]}
+    good["a2ui"].append(later)
+    assert views.errors(good) == []
+    view_fields.check_bound_fields(good)
+
+
+@requires_postgres
+def test_field_check_case_2_every_builtin_view_passes_the_shared_check(plain_api: Api) -> None:
+    files = view_fields.builtin_view_files()
+    names = {f.stem for f in files}
+    assert {"board", "project", "runs", "throughput", "pickup", "chains", "delivery"} <= names
+    for f in files:
+        got = plain_api.ws("GET", f"/views/{f.stem}", "viewer")
+        assert got.status == 200, (f.name, got.body)
+        assert got.body["builtin"] is True, f.name
+        assert got.body["spec"] == json.loads(f.read_text())["spec"], f.name
+        assert view_fields.unbound_values(got.body["spec"]) == [], f.name
