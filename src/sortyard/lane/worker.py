@@ -743,8 +743,9 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None
     model credential (R1): the one rule, on what the entry reads, never on what it is called
     alone. An entry that reads a model credential source (`known_model_source`: a Secret of
     the credential store, the `models` Secret, or a Secret and key a model credential name is
-    read from here, under any alias) is left off, and so is an entry under a model
-    credential's name, whatever it reads. An import (envFrom) never passes: it gives every key
+    read from here, under any alias; or a Secret or key named for one) is left off, and so is
+    an entry under a model credential's own name (the resolved one replaces it), whatever it
+    reads. An import (envFrom) never passes: it gives every key
     its Secret holds when the pod starts, keys nobody here sees (one may be an API key, under
     any name). Every other entry passes as the lane configures it, with no declaration: one
     that reads no Secret (a plain value), or a Secret and key whose value ``clean`` read and
@@ -757,10 +758,12 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None
     if ref is None:
         return True  # a plain value, or a field or ConfigMap reference: no Secret read
     secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-    # A Secret read passes only when nothing about it is a model credential's: not a source
-    # this deployment is known to keep one in, and neither its variable, its Secret nor its key
-    # names one (an alias LLM_KEY of openai/api-key, mapped nowhere else).
-    if names_model_credential(str(entry.get("name", "")), secret, key):
+    # A Secret read passes only when nothing about what it reads is a model credential's (R1:
+    # by reference, never by the variable's name): not a source this deployment is known to
+    # keep one in, and neither its Secret nor its key names one (an alias LLM_KEY of
+    # openai/api-key, mapped nowhere else). A variable named for a provider that reads a
+    # setting (ANTHROPIC_TRACE_LEVEL of trace settings) passes.
+    if names_model_credential(secret, key):
         return False
     if known_model_source(config, secret, key):
         return False

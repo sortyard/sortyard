@@ -389,7 +389,12 @@ async def credential_upkeep(
 
     def once() -> None:
         revision.adopt(
-            connect, store, store.legacy, settings.credential_workspace, store.legacy_names
+            connect,
+            store,
+            store.legacy,
+            settings.credential_workspace,
+            store.legacy_names,
+            store.legacy_writers,
         )
         revision.collect(connect, store)
 

@@ -257,7 +257,11 @@ export function removeCredential(workspaceId: string, kind: string, name: string
     kind,
     name,
     async () => {
-      await apiSend<undefined>("DELETE", path(workspaceId, kind, name));
+      // The removal gives the revision listed with the value it removes (R3): one sent
+      // against an old listing never removes a value written since.
+      const revision = heldRevision(state.kinds, kind, name);
+      const query = revision === undefined ? "" : `?revision=${revision}`;
+      await apiSend<undefined>("DELETE", `${path(workspaceId, kind, name)}${query}`);
       return null;
     },
     `Removed ${name}.`,

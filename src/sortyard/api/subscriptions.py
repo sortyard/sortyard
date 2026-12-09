@@ -878,6 +878,8 @@ def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> D
         "signed_in_as": status["signed_in_as"] if status else None,
         "last_success": _iso(status["last_success"]) if status else None,
         "access_expires_at": _iso(status["access_expires_at"]) if status else None,
+        # The slot's revision (R3): what a removal or a rotation of this value gives back.
+        "revision": found.get("slot_revision"),
     }
 
 

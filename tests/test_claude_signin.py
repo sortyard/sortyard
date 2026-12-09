@@ -41,6 +41,7 @@ from tests import fake_claude_cli
 from tests.api_harness import Api, running_api
 from tests.fake_jobs import FakeCluster, add_credential_secrets
 from tests.pg import requires_postgres
+from tests.test_api_credentials import removal
 
 START = "/credentials/byos/claude/sign-in"
 KEY = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -295,7 +296,7 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
     # A viewer cannot remove it; the operator can.
     path = "/credentials/byos/claude/op-claude"
     assert api.ws("DELETE", path, "viewer").status == 403
-    assert api.ws("DELETE", path, "operator").status == 204
+    assert api.ws("DELETE", removal(api, path), "operator").status == 204
     assert stored(api, cluster, "op-claude") is None
     # The operator cancels a sign-in it started.
     again = api.ws("POST", START, "operator", {})
@@ -329,7 +330,7 @@ def test_a_credential_removed_while_it_is_signed_in_again_stays_removed(api: Api
     assert ended == [0] and poll(api, flow)["state"] == "complete"
     assert _registered(api, slot) == [("workspace", False)]
     flow, thread, ended = awaiting_code()
-    assert api.ws("DELETE", path, "admin").status == 204
+    assert api.ws("DELETE", removal(api, path), "admin").status == 204
     assert stored(api, cluster, "rotated") is None
     assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
     thread.join(timeout=30)

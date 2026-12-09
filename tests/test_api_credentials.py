@@ -120,6 +120,17 @@ def stored(api: Api, slot: str) -> str | None:
     return base64.b64decode(data).decode()
 
 
+def removal(api: Api, rest: str) -> str:
+    """``rest`` with the revision a remover read from the listing (R3): the slot's, while it
+    holds a value (a removal of one without it is refused, `revision_required`)."""
+    slot = rest.split("/credentials/", 1)[1]
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT revision, pointer FROM sortyard.credential_slot WHERE slot = %s", [slot]
+        ).fetchone()
+    return f"{rest}?revision={row[0]}" if row is not None and row[1] is not None else rest
+
+
 def everything_stored(api: Api) -> str:
     """Every row of every table of the API's database, as text."""
     with api.db() as conn:
@@ -185,9 +196,9 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     assert stored(api, "byok/anthropic/team") == ROTATED
     assert stored(api, "byok/anthropic/spare") == "x"
 
-    assert call("DELETE", "/credentials/byok/anthropic/spare").status == 204
+    assert call("DELETE", removal(api, "/credentials/byok/anthropic/spare")).status == 204
     assert sorted(names(api, "byok/anthropic")) == ["team"]
-    assert call("DELETE", "/credentials/byok/anthropic/spare").status == 404
+    assert call("DELETE", removal(api, "/credentials/byok/anthropic/spare")).status == 404
 
     # The API never read a value back from the cluster, nor received one in an answer.
     assert api.cluster.secret_data_reads == 0 and api.cluster.secret_data_answers == 0
@@ -216,7 +227,9 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
     body = {"files": {"OPENAI_API_KEY": SECRET}}
     for role in ("operator", "viewer", "conductor", "grooming-agent"):
         assert api.ws("PUT", "/credentials/byok/openai/default", role, body).status == 403
-        assert api.ws("DELETE", "/credentials/byok/openai/default", role).status == 403
+        assert (
+            api.ws("DELETE", removal(api, "/credentials/byok/openai/default"), role).status == 403
+        )
     for role in ("admin", "operator", "viewer"):
         assert api.ws("GET", "/credentials", role).status == 200
     r = api.call(
@@ -239,7 +252,7 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
         r = api.ws("PUT", rest, "admin", bad)
         assert r.status == 422, (rest, bad, r.body)
         assert SECRET not in json.dumps(r.body)
-    assert api.ws("DELETE", "/credentials/byok/gemini/default", "admin").status == 422
+    assert api.ws("DELETE", removal(api, "/credentials/byok/gemini/default"), "admin").status == 422
     # A typed name is slugified, not refused: it is stored under its slug.
     r = api.ws("PUT", "/credentials/byok/openai/Upper", "admin", body)
     assert r.status == 201 and r.body["name"] == "upper", r.body
@@ -265,7 +278,7 @@ def test_an_operator_removes_a_subscription_but_never_an_api_key(api: Api) -> No
         assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
     assert "op-kept" in names(api, "byok/openai")
     # A viewer and a project-confined operator remove nothing.
-    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "viewer").status == 403
+    assert api.ws("DELETE", removal(api, "/credentials/byos/codex/op-gone"), "viewer").status == 403
     confined = api.call(
         "DELETE",
         f"/v1/workspaces/{WS}/credentials/byos/codex/op-gone",
@@ -274,13 +287,17 @@ def test_an_operator_removes_a_subscription_but_never_an_api_key(api: Api) -> No
     assert confined.status == 403 and confined.body["reason_code"] == "project_scope"
     assert "op-gone" in names(api, "byos/codex")
     # A workspace-wide operator removes a subscription, audited with its actor.
-    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "operator").status == 204
+    assert (
+        api.ws("DELETE", removal(api, "/credentials/byos/codex/op-gone"), "operator").status == 204
+    )
     assert "op-gone" not in names(api, "byos/codex")
     removed = audited(api, "byos/codex/op-gone")[-1]
     assert removed["action"] == "delete" and removed["before"] == {"keys": ["auth.json"]}
     assert removed["actor"]["id"]
-    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "operator").status == 404
-    assert api.ws("DELETE", "/credentials/byok/openai/op-kept", "admin").status == 204
+    assert (
+        api.ws("DELETE", removal(api, "/credentials/byos/codex/op-gone"), "operator").status == 404
+    )
+    assert api.ws("DELETE", removal(api, "/credentials/byok/openai/op-kept"), "admin").status == 204
 
 
 @requires_postgres
@@ -301,7 +318,7 @@ def test_a_body_over_64_kib_is_refused_unread(api: Api) -> None:
         conn.close()
     fits = {"files": {"auth.json": "x" * (60 * 1024)}}
     assert api.ws("PUT", "/credentials/byos/codex/big", "admin", fits).status == 201
-    assert api.ws("DELETE", "/credentials/byos/codex/big", "admin").status == 204
+    assert api.ws("DELETE", removal(api, "/credentials/byos/codex/big"), "admin").status == 204
 
 
 def audited(api: Api, slot: str) -> list[dict[str, Any]]:
@@ -335,7 +352,7 @@ def test_another_workspace_has_no_credentials_here(api: Api) -> None:
     assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
     assert api.call("DELETE", base + "/byos/codex/mine", token=other_op).status == 404
     assert "mine" in names(api, "byok/openai")
-    assert api.ws("DELETE", "/credentials/byok/openai/mine", "admin").status == 204
+    assert api.ws("DELETE", removal(api, "/credentials/byok/openai/mine"), "admin").status == 204
 
 
 @requires_postgres
@@ -380,7 +397,7 @@ def test_concurrent_writes_to_one_slot_add_once_and_refuse_the_rest_without_a_re
     entries = audited(api, slot)
     assert [e["action"] for e in entries] == ["create"]
     assert names(api, "byok/openai")["race"]["updated_by"] == entries[-1]["actor"]
-    assert api.ws("DELETE", rest, "admin").status == 204
+    assert api.ws("DELETE", removal(api, rest), "admin").status == 204
 
 
 @requires_postgres
@@ -410,7 +427,7 @@ def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api
     )
     assert rotated.status == 200 and rotated.body["status"] is None
     assert [e["action"] for e in audited(api, "byos/codex/kept")] == ["create", "update"]
-    assert api.ws("DELETE", "/credentials/byos/codex/kept", "admin").status == 204
+    assert api.ws("DELETE", removal(api, "/credentials/byos/codex/kept"), "admin").status == 204
 
 
 CODEX_SIGN_IN = "/credentials/byos/codex/sign-in"
@@ -515,7 +532,7 @@ def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api
     assert rotated.status == 200 and rotated.body["capacity"] == {"state": "ok", "until": None}
     assert names(api, "byok/openai")["quota"]["capacity"] == {"state": "ok", "until": None}
     assert SECRET not in json.dumps(api.ws("GET", "/credentials", "viewer").body)
-    assert api.ws("DELETE", rest, "admin").status == 204
+    assert api.ws("DELETE", removal(api, rest), "admin").status == 204
     # A subscription's capacity is in Settings > Subscriptions' list too.
     login = "/credentials/byos/claude/main"
     assert (
@@ -606,8 +623,8 @@ def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registe
     r = api.ws("PUT", f"/credentials/byos/claude/{mine}", "admin", token)
     assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
     # Removal answers as for an empty slot: whether a personal value is stored is not told.
-    stored = api.ws("DELETE", f"/credentials/byos/claude/{mine}", "admin")
-    empty = api.ws("DELETE", "/credentials/byos/claude/p-0123abcd-none", "admin")
+    stored = api.ws("DELETE", removal(api, f"/credentials/byos/claude/{mine}"), "admin")
+    empty = api.ws("DELETE", removal(api, "/credentials/byos/claude/p-0123abcd-none"), "admin")
     assert stored.status == empty.status == 404, stored.body
     assert stored.body["reason_code"] == empty.body["reason_code"]
     # Neither sign-in writes it, and the subscription list does not show it.
@@ -633,7 +650,9 @@ def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registe
         == 200
     )
     assert len(_registered(api, "byos/claude/shared-one")) == 1
-    assert api.ws("DELETE", "/credentials/byos/claude/shared-one", "admin").status == 204
+    assert (
+        api.ws("DELETE", removal(api, "/credentials/byos/claude/shared-one"), "admin").status == 204
+    )
     assert _registered(api, "byos/claude/shared-one") == []
 
 
@@ -663,11 +682,18 @@ def test_a_shared_credential_stored_under_a_personal_shape_stays_the_workspaces(
         ).status
         == 200
     )
-    assert api.ws("DELETE", f"/credentials/byos/claude/{legacy}", "admin").status == 204
+    assert (
+        api.ws("DELETE", removal(api, f"/credentials/byos/claude/{legacy}"), "admin").status == 204
+    )
     assert _registered(api, f"byos/claude/{legacy}") == []
     r = api.ws("PUT", "/credentials/byos/claude/p-89abcdef-new", "admin", token)
     assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
-    assert api.ws("DELETE", "/credentials/byos/claude/signed-in-elsewhere", "admin").status == 204
+    assert (
+        api.ws(
+            "DELETE", removal(api, "/credentials/byos/claude/signed-in-elsewhere"), "admin"
+        ).status
+        == 204
+    )
 
 
 @requires_postgres
@@ -689,7 +715,7 @@ def test_a_shared_credential_registered_to_another_workspace_is_not_removed_here
     r = api.ws("PUT", f"/credentials/{slot}", "admin", token)
     assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
     # Removal answers as for an empty slot.
-    r = api.ws("DELETE", f"/credentials/{slot}", "admin")
+    r = api.ws("DELETE", removal(api, f"/credentials/{slot}"), "admin")
     assert (r.status, r.body["reason_code"]) == (404, "not_found"), r.body
     assert _registered(api, slot) == [(slot, OTHER_WS, "workspace", "claude", "subscription")]
     # Nor does either listing show it, nor a sign-in reach it.
@@ -762,5 +788,5 @@ def test_a_new_shared_write_rolled_back_after_the_store_write_stays_the_workspac
     assert stored(api, slot) == "x"
     assert _pending(api, slot) is False
     assert "rolled-back" in names(api, "byos/claude")
-    assert api.ws("DELETE", f"/credentials/{slot}", "admin").status == 204
+    assert api.ws("DELETE", removal(api, f"/credentials/{slot}"), "admin").status == 204
     assert _registered(api, slot) == []

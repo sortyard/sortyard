@@ -481,6 +481,22 @@ def _listed_revision(
     return found.revision if found and (found.pointer or found.deleted) else None
 
 
+def remove(
+    conn: psycopg.Connection[Any],
+    actor: Member,
+    identity: ActingIdentity | None,
+    cid: str,
+    **kw: Any,
+) -> Credential:
+    """`remove_credential` giving the slot revision the remover read (R3), while it holds a
+    value."""
+    from sortyard.secrets import revision
+
+    found = revision.current(conn, cid)
+    held = found.revision if found is not None and found.pointer is not None else None
+    return cp.remove_credential(conn, actor, identity, cid, revision=held, **kw)
+
+
 def put(
     conn: psycopg.Connection[Any],
     actor: Member,
@@ -507,7 +523,7 @@ def put(
         kind=kind,
         name=name,
         files={k: f"sk-test-{k}" for k in keys_of(store_kind)},
-        secrets=secrets if secrets is not None else FakeSecrets(),  # type: ignore[arg-type]
+        secrets=secrets if secrets is not None else FakeSecrets(),
         **kw,
     )
 
@@ -530,7 +546,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
                 kind="subscription",
                 name=name,
                 files=TOKEN,
-                secrets=secrets,  # type: ignore[arg-type]
+                secrets=secrets,
             )
             assert (made.id, made.scope, added) == (f"byos/claude/{name}", "workspace", True)
             again, added = put(
@@ -543,7 +559,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
                 secrets=secrets,
             )
             assert (again.id, added) == (made.id, False)  # rotated
-            cp.remove_credential(conn, actor, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+            remove(conn, actor, None, made.id, secrets=secrets)
         else:
             with refused("role"):
                 put(
@@ -572,7 +588,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             kind="key",
             name="mine",
             files={"ANTHROPIC_API_KEY": "sk-test"},
-            secrets=secrets,  # type: ignore[arg-type]
+            secrets=secrets,
         )
         assert (made.scope, made.owner_id, added) == ("personal", actor.principal_id, True)
         assert is_reserved(made.id.rpartition("/")[2]) and made.id in secrets.values
@@ -592,7 +608,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             if owner_role == role:
                 continue
             with refused("role" if role == "viewer" else "not_owner"):
-                cp.remove_credential(conn, actor, None, theirs.id, secrets=secrets)  # type: ignore[arg-type]
+                remove(conn, actor, None, theirs.id, secrets=secrets)
             with refused("role" if role == "viewer" else "not_owner"):
                 put(
                     conn,
@@ -606,12 +622,12 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
     # An acting identity narrows: without the right it may not write its principal's own.
     twin = p.create_identity(conn, roles["member"], "twin", "twin", [p.VIEW])
     with refused("narrowed"):
-        cp.remove_credential(conn, roles["member"], twin, personal["member"].id, secrets=secrets)  # type: ignore[arg-type]
-    cp.remove_credential(conn, roles["member"], None, personal["member"].id, secrets=secrets)  # type: ignore[arg-type]
+        remove(conn, roles["member"], twin, personal["member"].id, secrets=secrets)
+    remove(conn, roles["member"], None, personal["member"].id, secrets=secrets)
     # A credential of another workspace is not found from here.
     other = join(conn, "olga", "owner", OTHER_WS)
     with refused("not_found"):
-        cp.remove_credential(conn, other, None, personal["owner"].id, secrets=secrets)  # type: ignore[arg-type]
+        remove(conn, other, None, personal["owner"].id, secrets=secrets)
     # Each write left its paper trail; no value is in it.
     trail = conn.execute(
         "SELECT doc::text FROM sortyard.audit_log WHERE doc->'object'->>'kind' = 'model_credential'"
@@ -768,7 +784,7 @@ def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
     p.add_member(conn, WS, alice.principal_id, "member", actor=SYSTEM)
     assert cp.resolve_run(conn, build.id).reason == "pin_revoked"
     # A removed credential is a missing pin; the setting unset falls back to the order.
-    cp.remove_credential(conn, owner, None, "byos/claude/team", secrets=FakeSecrets())  # type: ignore[arg-type]
+    remove(conn, owner, None, "byos/claude/team", secrets=FakeSecrets())
     cp.put_setting(
         conn, WS, "item", "it-3", Setting(credential_pin="byos/claude/team"), actor=SYSTEM
     )
@@ -900,7 +916,7 @@ def test_no_credential_is_registered_without_its_value(conn: psycopg.Connection[
                 kind="key",
                 name="mine",
                 files=files,
-                secrets=FakeSecrets(),  # type: ignore[arg-type]
+                secrets=FakeSecrets(),
             )
     assert cp.credentials(conn, WS) == []
 
@@ -1191,14 +1207,14 @@ def test_removing_a_credential_removes_its_value_or_nothing(
         [OTHER_WS, made.id],
     )
     with pytest.raises(ApiError):
-        cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+        remove(conn, alice, None, made.id, secrets=secrets)
     assert made.id in cp.personal_slots(conn) and made.id in secrets.values
     conn.execute(
         "UPDATE sortyard.credential_slot SET workspace_id = %s, revision = revision + 1"
         " WHERE slot = %s",
         [WS, made.id],
     )
-    cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+    remove(conn, alice, None, made.id, secrets=secrets)
     assert made.id not in secrets.values and cp.get_credential(conn, made.id) is None
 
 
@@ -1258,7 +1274,7 @@ def test_the_pool_and_the_listings_keep_out_of_another_workspaces_slots(
             {"ANTHROPIC_API_KEY": b"x"},
             fence=rising(f"byok/anthropic/{name}"),
         )
-    assert cp.sync_shared(conn, WS, secrets) == [ours.id, "byok/anthropic/unregistered"]  # type: ignore[arg-type]
+    assert cp.sync_shared(conn, WS, secrets) == [ours.id, "byok/anthropic/unregistered"]
     assert cp.get_credential(conn, theirs.id).workspace_id == OTHER_WS  # type: ignore[union-attr]
 
 
@@ -1350,7 +1366,7 @@ def test_a_credential_write_and_a_registry_read_never_interleave(
 
     with psycopg.connect(dsn) as writer:  # a write in flight
         cp.lock_for_write(writer)
-        assert blocked(lambda: cp.sync_shared(conn, WS, secrets))  # type: ignore[arg-type]
+        assert blocked(lambda: cp.sync_shared(conn, WS, secrets))
 
         @contextlib.contextmanager
         def connect() -> Iterator[psycopg.Connection[Any]]:
@@ -1361,15 +1377,13 @@ def test_a_credential_write_and_a_registry_read_never_interleave(
         writer.rollback()
     with psycopg.connect(dsn) as reader:  # a listing or a sync in flight
         cp.lock_for_read(reader)
-        assert blocked(
-            lambda: cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
-        )
+        assert blocked(lambda: remove(conn, alice, None, made.id, secrets=secrets))
         assert blocked(
             lambda: put(conn, owner, scope="workspace", provider="claude", kind="key", name="team")
         )
         reader.rollback()
     assert made.id in secrets.values and cp.get_credential(conn, made.id) is not None
-    cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+    remove(conn, alice, None, made.id, secrets=secrets)
     assert made.id not in secrets.values
 
 
@@ -1386,25 +1400,25 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     usable, is kept while the flow is on record, and becomes the credential on completion."""
     owner = join(conn, "owen", "owner")
     slot = "byos/claude/signed"
-    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())
     held = cp.get_credential(conn, slot)
     assert held is not None and (held.workspace_id, held.scope, held.pending) == (
         WS,
         "workspace",
         True,
     )
-    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]  # again: kept as it is
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # again: kept as it is
     # Another workspace neither registers, reserves nor writes it, nor syncs it in.
     for check in (
         lambda: cp.register_shared(conn, OTHER_WS, slot),
-        lambda: cp.reserve_shared(conn, OTHER_WS, slot, FakeSecrets()),  # type: ignore[arg-type]
+        lambda: cp.reserve_shared(conn, OTHER_WS, slot, FakeSecrets()),
         lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False, revision=None),
     ):
         with refused("credential_slot"):
             check()
     secrets = FakeSecrets()
     secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"}, fence=rising(slot))
-    assert cp.sync_shared(conn, OTHER_WS, secrets) == []  # type: ignore[arg-type]
+    assert cp.sync_shared(conn, OTHER_WS, secrets) == []
     secrets.remove(slot)  # the store holds nothing there again
     # Not usable while pending: neither unpinned nor pinned.
     found = cp.credentials(conn, WS)
@@ -1435,13 +1449,13 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
         " now() + interval '15 minutes', %s)",
         [WS, Jsonb(SYSTEM)],
     )
-    assert cp.sync_shared(conn, WS, FakeSecrets()) == []  # type: ignore[arg-type]
+    assert cp.sync_shared(conn, WS, FakeSecrets()) == []
     assert cp.get_credential(conn, slot) is not None
     conn.execute("DELETE FROM sortyard.sign_in_flow")
-    cp.sync_shared(conn, WS, FakeSecrets())  # type: ignore[arg-type]
+    cp.sync_shared(conn, WS, FakeSecrets())
     assert cp.get_credential(conn, slot) is None
     # Completed: registered, usable.
-    cp.reserve_shared(conn, WS, slot, FakeSecrets())  # type: ignore[arg-type]
+    cp.reserve_shared(conn, WS, slot, FakeSecrets())
     assert cp.register_shared(conn, WS, slot).pending is False
 
 
@@ -1526,23 +1540,23 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
 
     # Before any sync: not run on, not this workspace's to write or reserve.
     assert pool() == sorted([ours, plain, gone])
-    assert cp.foreign_slots(conn, WS, cp.stored_revisions(secrets)) == {theirs, signed}  # type: ignore[arg-type]
+    assert cp.foreign_slots(conn, WS, cp.stored_revisions(secrets)) == {theirs, signed}
     for slot in (theirs, signed):
         with refused("credential_slot"):
             cp.check_shared_slot(conn, WS, slot, stored=True, revision=secrets.revisions.get(slot))
     with refused("credential_slot"):
-        cp.reserve_shared(conn, WS, signed, secrets)  # type: ignore[arg-type]
+        cp.reserve_shared(conn, WS, signed, secrets)
     assert cp.get_credential(conn, signed) is None
     # The sync adopts what this workspace wrote (or what nothing says another did), and
     # registers the rest as the workspace's that wrote it.
-    assert cp.sync_shared(conn, WS, secrets) == sorted([gone, ours, plain])  # type: ignore[arg-type]
+    assert cp.sync_shared(conn, WS, secrets) == sorted([gone, ours, plain])
     for slot in (theirs, signed):
         found = cp.get_credential(conn, slot)
         assert found is not None and (found.workspace_id, found.scope) == (OTHER_WS, "workspace")
     assert pool() == sorted([ours, plain, gone])
     assert cp.foreign_slots(conn, WS) == {theirs, signed}
     # The workspace that wrote it adopts it in turn, with no record against it.
-    assert cp.sync_shared(conn, OTHER_WS, secrets) == sorted([signed, theirs])  # type: ignore[arg-type]
+    assert cp.sync_shared(conn, OTHER_WS, secrets) == sorted([signed, theirs])
 
 
 # --- the fixes of the tenth review of this entry ------------------------------------------
@@ -1586,8 +1600,8 @@ def test_a_sign_in_flow_that_wrote_nothing_does_not_take_a_value_stored_before_t
     for slot in ours:
         cp.check_shared_slot(conn, WS, slot, stored=True, revision=stored[slot].get("revision"))
         with refused("credential_slot"):
-            cp.reserve_shared(conn, OTHER_WS, slot, secrets)  # type: ignore[arg-type]
-    assert cp.sync_shared(conn, WS, secrets) == ours  # type: ignore[arg-type]
+            cp.reserve_shared(conn, OTHER_WS, slot, secrets)
+    assert cp.sync_shared(conn, WS, secrets) == ours
     for slot in ours:
         found = cp.get_credential(conn, slot)
         assert found is not None and (found.workspace_id, found.scope) == (WS, "workspace")
@@ -1652,6 +1666,15 @@ def _signed_in(w: Any, subject: str, role: str, ws: str = WS) -> tuple[str, str]
 
 def _as(w: Any, token: str, method: str, rest: str, body: Any = None, ws: str = WS) -> Any:
     return w.api.call(method, f"/v1/workspaces/{ws}{rest}", body=body, token=token)
+
+
+def _removal(w: Any, token: str, path: str) -> str:
+    """``path`` with the revision the listing gives its credential (R3): what a removal gives."""
+    for k in _as(w, token, "GET", "/credentials").body["kinds"]:
+        for c in k["credentials"]:
+            if f"/credentials/{k['kind']}/{c['name']}" == path:
+                return f"{path}?revision={c['revision']}"
+    return path
 
 
 def _key(provider: str, kind: str) -> dict[str, str]:
@@ -2124,7 +2147,7 @@ def test_case_5_credential_kind_by_specificity_and_prefer_subscription(tmp_path:
     def only_key(w: Any) -> list[str]:
         owner, alice_t = folk["olivia"][1], folk["alice"][1]
         _setting(w, owner, "/credential-settings/build", None, None)
-        gone = _as(w, owner, "DELETE", "/credentials/byos/claude/team")
+        gone = _as(w, owner, "DELETE", _removal(w, owner, "/credentials/byos/claude/team"))
         assert gone.status == 204, gone.body
         return [_admit(w, alice_t, "CP5-PREFER-KEY")]
 
@@ -2215,7 +2238,7 @@ def test_case_7_rights_through_the_api_and_no_value_read_back(tmp_path: Any) -> 
                 ]
                 rotated = {**files, "revision": entry["revision"]}
                 assert _as(w, token, "PUT", path, rotated).status == 200  # rotated
-                assert _as(w, token, "DELETE", path).status == 204
+                assert _as(w, token, "DELETE", _removal(w, token, path)).status == 204
             else:
                 assert _as(w, token, "PUT", path, files).status == 403, role
                 assert _as(w, token, "PUT", kept, files).status == 403, role
@@ -2268,9 +2291,9 @@ def test_case_7_rights_through_the_api_and_no_value_read_back(tmp_path: Any) -> 
                 assert _as(w, token, "DELETE", path).status == 403
         # Removed by its owner.
         pid, token = folk["alice"]
-        assert (
-            _as(w, token, "DELETE", f"/principals/{pid}/credentials/claude/key/mine").status == 204
-        )
+        (own,) = _as(w, token, "GET", f"/principals/{pid}/credentials").body["items"]
+        mine = f"/principals/{pid}/credentials/claude/key/mine?revision={own['revision']}"
+        assert _as(w, token, "DELETE", mine).status == 204
         assert _as(w, token, "GET", f"/principals/{pid}/credentials").body["items"] == []
         # No role reads a value back.
         for subject, _ in roles:

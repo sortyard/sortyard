@@ -31,6 +31,7 @@ from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.fake_codex import ACCOUNT, EMAIL, FakeCodex
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
+from tests.test_api_credentials import removal
 
 pytestmark = requires_postgres
 
@@ -298,7 +299,7 @@ def test_an_operator_signs_codex_in_and_removes_it(api: Api) -> None:
     assert stored(api, cluster, "op-codex") is not None
     carries_no_token(api, started.body, pending.body, done.body)
     # The operator removes the subscription it signed in.
-    removed = api.ws("DELETE", "/credentials/byos/codex/op-codex", "operator")
+    removed = api.ws("DELETE", removal(api, "/credentials/byos/codex/op-codex"), "operator")
     assert removed.status == 204, removed.body
     assert stored(api, cluster, "op-codex") is None
     # And cancels a sign-in of its own.

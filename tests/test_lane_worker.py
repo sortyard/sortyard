@@ -1966,7 +1966,7 @@ def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) 
         w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
         _retire(w, store, "byos/claude/default")
         good = w.pool
-        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)
+        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)  # type: ignore[arg-type]
         with pytest.raises(CredentialStoreError, match="503"):
             w.pool.usable(["byos/claude"])
         with pytest.raises(CredentialStoreError, match="503"):
@@ -2464,6 +2464,9 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any) -> None:
         assert w.cluster.unstartable(name) == []
         made = w.cluster.get("secret", own)
         assert made["immutable"] is True
+        # The slot's revision at launch is the Job's, on its record, once.
+        given = _kept(w.cluster.get("job", name))["credential"]["revision"]
+        assert given == str(store.describe("byok/anthropic/team")["slot_revision"])
         job = w.cluster.get("job", name)
         assert made["metadata"]["ownerReferences"][0]["uid"] == job["metadata"]["uid"]
         # Removed, and another credential written at the name before the pod starts.
@@ -2478,6 +2481,7 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any) -> None:
         w.launcher().launch(call("ITEM-1", "building", 1))
         assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-OURS"
         assert w.cluster.get("secret", own)["metadata"]["uid"] == made["metadata"]["uid"]
+        assert _kept(w.cluster.get("job", name))["credential"]["revision"] == given
         assert w.cluster.violations == []
 
 

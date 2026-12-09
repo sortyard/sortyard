@@ -190,6 +190,9 @@ def _offer(
     return {
         "slot": f"{kind}/{name}",
         "ref": str(entry["generation"]),
+        # The slot's revision when the value was chosen (R3): given to the Job once, at launch,
+        # with the value it runs on, and kept on its record (a launch retry keeps it).
+        "revision": str(entry.get("slot_revision", "")),
         "file": file,
         "marker": marker_of(entry),
         # The scope captured at selection: the pool offers the workspace's shared ones alone

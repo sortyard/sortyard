@@ -54,6 +54,8 @@ CREDENTIALS_NAMESPACE_ENV, CREDENTIALS_NAMESPACE = (
 )
 # Labels of the earlier release's shared Secrets (read by `legacy` only).
 STAMP = "updated-at.sortyard.io/"
+# ... and the sign-in flow that wrote each value there, when a sign-in did.
+WRITER = "revision.sortyard.io/"
 # What a keeper last reported of a value (e.g. `valid`, `expired`): a label it sets on the
 # value's own Secret (a label is not the value, so an immutable Secret takes it). A new value is
 # a new Secret, so a write clears it.
@@ -187,6 +189,27 @@ class KubernetesCredentialStore:
             for label, stamp in labels.items()
             if label.startswith(STAMP) and _iso(stamp) is not None
         )
+
+    def legacy_writers(self, kind: str) -> dict[str, str]:
+        """The sign-in flow the earlier release recorded as the writer of each value in its
+        shared Secret of ``kind`` (its `revision.sortyard.io/<name>` labels), read as metadata
+        only."""
+        found = (
+            self._call(
+                self._client,
+                "GET",
+                f"{self._path}/{secret_name(kind)}",
+                absent=404,
+                accept=METADATA_ONLY,
+            )
+            or {}
+        )
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        return {
+            label.removeprefix(WRITER): str(value)
+            for label, value in labels.items()
+            if label.startswith(WRITER) and value
+        }
 
     def legacy(self, kind: str) -> dict[str, dict[str, bytes] | None]:
         """What the earlier release's shared Secret of ``kind`` holds (kernel-side, once per

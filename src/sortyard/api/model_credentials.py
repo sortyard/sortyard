@@ -20,7 +20,7 @@ from typing import Any
 
 from sortyard import credential_precedence as cp
 from sortyard import principals as p
-from sortyard.api.credentials import credential_access, slots_of
+from sortyard.api.credentials import credential_access, query_revision, slots_of
 from sortyard.api.handlers import Reply, Request, handles, load_item, object_body
 from sortyard.api.store import ApiError, Doc, unprocessable
 from sortyard.secrets import revision as slot_revision
@@ -143,7 +143,12 @@ def remove_personal_credential(req: Request) -> Reply:
     provider, kind, name = _target(req)
     slot = cp.slot_of(cp.PERSONAL, member.principal_id, provider, kind, name, req.workspace_id)
     secrets = slots_of(req, credential_access(req))
-    cp.remove_credential(req.conn, member, None, slot, secrets=secrets, connect=req.connect)
+    # The revision the remover read (`?revision=`, R3): required while the credential holds a
+    # value, so a removal sent against an old listing never removes a value written since.
+    held = query_revision(req)
+    cp.remove_credential(
+        req.conn, member, None, slot, secrets=secrets, connect=req.connect, revision=held
+    )
     return Reply(204)
 
 

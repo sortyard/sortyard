@@ -20191,7 +20191,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another workspace holds the credential's slot (reason `foreign_slot`), or the removal gave a `revision` that is no longer the slot's (reason `stale_revision`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
+            "description": "Another workspace holds the credential's slot (reason `foreign_slot`), the removal gave a `revision` that is no longer the slot's (reason `stale_revision`), or gave none for a credential that holds a value (reason `revision_required`): the removal is a compare-and-set on the slot's revision and owner (R3), and is refused. Nothing was removed. A sign-in still running for the slot does not hold a removal: the removal moves the slot's revision, and that sign-in's store is refused.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -20239,7 +20239,7 @@
               "type": "integer",
               "minimum": 1
             },
-            "description": "The slot revision the remover read (the credential's `revision` in listCredentials). Given, the removal is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote the credential since (R3). Omitted, the removal takes effect whatever was written."
+            "description": "The slot revision the remover read (the credential's `revision` in listCredentials or listSubscriptions). The removal is a compare-and-set against it, refused (409 `stale_revision`) when anything wrote the credential since (R3). Required while the credential holds a value (409 `revision_required` without it), so a removal sent against an old listing never removes a value written since. A credential with no value yet that this workspace holds (a first sign-in under way) is removed with none: its tombstone refuses that sign-in's store and launch."
           }
         ]
       }
@@ -20380,6 +20380,13 @@
                                       "format": "date-time"
                                     }
                                   }
+                                },
+                                "revision": {
+                                  "type": [
+                                    "integer",
+                                    "null"
+                                  ],
+                                  "description": "The credential slot's revision (R3) as read with the value: what a removal (`removeCredential`'s `revision`) or a rotation of this value gives back."
                                 }
                               }
                             }
@@ -23153,6 +23160,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "security": [
@@ -23170,6 +23180,18 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
+        ],
+        "parameters": [
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The slot revision the remover read (the credential's `revision` in listPersonalCredentials). Required while the credential holds a value (409 `revision_required` without it); refused (409 `stale_revision`) when anything wrote it since (R3)."
+          }
         ]
       }
     },

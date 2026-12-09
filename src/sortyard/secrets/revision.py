@@ -230,7 +230,9 @@ def _compare_and_set(
         return found.revision  # this very write took effect already (a retry): done
     if held is not None and held != found.revision:
         raise Refused(STALE.format(slot=slot, held=held, current=found.revision), "stale_revision")
-    if held is None and ref is not None and (found.pointer is not None or found.deleted):
+    if held is None and (found.pointer is not None or (ref is not None and found.deleted)):
+        # A write of a value, or a removal, of a slot that holds a value; or a value written
+        # to a removed slot: each gives the revision it read, never takes the current one.
         raise Refused(REQUIRED.format(slot=slot, current=found.revision), "revision_required")
     _check_owner(found, workspace_id)
     if ref is not None:
@@ -456,6 +458,7 @@ def adopt(
     legacy: Callable[[str], Mapping[str, Mapping[str, bytes] | None]],
     workspace_id: str | None,
     names: Callable[[str], Iterable[str]] | None = None,
+    writers: Callable[[str], Mapping[str, str]] | None = None,
 ) -> list[str]:
     """Carry each value the earlier release stored (in its shared Secret of the kind, read by
     ``legacy``) over to a value of its own, once, by a compare-and-set like any write, at the
@@ -463,7 +466,11 @@ def adopt(
     at all (stored there and never registered). A slot written or removed since is left alone.
     The slots carried over. ``names`` (optional): the names the earlier release's Secret of a
     kind holds, read without the values; when none of them, and no slot marked `legacy`,
-    needs carrying over, the values are not read at all."""
+    needs carrying over, the values are not read at all. ``writers`` (optional): the sign-in
+    flow the earlier release recorded as each value's writer; a value a sign-in wrote is that
+    sign-in's workspace's, whatever the registry (and so migration 0032's seed of the slot)
+    says: the slot is held by that workspace before the value is carried over, and the write
+    names the flow, so the registry follows it (`credential_precedence.adopt_revisions`)."""
     from sortyard.secrets.slots import KINDS
 
     done: list[str] = []
@@ -480,17 +487,25 @@ def adopt(
             if not wanted and not any(row.legacy for row in marked.values()):
                 continue
         found = legacy(kind)
+        flows = dict(writers(kind)) if writers is not None else {}
         for name, files in found.items():
             slot = f"{kind}/{name}"
             row = marked.get(slot)
             if row is not None and not (row.legacy and row.pointer is None and not row.deleted):
                 continue
             owner = (row.workspace_id if row is not None else None) or workspace_id
-            if files is None or owner is None:
+            flow = flows.get(name) or None
+            signed_in = _flow_workspace(connect, flow) if flow else None
+            if files is None or (owner is None and signed_in is None):
                 continue
             held = row.revision if row is not None else None
+            if signed_in is not None and signed_in != owner:
+                held = _reseat(connect, slot, signed_in, held)
+                if held is None:
+                    continue  # written or removed meanwhile: left alone
+                owner = signed_in
             try:
-                write(connect, store, slot, owner, held, files, writer=None)
+                write(connect, store, slot, str(owner), held, files, writer=flow)
             except Refused:
                 continue
             done.append(slot)
@@ -505,3 +520,34 @@ def adopt(
                         [slot],
                     )
     return done
+
+
+def _flow_workspace(connect: Callable[[], Any], flow: str) -> str | None:
+    """The workspace whose sign-in ``flow`` is; None when no flow has that id."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT workspace_id FROM sortyard.sign_in_flow WHERE flow_id = %s", [flow]
+        ).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _reseat(
+    connect: Callable[[], Any], slot: str, workspace_id: str, held: int | None
+) -> int | None:
+    """Hold a slot the earlier release's value of which a sign-in of ``workspace_id`` wrote by
+    that workspace (its revision moved up by one), while it is still marked `legacy` with no
+    value and at ``held`` (None: no row yet); the new revision, or None when it moved."""
+    with connect() as conn, conn.transaction():
+        found = _locked(conn, slot)
+        if held is not None and (
+            found.revision != held or not found.legacy or found.pointer is not None
+        ):
+            return None
+        if found.pointer is not None or found.deleted:
+            return None
+        row = conn.execute(
+            "UPDATE sortyard.credential_slot SET revision = revision + 1, workspace_id = %s"
+            " WHERE slot = %s AND revision = %s RETURNING revision",
+            [workspace_id, slot, found.revision],
+        ).fetchone()
+        return int(row[0])

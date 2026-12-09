@@ -52,6 +52,7 @@ from sortyard.services.claude_signin import CHANNEL, Channel, notes_of, swap
 from sortyard.services.sign_in_launcher import job_name
 from tests.api_harness import OTHER_WS, WS, Api, running_api
 from tests.pg import requires_postgres
+from tests.test_api_credentials import removal
 from tests.test_claude_signin import (
     KEY,
     START,
@@ -254,19 +255,21 @@ def test_case_1_every_write_moves_the_slots_one_revision_and_a_stale_writer_is_r
     of that slot, is refused: the rotation's value stays, and the flow says why. The database
     keeps the revision monotonic: it never goes down and the row is never deleted."""
     path = "/credentials/byok/anthropic/c1"
-    seen = []
-    for method, body in (
+    seen: list[tuple[int, str | None, bool]] = []
+    steps: tuple[tuple[str, dict[str, Any] | None], ...] = (
         ("PUT", {"files": {"ANTHROPIC_API_KEY": "sk-c1-first"}}),
         ("PUT", None),  # a rotation: with the revision listed with the value (`_rotation`)
         ("DELETE", None),
         ("PUT", {"files": {"ANTHROPIC_API_KEY": "sk-c1-again"}}),
-    ):
+    )
+    for method, body in steps:
         if method == "PUT" and body is None:
             body = _rotation(api, "byok/anthropic/c1", {"ANTHROPIC_API_KEY": "sk-c1-rotated"})
         elif method == "PUT" and seen and seen[-1][2]:
             # Added again after the removal: with the removed name's revision (R3).
-            body = {**body, "revision": seen[-1][0]}
-        got = api.ws(method, path, "admin", body)
+            body = {**(body or {}), "revision": seen[-1][0]}
+        # A removal gives the revision it read too (`removal`).
+        got = api.ws(method, removal(api, path) if method == "DELETE" else path, "admin", body)
         assert got.status in (200, 201, 204), got.body
         found = _slot(api, "byok/anthropic/c1")
         assert found is not None
@@ -332,7 +335,7 @@ def test_case_2_a_removal_leaves_a_tombstone_no_late_store_or_retry_writes_past(
     assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
     assert held.arrived.wait(30)  # the Job sent its store, and it is in flight
 
-    removed = api.ws("DELETE", path, "admin")
+    removed = api.ws("DELETE", removal(api, path), "admin")
     assert removed.status == 204, removed.body
     tomb = _slot(api, f"byos/claude/{name}")
     assert tomb is not None and tomb[0] > given and tomb[1:] == (None, True)
@@ -394,7 +397,7 @@ def test_case_3_a_launch_retry_after_a_lost_answer_never_gets_a_revision_again(
         lost.pass_once()
     given = _flow_revision(api, flow)
     assert given is not None and given_revision(cluster, flow) == given
-    assert api.ws("DELETE", f"/credentials/byos/claude/{name}", "admin").status == 204
+    assert api.ws("DELETE", removal(api, f"/credentials/byos/claude/{name}"), "admin").status == 204
     removed = _slot(api, f"byos/claude/{name}")
     launcher(cluster).pass_once()  # the retry: the Job is there, it goes on
     launcher(cluster).pass_once()
@@ -448,7 +451,7 @@ def test_case_3_no_reviewed_race_restores_or_reuses_a_revision(api: Api, race: s
         # The early pass's request lands now: it claims nothing and gives nothing.
         swap(client(cluster), lambda n: True, {"state": notes_of(found).get("state")})
         early.pass_once()
-    assert api.ws("DELETE", f"/credentials/byos/claude/{name}", "admin").status == 204
+    assert api.ws("DELETE", removal(api, f"/credentials/byos/claude/{name}"), "admin").status == 204
     removed = _slot(api, f"byos/claude/{name}")
     assert removed is not None and removed[0] > given
     for _ in range(2):
@@ -458,6 +461,47 @@ def test_case_3_no_reviewed_race_restores_or_reuses_a_revision(api: Api, race: s
     assert _stored(api, name) is None and not _staged(api, name)
     assert _slot(api, f"byos/claude/{name}") == removed
     _end_flow(api, flow)
+
+
+@requires_postgres
+def test_case_2_a_first_sign_in_removed_before_its_store_or_its_launch_writes_nothing(
+    api: Api,
+) -> None:
+    """A credential never signed in before. Its first Codex sign-in is given the slot's
+    revision as it starts; the credential is removed before the person approves: the removal
+    leaves a tombstone, and the approved sign-in's store is refused. A first Claude sign-in is
+    accepted, and the credential removed before the kernel service's pass launches it: the
+    pass gives it no revision and launches no Job, and nothing is stored."""
+    codex = api.codex
+    assert codex is not None
+    started = api.ws("POST", CODEX, "admin", {"name": "c2-first"})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    given = _flow_revision(api, flow)
+    assert given is not None
+    removed = api.ws("DELETE", "/credentials/byos/codex/c2-first", "admin")
+    assert removed.status == 204, removed.body
+    tomb = _slot(api, "byos/codex/c2-first")
+    assert tomb is not None and tomb[0] > given and tomb[2] is True
+    codex.approve(started.body["user_code"])
+    done = api.ws("GET", f"{CODEX}/{flow}", "admin")
+    assert done.status == 200 and done.body["state"] == "failed", done.body
+    assert _value(cluster_of(api), api.conninfo, "byos/codex/c2-first") is None
+    assert _slot(api, "byos/codex/c2-first") == tomb
+
+    name = "c2-first-launch"
+    cluster = cluster_of(api)
+    accepted = api.ws("POST", START, "admin", {"name": name})
+    assert accepted.status == 201, accepted.body
+    late = accepted.body["flow_id"]
+    gone = api.ws("DELETE", f"/credentials/byos/claude/{name}", "admin")
+    assert gone.status == 204, gone.body
+    launcher(cluster).pass_once()  # the launch, after the removal
+    assert job_name(late) not in cluster.names("job")
+    assert _flow_revision(api, late) is None
+    assert _stored(api, name) is None
+    assert poll(api, late)["state"] == "failed"
+    _end_flow(api, late)
 
 
 # --- CASE 4 -----------------------------------------------------------------------------------
@@ -940,6 +984,9 @@ def _jobs_of(received: dict[Any, Any], item: str) -> list[str]:
 KEPT = {
     "DEPLOY_TOKEN": ("deploy-token", "token"),
     "TRACE_LEVEL": ("model-trace-settings", "level"),
+    # A setting under a variable named for a provider: R1 decides by what it reads, never by
+    # the variable's name.
+    "ANTHROPIC_TRACE_LEVEL": ("model-trace-settings", "level"),
 }
 ALIASES: dict[str, Alias] = {
     # The chart's default, MODEL_API_KEY unmapped: model-api-key/MODEL_API_KEY.
@@ -1061,6 +1108,7 @@ def test_case_6_a_resolved_job_gets_only_its_credential_whatever_alias_reads_the
     }
     held = received[("held", "C4-ALIAS", "build")]
     assert (held["DEPLOY_TOKEN"], held["TRACE_LEVEL"]) == ("not-a-model-credential", "debug")
+    assert held["ANTHROPIC_TRACE_LEVEL"] == "debug"
     if ALIASES[alias][3]:
         # No import reaches it: what an imported Secret holds is not seen here.
         assert received[("envFrom", "C4-ALIAS", "build")] == []
@@ -1136,9 +1184,11 @@ def test_finding_slot_value_and_revision_commit_separately_a_failed_store_moves_
     after = _slot(api, slot)
     assert after is not None and before is not None and after[0] == before[0] + 1
     with api.db() as conn:
-        (writer,) = conn.execute(
+        row = conn.execute(
             "SELECT writer FROM sortyard.credential_slot WHERE slot = %s", [slot]
         ).fetchone()
+    assert row is not None
+    (writer,) = row
     assert writer == flow  # the token's own write, one revision on
     assert poll(api, flow)["state"] == "complete"
 
@@ -1169,7 +1219,14 @@ def test_finding_missing_fenced_refresh_one_revision_takes_one_write_and_none_re
     afresh = api.ws("PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-afresh"}})
     assert (afresh.status, afresh.body["reason_code"]) == (409, "revision_required"), afresh.body
 
-    assert api.ws("DELETE", path, "admin").status == 204
+    # A removal is fenced too: without the revision it read, or with an earlier one, it is
+    # refused and the value written since stays.
+    bare = api.ws("DELETE", path, "admin")
+    assert (bare.status, bare.body["reason_code"]) == (409, "revision_required"), bare.body
+    old = api.ws("DELETE", f"{path}?revision={held}", "admin")
+    assert (old.status, old.body["reason_code"]) == (409, "stale_revision"), old.body
+    assert _value(cluster, api.conninfo, slot) == b"sk-first"
+    assert api.ws("DELETE", f"{path}?revision={_listed(api, slot)}", "admin").status == 204
     tomb = _slot(api, slot)
     assert tomb is not None and tomb[2] is True
     again = api.ws("PUT", path, "admin", {"files": {"ANTHROPIC_API_KEY": "sk-recreated"}})

@@ -627,12 +627,15 @@ def remove_credential(
     *,
     secrets: CredentialStore,
     connect: Callable[[], Any] | None = None,
+    revision: int | None = None,
 ) -> Credential:
     """Remove a credential: a shared one is an owner's or admin's to remove, a personal one its
     owner's alone. A pin naming it is `pin_missing` from then on. Its value is removed from
     ``secrets`` (required) before the registry row goes: a personal value left in the store
     without its row would be taken for a shared credential (the kernel's pool, `sync_shared`).
-    A failed removal rolls the row back; a failed commit leaves a row with no value, unusable."""
+    A failed removal rolls the row back; a failed commit leaves a row with no value, unusable.
+    ``revision``: the slot revision the remover read (R3), required when the slot holds a
+    value: the removal is a compare-and-set against it."""
     lock_for_write(conn)
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
@@ -655,7 +658,9 @@ def remove_credential(
     )
     # Last, inside the transaction: the row (locked) is gone only once the value is. The
     # removal bumps the slot's revision and leaves a tombstone (R3).
-    _fenced_write(conn, secrets, actor.workspace_id, credential_id, None, connect=connect)
+    _fenced_write(
+        conn, secrets, actor.workspace_id, credential_id, None, held=revision, connect=connect
+    )
     return found
 
 

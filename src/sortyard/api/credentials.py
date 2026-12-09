@@ -306,16 +306,11 @@ def remove_credential(req: Request) -> Reply:
     slot = _slot(req)
     kind, _ = split(slot)
     credentials = slots_of(req, access)
-    # The revision the remover read (optional `?revision=`): when given, the removal is a
-    # compare-and-set against it, refused when anything wrote the slot since.
-    held_raw = req.query.get("revision")
-    held: int | None = None
-    if held_raw is not None:
-        if not str(held_raw).isdigit() or int(held_raw) < 1:
-            raise unprocessable(
-                "revision must be the slot's revision, an integer", "credential_body"
-            )
-        held = int(held_raw)
+    # The revision the remover read (`?revision=`, R3): the removal is a compare-and-set
+    # against it, refused when anything wrote the slot since; a removal of a credential that
+    # holds a value without one is refused (`revision_required`), so a removal sent against
+    # an old listing never removes a value written since.
+    held = query_revision(req)
     credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
     # A personal credential's slot, or another workspace's, is not found here, whether a value
@@ -324,10 +319,13 @@ def remove_credential(req: Request) -> Reply:
     revision = described.get("revision") or None
     if credential_precedence.foreign_slot(req.conn, req.workspace_id, slot, revision) is not None:
         raise store.not_found("credential", slot)
-    if not described["set"]:
+    if not described["set"] and not _awaiting_first_value(req, slot):
         raise store.not_found("credential", slot)
     # A sign-in still running for this slot does not hold the removal: the removal bumps the
     # slot's revision (`fenced` below), so that sign-in's store is refused whenever it lands.
+    # That holds for a first sign-in too: a slot this workspace holds with no value yet (a
+    # sign-in was given its revision, or accepted to be) is removed as a tombstone, so neither
+    # its delayed store nor its delayed launch takes it.
     store.record(
         req.conn,
         req.workspace_id,
@@ -344,6 +342,28 @@ def remove_credential(req: Request) -> Reply:
     # earlier revision (a sign-in's late store, a retry, a refresh) is refused from now on.
     fenced(req, credentials, slot, None, held=held)
     return Reply(204)
+
+
+def query_revision(req: Request) -> int | None:
+    """A removal's `?revision=` (R3): the slot revision the remover read, or None."""
+    raw = req.query.get("revision")
+    if raw is None:
+        return None
+    if not str(raw).isdigit() or int(raw) < 1:
+        raise unprocessable("revision must be the slot's revision, an integer", "credential_body")
+    return int(raw)
+
+
+def _awaiting_first_value(req: Request, slot: str) -> bool:
+    """Whether ``slot`` holds no value yet but is this workspace's, not removed: a first
+    sign-in was given its revision or accepted to be (its row was made then, R3)."""
+    found = slot_revision.current(req.conn, slot)
+    return (
+        found is not None
+        and found.pointer is None
+        and not found.deleted
+        and found.workspace_id == req.workspace_id
+    )
 
 
 def fenced(

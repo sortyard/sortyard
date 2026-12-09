@@ -175,7 +175,11 @@ def test_slots_add_rotate_and_remove_by_compare_and_set_and_never_return_a_value
         slots.write(slot, OTHER_WS, second, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"})
     assert foreign.value.code == "foreign_slot"
     # A removal leaves a tombstone at a revision of its own; a write of it gives that one.
-    gone = slots.write(slot, WS, None, None)
+    # ... and is fenced like any write: none given, or an earlier one, is refused.
+    for earlier in (None, first):
+        with pytest.raises(Refused):
+            slots.write(slot, WS, earlier, None)
+    gone = slots.write(slot, WS, second, None)
     assert gone == second + 1
     assert slots.describe(slot) == {**UNSET, "slot_revision": gone}
     assert slots.removed("byos/claude") == [{"name": "crud", "slot_revision": gone}]
@@ -192,7 +196,7 @@ def test_slots_add_rotate_and_remove_by_compare_and_set_and_never_return_a_value
                 [slot],
             ).fetchall()
         )
-    assert states == {"live": 1, "superseded": 2, "refused": 4}
+    assert states == {"live": 1, "superseded": 2, "refused": 4}  # removals make no value
     assert cluster.secret_data_reads == 0 and cluster.violations == []
 
 
@@ -374,3 +378,83 @@ def test_a_typed_credential_name_is_slugified_never_refused() -> None:
         # Idempotent, and a stored name comes back unchanged.
         assert slugify(expected) == expected, typed
         assert not expected or NAME.fullmatch(expected), typed
+
+
+@requires_postgres
+def test_a_value_a_sign_in_wrote_is_carried_over_as_that_sign_ins_workspaces(
+    db: Any, cluster: FakeCluster
+) -> None:
+    """The earlier release's registry gave a slot to workspace B (and so migration 0032's seed
+    did), but the value there was written by a sign-in of workspace A (its flow is the value's
+    recorded writer). The carry-over holds the slot by A and names the flow as the writer: B's
+    write of it is refused, A's rotation goes through."""
+    from psycopg.types.json import Jsonb
+
+    slots = _slots(db, cluster)
+    slot, flow = "byos/claude/seeded-wrong", "claude-seeded-wrong-a"
+    shared = cluster.objects[("secret", secret_name("byos/claude"))]
+    shared["data"] = {"seeded-wrong.CLAUDE_CODE_OAUTH_TOKEN": base64.b64encode(b"a").decode()}
+    shared["metadata"]["labels"].update(
+        {STAMP + "seeded-wrong": "1767225600", "revision.sortyard.io/seeded-wrong": flow}
+    )
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " expires_at, created_by, ended_at) VALUES (%s, %s, 'claude', 'seeded-wrong',"
+            " 'complete', now(), %s, now())",
+            [WS, flow, Jsonb({"kind": "system", "id": "test"})],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, legacy)"
+            " VALUES (%s, 1, %s, true)",
+            [slot, OTHER_WS],
+        )
+    store = slots.store
+    assert isinstance(store, KubernetesCredentialStore)
+    reads = cluster.secret_data_reads
+    assert store.legacy_writers("byos/claude") == {"seeded-wrong": flow}
+    assert cluster.secret_data_reads == reads  # metadata only
+    done = revision.adopt(
+        db, store, store.legacy, OTHER_WS, store.legacy_names, store.legacy_writers
+    )
+    assert done == [slot]
+    with db() as conn:
+        found = revision.current(conn, slot)
+    assert found is not None and (found.workspace_id, found.writer) == (WS, flow)
+    assert slots.read(slot) == {"CLAUDE_CODE_OAUTH_TOKEN": b"a"}
+    with pytest.raises(Refused) as theirs:
+        slots.write(slot, OTHER_WS, found.revision, {"CLAUDE_CODE_OAUTH_TOKEN": b"b"})
+    assert theirs.value.code == "foreign_slot"
+    slots.write(slot, WS, found.revision, {"CLAUDE_CODE_OAUTH_TOKEN": b"a2"})
+
+
+@requires_postgres
+def test_the_api_carries_the_earlier_releases_values_over_at_its_start(
+    db: Any, cluster: FakeCluster
+) -> None:
+    """An installation with the API alone (no kernel) still finds its credentials after an
+    upgrade: the API's start carries the earlier release's values over (`sync_credentials`)."""
+    from types import SimpleNamespace
+
+    from sortyard.services.api import sync_credentials
+
+    slots = _slots(db, cluster)
+    slot = "byok/openai/api-only"
+    shared = cluster.objects[("secret", secret_name("byok/openai"))]
+    shared["data"] = {"api-only.OPENAI_API_KEY": base64.b64encode(b"sk-old").decode()}
+    shared["metadata"]["labels"].update({STAMP + "api-only": "1767225600"})
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.credential_slot (slot, revision, workspace_id, legacy)"
+            " VALUES (%s, 1, %s, true)",
+            [slot, WS],
+        )
+    with pytest.raises(CredentialStoreError, match="not set"):
+        slots.read(slot)
+    server = SimpleNamespace(
+        config=SimpleNamespace(credential_workspace=WS),
+        credential_store=lambda: slots.store,
+        connect=db,
+    )
+    assert sync_credentials(server)  # type: ignore[arg-type]
+    assert slots.read(slot) == {"OPENAI_API_KEY": b"sk-old"}
