@@ -11,6 +11,7 @@ import PICKUP from "../../../src/sortyard/console/views/pickup.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
 import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
+import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -1042,5 +1043,175 @@ describe("the built-in delivery view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(DELIVERY.spec)).toEqual([]);
+  });
+});
+
+// The built-in overview view (src/sortyard/console/views/overview.json, sy-console-view-overview):
+// opened at /overview/{project_id}, its four bindings fill the projects table, the tiles and the
+// tables of items awaiting a decision and waiting on a person.
+describe("the built-in overview view", () => {
+  const OVERVIEW_VIEW = { ...OVERVIEW, builtin: true };
+  const item = (over: Record<string, unknown>) => ({
+    id: "X", title: "x", milestone_id: null, lane: "python", repository: "o/r", state: "decision", state_kind: "decision", entered_at: "2026-12-01T00:00:00Z", ...over,
+  });
+  const SEEDED = {
+    projects: [
+      { project_id: "p1", counts: { queue: 3, work: 2, need: 1, decision: 4, terminal: 9 } },
+      { project_id: "p2", counts: { queue: 0, work: 5, need: 0, decision: 0, terminal: 1 } },
+    ],
+    merged: 7,
+    oldest: {
+      queue: { item_id: "Q-1", state: "admitted", entered_at: "2026-12-08T00:00:00Z", age_seconds: 90000 },
+      work: { item_id: "W-1", state: "building", entered_at: "2026-12-08T12:00:00Z", age_seconds: 43200 },
+      need: { item_id: "N-1", state: "escalated", entered_at: "2026-12-07T00:00:00Z", age_seconds: 172800 },
+      decision: { item_id: "D-1", state: "decision", entered_at: "2026-12-06T00:00:00Z", age_seconds: 259200 },
+    } as Record<string, unknown>,
+    items: [
+      item({ id: "D-1", title: "Pick a design", state: "decision", state_kind: "decision", lane: "web", entered_at: "2026-12-06T00:00:00Z" }),
+      item({ id: "N-1", title: "Needs a key", state: "escalated", state_kind: "need", lane: "python", entered_at: "2026-12-07T00:00:00Z" }),
+      item({ id: "D-2", title: "Choose a name", state: "decision", state_kind: "decision", lane: "python", entered_at: "2026-12-08T06:00:00Z" }),
+      item({ id: "W-1", title: "Being built", state: "building", state_kind: "work", entered_at: "2026-12-08T12:00:00Z" }),
+    ],
+  };
+  // The four binding reads, as the console makes them for /overview/p1.
+  const BOUND = [
+    "/v1/workspaces/ws-1/item-projects",
+    "/v1/workspaces/ws-1/item-throughput?project_id=p1&days=1",
+    "/v1/workspaces/ws-1/projects/p1/items?state_kind=decision",
+    "/v1/workspaces/ws-1/projects/p1/items?state_kind=need",
+  ];
+  const EMPTY = { projects: [], merged: 0, oldest: {}, items: [] };
+  type Data = typeof SEEDED;
+  // The API as the view reads it. `answer` changes what every later read returns; `answeredWith`
+  // lists the bound URLs answered with a given data set.
+  function mockOverview(first: Data) {
+    let data = first;
+    const answered: { url: string; data: Data }[] = [];
+    const fn = mockApi(OVERVIEW_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/overview") return Response.json(OVERVIEW_VIEW);
+      const url = new URL(u, "http://x");
+      const q = url.searchParams;
+      if (BOUND.includes(u)) answered.push({ url: u, data });
+      if (url.pathname === "/v1/workspaces/ws-1/item-projects") return Response.json({ items: data.projects });
+      if (url.pathname === "/v1/workspaces/ws-1/item-throughput") {
+        if (q.get("project_id") !== "p1" || q.get("days") !== "1") return Response.json({ detail: "not the view's read" }, { status: 403 });
+        return Response.json({
+          project_id: "p1", days: 1, window_start: "2026-12-09T00:00:00+00:00", computed_at: "2026-12-09T12:00:00+00:00",
+          window: { merged: data.merged, merge_hours_median: null, merge_hours_p90: null },
+          daily: [{ date: "2026-12-09", merged: data.merged, withdrawn: 0, escalations: 0, merge_hours_median: null, merge_hours_p90: null }],
+          hours_by_state: {}, oldest_open: data.oldest,
+        });
+      }
+      if (url.pathname === "/v1/workspaces/ws-1/projects/p1/items") {
+        const kind = q.get("state_kind");
+        return Response.json({ items: data.items.filter((i) => kind === null || i.state_kind === kind), next_cursor: null });
+      }
+      return undefined;
+    });
+    const answer = (next: Data) => void (data = next);
+    const answeredWith = (d: Data) => new Set(answered.filter((a) => a.data === d).map((a) => a.url));
+    return { fn, answer, answeredWith };
+  }
+  const cellsOf = (table: HTMLElement, header: string) => {
+    const heads = within(table).getAllByRole("columnheader").map((h) => h.textContent ?? "");
+    const at = heads.findIndex((h) => h.includes(header));
+    expect(at).toBeGreaterThanOrEqual(0);
+    return within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => within(r).getAllByRole("cell")[at].textContent);
+  };
+  const stat = (label: string) => screen.getByText(label).parentElement as HTMLElement;
+  const LABELS = {
+    queue: "Oldest open item in the queue",
+    work: "Oldest open item in work",
+    need: "Oldest open item waiting on a person",
+    decision: "Oldest open item awaiting a decision",
+  };
+  const AGE = "Seconds in its state";
+  // A kind's tile: the card holding its oldest item, that item's state and its age together.
+  const tile = (kind: keyof typeof LABELS) => {
+    const card = stat(LABELS[kind]).closest(".rounded-lg.border");
+    expect(card).not.toBeNull();
+    return card as HTMLElement;
+  };
+  const bodyRows = (table: HTMLElement) => within(table).getAllByRole("row").slice(1).map((r) => r.textContent);
+
+  // What the seeded reads show once the console applied all four of them: every assertion names
+  // a value only its own read's answer carries, so this holds only after each was applied.
+  function expectSeeded() {
+    const tables = screen.getAllByRole("table");
+    expect(tables).toHaveLength(3);
+    const [projects, decision, need] = tables;
+    expect(cellsOf(projects, "Project")).toEqual(["p1", "p2"]);
+    expect(cellsOf(projects, "Queue")).toEqual(["3", "0"]);
+    expect(cellsOf(projects, "Work")).toEqual(["2", "5"]);
+    expect(cellsOf(projects, "Need")).toEqual(["1", "0"]);
+    expect(cellsOf(projects, "Decision")).toEqual(["4", "0"]);
+    expect(within(projects).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/overview/p1", "#/overview/p2"]);
+    // The tiles: today's merges, and each kind's oldest open item with its state and age, in one tile.
+    expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)7");
+    for (const [kind, id, state, age] of [
+      ["queue", "Q-1", "admitted", "90000"],
+      ["work", "W-1", "building", "43200"],
+      ["need", "N-1", "escalated", "172800"],
+      ["decision", "D-1", "decision", "259200"],
+    ] as const)
+      expect(tile(kind).textContent).toBe(`${LABELS[kind]}${id}${state}${AGE}${age}`);
+    // The decision and need tables: the project's items of that kind, rows linking to the item.
+    expect(cellsOf(decision, "Item")).toEqual(["D-1", "D-2"]);
+    expect(cellsOf(decision, "Title")).toEqual(["Pick a design", "Choose a name"]);
+    expect(cellsOf(decision, "State")).toEqual(["decision", "decision"]);
+    expect(cellsOf(decision, "Lane")).toEqual(["web", "python"]);
+    expect(cellsOf(decision, "Entered")).toEqual(["2026-12-06T00:00:00Z", "2026-12-08T06:00:00Z"]);
+    expect(within(decision).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/D-1", "#/items/D-2"]);
+    expect(cellsOf(need, "Item")).toEqual(["N-1"]);
+    expect(cellsOf(need, "Title")).toEqual(["Needs a key"]);
+    expect(cellsOf(need, "State")).toEqual(["escalated"]);
+    expect(cellsOf(need, "Lane")).toEqual(["python"]);
+    expect(cellsOf(need, "Entered")).toEqual(["2026-12-07T00:00:00Z"]);
+    expect(within(need).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/N-1"]);
+  }
+
+  test("/overview/{project_id} renders the projects' counts, the tiles and both tables, rows linking where stated", async () => {
+    const { answeredWith } = mockOverview(SEEDED);
+    history.replaceState(null, "", "/console/overview/p1");
+    const { container } = render(<App />);
+    expect(await screen.findByText("Open items by project")).toBeTruthy();
+    // Waits until what is on screen is every seeded read applied (each value is its read's own).
+    await waitFor(expectSeeded);
+    expect([...answeredWith(SEEDED)].sort()).toEqual([...BOUND].sort());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toContain("W-1Being built");
+  });
+
+  test("with no data each table and each tile shows its empty state, not an error", async () => {
+    // The first reads answer the seeded data; every refresh after them answers no data. The
+    // empty states are then what the empty answers, once applied, show: the seeded rows and
+    // values they replace are gone, so no empty state can be the view before an answer landed.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { answer, answeredWith } = mockOverview(SEEDED);
+    history.replaceState(null, "", "/console/overview/p1");
+    const { container } = render(<App />);
+    await waitFor(expectSeeded);
+    answer(EMPTY);
+    // Every binding refreshes within 60 s (30 s for the tables, 60 s for the tiles).
+    await act(async () => void vi.advanceTimersByTime(60000));
+    await waitFor(() => {
+      expect([...answeredWith(EMPTY)].sort()).toEqual([...BOUND].sort());
+      const [projects, decision, need] = screen.getAllByRole("table");
+      expect(bodyRows(projects)).toEqual(["No projects with items yet"]);
+      expect(bodyRows(decision)).toEqual(["No items waiting on a decision"]);
+      expect(bodyRows(need)).toEqual(["No items waiting on a person"]);
+      // Each tile: its labels alone (nothing open of that kind), and no merge today.
+      expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)0");
+      for (const kind of ["queue", "work", "need", "decision"] as const) expect(tile(kind).textContent).toBe(`${LABELS[kind]}${AGE}`);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toMatch(/HTTP \d|unavailable|cannot be shown/i);
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(OVERVIEW.spec)).toEqual([]);
   });
 });
