@@ -365,6 +365,7 @@ def test_no_css_class_comes_only_from_a_test_file() -> None:
         for p in [*src.rglob("*"), CONSOLE / "index.html"]
         if p.is_file() and p not in tests and p.suffix in {".ts", ".tsx", ".css", ".html"}
     ]
+
     def words(paths: list[Path]) -> set[str]:
         return {w for p in paths for w in re.findall(r"[a-z][a-z0-9-]*", p.read_text())}
 
