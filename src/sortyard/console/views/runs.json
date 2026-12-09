@@ -1,0 +1,69 @@
+{
+  "id": "runs",
+  "title": "Runs",
+  "spec": {
+    "route": "/runs/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "runs", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "runs",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "open_title", "open", "day_title", "day"]},
+            {"id": "title", "component": "Heading", "text": "Runs", "level": 1},
+            {"id": "open_title", "component": "Heading", "text": "Open stays", "level": 2},
+            {
+              "id": "open",
+              "component": "Table",
+              "rows": {"@path": "/open/items"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "link"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "owner", "header": "Owner", "kind": "text"},
+                {"key": "dispatch", "header": "Dispatch", "kind": "count"},
+                {"key": "attempt", "header": "Attempt", "kind": "count"},
+                {"key": "deadline", "header": "Deadline", "kind": "text"}
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [{"name": "item_id", "field": "item_id"}],
+              "empty": "No open stays in this project"
+            },
+            {"id": "day_title", "component": "Heading", "text": "The last day", "level": 2},
+            {
+              "id": "day",
+              "component": "Table",
+              "rows": {"@path": "/day/items"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "link"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "owner", "header": "Owner", "kind": "text"},
+                {"key": "dispatch", "header": "Dispatch", "kind": "count"},
+                {"key": "attempt", "header": "Attempt", "kind": "count"},
+                {"key": "entered_at", "header": "Entered", "kind": "age"},
+                {"key": "left_at", "header": "Left", "kind": "age"}
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [{"name": "item_id", "field": "item_id"}],
+              "empty": "No stays in the last day"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/open",
+        "operation": "listRuns",
+        "params": {"project_id": "{project_id}", "open": "true"},
+        "refresh_seconds": 30
+      },
+      {
+        "path": "/day",
+        "operation": "listRuns",
+        "params": {"project_id": "{project_id}", "since": "{now-24h}"},
+        "refresh_seconds": 60
+      }
+    ]
+  }
+}
