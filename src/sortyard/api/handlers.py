@@ -19,7 +19,7 @@ import re
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from psycopg import sql
@@ -1756,6 +1756,117 @@ def list_item_runs(req: Request) -> Reply:
         for row in rows
     ]
     return Reply(200, {"items": runs})
+
+
+# Stays across the items of one project (listRuns, sy-api-runs): what a dashboard lists of
+# runs, newest first. Each stay is named by its item and place and carries its state, owner,
+# dispatch, attempt and times, never its detail, reason, limit or cause: reviewer-written text
+# is read only through the item's own reads (R7), and none of these columns holds any.
+_RUNS = (
+    "SELECT r.item_id, i.title, r.sequence, r.state, r.state_kind, r.owner, r.dispatch,"
+    "       r.attempt, r.entered_at, r.left_at, r.deadline"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " WHERE r.workspace_id = %s AND i.project_id = %s"
+    "   AND (%s::text IS NULL OR r.state = %s::text)"
+    "   AND (%s::boolean IS NULL OR (r.left_at IS NULL) = %s::boolean)"
+    "   AND (%s::timestamptz IS NULL OR r.entered_at >= %s::timestamptz)"
+    " ORDER BY r.entered_at DESC, r.item_id DESC, r.sequence DESC LIMIT %s OFFSET %s"
+)
+#: An RFC 3339 date-time (section 5.6): a date, a time with seconds (60 only for a leap second)
+#: and any number of fraction digits, and a zone offset (Z, or hours 00-23 and minutes 00-59).
+RFC3339 = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]+))?"
+    r"(?:[Zz]|(?P<sign>[+-])(?P<off_hour>[0-9]{2}):(?P<off_minute>[0-9]{2}))"
+)
+_SINCE = "since is an RFC 3339 date-time with a zone offset"
+
+
+def _since(raw: str | None) -> datetime | None:
+    """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
+    than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
+    the time asked; a leap second (:60) is the instant after the minute's last, as Postgres
+    reads it. Every field is checked against its range; nothing out of range is normalized."""
+    if raw is None:
+        return None
+    found = RFC3339.fullmatch(raw)
+    if found is None:
+        raise store.bad_request(_SINCE)
+    hour, minute, second = (int(found[k]) for k in ("hour", "minute", "second"))
+    offset = timedelta(0)
+    if found["sign"]:
+        off_hour, off_minute = int(found["off_hour"]), int(found["off_minute"])
+        if off_hour > 23 or off_minute > 59:
+            raise store.bad_request(_SINCE)
+        offset = timedelta(hours=off_hour, minutes=off_minute)
+        if found["sign"] == "-":
+            offset = -offset
+    # A leap second is the last second of a UTC day, 23:59:60Z, at whatever offset it is given.
+    in_utc = (hour * 60 + minute - offset // timedelta(minutes=1)) % (24 * 60)
+    if second > 60 or (second == 60 and in_utc != 23 * 60 + 59):
+        raise store.bad_request(_SINCE)
+    fraction = found["fraction"] or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    finer = fraction[6:].strip("0") != ""
+    try:
+        when = datetime.fromisoformat(found["date"]).replace(
+            hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
+        )
+    except ValueError:
+        raise store.bad_request(_SINCE) from None
+    if second == 60:  # the leap second: the minute's end, its next instant in Postgres
+        when = when.replace(microsecond=0) + timedelta(seconds=1)
+        finer = False
+    elif finer:
+        when += timedelta(microseconds=1)
+    return when - offset
+
+
+@handles("listRuns")
+def list_runs(req: Request) -> Reply:
+    """The stays of one project's items, newest first and a page at a time; `open`, `state` and
+    `since` keep some. A stay's detail is never served here (R7): the item reads serve it."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    state = req.query.get("state")
+    if state == "":
+        raise store.bad_request("state names a state")
+    raw_open = req.query.get("open")
+    if raw_open not in (None, "true", "false"):
+        raise store.bad_request("open is true or false")
+    is_open = None if raw_open is None else raw_open == "true"
+    since = _since(req.query.get("since"))
+    paging = store.Page.parse(req.query)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            _RUNS,
+            (
+                req.workspace_id,
+                project_id,
+                state,
+                state,
+                is_open,
+                is_open,
+                since,
+                since,
+                paging.limit + 1,
+                paging.offset,
+            ),
+        ).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+        }
+        for row in rows[: paging.limit]
+    ]
+    more = len(rows) > paging.limit
+    return Reply(200, {"items": runs, "next_cursor": paging.cursor_after(len(runs), more)})
 
 
 # An item's findings, round by round (getItemFindings; the plan's R1, the owner's convergence
