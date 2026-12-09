@@ -61,7 +61,7 @@ from sortyard.kernel.store import (
     log_dispatch,
     longest_check,
     merged_of,
-    open_stays,
+    open_stay_keys,
     pins_ready,
     read_log,
     scope_of,
@@ -1384,15 +1384,11 @@ def get_pickup_preview(req: Request) -> Reply:
             holders = cursor.execute(
                 _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
             ).fetchall()
-            # Who asks the scheduler: the observer's passes ask for every open stay the
-            # scheduler owns, oldest first. An item admitted moments ago whose workflow has not
-            # yet recorded a state keeps its place in its lane's ranking, but asks nothing
-            # until it records its open stay, so nothing is granted to it before then.
-            stays = [
-                (str(stay["tenant"]), str(stay["item"]))
-                for stay in open_stays(cursor)
-                if stay["owner"] == scheduler.SCHEDULER_OWNER
-            ]
+        # Who asks the scheduler: the observer's passes ask for every open stay the scheduler
+        # owns, oldest first. An item admitted moments ago whose workflow has not yet recorded
+        # a state keeps its place in its lane's ranking, but asks nothing until it records its
+        # open stay, so nothing is granted to it before then. Ids alone are read (R7).
+        stays = open_stay_keys(conn, scheduler.SCHEDULER_OWNER)
         # The project queue's own order (link order: a blocker before what it blocks).
         place = {
             row["id"]: n for n, row in enumerate(ledger.queue(conn, req.workspace_id, project_id))
