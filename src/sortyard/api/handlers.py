@@ -2195,19 +2195,25 @@ def _since(raw: str | None) -> datetime | None:
     fraction = found["fraction"] or ""
     micro = int(fraction[:6].ljust(6, "0"))
     finer = fraction[6:].strip("0") != ""
+    # Year 0000 is valid RFC 3339 but not a Python year: read it 400 years on (the Gregorian
+    # calendar repeats every 400 years, exactly 146097 days) and move the instant back after
+    # the offset is applied, so the local year never limits a UTC cutoff Python can hold.
+    date_text, shift = found["date"], timedelta(0)
+    if date_text.startswith("0000-"):
+        date_text, shift = "0400" + date_text[4:], timedelta(days=146097)
     try:
-        local = datetime.fromisoformat(found["date"]).replace(
+        local = datetime.fromisoformat(date_text).replace(
             hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
         )
     except ValueError:
         raise store.bad_request(_SINCE) from None
     try:
-        when = local - offset
+        when = local - offset - shift
     except OverflowError:
         # Past either end of Python's range; no leap second is near either end.
         if second == 60:
             raise store.bad_request(_SINCE) from None
-        if offset < timedelta(0):
+        if local.year > 5000:  # past the end, not the start
             raise AfterAll from None
         return datetime.min.replace(tzinfo=UTC)  # before every stay, as the instant asked is
     if second == 60:  # the leap second: the minute's end, its next instant in Postgres

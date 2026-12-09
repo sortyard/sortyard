@@ -271,3 +271,26 @@ def test_since_past_the_representable_end_is_an_empty_page(api: Api) -> None:
         reply = api.ws("GET", f"/runs?project_id={P}&since={since}", "viewer")
         assert reply.status == 200, (since, reply.status, reply.body)
         assert reply.body == {"items": [], "next_cursor": None}, since
+
+
+@requires_postgres
+def test_since_in_year_zero_reads_its_utc_cutoff(api: Api) -> None:
+    """since-year-zero-utc-cutoff: a local year 0000 is valid RFC 3339; the cutoff is the UTC
+    instant, so one Python and Postgres hold is answered as its UTC form is, never a 400."""
+    seed(api)
+    every = runs(api, f"project_id={P}")
+    assert len(every) == 6
+    utc = runs(api, f"project_id={P}&since=0001-01-01T00:01:00Z")
+    assert utc == every
+    for since in (
+        "0000-12-31T23:59:59.9999999-00:01",  # UTC cutoff 0001-01-01T00:01:00Z
+        "0000-12-31T23:59:59Z",  # before the earliest instant: every stay is after it
+        "0000-02-29T12:00:00-23:59",  # year 0 is a leap year
+        "0000-01-01T00:00:00-23:59",  # still before year 1 in UTC: not past the end
+    ):
+        reply = api.ws("GET", f"/runs?project_id={P}&since={since}", "viewer")
+        assert reply.status == 200, (since, reply.status, reply.body)
+        assert runs(api, f"project_id={P}&since={since}") == utc, since
+    for bad in ("0000-02-30T00:00:00Z", "0000-12-31T23:59:60-00:01"):
+        reply = api.ws("GET", f"/runs?project_id={P}&since={bad}", "viewer")
+        assert reply.status == 400, (bad, reply.status, reply.body)
