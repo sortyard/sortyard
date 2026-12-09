@@ -179,14 +179,28 @@ const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } =>
 /**
  * A binding's whole answer: a list operation's answer ({items, next_cursor}) is read page after
  * page through next_cursor, so the data model holds every item, not the first page's. After
- * MAX_PAGES pages the answer keeps the last next_cursor, which the page shows as rows not read.
+ * `maxPages` pages (MAX_PAGES unless the viewer asked for more) the answer keeps the last
+ * next_cursor, which the page shows as rows not read, and from which the viewer can read on
+ * (readMorePages).
  */
-export async function readAllPages(url: string, get: (url: string) => Promise<unknown>): Promise<unknown> {
+export async function readAllPages(url: string, get: (url: string) => Promise<unknown>, maxPages: number = MAX_PAGES): Promise<unknown> {
   const first = await get(url);
   if (!isPage(first)) return first;
-  const items = [...first.items];
-  let next = first.next_cursor;
-  for (let pages = 1; typeof next === "string" && next !== "" && pages < MAX_PAGES; pages++) {
+  return readOn(url, get, first, [...first.items], first.next_cursor, maxPages - 1);
+}
+
+/**
+ * The answer `prev` (a list read at `url` that stopped at its page limit) with up to `maxPages`
+ * more pages read on from its retained next_cursor, through the same GET read: its rows first,
+ * then the new ones, and the last next_cursor kept again when the list goes on.
+ */
+export async function readMorePages(url: string, get: (url: string) => Promise<unknown>, prev: unknown, maxPages: number = MAX_PAGES): Promise<unknown> {
+  if (!isPage(prev)) return prev;
+  return readOn(url, get, prev, [...prev.items], prev.next_cursor, maxPages);
+}
+
+async function readOn(url: string, get: (url: string) => Promise<unknown>, first: object, items: unknown[], next: unknown, pagesLeft: number): Promise<unknown> {
+  for (let left = pagesLeft; typeof next === "string" && next !== "" && left > 0; left--) {
     const page = await get(pageUrl(url, next));
     if (!isPage(page)) throw new BindingError("a later page of the list is not a list");
     items.push(...page.items);
