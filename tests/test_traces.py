@@ -235,6 +235,13 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
         said = [line["text"] for line in read.body["lines"] if line["container"] == "clone"]
         assert f"sortyard-worker: trace_id={trace} span_id={span.id}" in said
         assert read.body["trace_id"] == trace  # kept on the log itself
+        # The kept log masks credentials, never the counts of model tokens in the push line
+        # (lead direction 2026-12-08 9:50 PM ET: the stats were `***` there).
+        if span.name == "job build":
+            pushed = [line["text"] for line in read.body["lines"] if line["container"] == "push"]
+            assert any('"input_tokens":120000' in text for text in pushed), pushed
+            assert any('"peak_context_tokens":91234' in text for text in pushed), pushed
+            assert all('_tokens":***' not in text for text in pushed), pushed
 
     # Names, numbers and flags only: no credential, and none of the item's text, was sent.
     sent = otlp.sent()
