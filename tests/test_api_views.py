@@ -861,6 +861,74 @@ def _requests_tables() -> dict[str, dict[str, Any]]:
     return {c["id"]: c for c in comps if c["component"] == "Table"}
 
 
+def _path_bindings(node: Any) -> Iterator[str]:
+    """Every data-model path ({"@path": ...}) anywhere in a component, nested values included."""
+    if isinstance(node, dict):
+        if isinstance(node.get("@path"), str):
+            yield node["@path"]
+        for value in node.values():
+            yield from _path_bindings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _path_bindings(value)
+
+
+def _unbound_fields(view: dict[str, Any]) -> list[str]:
+    """Every value a view shows that is not a field of its bound read's response schema in
+    spec/openapi.json: each @path of every component of every A2UI message (headings, texts,
+    stats, table rows, any other), resolved through the binding that writes its data-model
+    path; and each row field a Table shows or links by (columns' keys, linkFields' fields),
+    against the schema of its rows. A component other than Table bound to a list is reported,
+    as its row fields are not checked here."""
+    doc = _openapi()
+    bindings = {b["path"]: b for b in view["spec"]["bindings"]}
+    bad: list[str] = []
+
+    def schema_of(pointer: str) -> dict[str, Any] | None:
+        segs = [s.replace("~1", "/").replace("~0", "~") for s in pointer.strip("/").split("/")]
+        for n in range(len(segs), 0, -1):
+            binding = bindings.get("/" + "/".join(segs[:n]))
+            if binding is None:
+                continue
+            node: Any = _response_schema(binding["operation"])
+            for seg in segs[n:]:
+                node = _deref(doc, node)
+                if not isinstance(node, dict):
+                    return None
+                if node.get("type") == "array" and seg.isdigit():
+                    node = node.get("items")
+                elif seg in node.get("properties", {}):
+                    node = node["properties"][seg]
+                else:
+                    return None
+            node = _deref(doc, node)
+            return node if isinstance(node, dict) else None
+        return None
+
+    for message in view["spec"]["a2ui"]:
+        body = message.get("updateComponents") or {}
+        for comp in body.get("components", []):
+            for pointer in _path_bindings(comp):
+                schema = schema_of(pointer)
+                if schema is None:
+                    bad.append(f"{comp['id']}: {pointer}")
+                    continue
+                if schema.get("type") != "array":
+                    continue
+                if comp["component"] != "Table" or comp.get("rows") != {"@path": pointer}:
+                    bad.append(f"{comp['id']}: {pointer} is a list whose row fields are unchecked")
+                    continue
+                row = _deref(doc, schema.get("items", {}))
+                fields = [c["key"] for c in comp.get("columns", [])]
+                fields += [f["field"] for f in comp.get("linkFields", [])]
+                bad += [
+                    f"{comp['id']}: {pointer}[].{f}"
+                    for f in fields
+                    if f not in row.get("properties", {})
+                ]
+    return bad
+
+
 @pytest.fixture
 def requests_api() -> Iterator[Api]:
     """P's backlog holds rq-low, rq-mid, rq-top (ranked to the top) and rq-gone (dropped); P's
@@ -946,6 +1014,24 @@ def test_case_1_the_requests_view_validates_and_binds_only_response_fields(
         op = permissions.OPERATIONS[b["operation"]]
         assert op.method == "GET" and "viewer" in op.roles, b
         assert b["params"] == {"project_id": "{project_id}"}, b
+
+    # Every value the served view shows, wherever it is bound (a heading, a text, a table's rows
+    # and the fields its columns and links read), is a field of its read's response schema.
+    assert _unbound_fields(got.body) == []
+    # The check sees each kind of binding it covers: a field missing from the response is caught
+    # in a heading, in a table's rows path, column and link field, and under no binding at all.
+    for where, broken in (
+        ("title", {"text": {"@path": "/items/field_that_does_not_exist"}}),
+        ("backlog_title", {"text": {"@path": "/elsewhere/title"}}),
+        ("backlog", {"rows": {"@path": "/backlog/entries"}}),
+        ("items", {"columns": [{"key": "milestone", "header": "M", "kind": "text"}]}),
+        ("items", {"linkFields": [{"name": "id", "field": "item_id"}]}),
+    ):
+        mutated = copy.deepcopy(got.body)
+        for comp in components(mutated["spec"]):
+            if comp["id"] == where:
+                comp.update(broken)
+        assert _unbound_fields(mutated) != [], (where, broken)
 
     # Every bound path, and every field a table shows from it, is in the read's response.
     tables = _requests_tables()
