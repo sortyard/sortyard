@@ -34,9 +34,10 @@ STATS = (
     "max_turns",
     "max_tool_calls",
     # What the agent's shell commands were, by a fixed class the worker maps each command to
-    # (never its text): how many of each, and the seconds each class took (lead direction
-    # 2026-12-08, I123: the Harness² data per job class).
-    *(f"cmd_{kind}_{what}" for kind in COMMAND_CLASSES for what in ("calls", "seconds")),
+    # (never its text): how many of each, the seconds each class took, and how many ended in a
+    # non-zero exit (lead direction 2026-12-08, I123: the Harness² data per job class; the red
+    # whole-suite runs a fixer saw).
+    *(f"cmd_{kind}_{what}" for kind in COMMAND_CLASSES for what in ("calls", "seconds", "failed")),
 )
 STAT_MAX = 10**12
 

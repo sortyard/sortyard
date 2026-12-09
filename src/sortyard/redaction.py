@@ -35,16 +35,55 @@ _CREDENTIAL_PAIR = re.compile(
 )
 # A key naming a credential: its value is masked whatever it is.
 _CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
+# The worker's counts of model tokens (sortyard.kernel.trace_ids.STATS): these names, exactly,
+# as a quoted JSON key whose value is a whole decimal number, are numbers and not credentials,
+# and are kept (lead direction 2026-12-08: the worker's stats were masked in the kept log). The
+# value must end at a JSON delimiter (`,` `}` `]`, or the end), so a longer value is masked as
+# before. Every other name holding `token`, plural or not, is masked as before.
+TOKEN_COUNTS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "peak_context_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    }
+)
+_TOKEN_COUNT_PAIR = re.compile(r'(?P<name>[a-z_]{1,40})"\s*+:\s*+')
+_TOKEN_COUNT_VALUE = re.compile(r"(?P<count>[0-9]{1,30})(?P<close>[}\]]*+)")
+_JSON_DELIMITER = frozenset(",}] \t\r\n")
+
+
+def _pair(match: re.Match[str]) -> str:
+    """A credential pair with its value masked, or kept when it is a worker's token count."""
+    named = _TOKEN_COUNT_PAIR.fullmatch(match.group(1))
+    quoted = match.start() > 0 and match.string[match.start() - 1] == '"'
+    value = _TOKEN_COUNT_VALUE.fullmatch(match.group(2))
+    after = match.string[match.end() : match.end() + 1]
+    if (
+        quoted
+        and named
+        and named["name"] in TOKEN_COUNTS
+        and value
+        and (not after or after in _JSON_DELIMITER)
+    ):
+        return match.group(0)
+    return match.group(1) + MASK
+
+
+def _count(key: Any, value: Any) -> bool:
+    """Whether a detail's `key: value` is a worker's token count (a whole number, not a flag)."""
+    return key in TOKEN_COUNTS and type(value) is int and value >= 0
 
 
 def masked(value: Any) -> Any:
     """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
     if isinstance(value, str):
-        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
+        return _CREDENTIAL_PAIR.sub(_pair, _CREDENTIAL_TEXT.sub(MASK, value))
     if isinstance(value, dict):
         return {
             masked(key): MASK
-            if _CREDENTIAL_KEY.search(str(key)) and value[key]
+            if _CREDENTIAL_KEY.search(str(key)) and value[key] and not _count(key, value[key])
             else masked(value[key])
             for key in value
         }
