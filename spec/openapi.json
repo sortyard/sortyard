@@ -23716,14 +23716,15 @@
           },
           "lanes": {
             "type": "array",
-            "description": "Each lane shown, with its slot count and how many no item holds (any project's).",
+            "description": "Each lane shown, with its slot count, how many no item holds (any project's), and how many this project's items hold.",
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": [
                 "lane",
                 "slots",
-                "free"
+                "free",
+                "held"
               ],
               "properties": {
                 "lane": {
@@ -23736,6 +23737,11 @@
                 "free": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "held": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The slots of this lane the project's items hold (its entries in `slots` for this lane)."
                 }
               }
             }

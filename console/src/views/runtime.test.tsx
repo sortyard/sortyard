@@ -7,7 +7,9 @@ import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
+import PICKUP from "../../../src/sortyard/console/views/pickup.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
+import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -512,6 +514,98 @@ describe("the runtime's rules", () => {
   });
 });
 
+// The built-in Pickup Preview view (src/sortyard/console/views/pickup.json, beside board.json):
+// opened at its own route, it reads getPickupPreview for the route's project and fills its tables
+// (the lanes table with each lane's slots, free slots and the slots this project holds); a project
+// with nothing queued shows each table's empty state, never an error nor a stray caption.
+describe("the built-in Pickup Preview view", () => {
+  const PREVIEW = {
+    project_id: "proj-a",
+    lane_id: null,
+    computed_at: "2026-12-09T00:00:00+00:00",
+    lanes: [
+      { lane: "walwarden", slots: 3, free: 0, held: 2 },
+      { lane: "gatekeep", slots: 5, free: 4, held: 1 },
+      { lane: "quarry", slots: 7, free: 6, held: 0 },
+    ],
+    queue: [
+      { item_id: "item-d", title: "Waits on a withdrawn item", lane: "walwarden", state: "admitted", position: 0, reason: "held-ended-blocker", blockers: ["item-w"] },
+      { item_id: "item-a", title: "Ready to go", lane: "walwarden", state: "admitted", position: 1, reason: "eligible", blockers: [] },
+    ],
+    slots: [
+      { item_id: "item-s", title: "In its build", lane: "walwarden", state: "building", state_kind: "work", granted_at: "2026-12-08T23:00:00+00:00" },
+      { item_id: "item-t", title: "In its review", lane: "walwarden", state: "reviewing", state_kind: "work", granted_at: "2026-12-08T23:10:00+00:00" },
+      { item_id: "item-g", title: "Gatekept", lane: "gatekeep", state: "building", state_kind: "work", granted_at: "2026-12-08T23:20:00+00:00" },
+    ],
+    next_claims: [{ item_id: "item-a", lane: "walwarden" }],
+  };
+  const EMPTY = { ...PREVIEW, lanes: [], queue: [], slots: [], next_claims: [] };
+  const open = (preview: unknown) => {
+    const fn = mockApi(VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [PICKUP] });
+      if (u === "/v1/workspaces/ws-1/views/pickup") return Response.json(PICKUP);
+      if (u === "/v1/workspaces/ws-1/pickup-preview?project_id=proj-a") return Response.json(preview);
+      return undefined;
+    });
+    history.replaceState(null, "", "/console/pickup/proj-a");
+    render(<App />);
+    return fn;
+  };
+
+  test("the view keeps the console's rules", () => {
+    expect(PICKUP.spec.route).toBe("/pickup/{project_id}");
+    expect(viewErrors(PICKUP.spec)).toEqual([]);
+    expect(PICKUP.spec.bindings.map((b) => b.operation)).toEqual(["getPickupPreview"]);
+  });
+
+  test("with seeded data: the queue with reasons, the next claims, and each lane's slots, free and held", async () => {
+    const fn = open(PREVIEW);
+    expect(await screen.findByText("held-ended-blocker")).toBeTruthy();
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/pickup-preview?project_id=proj-a");
+    expect(screen.getByText("Pickup Preview", { selector: "h2" })).toBeTruthy();
+    // The view's tables, in its order: lanes, queue, next claims, slot holders.
+    const tables = [...document.querySelectorAll("sortyard-console-table")] as HTMLElement[];
+    expect(tables).toHaveLength(4);
+    const table = (heading: string) => tables[["Lanes", "Queue", "Next claims", "Holding a slot"].indexOf(heading)];
+    for (const h of ["Lanes", "Queue", "Next claims", "Holding a slot"]) expect(screen.getByText(h, { selector: "h3" })).toBeTruthy();
+    const queue = within(table("Queue"));
+    expect(queue.getByText("item-d")).toBeTruthy();
+    expect(queue.getByText("Waits on a withdrawn item")).toBeTruthy();
+    expect(queue.getByText("item-w")).toBeTruthy();
+    expect(queue.getByText("eligible")).toBeTruthy();
+    const claims = within(table("Next claims"));
+    expect(claims.getByText("item-a")).toBeTruthy();
+    expect(claims.queryByText("item-d")).toBeNull();
+    expect(within(table("Holding a slot")).getByText("item-s")).toBeTruthy();
+    // The lanes table: one row per lane returned, each with its slots, free slots and held slots.
+    const lanes = table("Lanes");
+    expect(within(lanes).getByText("Held here")).toBeTruthy();
+    const rows = [...lanes.querySelectorAll("tbody tr")].map((tr) =>
+      [...tr.querySelectorAll("td")].map((td) => td.textContent?.trim()),
+    );
+    expect(rows).toEqual([
+      ["walwarden", "3", "0", "2"],
+      ["gatekeep", "5", "4", "1"],
+      ["quarry", "7", "6", "0"],
+    ]);
+    // No per-lane tiles with captions the read cannot fill.
+    expect(document.querySelector("sortyard-console-stat")).toBeNull();
+    expect(screen.queryByText("slots free")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("with no data: each table's empty state, not an error", async () => {
+    open(EMPTY);
+    expect(await screen.findByText("Nothing is queued in this project")).toBeTruthy();
+    expect(screen.getByText("No item will be claimed next")).toBeTruthy();
+    expect(screen.getByText("No item of this project holds a slot")).toBeTruthy();
+    expect(screen.getByText("No lane holds or waits on this project's items")).toBeTruthy();
+    expect(document.querySelector("sortyard-console-stat")).toBeNull();
+    expect(screen.queryByText("slots free")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 // The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
 // src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
 describe("the throughput view", () => {
@@ -740,5 +834,77 @@ describe("the built-in runs view", () => {
     const day = { path: "/d", operation: "listRuns", params: { project_id: "p", since: "{now-24h}" } };
     expect(bindingUrl(day, "w", {}, () => Date.parse("2026-12-09T00:00:00Z"))).toBe("/v1/workspaces/w/runs?project_id=p&since=2026-12-08T00%3A00%3A00.000Z");
     expect(() => bindingUrl({ ...day, params: { since: "{now-9000h}" } }, "w", {})).toThrow(BindingError);
+  });
+});
+
+// The built-in chains view (src/sortyard/console/views/chains.json, sy-console-view-chains), as the
+// API serves it: opened at /chains/{project_id}, its listItems state_kind=work binding fills its table.
+describe("the built-in chains view", () => {
+  const CHAINS_VIEW = { ...CHAINS, builtin: true };
+  const WORK = [
+    { id: "BUILD-7", title: "Being built", milestone_id: null, lane: "python", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
+    { id: "FIX-9", title: "Being fixed", milestone_id: null, lane: "web", repository: "o/r", state: "fixing", state_kind: "work", entered_at: "2026-12-08T02:00:00Z" },
+  ];
+  // Each listItems state_kind=work read of p1 answers the next of `answers` (the last one after).
+  function mockChains(...answers: unknown[][]) {
+    let reads = 0;
+    return mockApi(CHAINS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/chains") return Response.json(CHAINS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/")) return undefined;
+      if (!u.startsWith("/v1/workspaces/ws-1/projects/p1/items?")) return Response.json({ detail: "wrong project" }, { status: 403 });
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("state_kind") !== "work") return Response.json({ detail: "not the work read" }, { status: 400 });
+      const items = answers[Math.min(reads++, answers.length - 1)];
+      return Response.json({ items, next_cursor: null });
+    });
+  }
+  // The table as a user reads it: each body row as {header: cell text}, by the header above it.
+  function tableRows(): Record<string, string>[] {
+    const [head, ...body] = within(screen.getByRole("table")).getAllByRole("row");
+    const headers = within(head).getAllByRole("columnheader").map((h) => h.textContent ?? "");
+    return body
+      .map((r) => within(r).queryAllByRole("cell").map((c) => c.textContent ?? ""))
+      .filter((cells) => cells.length === headers.length)
+      .map((cells) => Object.fromEntries(headers.map((h, i) => [h, cells[i]])));
+  }
+  const SHOWN = [
+    { Item: "BUILD-7", Title: "Being built", State: "building", Lane: "python", Entered: "2026-12-09T01:00:00Z" },
+    { Item: "FIX-9", Title: "Being fixed", State: "fixing", Lane: "web", Entered: "2026-12-08T02:00:00Z" },
+  ];
+
+  test("/chains/{project_id} renders the project's items in work, each row linking to its item", async () => {
+    const fn = mockChains(WORK);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    expect(await screen.findByText("Items in work")).toBeTruthy();
+    // Each item's values sit under their own headers, entered_at as the read gives it (not an age).
+    await waitFor(() => expect(tableRows()).toEqual(SHOWN));
+    const table = within(screen.getByRole("table"));
+    expect(table.getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(table.getByText("FIX-9").closest("a")?.getAttribute("href")).toBe("#/items/FIX-9");
+    expect(table.queryByText(/owner|age/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/projects/p1/items?state_kind=work");
+  });
+
+  test("with no items in work it shows the empty state, not an error", async () => {
+    // The first read answers the items; the refresh 30 s later answers none. The empty state is
+    // what the empty answer, once applied, shows: the rows it replaced are gone.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fn = mockChains(WORK, []);
+    history.replaceState(null, "", "/console/chains/p1");
+    render(<App />);
+    await waitFor(() => expect(tableRows()).toEqual(SHOWN));
+    expect(screen.queryByText("No items in work in this project")).toBeNull();
+    await act(async () => void vi.advanceTimersByTime(30000));
+    await waitFor(() => expect(screen.getByText("No items in work in this project")).toBeTruthy());
+    expect(urls(fn).filter((u) => u === "/v1/workspaces/ws-1/projects/p1/items?state_kind=work")).toHaveLength(2);
+    expect(tableRows()).toEqual([]);
+    expect(screen.queryByText("BUILD-7")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(CHAINS.spec)).toEqual([]);
   });
 });

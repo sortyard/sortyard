@@ -1,0 +1,43 @@
+{
+  "id": "chains",
+  "title": "Chains",
+  "spec": {
+    "route": "/chains/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "chains", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "chains",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "work"]},
+            {"id": "title", "component": "Heading", "text": "Items in work", "level": 1},
+            {
+              "id": "work",
+              "component": "Table",
+              "rows": {"@path": "/work/items"},
+              "columns": [
+                {"key": "id", "header": "Item", "kind": "link"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "lane", "header": "Lane", "kind": "text"},
+                {"key": "entered_at", "header": "Entered", "kind": "text"}
+              ],
+              "route": "/items/{id}",
+              "linkFields": [{"name": "id", "field": "id"}],
+              "empty": "No items in work in this project"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/work",
+        "operation": "listItems",
+        "params": {"project_id": "{project_id}", "state_kind": "work"},
+        "refresh_seconds": 30
+      }
+    ]
+  }
+}

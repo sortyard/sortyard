@@ -31,6 +31,11 @@ HARBOR = "harbor"
 HARBOR_FILE = LANE_FILE.replace(f'lane = "{LANE}"', f'lane = "{HARBOR}"').replace(
     "slots = 2", "slots = 1"
 )
+#: A third lane, of three slots (CASE 5: the slots a project holds in a lane shared with another).
+DOCK = "dock"
+DOCK_FILE = LANE_FILE.replace(f'lane = "{LANE}"', f'lane = "{DOCK}"').replace(
+    "slots = 2", "slots = 3"
+)
 
 
 def preview(w: World, query: str = "project_id=proj-a", role: str = "viewer") -> Response:
@@ -94,8 +99,10 @@ def records(w: World) -> dict[str, list[str]]:
 
 def run(scenario: Callable[[World, Service], Awaitable[None]], tmp_path: pathlib.Path) -> None:
     async def main() -> None:
-        # The shipped table, and a second lane.
-        async with world(tmp_path, adopted=None, more_lanes={HARBOR: HARBOR_FILE}) as w:
+        # The shipped table, a second lane and a third.
+        async with world(
+            tmp_path, adopted=None, more_lanes={HARBOR: HARBOR_FILE, DOCK: DOCK_FILE}
+        ) as w:
             service = Service(w)
             try:
                 await scenario(w, service)
@@ -191,7 +198,7 @@ def test_case_1_the_preview_gives_each_queued_item_its_reason_and_the_slot_holde
             ("S1", LANE, "building"),
             ("S2", LANE, "building"),
         ]
-        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 0}]
+        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 0, "held": 2}]
         assert doc["next_claims"] == []
 
         # E, admitted before F, is amended to wait on F: the preview keeps the project queue's
@@ -222,7 +229,7 @@ def test_case_2_next_claims_are_the_order_the_scheduler_grants(tmp_path: pathlib
             ("Z", "held-dependency", ["Y"]),
         ]
         assert claims(doc) == ["Y", "X"]  # Y holds Z: held-first, then admission order
-        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 2}]
+        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 2, "held": 0}]
         before = slotted(w)
         await drive(w, service, lambda: len(slotted(w)) == len(before) + 2, "two grants")
         assert slotted(w)[len(before) :] == claims(doc)
@@ -241,7 +248,7 @@ def test_case_2_next_claims_are_the_order_the_scheduler_grants(tmp_path: pathlib
             ("A2", "eligible", []),
             ("Z", "held-dependency", ["Y"]),
         ]
-        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 1}]
+        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 1, "held": 1}]
         assert claims(doc) == ["A"]
         await drive(w, service, lambda: "A" in slotted(w), "A granted")
         assert ("A2", "lane-full", []) in reasons(shown(w))
@@ -272,8 +279,8 @@ def test_case_2_next_claims_across_lanes_are_the_order_the_observer_gets_them_gr
         )
         doc = shown(w)
         assert doc["lanes"] == [
-            {"lane": HARBOR, "slots": 1, "free": 1},
-            {"lane": LANE, "slots": 2, "free": 2},
+            {"lane": HARBOR, "slots": 1, "free": 1, "held": 0},
+            {"lane": LANE, "slots": 2, "free": 2, "held": 0},
         ]
         # One pass asks in admission order: A1 is granted, then A2 (now first of its lane),
         # then B1.
@@ -339,5 +346,39 @@ def test_case_5_the_preview_changes_nothing(tmp_path: pathlib.Path) -> None:
         shown(w, "project_id=proj-a&claims=1")
         shown(w, f"project_id=proj-a&lane_id={LANE}")
         assert records(w) == before
+
+    run(scenario, tmp_path)
+
+
+def test_case_5_lanes_carry_the_slots_the_project_holds(tmp_path: pathlib.Path) -> None:
+    async def scenario(w: World, service: Service) -> None:
+        # On dock (three slots) proj-a's L1 and L2 and proj-b's M1 hold every slot; on walwarden
+        # (two slots) proj-a's K1 holds one.
+        w.held |= {"L1", "L2", "M1", "K1"}
+        admit(w, "L1", lane=DOCK)
+        admit(w, "L2", lane=DOCK)
+        admit(w, "M1", lane=DOCK, project_id="proj-b")
+        admit(w, "K1")
+        await drive(
+            w,
+            service,
+            lambda: all(state(w, i) == "building" for i in ("L1", "L2", "M1", "K1")),
+            "L1, L2, M1 and K1 building",
+        )
+        doc = shown(w)
+        assert doc["lanes"] == [
+            {"lane": DOCK, "slots": 3, "free": 0, "held": 2},
+            {"lane": LANE, "slots": 2, "free": 1, "held": 1},
+        ]
+        # Each lane's held is its count of the project's slot holders.
+        for lane in doc["lanes"]:
+            assert lane["held"] == sum(1 for s in doc["slots"] if s["lane"] == lane["lane"])
+        # The other project sees its own holder only, and the same lane-wide free slots.
+        assert shown(w, "project_id=proj-b")["lanes"] == [
+            {"lane": DOCK, "slots": 3, "free": 0, "held": 1}
+        ]
+        assert shown(w, f"project_id=proj-a&lane_id={DOCK}")["lanes"] == [
+            {"lane": DOCK, "slots": 3, "free": 0, "held": 2}
+        ]
 
     run(scenario, tmp_path)
