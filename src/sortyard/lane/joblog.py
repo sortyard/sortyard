@@ -239,15 +239,13 @@ class LogCollector:
             status = self._results(name)
             # Ended only once its controller makes no pod (its condition) and every pod's every
             # container has ended, read fresh now (`JobStatus.final`): a container still running
-            # prints on, whatever the Job's condition says. A pod that never starts prints none.
-            ended = status is None or status.unstarted or (status.phase != RUNNING and status.final)
+            # prints on, whatever the Job's condition says.
+            ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
             read = self._read(tenant, item, dispatch, name, status, final=ended)
             if read is None:
-                lost = lost or (ended and not (status is not None and status.unstarted))
-                if not (ended and status is not None and status.unstarted):
-                    continue
-                read = 0
+                lost = lost or ended  # its pod is gone: its last lines cannot be read
+                continue
             kept += read
             if ended:
                 self._logs.drained(tenant, item, dispatch, name)
