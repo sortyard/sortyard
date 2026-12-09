@@ -961,7 +961,9 @@ def brief(
         if detail.get("findings"):  # a review's findings: the cause and its class, not one case
             lines.append(CLASS_RULE)
         # Failed checks reach the brief by name, with the failed steps and tests CI's log names.
-        if detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED):
+        if not conflicted and (
+            detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED)
+        ):
             lines.append(
                 "Before changing anything, reproduce the failed checks here: for each check named, "
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
@@ -971,7 +973,7 @@ def brief(
                 "unreproducible."
             )
         failed = detail.get("failed")
-        if UNRELATED in takes and isinstance(failed, list) and failed:  # sy-red-on-base
+        if UNRELATED in takes and isinstance(failed, list) and failed and not conflicted:
             made["unrelated"] = [str(name) for name in failed]
             lines.append(UNRELATED_RULE)
         if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
