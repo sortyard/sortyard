@@ -21,6 +21,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard import redaction
 from sortyard.api import handlers
 from sortyard.kernel.ledger import Ledger
 from tests.api_harness import WS, Api, running_api
@@ -200,3 +201,55 @@ def test_get_item_masks_a_credential_in_the_items_spec() -> None:
         assert api.ws("POST", "/items", "operator", asked).status == 201
         reply = api.ws("GET", "/items/SPEC-1", "viewer")
         assert reply.status == 200 and not leaked(reply.body), reply.body
+
+
+def test_a_workers_token_count_is_kept_and_every_token_is_masked() -> None:
+    """Lead direction 2026-12-08 9:50 PM ET: the worker's stats (`input_tokens`,
+    `peak_context_tokens`, ...) were masked in the kept log. Only those names, exactly, as a
+    quoted JSON key with a whole decimal number ending at a JSON delimiter, are kept; every other
+    value, name or shape holding `token` is masked as before (review of #299: numeric
+    credentials under plural names, value boundaries, closing braces, negative numbers)."""
+    for kept in (
+        '{"stats":{"input_tokens":12345,"peak_context_tokens":88538,"turns":3}}',
+        '{"stats":{"input_tokens":12345}}',  # the closing braces stay, the JSON stays valid
+        '{"cache_read_tokens": 7, "cache_write_tokens":0, "output_tokens":9}',
+    ):
+        assert redaction.masked(kept) == kept
+        json.loads(kept)
+    for secret in (
+        "ACCESS_TOKENS=123456789",
+        "X-Auth-Tokens: 123456789",
+        '"access_tokens":123',
+        '"ACCESS_TOKENS":123',
+        "max_tokens=4096",
+        "input_tokens=12,5",
+        '"input_tokens":"123"',
+        '"input_tokens":-1',
+        '"input_tokens":123abc',
+        '"xinput_tokens":5',
+        "API_TOKEN=12345678",
+        "token=987654321",
+        "github_token: abcdef123456",
+    ):
+        assert "***" in redaction.masked(secret), secret
+    assert redaction.masked("input_tokens=" + "ghp_" + "a" * 30) == "input_tokens=***"
+    kept = redaction.masked(
+        {
+            "input_tokens": 5,
+            "cache_read_tokens": 0,
+            "access_tokens": 123,
+            "peak_context_tokens": -1,
+            "output_tokens": True,
+            "input_tokens_x": 1,
+            "api_token": "x",
+        }
+    )
+    assert kept == {
+        "input_tokens": 5,
+        "cache_read_tokens": 0,
+        "access_tokens": "***",
+        "peak_context_tokens": "***",
+        "output_tokens": "***",
+        "input_tokens_x": "***",
+        "api_token": "***",
+    }

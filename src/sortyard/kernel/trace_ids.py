@@ -14,6 +14,10 @@ import hashlib
 from collections.abc import Mapping
 from typing import Any
 
+# The classes of an agent's shell commands (sortyard-worker's estate-agent maps each command to
+# one): the whole test suite, named test files, git, a build or install, a linter or type check,
+# anything else.
+COMMAND_CLASSES = ("pytest_all", "pytest_files", "git", "build", "lint", "other")
 # The worker result's `stats` (an agent's own report of its run): each a whole number from 0 to
 # STAT_MAX. Anything else the agent writes is dropped, by the worker and again by the kernel.
 STATS = (
@@ -29,6 +33,11 @@ STATS = (
     "agent_seconds",
     "max_turns",
     "max_tool_calls",
+    # What the agent's shell commands were, by a fixed class the worker maps each command to
+    # (never its text): how many of each, the seconds each class took, and how many ended in a
+    # non-zero exit (lead direction 2026-12-08, I123: the Harness² data per job class; the red
+    # whole-suite runs a fixer saw).
+    *(f"cmd_{kind}_{what}" for kind in COMMAND_CLASSES for what in ("calls", "seconds", "failed")),
 )
 STAT_MAX = 10**12
 

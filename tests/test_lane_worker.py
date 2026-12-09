@@ -215,10 +215,16 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
         assert job["spec"]["template"]["metadata"]["labels"][JOB_LABEL] == name
         labels = job["metadata"]["labels"]
         assert labels[ITEM_LABEL] == item_label(TENANT, "ITEM-1") and labels[DISPATCH_LABEL] == "3"
-        # Three containers of the one image: clone first, then the agent beside the push.
+        # Four containers of the one image: clone first, then the agent beside the push and the
+        # witness, which alone writes the sealed start record (R2).
         (clone,) = pod["initContainers"]
-        agent, push = pod["containers"]
-        assert [c["name"] for c in (clone, agent, push)] == ["clone", "agent", "push"]
+        agent, push, witness = pod["containers"]
+        assert [c["name"] for c in (clone, agent, push, witness)] == [
+            "clone",
+            "agent",
+            "push",
+            "witness",
+        ]
         for container in (clone, agent, push):
             assert container["image"] == LANE.worker_image.reference
             assert container["image"].endswith(LANE.worker_image.digest)
@@ -334,7 +340,7 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
             job = w.cluster.get("job", name)
             brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
             (clone,) = job["spec"]["template"]["spec"]["initContainers"]
-            agent, push = job["spec"]["template"]["spec"]["containers"]
+            agent, push, *_witness = job["spec"]["template"]["spec"]["containers"]
             told = {v["name"]: v.get("value") for v in agent["env"]}
             assert job["spec"]["activeDeadlineSeconds"] == seconds, item
             assert brief["limit_seconds"] == seconds, item
@@ -750,7 +756,7 @@ def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_messag
             launcher.launch(made)
         names = [job_name(TENANT, f"ITEM-{n}", 3) for n in range(1, 6)]
         pod = w.cluster.get("job", names[0])["spec"]["template"]["spec"]
-        assert len(pod["initContainers"]) + len(pod["containers"]) == 3
+        assert len(pod["initContainers"]) + len(pod["containers"]) == 4
         long = result("built", padding="x" * 5000)
         assert len(long.encode()) > 4096
         # 1: succeeded, the report cut at the kubelet's 4096-byte share.
@@ -2281,9 +2287,9 @@ def test_every_result_fits_the_termination_message_share_of_the_largest_job() ->
         )
         pod = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
     count = len(pod["initContainers"]) + len(pod["containers"])
-    assert count == 3  # clone, agent, push: no proof container since I123
+    assert count == 4  # clone, agent, push, witness (the sealed start record, R2)
     share = min(entry.TERMINATION_MOST, entry.TERMINATION_TOTAL // count)
-    assert share == 4096 and share > entry.RESULT_BUDGET
+    assert share == 3072 and share > entry.RESULT_BUDGET
 
 
 def sha(text: str) -> str:

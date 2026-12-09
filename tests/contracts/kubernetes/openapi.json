@@ -4180,6 +4180,74 @@
     }
    }
   },
+  "/api/v1/namespaces/{namespace}/pods/{name}": {
+   "patch": {
+    "consumes": [
+     "application/json-patch+json",
+     "application/merge-patch+json",
+     "application/strategic-merge-patch+json",
+     "application/apply-patch+yaml"
+    ],
+    "operationId": "patchCoreV1NamespacedPod",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "body",
+      "name": "body",
+      "required": true,
+      "schema": {
+       "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Patch"
+      }
+     },
+     {
+      "in": "query",
+      "name": "dryRun"
+     },
+     {
+      "in": "query",
+      "name": "fieldManager"
+     },
+     {
+      "in": "query",
+      "name": "fieldValidation"
+     },
+     {
+      "in": "query",
+      "name": "force"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.Pod"
+      }
+     },
+     "201": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.Pod"
+      }
+     }
+    }
+   }
+  },
   "/api/v1/namespaces/{namespace}/pods/{name}/log": {
    "get": {
     "consumes": [
@@ -4697,6 +4765,72 @@
     ],
     "responses": {
      "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.batch.v1.Job"
+      }
+     }
+    }
+   },
+   "patch": {
+    "consumes": [
+     "application/json-patch+json",
+     "application/merge-patch+json",
+     "application/strategic-merge-patch+json",
+     "application/apply-patch+yaml"
+    ],
+    "operationId": "patchBatchV1NamespacedJob",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "body",
+      "name": "body",
+      "required": true,
+      "schema": {
+       "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Patch"
+      }
+     },
+     {
+      "in": "query",
+      "name": "dryRun"
+     },
+     {
+      "in": "query",
+      "name": "fieldManager"
+     },
+     {
+      "in": "query",
+      "name": "fieldValidation"
+     },
+     {
+      "in": "query",
+      "name": "force"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.batch.v1.Job"
+      }
+     },
+     "201": {
       "schema": {
        "$ref": "#/definitions/io.k8s.api.batch.v1.Job"
       }

@@ -7,8 +7,10 @@ import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
+import RUNS from "../../../src/sortyard/console/views/runs.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
+import throughputView from "../../../src/sortyard/console/views/throughput.json";
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
 const components = (extra: unknown[] = []) => ({
@@ -507,5 +509,236 @@ describe("the runtime's rules", () => {
       expect(paths[path]?.get?.["x-sortyard-roles"]).toContain("viewer");
     }
     expect(() => bindingUrl({ path: "/p", operation: "getProject", params: { project_id: "p" } }, "w", {})).toThrow(/not an operation/);
+  });
+});
+
+// The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
+// src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
+describe("the throughput view", () => {
+  const THROUGHPUT = { ...throughputView, builtin: true };
+  const days = (n: number, fill: (i: number) => Record<string, unknown>) =>
+    Array.from({ length: n }, (_, i) => ({
+      date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+      merged: 0,
+      withdrawn: 0,
+      escalations: 0,
+      merge_hours_median: null,
+      merge_hours_p90: null,
+      ...fill(i),
+    }));
+  const answer = (
+    n: number,
+    fill: (i: number) => Record<string, unknown>,
+    oldest: Record<string, unknown>,
+    window: Record<string, unknown> = { merged: 0, merge_hours_median: null, merge_hours_p90: null },
+  ) => ({
+    project_id: "proj-tp",
+    days: n,
+    window_start: "2026-12-01T00:00:00+00:00",
+    computed_at: "2026-12-14T12:00:00+00:00",
+    window,
+    daily: days(n, fill),
+    hours_by_state: {},
+    oldest_open: oldest,
+  });
+  function open(seeded: boolean) {
+    const fn = mockApi(THROUGHPUT, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [THROUGHPUT] });
+      if (u === "/v1/workspaces/ws-1/views/throughput") return Response.json(THROUGHPUT);
+      const m = /^\/v1\/workspaces\/ws-1\/item-throughput\?(.*)$/.exec(u);
+      if (!m) return undefined;
+      const q = new URLSearchParams(m[1]);
+      if (q.get("project_id") !== "proj-tp") return Response.json({ detail: "wrong project" }, { status: 403 });
+      const n = Number(q.get("days"));
+      if (!seeded) return Response.json(answer(n, () => ({}), {}));
+      const oldest = {
+        work: { item_id: "tp-open", state: "building", entered_at: "2026-12-10T00:00:00+00:00", age_seconds: 388800 },
+        need: { item_id: "tp-need", state: "escalated", entered_at: "2026-12-09T00:00:00+00:00", age_seconds: 475200 },
+        decision: { item_id: "tp-decide", state: "decision", entered_at: "2026-12-11T00:00:00+00:00", age_seconds: 302400 },
+      };
+      // Only the 14-day read is answered: a read of any other window is not the view's.
+      if (n !== 14) return Response.json({ detail: "not the view's window" }, { status: 400 });
+      // The window's merges: 12-01: 1 at 4 h; 12-02: 2 at a median of 9 h; 12-14 (today): 3 at
+      // 2.5 h. The window's own figures (6 merges, 5.5 h) are over all six, not today's.
+      const seed: Record<number, Record<string, unknown>> = { 0: { merged: 1, merge_hours_median: 4 }, 1: { merged: 2, merge_hours_median: 9 }, 13: { merged: 3, merge_hours_median: 2.5 } };
+      return Response.json(answer(n, (i) => seed[i] ?? {}, oldest, { merged: 6, merge_hours_median: 5.5, merge_hours_p90: 11 }));
+    });
+    history.replaceState(null, "", "/console/throughput/proj-tp");
+    const { container } = render(<App />);
+    return { fn, container };
+  }
+  const stat = (label: string) => screen.getByText(label).parentElement as HTMLElement;
+  // What a chart drew, read back from its SVG: each plotted point as [x-axis label, value]. The
+  // value is the point's height read on the chart's own y axis (its tick labels and their
+  // positions); the label is the x tick at the point's x, or for a bar chart, whose ticks are drawn
+  // for every other day, the day of the band (of `bands`, one per day of the window) it stands in.
+  const figure = (caption: string) => screen.getByText(caption, { selector: "figcaption" }).parentElement as HTMLElement;
+  const num = (el: Element, a: string) => Number(el.getAttribute(a));
+  function plotted(fig: HTMLElement, bands?: string[]): [string, number][] {
+    const ticks = (axis: string) => [...fig.querySelectorAll(`.recharts-${axis}-tick-labels text`)];
+    const ys = ticks("yAxis").map((t) => [num(t, "y"), Number(t.textContent)] as const);
+    const [[y0, v0], [y1, v1]] = [ys[0], ys[ys.length - 1]];
+    const value = (y: number) => Math.round((v0 + ((y - y0) * (v1 - v0)) / (y1 - y0)) * 100) / 100;
+    const xs = ticks("xAxis").map((t) => [num(t, "x"), t.textContent ?? ""] as const);
+    const at = (x: number) => xs.find(([tx]) => Math.abs(tx - x) < 1)?.[1] ?? `x=${x}`;
+    if (bands) {
+      const clip = fig.querySelector("clipPath rect") as Element;
+      const band = num(clip, "width") / bands.length;
+      return [...fig.querySelectorAll("path.recharts-rectangle")].map((r) => [
+        bands[Math.floor((num(r, "x") + num(r, "width") / 2 - num(clip, "x")) / band)],
+        value(num(r, "y")),
+      ]);
+    }
+    const d = fig.querySelector("path.recharts-line-curve")?.getAttribute("d") ?? "";
+    // The curve's points: the M point, then the end point of each C (cubic) segment.
+    const points = [...d.matchAll(/([MLC])([^MLC]*)/g)].map(([, , args]) => args.split(",").map(Number).slice(-2));
+    return points.map(([x, y]) => [at(x), value(y)]);
+  }
+  const window14 = Array.from({ length: 14 }, (_, i) => `2026-12-${String(i + 1).padStart(2, "0")}`);
+
+  test("opening /throughput/{project_id} renders the tiles and both charts from the seeded reads", async () => {
+    const { fn, container } = open(true);
+    expect(await screen.findByText("Throughput", { selector: "h1, h2, h3, h4" })).toBeTruthy();
+    // The tiles are the whole window's figures, from the same read both charts plot.
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days6"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days5.5");
+    expect(stat("Oldest open item in work").textContent).toContain("tp-open");
+    expect(stat("Oldest open item in work").textContent).toContain("2026-12-10T00:00:00+00:00");
+    expect(new Set(urls(fn).filter((u) => u.includes("/item-throughput")))).toEqual(
+      new Set(["/v1/workspaces/ws-1/item-throughput?project_id=proj-tp&days=14"]),
+    );
+    await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+    await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
+    expect(screen.getByText("Merged")).toBeTruthy();
+    expect(screen.getByText("Median hours from admission to merge")).toBeTruthy();
+    // Both charts plot the 14-day window's seeded days and values, the earlier days' merges
+    // included.
+    const merges = figure("Merged");
+    expect(merges.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("2026-12-01");
+    expect(plotted(merges, window14)).toEqual([["2026-12-01", 1], ["2026-12-02", 2], ["2026-12-14", 3]]);
+    const mergeTime = figure("Median hours from admission to merge");
+    expect(plotted(mergeTime)).toEqual([["2026-12-01", 4], ["2026-12-02", 9], ["2026-12-14", 2.5]]);
+    // Each open state kind's oldest item has its tile.
+    for (const [label, item, at] of [
+      ["Oldest open item waiting on a person", "tp-need", "2026-12-09T00:00:00+00:00"],
+      ["Oldest open item awaiting a decision", "tp-decide", "2026-12-11T00:00:00+00:00"],
+    ]) {
+      expect(stat(label).textContent).toContain(item);
+      expect(stat(label).textContent).toContain(at);
+    }
+    expect(stat("Oldest open item in the queue").textContent).toBe("Oldest open item in the queue");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toContain("No data");
+  });
+
+  test("with no data it renders the empty state, not an error", async () => {
+    const { container } = open(false);
+    await waitFor(() => expect(stat("Merged, last 14 UTC days").textContent).toBe("Merged, last 14 UTC days0"));
+    expect(stat("Median hours from admission to merge, last 14 UTC days").textContent).toBe("Median hours from admission to merge, last 14 UTC days");
+    // No merge in the window: the median line has nothing to plot and says so.
+    await waitFor(() => expect(container.textContent).toContain("No data"));
+    expect(stat("Oldest open item in work").textContent).toBe("Oldest open item in work");
+    expect(stat("Oldest open item waiting on a person").textContent).toBe("Oldest open item waiting on a person");
+    expect(stat("Oldest open item awaiting a decision").textContent).toBe("Oldest open item awaiting a decision");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.querySelector(".recharts-line")).toBeNull();
+  });
+});
+
+
+// The built-in runs view (src/sortyard/console/views/runs.json, sy-console-view-runs), as the API
+// serves it: opened at its own route, its two listRuns bindings fill its tables.
+describe("the built-in runs view", () => {
+  const RUNS_VIEW = { ...RUNS, builtin: true };
+  const STAYS = [
+    { item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 2, entered_at: "2026-12-09T01:00:00Z", left_at: null, deadline: "2026-12-09T01:30:00Z" },
+  ];
+  const DAY = [...STAYS, { ...STAYS[0], sequence: 1, state: "admitted", owner: "kernel", dispatch: null, attempt: null, left_at: "2026-12-09T01:00:00Z", deadline: null }];
+  function mockRuns(open: unknown[], day: unknown[]) {
+    return mockApi(RUNS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/runs") return Response.json(RUNS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/runs?")) return undefined;
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      if (q.get("open") === "true") return Response.json({ items: open, next_cursor: null });
+      if (q.get("since")) return Response.json({ items: day, next_cursor: null });
+      return undefined;
+    });
+  }
+
+  test("/runs/{project_id} renders the open stays and the last day's, each row linking to its item", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-09T02:00:00Z"));
+    const fn = mockRuns(STAYS, DAY);
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    expect(await screen.findByText("Open stays")).toBeTruthy();
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[1]).getByText("admitted")).toBeTruthy();
+      return t;
+    });
+    const open = within(tables[0]);
+    for (const text of ["building", "worker", "4", "2", "2026-12-09T01:30:00Z"]) expect(open.getByText(text)).toBeTruthy();
+    expect(open.getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(within(tables[1]).getAllByText("BUILD-7").map((a) => a.closest("a")?.getAttribute("href"))).toEqual(["#/items/BUILD-7", "#/items/BUILD-7"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The last day is the day before the read, in the URL the console sends.
+    const reads = urls(fn).filter((u) => u.includes("/runs?"));
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true");
+    expect(reads).toContain(`/v1/workspaces/ws-1/runs?project_id=p1&since=${encodeURIComponent("2026-12-08T02:00:00.000Z")}`);
+  });
+
+  // listRuns answers a page at a time (limit 50): the console reads every page through next_cursor,
+  // so stays past the first page are on screen, and a list longer than it reads says so.
+  test("stays past the first page are read through next_cursor and shown", async () => {
+    const many = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ ...STAYS[0], item_id: `OPEN-${from + i}` }));
+    const fn = mockApi(RUNS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/runs") return Response.json(RUNS_VIEW);
+      if (!u.startsWith("/v1/workspaces/ws-1/runs?")) return undefined;
+      const q = new URL(u, "http://x").searchParams;
+      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      // Open stays: two pages. The last day: a page after every page, more than the console reads.
+      if (q.get("open") === "true")
+        return q.get("cursor") === "o:50" ? Response.json({ items: many(3, 50), next_cursor: null }) : Response.json({ items: many(50), next_cursor: "o:50" });
+      if (q.get("since")) {
+        const at = Number((q.get("cursor") ?? "o:0").slice(2));
+        return Response.json({ items: many(1, 1000 + at), next_cursor: `o:${at + 1}` });
+      }
+      return undefined;
+    });
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    const open = await waitFor(() => {
+      const t = screen.getAllByRole("table")[0];
+      expect(within(t).getByText("OPEN-52")).toBeTruthy();
+      return within(t);
+    });
+    expect(open.getByText("OPEN-0")).toBeTruthy();
+    expect(open.getAllByRole("link")).toHaveLength(53);
+    const reads = urls(fn).filter((u) => u.includes("open=true"));
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true&cursor=o%3A50");
+    // The last day's list never ends: the console stops at its page limit and says rows are missing.
+    const notice = await screen.findByText(/more rows than the first 20 pages/);
+    expect(notice.getAttribute("data-binding")).toBe("/day");
+    expect(within(screen.getAllByRole("table")[1]).getAllByRole("link")).toHaveLength(20);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("with no stays it shows the empty states, not an error", async () => {
+    mockRuns([], []);
+    history.replaceState(null, "", "/console/runs/p1");
+    render(<App />);
+    expect(await screen.findByText("No open stays in this project")).toBeTruthy();
+    expect(await screen.findByText("No stays in the last day")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules, and {now-<hours>h} is filled at each read", () => {
+    expect(viewErrors(RUNS.spec)).toEqual([]);
+    const day = { path: "/d", operation: "listRuns", params: { project_id: "p", since: "{now-24h}" } };
+    expect(bindingUrl(day, "w", {}, () => Date.parse("2026-12-09T00:00:00Z"))).toBe("/v1/workspaces/w/runs?project_id=p&since=2026-12-08T00%3A00%3A00.000Z");
+    expect(() => bindingUrl({ ...day, params: { since: "{now-9000h}" } }, "w", {})).toThrow(BindingError);
   });
 });

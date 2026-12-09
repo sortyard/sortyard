@@ -204,6 +204,10 @@ def _offer(kind: str, name: str, entry: Mapping[str, Any]) -> Mapping[str, str]:
         "key": data_key(name, file),
         "file": file,
         "marker": marker_of(entry),
+        # The scope captured at selection: every credential offered is the workspace's shared
+        # one (personal and foreign ones are left out). A Job's use is recorded with it, never
+        # the slot's scope at use.
+        "scope": WORKSPACE,
         **(
             {"seal": str(entry["seal"]), "seal_key": data_key(name, SEAL_FILE)}
             if entry.get("seal")

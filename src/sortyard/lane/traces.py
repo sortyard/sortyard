@@ -13,13 +13,17 @@ What a trace is built from is recorded as the kernel works, and sent by a loop o
   ended at its deadline), the findings a review raised (a verify round's new ones only) and a
   fix answered, and the numbers of the result's `stats`;
 - `TraceExporter`, a loop of the kernel service beside the observer (and a last pass as the
-  service stops), sends each item that has ended, once (`sortyard.trace_sent`, written before its
-  spans are queued): the root span `sortyard.item` (the workflow, merged or not), a span per
-  stay under it, and a span per Job attempt under the stay of its dispatch. A Job never seen to
-  end is ended where its stay was last left: `timed-out` at the stay's limit, else `withdrawn`
-  when the item did not merge, else `interrupted` (a request took its stay, and it was not
-  observed again). Since the item has ended, every span carries whether it
-  merged. The cost: an item's trace reaches the collector when the item ends, not before.
+  service stops), sends each span once it has ended, while its item still runs (lead decision
+  2026-12-08, I123: SigNoz shows every finished stay and Job, with its counts, before the item
+  ends). A stay has ended once the item left it; a Job attempt once the observer saw it end.
+  Each is sent once (`sortyard.trace_part_sent`, migration 0031, written before the span is
+  queued). When the item ends, the rest go with the root span `sortyard.item` (the workflow,
+  merged or not), once (`sortyard.trace_sent`): its last stays, and each Job never seen to end,
+  ended where its stay was last left: `timed-out` at the stay's limit, else `withdrawn` when the
+  item did not merge, else `interrupted` (a request took its stay, and it was not observed
+  again). Only a span sent once its item ended can say whether the item merged
+  (`sortyard.item.merged`); the root always does. Before 0031 is applied, the trace is sent
+  whole when the item ends, as before.
 
 Every id is derived (`sortyard.kernel.trace_ids`): the trace from the workspace and the item, a
 stay's span from its sequence, a Job's from its dispatch and attempt (its brief names it to
@@ -43,7 +47,7 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel import trace_ids as ids
 from sortyard.kernel.item import ITEM_WORKFLOW
 from sortyard.kernel.states import shipped
-from sortyard.kernel.store import Connect, pins_ready, traces_ready
+from sortyard.kernel.store import Connect, parts_ready, pins_ready, traces_ready
 from sortyard.lane.jobs import FAILED, JobStatus
 
 log = logging.getLogger("sortyard.lane.traces")
@@ -150,6 +154,22 @@ _ENDED = (
     "   WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
     " ORDER BY i.entered_at LIMIT %s"
 )
+_RUNNING = (  # items still running with a finished span not sent, the longest waiting first
+    "SELECT i.workspace_id, i.id FROM sortyard.item AS i"
+    " WHERE i.state_kind <> 'terminal' AND (EXISTS (SELECT 1 FROM sortyard.item_run AS r"
+    "     WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
+    "     AND r.sequence < (SELECT max(l.sequence) FROM sortyard.item_run AS l"
+    "       WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id))"
+    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
+    "         'stay:' || r.sequence)))"
+    "   OR EXISTS (SELECT 1 FROM sortyard.trace_job AS j"
+    "     WHERE (j.workspace_id, j.item_id) = (i.workspace_id, i.id) AND j.ended_at IS NOT NULL"
+    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
+    "         'job:' || j.dispatch || ':' || j.attempt))))"
+    " ORDER BY i.entered_at LIMIT %s"
+)
 _RUNS = (
     "SELECT r.sequence, r.state, r.state_kind, r.owner, r.dispatch, r.entered_at, r.cause,"
     "       e.doc -> 'facts' ->> 'outcome', e.doc -> 'facts' -> 'lifecycle' ->> 'kind'"
@@ -170,13 +190,17 @@ class TraceExporter:
         self._tracer, self._connect = tracer, connect
 
     def run_pass(self) -> int:
-        """One pass; how many items' traces were sent."""
+        """One pass; how many items' traces were sent whole (their root span with them). The
+        finished spans of items still running are sent in the same pass."""
         sent = 0
         try:
             with self._connect() as conn:
                 if not traces_ready(conn):
                     return 0
                 ended = conn.execute(_ENDED, (RECENT, PASS_ITEMS)).fetchall()
+                running = (
+                    conn.execute(_RUNNING, (PASS_ITEMS,)).fetchall() if parts_ready(conn) else []
+                )
         except Exception as error:
             log.warning("trace pass failed: %s", type(error).__name__)
             return 0
@@ -185,6 +209,11 @@ class TraceExporter:
                 sent += self.send(str(tenant), str(item))
             except Exception as error:
                 log.warning("the trace of %s not sent: %s", item, type(error).__name__)
+        for tenant, item in running:
+            try:
+                self.send_finished(str(tenant), str(item))
+            except Exception as error:
+                log.warning("spans of %s not sent: %s", item, type(error).__name__)
         return sent
 
     async def run(
@@ -195,7 +224,16 @@ class TraceExporter:
             await sleep(interval)
 
     def send(self, tenant: str, item: str) -> int:
-        """Build the item's spans, mark the trace sent, then queue them (at most once)."""
+        """Build the item's spans, mark the trace sent, then queue the root and every span not
+        sent before (each at most once)."""
+        return self._send(tenant, item, ended=True)
+
+    def send_finished(self, tenant: str, item: str) -> int:
+        """Queue the stays and Job attempts of a running item that have ended and were not sent
+        (each at most once); how many."""
+        return self._send(tenant, item, ended=False)
+
+    def _send(self, tenant: str, item: str, ended: bool) -> int:
         with self._connect() as conn:
             pinned = "s.definitions" if pins_ready(conn) else "NULL::jsonb"
             version = "p.table_record -> 'version'" if pins_ready(conn) else "NULL::jsonb"
@@ -214,24 +252,64 @@ class TraceExporter:
             ).fetchone()
             runs = conn.execute(_RUNS, (tenant, item)).fetchall()
             jobs = conn.execute(_JOBS, (tenant, item)).fetchall()
-            marked = conn.execute(
-                "INSERT INTO sortyard.trace_sent (workspace_id, item_id) VALUES (%s, %s)"
-                " ON CONFLICT DO NOTHING",
-                (tenant, item),
-            ).rowcount
-        if not marked or facts is None or not runs:
-            return 0
-        self._spans(tenant, item, facts, runs, jobs)
-        return 1
+            if facts is None or not runs:
+                return 0
+            if not ended and runs[-1][2] == "terminal":
+                return 0  # it ended since it was picked: its last spans go with its root
+            if ended:
+                marked = conn.execute(
+                    "INSERT INTO sortyard.trace_sent (workspace_id, item_id) VALUES (%s, %s)"
+                    " ON CONFLICT DO NOTHING",
+                    (tenant, item),
+                ).rowcount
+                if not marked:
+                    return 0
+            parts = self._parts(runs, jobs, ended)
+            if parts_ready(conn):  # each part marked before it is queued: sent at most once
+                parts = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "INSERT INTO sortyard.trace_part_sent (workspace_id, item_id, part)"
+                        " SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING RETURNING part",
+                        (tenant, item, sorted(parts)),
+                    ).fetchall()
+                }
+            elif not ended:
+                return 0
+        self._spans(tenant, item, facts, runs, jobs, ended, parts)
+        return 1 if ended else len(parts)
 
-    def _spans(self, tenant: str, item: str, facts: Any, runs: list[Any], jobs: list[Any]) -> None:
+    @staticmethod
+    def _parts(runs: list[Any], jobs: list[Any], ended: bool) -> set[str]:
+        """The parts of the trace that have ended: each stay the item has left, and each Job
+        attempt seen to end (when the item has ended, every attempt). A running item's Job
+        whose stay was not read yet (recorded after the stays were read) waits for a later
+        pass, so it is never sent without its parent."""
+        parts = {f"stay:{run[0]}" for run in runs[:-1]}
+        read = {run[0] for run in runs}
+        for dispatch, attempt, _started, _job, finished, _outcome, _result in jobs:
+            if ended or (finished is not None and dispatch in read):
+                parts.add(f"job:{dispatch}:{attempt}")
+        return parts
+
+    def _spans(
+        self,
+        tenant: str,
+        item: str,
+        facts: Any,
+        runs: list[Any],
+        jobs: list[Any],
+        ended: bool,
+        parts: set[str],
+    ) -> None:
         trace, root = ids.trace_id(tenant, item), ids.span_id(tenant, item, "workflow")
         merged = runs[-1][8] == "merged"
         table = (facts[3] or {}).get("state-table") if isinstance(facts[3], dict) else None
         common: dict[str, Any] = {
             "sortyard.workspace": tenant,
             "sortyard.item": item,
-            "sortyard.item.merged": merged,
+            # Known only once the item has ended: a span sent before then leaves it out.
+            **({"sortyard.item.merged": merged} if ended else {}),
         }
         klass: dict[str, Any] = {
             **common,
@@ -248,6 +326,13 @@ class TraceExporter:
                 table.get("version") if isinstance(table, dict) else None
             ),
         }
+        if ended:
+            self._root(trace, root, runs, klass, merged)
+        self._rest(tenant, item, trace, root, runs, jobs, ended, parts, common, klass, merged)
+
+    def _root(
+        self, trace: str, root: str, runs: list[Any], klass: dict[str, Any], merged: bool
+    ) -> None:
         self._tracer.span(
             ITEM_WORKFLOW,
             trace=trace,
@@ -261,7 +346,23 @@ class TraceExporter:
             },
             error=not merged,
         )
-        stays: dict[int, str] = {}  # sequence -> span id
+
+    def _rest(
+        self,
+        tenant: str,
+        item: str,
+        trace: str,
+        root: str,
+        runs: list[Any],
+        jobs: list[Any],
+        ended: bool,
+        parts: set[str],
+        common: dict[str, Any],
+        klass: dict[str, Any],
+        merged: bool,
+    ) -> None:
+        # sequence -> span id; the stay the item is in too, the parent of a Job that ended in it
+        stays: dict[int, str] = {runs[-1][0]: ids.span_id(tenant, item, "stay", runs[-1][0])}
         left: dict[int, tuple[datetime, str]] = {}  # dispatch -> where and how its stay last ended
         for run, after in itertools.pairwise(runs):
             sequence, state, kind, owner, dispatch, entered, *_ = run
@@ -269,6 +370,8 @@ class TraceExporter:
             cause, outcome = after[6], after[7] if after[6] == "outcome" else None
             if dispatch is not None:
                 left[dispatch] = (after[5], cause)
+            if f"stay:{sequence}" not in parts:
+                continue
             self._tracer.span(
                 f"stay {state}",
                 trace=trace,
@@ -289,7 +392,9 @@ class TraceExporter:
                 },
                 error=cause in ("limit", "owner-failed"),
             )
-        for dispatch, attempt, started, job, ended, outcome, result in jobs:
+        for dispatch, attempt, started, job, finished, outcome, result in jobs:
+            if f"job:{dispatch}:{attempt}" not in parts:
+                continue
             stop, cause = left.get(dispatch, (runs[-1][5], ""))
             if outcome is None:  # never seen to end: ended where its stay was left
                 timed = cause == "limit"
@@ -308,7 +413,7 @@ class TraceExporter:
             for key, value in ids.clean_stats(result.get("stats")).items():
                 place = "harness" if key in _HARNESS_STATS else "agent"
                 attributes[f"sortyard.{place}.{key}"] = value
-            end = ended or stop
+            end = finished or stop
             self._tracer.span(
                 f"job {job.get('mode') or 'work'}",
                 trace=trace,

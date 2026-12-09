@@ -16,8 +16,9 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - read the **logs** of the containers of a Job's pod, each line stamped with when it was
   printed, from a time on and up to a size: what the kernel keeps of a dispatch (owner intent
   I123, the job-log addendum; `sortyard.lane.worker.Launcher.observe`).
-- **delete** the per-job secret alone, a Job with everything it created, or every earlier
-  dispatch's Job of an item (found by label).
+- **delete** the per-job secret alone, or a Job with everything it created, letting go only
+  the pods collected as read (`delete_collected`, whose one caller is R4's rule,
+  `sortyard.lane.worker.Launcher.release`).
 - read when a Secret's token was minted, from its metadata only, and **refresh** the token of
   a per-job secret that exists, keeping the tokens it replaced (`REPLACED_KEY`): they live on at
   GitHub until they expire or are revoked;
@@ -69,6 +70,11 @@ METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
 # RFC 6902: a list of operations, applied all or none; a failed `test` refuses the patch (422).
 JSON_PATCH = "application/json-patch+json"
+# On each worker Job's pod: held until the launcher has collected its containers' results and
+# lets it go (`KubeJobs.delete_collected`), so a pod that started is never removed with its
+# results unread (the Job's deadline, an eviction, the garbage collector), and a Job that has
+# ended with no pod listed had none, or had it collected already: positive evidence.
+COLLECT_FINALIZER = "sortyard.dev/collect"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -78,6 +84,17 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
+
+
+class Uncollected(JobsError):
+    """A delete found a pod of the Job whose results were not collected as read (a replacement,
+    one changed since, one still running): nothing was deleted, and the Job is kept."""
+
+
+class DeleteRefused(JobsError):
+    """The cluster refused to delete Jobs whose every result was collected already
+    (`Launcher.sweep`): nothing of them is lost if they are left, unlike any other `JobsError`
+    of a sweep (a listing, a revoke or a read that failed), after which collection is not done."""
 
 
 @dataclass(frozen=True)
@@ -90,6 +107,39 @@ class JobStatus:
     message: str = ""
     exits: dict[str, int] = field(default_factory=dict)
     reason: str = ""
+    #: The termination message of each of its pod's containers that has ended, by name: the
+    #: agent container's carries the worker's credential-use record (SY-DEC-028 (4).1).
+    messages: dict[str, str] = field(default_factory=dict)
+    #: The containers of its pod that started and have not ended yet (read by `results` only):
+    #: what they will write is not there yet, so a later dispatch keeps the Job until it is.
+    live: tuple[str, ...] = ()
+    #: Whether every container's result is final: its pod has ended (Succeeded or Failed), the
+    #: Job has ended with no pod, or its pod will never start (`unstarted`). Only then may it
+    #: be deleted without losing what a container would still write (`Launcher.sweep`).
+    final: bool = False
+    #: Its pod will never start (read after its secret was deleted: bound to no node, no
+    #: container started), or it ended with no pod while its pods are held until collected:
+    #: the one Job deleted with no result, and that deletion is recorded.
+    unstarted: bool = False
+    #: What each of its pods wrote, by pod (the order read): one pod's empty or failed message
+    #: never hides another's report or sealed start record.
+    pods: tuple[PodResult, ...] = field(default=(), compare=False)
+
+
+@dataclass(frozen=True)
+class PodResult:
+    """One pod of a Job as read: its name, uid and version (what `delete_collected` lets go
+    only as read), the termination message and exit status of each of its containers that
+    has ended (init containers too), by name, and whether every one of them is final."""
+
+    name: str
+    uid: str | None
+    version: str | None
+    messages: dict[str, str] = field(default_factory=dict)
+    exits: dict[str, int] = field(default_factory=dict)
+    final: bool = False
+    #: Its phase as read (`Succeeded`, `Failed`, `Running`, `Pending`).
+    phase: str = ""
 
 
 class Jobs(Protocol):
@@ -114,11 +164,15 @@ class Jobs(Protocol):
         """Delete the per-job secret of the Job; one that is gone already is not an error, and
         a Secret of the name the Job does not own is not deleted."""
 
-    def delete(self, name: str) -> None:
-        """Delete the Job with its pods, brief and per-job secret."""
+    def results(self, name: str) -> JobStatus | None:
+        """The Job's status with what each of its pods' containers that has ended wrote, read
+        fresh, whatever its Job-level condition says; nothing when no Job has the name."""
 
-    def delete_earlier(self, item: str, dispatch: int) -> None:
-        """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+    def delete_collected(self, name: str, collected: JobStatus) -> None:
+        """Delete the Job with its pods, brief and per-job secret, letting go only the pod
+        versions `collected` read, each final; anything else listed now refuses the whole
+        delete (`Uncollected`). The port's one delete of a Job: its one caller is R4's rule
+        (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
@@ -143,8 +197,11 @@ class Jobs(Protocol):
         """Replace the token of the per-job secret, if the secret exists, keeping the token it
         replaced among the replaced ones (`REPLACED_KEY`). Whether it was written."""
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
-        """The log of each container of the Job's pod that has started, by container name:
+    def logs(
+        self, name: str, since: Mapping[str, int], limit: int, pod: str | None = None
+    ) -> dict[str, str] | None:
+        """The log of each container of the Job's pod (`pod`, by name; unnamed, its latest)
+        that has started, by container name:
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
         (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
@@ -158,6 +215,75 @@ def _decoded(value: Any) -> str:
         return base64.b64decode(value).decode()
     except (ValueError, UnicodeDecodeError):
         return ""
+
+
+def result_line(message: str) -> str:
+    """Push's result in its termination message: the whole message, or, when its first line is
+    the credential-use record its agent's start made it write (`agent-started`), the last line
+    after it, which push appends its report as and never writes over the record with."""
+    lines = message.split("\n")
+    return lines[-1] if len(lines) > 1 else message
+
+
+def _never_starts(pod: Mapping[str, Any]) -> bool:
+    """A pod bound to no node, in no phase past Pending, none of whose containers started."""
+    held = pod.get("status") or {}
+    began = any(
+        (made.get("state") or {}).get("running") is not None
+        or (made.get("state") or {}).get("terminated") is not None
+        for made in [
+            *(held.get("initContainerStatuses") or ()),
+            *(held.get("containerStatuses") or ()),
+        ]
+    )
+    bound = (pod.get("spec") or {}).get("nodeName")
+    return not bound and not began and held.get("phase") in (None, "Pending")
+
+
+def _pod_final(pod: Mapping[str, Any]) -> bool:
+    """Whether every container of the pod has its final result, read from the pod as it is
+    now: it will never start, or its phase has ended (Succeeded or Failed, which never goes
+    back) and no container of it, init or application, is running or unaccounted for. Each
+    container the pod's spec names has a terminated status; one still waiting is final only
+    in a pod an init container failed in (a failed clone): nothing after it ever starts."""
+    if _never_starts(pod):
+        return True
+    status = pod.get("status") or {}
+    if status.get("phase") not in ("Succeeded", "Failed"):
+        return False
+    inits = list(status.get("initContainerStatuses") or ())
+    apps = list(status.get("containerStatuses") or ())
+    states = {str(c.get("name")): (c.get("state") or {}) for c in [*inits, *apps]}
+    if any(state.get("running") is not None for state in states.values()):
+        return False
+    failed_init = any(
+        isinstance(t := (c.get("state") or {}).get("terminated"), Mapping)
+        and t.get("exitCode") != 0
+        for c in inits
+    )
+    spec = pod.get("spec") or {}
+    named = [
+        str(c.get("name"))
+        for c in [*(spec.get("initContainers") or ()), *(spec.get("containers") or ())]
+    ] or list(states)
+    if not named:
+        return False  # no container accounted for: no evidence that none will run
+    for name in named:
+        state = states.get(name)
+        if isinstance((state or {}).get("terminated"), Mapping):
+            continue
+        if not failed_init:
+            return False  # missing, waiting or unknown in a pod nothing stopped: not final
+    return True
+
+
+def _reports(message: str) -> bool:
+    """Whether push's line is a report (a JSON object naming an outcome)."""
+    try:
+        said = json.loads(result_line(message))
+    except ValueError:
+        return False
+    return isinstance(said, dict) and isinstance(said.get("outcome"), str)
 
 
 def _phase(job: Mapping[str, Any]) -> str:
@@ -299,11 +425,20 @@ class KubeJobs:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
 
     def status(self, name: str) -> JobStatus | None:
+        return self._status(name, containers=False)
+
+    def results(self, name: str) -> JobStatus | None:
+        """The Job's status with what each of its pod's containers that has ended wrote,
+        whatever its Job-level condition says (one still running reads them too): what a later
+        dispatch collects of an earlier Job before deleting it."""
+        return self._status(name, containers=True)
+
+    def _status(self, name: str, *, containers: bool) -> JobStatus | None:
         job = self.get(name)
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING:
+        if phase == RUNNING and not containers:
             return JobStatus(RUNNING)
         # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
         # succeeded first: the report is read from it.
@@ -318,22 +453,103 @@ class KubeJobs:
             )
         ]
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
-        message, exits = "", {}
-        for pod in pods[:1]:
-            for container in (pod.get("status") or {}).get("containerStatuses") or ():
+        message, live = "", []
+        exits: dict[str, int] = {}
+        messages: dict[str, str] = {}
+        # Only pods that have ended (Succeeded or Failed: a phase that never goes back) have
+        # every container's final result; an empty, pending or stale status is no evidence that
+        # none started or will. The one exception is a pod that will never start: read after its
+        # per-job secret was deleted (`Launcher.sweep` does that first), it was bound to no node
+        # (`spec.nodeName`, set once by the scheduler), so no kubelet mounted that secret, which
+        # every container needs, and none ever can. A pod that never starts otherwise ends when
+        # the Job's deadline does, which removes it: then the Job has ended with no pod.
+        never = [pod for pod in pods if _never_starts(pod)]
+        # No pod listed is final only for a Job whose pods are held until collected
+        # (`COLLECT_FINALIZER`): then it never had one. Of any other Job (one made before pods
+        # were held) a pod may have been removed with its results unread: never final.
+        template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
+        held = COLLECT_FINALIZER in (template.get("finalizers") or ())
+        # A container still running (or not yet terminated, an init container too) is not
+        # final, whatever the pod's phase says: each pod is read with its containers' own
+        # states, fresh (`_pod_final`).
+        # Suspended, its controller makes no pod; a held Job is suspended here only once its
+        # every pod will never start (`_release`), and those are let go only as such: with none
+        # left it never had one that started, though its delete was refused after (R4).
+        quiet = phase != RUNNING or bool((job.get("spec") or {}).get("suspend"))
+        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or (quiet and held))
+        # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
+        # container, the first pod's that wrote something, and for push the first report.
+        read: list[PodResult] = []
+        inits: set[str] = set()  # kept by pod, never in the Job's summary
+        for pod in pods:
+            status = pod.get("status") or {}
+            meta = pod.get("metadata") or {}
+            said: dict[str, str] = {}
+            codes: dict[str, int] = {}
+            inits |= {str(c.get("name")) for c in status.get("initContainerStatuses") or ()}
+            for container in [
+                *(status.get("initContainerStatuses") or ()),
+                *(status.get("containerStatuses") or ()),
+            ]:
+                cname = str(container.get("name"))
+                running = (container.get("state") or {}).get("running") is not None
+                if running and cname not in live:
+                    live.append(cname)
                 terminated = (container.get("state") or {}).get("terminated")
                 if not isinstance(terminated, Mapping):
                     continue
                 if type(code := terminated.get("exitCode")) is int:
-                    exits[str(container.get("name"))] = code
-                if container.get("name") == RESULT_CONTAINER:
-                    message = str(terminated.get("message") or "")
+                    codes[cname] = code
+                said[cname] = str(terminated.get("message") or "")
+            read.append(
+                PodResult(
+                    str(meta.get("name") or ""),
+                    meta.get("uid"),
+                    meta.get("resourceVersion"),
+                    said,
+                    codes,
+                    _pod_final(pod),
+                    str(status.get("phase") or ""),
+                )
+            )
+        for result in read:
+            for cname, text in result.messages.items():
+                if cname in inits:
+                    continue
+                if cname not in messages or (not messages[cname] and text):
+                    messages[cname] = text
+                    if cname in result.exits:
+                        exits[cname] = result.exits[cname]
+                    elif cname in exits:
+                        del exits[cname]
+        # The Job's outcome is its succeeded pod's alone (a failed replica's report is kept by
+        # pod, for the audit, and never stands in for it); with none, the first that reported.
+        succeeded = [r for r in read if r.phase == "Succeeded"]
+        reporting = succeeded[:1] or [
+            r for r in read if _reports(r.messages.get(RESULT_CONTAINER, ""))
+        ]
+        if succeeded and RESULT_CONTAINER not in reporting[0].messages:
+            messages.pop(RESULT_CONTAINER, None)
+            exits.pop(RESULT_CONTAINER, None)
+            reporting = []
+        if reporting:  # push's report, from the pod that wrote one, with that pod's exit
+            messages[RESULT_CONTAINER] = reporting[0].messages[RESULT_CONTAINER]
+            if RESULT_CONTAINER in reporting[0].exits:
+                exits[RESULT_CONTAINER] = reporting[0].exits[RESULT_CONTAINER]
+        if RESULT_CONTAINER in messages:
+            message = result_line(messages[RESULT_CONTAINER])
         failed = [
             str(c.get("reason") or "")
             for c in (job.get("status") or {}).get("conditions") or ()
             if c.get("type") == "Failed" and c.get("status") == "True"
         ]
-        return JobStatus(phase, message, exits, (failed or [""])[0])
+        reason = (failed or [""])[0]
+        # Its pod never starts, or it ended with no pod while its pods are held: it never had
+        # one (the one exception, recorded as such by `Launcher._collect`).
+        unstarted = (bool(pods) and len(never) == len(pods)) or (not pods and quiet and held)
+        return JobStatus(
+            phase, message, exits, reason, messages, tuple(live), final, unstarted, tuple(read)
+        )
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
@@ -353,12 +569,82 @@ class KubeJobs:
         options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
         self._call("DELETE", path, options, absent=(404, 409))
 
-    def delete(self, name: str) -> None:
+    def delete_collected(self, name: str, collected: JobStatus) -> None:
+        """Delete the Job with everything it made, once its pods are let go: only the pod
+        versions `collected` read (`results`), each final, are; any other pod listed now (a
+        replacement, one changed since the read, one whose container still runs) refuses the
+        whole delete (`Uncollected`), and the Job is kept, to be collected again. There is no
+        other delete of a Job: what was collected is always given (R4)."""
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
-        # wait for the cluster's garbage collector.
-        self.delete_secret(name)
-        self._delete(f"{self._batch}/jobs/{name}")
+        # wait for the cluster's garbage collector. Until the Job's pods are let go, a failure
+        # (a fresh read, a list, a patch) is collection not established: `Uncollected`, kept
+        # and read again; only a refused delete after that is a `JobsError` of its own.
+        try:
+            self.delete_secret(name)
+            job = self._release(name, collected)
+        except Uncollected:
+            raise
+        except JobsError as error:
+            raise Uncollected(f"{name} not let go, kept: {error}") from error
+        if job is not None:  # only the Job read, never one made again under its name
+            uid = (job.get("metadata") or {}).get("uid")
+            options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
+            self._call("DELETE", f"{self._batch}/jobs/{name}", options, absent=(404, 409))
         self._delete(f"{self._core}/configmaps/{name}")
+
+    def _release(self, name: str, collected: JobStatus) -> Mapping[str, Any] | None:
+        """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read),
+        only once its controller can add no pod and every pod listed after that was collected
+        as that version. The Job, read fresh here, has ended (its Complete or Failed condition:
+        its controller makes no pod after it); a Job still active is let go only when its every
+        pod will never start (the one exception), and then only once it is suspended, so its
+        controller makes none in between. Answers the Job as read (its uid is the delete's
+        precondition), None when it is gone. Called only by `delete_collected`."""
+        job = self.get(name)
+        suspended = False
+        # Gone: no controller adds a pod; any left of it is let go only as below.
+        if job is not None and _phase(job) == RUNNING:
+            if not collected.unstarted:
+                raise Uncollected(
+                    f"DELETE {self._batch}/jobs/{name} refused: it is still active, its"
+                    " controller can add pods (kept)"
+                )
+            # The one exception: suspended first, so no pod is made after the list below.
+            meta = job.get("metadata") or {}
+            patch = {"metadata": {"resourceVersion": meta.get("resourceVersion")}}
+            patch["spec"] = {"suspend": True}
+            path = f"{self._batch}/jobs/{name}"
+            job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) or job
+            suspended = True
+        pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
+        taken = {(pod.uid, pod.version) for pod in collected.pods if pod.final}
+        for pod in pods:
+            meta = pod.get("metadata") or {}
+            mine = (meta.get("uid"), meta.get("resourceVersion")) in taken or (
+                # Suspended, its controller marks its pods for deletion: one that will never
+                # start, as read now, has nothing to collect.
+                suspended and _never_starts(pod)
+            )
+            if not mine:
+                raise Uncollected(
+                    f"DELETE {self._batch}/jobs/{name} refused: its pod {meta.get('name')}"
+                    " has results not collected (kept)"
+                )
+        for pod in pods:
+            meta = pod.get("metadata") or {}
+            held = list(meta.get("finalizers") or ())
+            if COLLECT_FINALIZER not in held:
+                continue
+            left = [f for f in held if f != COLLECT_FINALIZER]
+            patch = {
+                "metadata": {
+                    "finalizers": left or None,
+                    "resourceVersion": meta.get("resourceVersion"),
+                }
+            }
+            path = f"{self._core}/pods/{meta.get('name')}"
+            self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+        return job
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []
@@ -367,10 +653,6 @@ class KubeJobs:
             if number.isdigit() and int(number) < dispatch:
                 names.append(str(job["metadata"]["name"]))
         return names
-
-    def delete_earlier(self, item: str, dispatch: int) -> None:
-        for name in self.earlier(item, dispatch):
-            self.delete(name)
 
     def _own_secret(self, name: str) -> dict[str, Any] | None:
         """The Job's own per-job secret with its data; None when gone or not the Job's."""
@@ -456,22 +738,26 @@ class KubeJobs:
         )
         return done is not None
 
-    def logs(self, name: str, since: Mapping[str, int], limit: int) -> dict[str, str] | None:
+    def logs(
+        self, name: str, since: Mapping[str, int], limit: int, pod: str | None = None
+    ) -> dict[str, str] | None:
         pods = sorted(
             self._labelled(f"{self._core}/pods", JOB_LABEL, name),
             key=lambda pod: str((pod.get("metadata") or {}).get("creationTimestamp") or ""),
         )
+        if pod is not None:  # that pod of the Job (`JobStatus.pods`), each read on its own
+            pods = [each for each in pods if (each.get("metadata") or {}).get("name") == pod]
         if not pods:
             return None
-        pod = pods[-1]  # a Job runs one pod (backoffLimit 0): the latest, should there be more
-        spec = pod.get("spec") or {}
+        chosen = pods[-1]  # unnamed: the latest
+        spec = chosen.get("spec") or {}
         found: dict[str, str] = {}
         for container in [*(spec.get("initContainers") or ()), *(spec.get("containers") or ())]:
             step = str(container.get("name"))
             query = {"container": step, "timestamps": "true", "limitBytes": str(limit)}
             if step in since:
                 query["sinceSeconds"] = str(max(1, int(since[step])))
-            path = f"{self._core}/pods/{pod['metadata']['name']}/log"
+            path = f"{self._core}/pods/{chosen['metadata']['name']}/log"
             # 400: the container has not started yet. A pod gone meanwhile (404) is an error:
             # its log was not read whole, and the next read finds it gone.
             raw = self._raw(

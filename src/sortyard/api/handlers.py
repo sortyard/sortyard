@@ -17,12 +17,13 @@ import json
 import os
 import re
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from psycopg import sql
+from psycopg import IsolationLevel, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -32,7 +33,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, asks, ledger, states
+from sortyard.kernel import admission, asks, ledger, scheduler, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
@@ -59,6 +60,7 @@ from sortyard.kernel.store import (
     latest_input,
     log_dispatch,
     longest_check,
+    merged_of,
     pins_ready,
     read_log,
     scope_of,
@@ -108,6 +110,9 @@ class Request:
     #: Opens another connection to the database, for what must commit before the request's
     #: own transaction does (a shared credential's ownership, before its value is written).
     connect: Callable[[], Conn] | None = None
+    #: The query parameters given with an empty value (`claims=`), which `query` leaves out: a
+    #: handler that must tell an empty value from an omitted one reads it here.
+    blank: frozenset[str] = frozenset()
 
     @property
     def actor(self) -> Doc:
@@ -1257,6 +1262,203 @@ def list_project_asks(req: Request) -> Reply:
     )
 
 
+#: The pickup preview's reason codes, one per queued item (getPickupPreview).
+ELIGIBLE, HELD_DEPENDENCY, HELD_ENDED_BLOCKER, LANE_FULL, LANE_NOT_RUN = (
+    "eligible",
+    "held-dependency",
+    "held-ended-blocker",
+    "lane-full",
+    "lane-not-run",
+)
+#: How many next claims the pickup preview gives by default, and at most.
+PREVIEW_CLAIMS, PREVIEW_CLAIMS_MAX = 10, 50
+
+# A project's queued items that hold no grant: the items the scheduler reads as queued, an
+# admitted item with no state yet within its window included. Shown in the project queue's
+# order (`sortyard.kernel.ledger.queue`, link order).
+_PREVIEW_QUEUE = (
+    "SELECT i.id, i.title, s.lane, i.state FROM sortyard.item AS i"
+    " JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " WHERE i.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR s.lane = %s)"
+    "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > now() - %s)"
+    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
+    "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+    " ORDER BY i.position"
+)
+
+# A project's items holding a slot that have not ended (an ended item's slot is free).
+_PREVIEW_SLOTS = (
+    "SELECT i.id, i.title, g.lane, i.state, i.state_kind, g.granted_at"
+    " FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
+    " WHERE g.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR g.lane = %s)"
+    "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+    " ORDER BY g.granted_at, i.position"
+)
+
+
+def _preview_blockers(
+    conn: Conn, workspace_id: str, items: list[str]
+) -> dict[str, list[tuple[str, bool, bool]]]:
+    """By item: its blockers that are not merged, each (id, ended, in the item's project)."""
+    if not items:
+        return {}
+    rows = conn.execute(
+        "SELECT l.item_id, l.blocked_by, b.state_kind = 'terminal' AS ended,"
+        "       b.project_id = i.project_id AS here"
+        " FROM sortyard.item_link AS l"
+        " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (l.workspace_id, l.item_id)"
+        " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+        " LEFT JOIN sortyard.item_spec AS bs"
+        "   ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+        " WHERE l.workspace_id = %s AND l.item_id = ANY(%s)"
+        f"  AND NOT COALESCE(b.state = ANY({merged_of('bs', pins_ready(conn))}), false)"
+        " ORDER BY l.item_id, l.blocked_by",
+        (workspace_id, items, states.merged_states()),
+    ).fetchall()
+    found: dict[str, list[tuple[str, bool, bool]]] = {}
+    for item, blocker, ended, here in rows:
+        found.setdefault(item, []).append((blocker, bool(ended), bool(here)))
+    return found
+
+
+@contextmanager
+def _snapshot(req: Request) -> Iterator[Conn]:
+    """A read-only connection whose reads all see one snapshot of the database (REPEATABLE
+    READ): the request's own transaction is READ COMMITTED and already begun, so a grant
+    committed between two of its reads would show an item both queued and holding a slot."""
+    if req.connect is None:
+        raise ApiError(503, "Service Unavailable", "database unavailable", "database")
+    with req.connect() as conn:
+        before = conn.isolation_level, conn.read_only
+        conn.isolation_level, conn.read_only = IsolationLevel.REPEATABLE_READ, True
+        try:
+            with conn.transaction():
+                yield conn
+        finally:
+            conn.isolation_level, conn.read_only = before
+
+
+def _preview_query(req: Request) -> tuple[str, str | None, int]:
+    """getPickupPreview's parameters (project, lane or None, claims), or 400: an empty value
+    is malformed, never taken for an omitted one."""
+    for name in ("project_id", "lane_id", "claims"):
+        if name in req.blank:
+            raise store.bad_request(f"{name} may not be empty")
+    project_id = req.query.get("project_id")
+    if project_id is None:
+        raise store.bad_request("project_id is required")
+    if not re.match(store.ID_PATTERN, project_id):
+        raise store.bad_request("project_id is not an identifier")
+    raw = req.query.get("claims", str(PREVIEW_CLAIMS))
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= PREVIEW_CLAIMS_MAX:
+        raise store.bad_request(f"claims is an integer from 1 to {PREVIEW_CLAIMS_MAX}")
+    return project_id, req.query.get("lane_id"), int(raw)
+
+
+@handles("getPickupPreview")
+def get_pickup_preview(req: Request) -> Reply:
+    """What the scheduler will grant next in a project, and why each queued item waits (I96,
+    DESIGN section 6 view 2). A read of the kernel's own records (the queue, the slot grants and
+    the lanes this deployment runs), all from one snapshot, through the scheduler's own order
+    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes as the observer's
+    passes ask); it writes nothing. Another project's items are never shown: a blocker there is
+    counted in its item's reason, not named, and its items holding or taking a lane's slots
+    count in that lane's free slots only."""
+    project_id, lane_id, claims = _preview_query(req)
+    in_project_scope(req.principal, project_id)
+    lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
+    if lane_id is not None and lane_id not in lanes:
+        raise not_found("lane", lane_id)
+    window = scheduler.FIRST_RECORD_WINDOW
+    merged = states.merged_states()
+    with _snapshot(req) as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            computed_at = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
+            queued = cursor.execute(
+                _PREVIEW_QUEUE, (req.workspace_id, project_id, lane_id, lane_id, window)
+            ).fetchall()
+            holders = cursor.execute(
+                _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
+            ).fetchall()
+        # The project queue's own order (link order: a blocker before what it blocks).
+        place = {
+            row["id"]: n for n, row in enumerate(ledger.queue(conn, req.workspace_id, project_id))
+        }
+        queued.sort(key=lambda row: place.get(row["id"], len(place)))
+        lane_names: set[str] = {str(row["lane"]) for row in [*queued, *holders]}
+        if lane_id is not None:
+            lane_names.add(lane_id)
+        shown = sorted(lane_names & set(lanes))
+        free: dict[str, int] = {}
+        ranked: dict[str, list[scheduler.Key]] = {}
+        asked: list[tuple[int, str, str]] = []
+        for name in shown:
+            free[name] = scheduler.free_slots(conn, lanes[name])
+            ranked[name] = []
+            for tenant, item, _, position in scheduler.ranking(conn, lanes[name], merged):
+                ranked[name].append((tenant, item))
+                asked.append((position, tenant, item))
+        blockers = _preview_blockers(conn, req.workspace_id, [row["id"] for row in queued])
+    # The order the observer's passes get slots granted, every lane shown together.
+    order = scheduler.grant_order(ranked, [(tenant, item) for _, tenant, item in sorted(asked)])
+    queue: list[Doc] = []
+    for position, row in enumerate(queued):
+        waits = blockers.get(row["id"], [])
+        ended = [b for b in waits if b[1]]
+        if ended:
+            reason, named = HELD_ENDED_BLOCKER, ended
+        elif waits:
+            reason, named = HELD_DEPENDENCY, waits
+        elif row["lane"] not in lanes:
+            reason, named = LANE_NOT_RUN, []
+        elif free[row["lane"]] > 0:
+            reason, named = ELIGIBLE, []
+        else:
+            reason, named = LANE_FULL, []  # every slot of its lane is held
+        queue.append(
+            {
+                "item_id": row["id"],
+                "title": row["title"],
+                "lane": row["lane"],
+                "state": row["state"],
+                "position": position,
+                "reason": reason,
+                "blockers": [b[0] for b in named if b[2]],
+            }
+        )
+    eligible = {doc["item_id"]: doc["lane"] for doc in queue if doc["reason"] == ELIGIBLE}
+    next_claims = [
+        {"item_id": item, "lane": eligible[item]}
+        for tenant, item in order
+        if tenant == req.workspace_id and item in eligible
+    ]
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "lane_id": lane_id,
+            "computed_at": computed_at.isoformat(),
+            "lanes": [
+                {"lane": name, "slots": lanes[name].slots, "free": free[name]} for name in shown
+            ],
+            "queue": queue,
+            "slots": [
+                {
+                    "item_id": row["id"],
+                    "title": row["title"],
+                    "lane": row["lane"],
+                    "state": row["state"],
+                    "state_kind": row["state_kind"],
+                    "granted_at": row["granted_at"].isoformat(),
+                }
+                for row in holders
+            ],
+            "next_claims": next_claims[:claims],
+        },
+    )
+
+
 def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
     """By item: the cause of the question it asks a person and the answers that fit it (D3,
     as getItem's `question`), or a null cause and no answers where its table lists none or no
@@ -1343,6 +1545,165 @@ def list_item_projects(req: Request) -> Reply:
             counts[row["kind"]] += row["n"]
     return Reply(
         200, {"items": [{"project_id": p, "counts": c} for p, c in sorted(projects.items())]}
+    )
+
+
+# --- item throughput (owner intent I96): computed on each call, never stored ---------------
+#
+# One project's item_run rows, read whole on every call: per UTC day of the window the items
+# merged and withdrawn and the escalations entered, with the hours from admission to merge of
+# that day's merges; the hours spent per state over the window; and, now, the oldest open item
+# of each state kind. Nothing here is cached or written.
+
+#: An escalation is a stay entered in a state a person owns (the shipped table's escalated).
+ESCALATION_OWNER = PERSON_OWNER
+
+# The whole response is read by one statement, so by one snapshot of the ledger, and everything
+# in it is cut off at one instant, `now` (the response's computed_at): a stay entered after it is
+# not counted, and a stay left after it is still open. A merge is a stay entered in one of the
+# item's merged states (its pinned table's when items pin them, else the image's, as the
+# scheduler and the asks read them); a withdrawal is any other terminal stay (an item that ends
+# without merging, whatever its table names that state). Elapsed time is taken between
+# timestamptz values in SQL, so it never depends on the session's time zone.
+_THROUGHPUT = (
+    "WITH r AS ("
+    "  SELECT r.*, {merged} AS merged_states"
+    "  FROM sortyard.item_run AS r"
+    "  JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    "  {spec_join}"
+    "  WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "    AND r.entered_at <= %(now)s"
+    ")"
+    " SELECT 'entry' AS part, r.item_id, r.state, r.state_kind, r.entered_at AS at,"
+    "   r.state = ANY(r.merged_states) AS merged, r.owner = %(person)s AS escalation,"
+    "   extract(epoch FROM r.entered_at - coalesce(f.entered_at, r.entered_at))::float8 AS seconds"
+    " FROM r LEFT JOIN sortyard.item_run AS f"
+    "   ON (f.workspace_id, f.item_id, f.sequence) = (r.workspace_id, r.item_id, 1)"
+    " WHERE r.entered_at >= %(start)s"
+    "   AND (r.state_kind = 'terminal' OR r.state = ANY(r.merged_states) OR r.owner = %(person)s)"
+    " UNION ALL"
+    " SELECT 'stay', NULL, r.state, NULL, NULL, NULL, NULL, sum(extract(epoch FROM"
+    "   least(coalesce(r.left_at, %(now)s), %(now)s) - greatest(r.entered_at, %(start)s)"
+    " ))::float8"
+    " FROM r WHERE r.state_kind <> 'terminal' AND coalesce(r.left_at, %(now)s) > %(start)s"
+    " GROUP BY r.state"
+    " UNION ALL"
+    " SELECT * FROM (SELECT DISTINCT ON (r.state_kind) 'oldest', r.item_id, r.state,"
+    "   r.state_kind, r.entered_at, NULL::boolean, NULL::boolean,"
+    "   extract(epoch FROM %(now)s - r.entered_at)::float8"
+    "   FROM r WHERE r.state_kind <> 'terminal' AND (r.left_at IS NULL OR r.left_at > %(now)s)"
+    "   ORDER BY r.state_kind, r.entered_at, r.item_id) AS o"
+)
+
+
+def _throughput_query(pinned: bool) -> str:
+    """The throughput statement; the merged states are the item's pinned ones when items pin
+    them, else the image's."""
+    if pinned:
+        return _THROUGHPUT.format(
+            merged="COALESCE(s.merged_states, %(merged)s)",
+            spec_join="LEFT JOIN sortyard.item_spec AS s"
+            " ON (s.workspace_id, s.item_id) = (r.workspace_id, r.item_id)",
+        )
+    return _THROUGHPUT.format(merged="%(merged)s::text[]", spec_join="")
+
+
+def _hours(seconds: float) -> float:
+    return round(seconds / 3600, 4)
+
+
+def nearest_rank(values: Sequence[float], percent: int) -> float:
+    """The nearest-rank percentile: the smallest value with at least `percent`% of the values
+    at or below it (rank ceil(percent/100 * n), from 1)."""
+    ordered = sorted(values)
+    rank = max(1, -(-percent * len(ordered) // 100))
+    return ordered[rank - 1]
+
+
+def median(values: Sequence[float]) -> float:
+    """The middle value; with an even count, the mean of the two middle values."""
+    ordered, half = sorted(values), len(values) // 2
+    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+@handles("getItemThroughput")
+def get_item_throughput(req: Request) -> Reply:
+    """How a project's items moved over the last `days` UTC days (today included), computed
+    from its sortyard.item_run rows on this call."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    raw = req.query.get("days", "7")
+    if not WHOLE.fullmatch(raw) or not 1 <= int(raw) <= 90:
+        raise store.bad_request("days is a whole number from 1 to 90")
+    days = int(raw)
+    (now,) = req.conn.execute("SELECT now()").fetchone()  # type: ignore[misc]
+    now = now.astimezone(UTC)
+    first = now.date() - timedelta(days=days - 1)
+    start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+    args = {
+        "ws": req.workspace_id,
+        "project": project_id,
+        "start": start,
+        "now": now,
+        "merged": merged_states(),
+        "person": ESCALATION_OWNER,
+    }
+    dates = [first + timedelta(days=n) for n in range(days)]
+    counts = {d: {"merged": 0, "withdrawn": 0, "escalations": 0} for d in dates}
+    to_merge: dict[Any, list[float]] = {d: [] for d in dates}
+    state_hours: dict[str, float] = {}
+    oldest: dict[str, dict[str, Any]] = {}
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_throughput_query(pins_ready(req.conn)), args).fetchall()
+    for row in rows:
+        if row["part"] == "stay":
+            state_hours[row["state"]] = _hours(row["seconds"])
+        elif row["part"] == "oldest":
+            oldest[row["state_kind"]] = {
+                "item_id": row["item_id"],
+                "state": row["state"],
+                "entered_at": row["at"].astimezone(UTC).isoformat(),
+                "age_seconds": int(row["seconds"]),
+            }
+        else:
+            day = row["at"].astimezone(UTC).date()
+            if row["merged"]:
+                counts[day]["merged"] += 1
+                to_merge[day].append(row["seconds"] / 3600)
+            elif row["state_kind"] == "terminal":
+                counts[day]["withdrawn"] += 1
+            if row["escalation"]:
+                counts[day]["escalations"] += 1
+    daily = [
+        {
+            "date": d.isoformat(),
+            **counts[d],
+            "merge_hours_median": round(median(to_merge[d]), 4) if to_merge[d] else None,
+            "merge_hours_p90": round(nearest_rank(to_merge[d], 90), 4) if to_merge[d] else None,
+        }
+        for d in dates
+    ]
+    # The window's figures are over every merge in it, never a combination of daily ones.
+    merges = [hours for d in dates for hours in to_merge[d]]
+    window = {
+        "merged": len(merges),
+        "merge_hours_median": round(median(merges), 4) if merges else None,
+        "merge_hours_p90": round(nearest_rank(merges, 90), 4) if merges else None,
+    }
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "days": days,
+            "window_start": start.isoformat(),
+            "computed_at": now.isoformat(),
+            "window": window,
+            "daily": daily,
+            "hours_by_state": dict(sorted(state_hours.items())),
+            "oldest_open": dict(sorted(oldest.items())),
+        },
     )
 
 
@@ -1756,6 +2117,117 @@ def list_item_runs(req: Request) -> Reply:
         for row in rows
     ]
     return Reply(200, {"items": runs})
+
+
+# Stays across the items of one project (listRuns, sy-api-runs): what a dashboard lists of
+# runs, newest first. Each stay is named by its item and place and carries its state, owner,
+# dispatch, attempt and times, never its detail, reason, limit or cause: reviewer-written text
+# is read only through the item's own reads (R7), and none of these columns holds any.
+_RUNS = (
+    "SELECT r.item_id, i.title, r.sequence, r.state, r.state_kind, r.owner, r.dispatch,"
+    "       r.attempt, r.entered_at, r.left_at, r.deadline"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " WHERE r.workspace_id = %s AND i.project_id = %s"
+    "   AND (%s::text IS NULL OR r.state = %s::text)"
+    "   AND (%s::boolean IS NULL OR (r.left_at IS NULL) = %s::boolean)"
+    "   AND (%s::timestamptz IS NULL OR r.entered_at >= %s::timestamptz)"
+    " ORDER BY r.entered_at DESC, r.item_id DESC, r.sequence DESC LIMIT %s OFFSET %s"
+)
+#: An RFC 3339 date-time (section 5.6): a date, a time with seconds (60 only for a leap second)
+#: and any number of fraction digits, and a zone offset (Z, or hours 00-23 and minutes 00-59).
+RFC3339 = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]+))?"
+    r"(?:[Zz]|(?P<sign>[+-])(?P<off_hour>[0-9]{2}):(?P<off_minute>[0-9]{2}))"
+)
+_SINCE = "since is an RFC 3339 date-time with a zone offset"
+
+
+def _since(raw: str | None) -> datetime | None:
+    """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
+    than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
+    the time asked; a leap second (:60) is the instant after the minute's last, as Postgres
+    reads it. Every field is checked against its range; nothing out of range is normalized."""
+    if raw is None:
+        return None
+    found = RFC3339.fullmatch(raw)
+    if found is None:
+        raise store.bad_request(_SINCE)
+    hour, minute, second = (int(found[k]) for k in ("hour", "minute", "second"))
+    offset = timedelta(0)
+    if found["sign"]:
+        off_hour, off_minute = int(found["off_hour"]), int(found["off_minute"])
+        if off_hour > 23 or off_minute > 59:
+            raise store.bad_request(_SINCE)
+        offset = timedelta(hours=off_hour, minutes=off_minute)
+        if found["sign"] == "-":
+            offset = -offset
+    # A leap second is the last second of a UTC day, 23:59:60Z, at whatever offset it is given.
+    in_utc = (hour * 60 + minute - offset // timedelta(minutes=1)) % (24 * 60)
+    if second > 60 or (second == 60 and in_utc != 23 * 60 + 59):
+        raise store.bad_request(_SINCE)
+    fraction = found["fraction"] or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    finer = fraction[6:].strip("0") != ""
+    try:
+        when = datetime.fromisoformat(found["date"]).replace(
+            hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
+        )
+    except ValueError:
+        raise store.bad_request(_SINCE) from None
+    if second == 60:  # the leap second: the minute's end, its next instant in Postgres
+        when = when.replace(microsecond=0) + timedelta(seconds=1)
+        finer = False
+    elif finer:
+        when += timedelta(microseconds=1)
+    return when - offset
+
+
+@handles("listRuns")
+def list_runs(req: Request) -> Reply:
+    """The stays of one project's items, newest first and a page at a time; `open`, `state` and
+    `since` keep some. A stay's detail is never served here (R7): the item reads serve it."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    state = req.query.get("state")
+    if state == "":
+        raise store.bad_request("state names a state")
+    raw_open = req.query.get("open")
+    if raw_open not in (None, "true", "false"):
+        raise store.bad_request("open is true or false")
+    is_open = None if raw_open is None else raw_open == "true"
+    since = _since(req.query.get("since"))
+    paging = store.Page.parse(req.query)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            _RUNS,
+            (
+                req.workspace_id,
+                project_id,
+                state,
+                state,
+                is_open,
+                is_open,
+                since,
+                since,
+                paging.limit + 1,
+                paging.offset,
+            ),
+        ).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+        }
+        for row in rows[: paging.limit]
+    ]
+    more = len(rows) > paging.limit
+    return Reply(200, {"items": runs, "next_cursor": paging.cursor_after(len(runs), more)})
 
 
 # An item's findings, round by round (getItemFindings; the plan's R1, the owner's convergence

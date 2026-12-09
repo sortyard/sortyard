@@ -138,6 +138,21 @@ def test_the_implemented_set_is_the_spec_s_unmarked_operations() -> None:
     assert implemented == unmarked
 
 
+def test_get_item_throughput_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 6 (sy-api-throughput): getItemThroughput is a spec operation and a routed one, for
+    admin, operator, viewer and conductor."""
+    roles = {"admin", "operator", "viewer", "conductor"}
+    method, path, op = SPEC_OPS["getItemThroughput"]
+    assert (method, path) == ("GET", "/v1/workspaces/{workspace_id}/item-throughput")
+    assert set(op["x-sortyard-roles"]) == roles
+    assert "x-sortyard-status" not in op
+    assert {p["name"] for p in op["parameters"]} == {"project_id", "days"}
+    routed = permissions.OPERATIONS["getItemThroughput"]
+    assert (routed.method, routed.path, set(routed.roles)) == (method, path, roles)
+    # listThroughputWindows is left as it is: specified, not built.
+    assert SPEC_OPS["listThroughputWindows"][2]["x-sortyard-status"] == "design"
+
+
 def test_the_phase_1_surface_is_routed() -> None:
     assert set(permissions.OPERATIONS) >= PHASE_1
 
@@ -236,8 +251,16 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
-    if op_id in ("getEffectiveDefinition", "listDefinitionVersions", "getDefinitionVersion"):
+    if op_id in (
+        "getEffectiveDefinition",
+        "listDefinitionVersions",
+        "getDefinitionVersion",
+        "getPickupPreview",
+        "listRuns",
+    ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
+    if op_id == "getItemThroughput":
+        path += "?project_id=proj-a&days=3"
     body: Any = BODIES.get(op_id)
     if op_id == "createTask":
         # A sensor files sensor tasks, a grooming agent grooming tasks (createTask's rule).
@@ -422,10 +445,13 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
     ("listProjectAsks", "grooming-agent", 200),
+    ("getPickupPreview", "viewer", 200),
     ("listItems", "viewer", 200),
+    ("getItemThroughput", "conductor", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
     ("listItemRuns", "grooming-agent", 200),
+    ("listRuns", "filer", 200),
     ("getItemFindings", "viewer", 200),
     ("getItemLog", "filer", 200),
     ("requestItemChange", "operator", 202),
@@ -494,6 +520,27 @@ RETARGET = {
 
 def test_the_scenario_covers_every_routed_operation() -> None:
     assert {op for op, _, _ in SCENARIO} == set(permissions.OPERATIONS)
+
+
+def test_list_runs_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 6 (sy-api-runs): listRuns is a spec read with its parameters and response, routed
+    in the permission table with the roles of listItemRuns."""
+    assert "listRuns" in SPEC_OPS
+    method, path, op = SPEC_OPS["listRuns"]
+    assert (method, path) == ("GET", "/v1/workspaces/{workspace_id}/runs")
+    named = {p.get("name") or p["$ref"].rsplit("/", 1)[-1] for p in op["parameters"]}
+    assert named == {"project_id", "state", "open", "since", "cursor", "limit"}
+    shape = op["responses"]["200"]["content"]["application/json"]["schema"]
+    stay = shape["properties"]["items"]["items"]["properties"]
+    assert set(stay) == {
+        "item_id", "title", "sequence", "state", "state_kind", "owner", "dispatch", "attempt",
+        "entered_at", "left_at", "deadline",
+    }  # fmt: skip
+    assert "next_cursor" in shape["properties"]
+    routed = permissions.OPERATIONS["listRuns"]
+    assert (routed.method, routed.path) == (method, path)
+    assert routed.roles == permissions.OPERATIONS["listItemRuns"].roles
+    assert set(op["x-sortyard-roles"]) == set(SPEC_OPS["listItemRuns"][2]["x-sortyard-roles"])
 
 
 def persisted(api: Api) -> dict[str, str]:

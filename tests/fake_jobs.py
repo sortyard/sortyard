@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -135,6 +135,8 @@ class FakeCluster:
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
+    # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
+    unreadable: set[tuple[str, str]] = field(default_factory=set)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -342,6 +344,64 @@ class FakeCluster:
                 }
             self.secret_data_answers += 1
             return 200, copy.deepcopy(merged)
+        if method == "PATCH" and resource == "pod":
+            # A JSON merge patch of a Pod's finalizers only, as the version read: a pod marked
+            # for deletion goes once none is left. Anything else in a patch is refused.
+            meta = request.get("metadata") or {}
+            if set(request) - {"metadata"} or set(meta) - {"finalizers", "resourceVersion"}:
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(409, "Conflict", f'pods "{name}": the object has been modified')
+            if "finalizers" in meta:
+                if meta["finalizers"]:
+                    current["metadata"]["finalizers"] = list(meta["finalizers"])
+                else:
+                    current["metadata"].pop("finalizers", None)
+            self._serial += 1
+            current["metadata"]["resourceVersion"] = str(self._serial)
+            if "deletionTimestamp" in current["metadata"] and not current["metadata"].get(
+                "finalizers"
+            ):
+                self._remove("pod", name)
+            return 200, copy.deepcopy(current)
+        if method == "PATCH" and resource == "job":
+            # A JSON merge patch of a Job's `spec.suspend` only, as the version read. Suspended,
+            # the Job controller makes no pod and deletes its active ones (a pod held until
+            # collected is only marked for deletion).
+            meta = request.get("metadata") or {}
+            if (
+                set(request) - {"metadata", "spec"}
+                or set(meta) - {"resourceVersion"}
+                or set(request.get("spec") or {}) != {"suspend"}
+            ):
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(409, "Conflict", f'jobs "{name}": the object has been modified')
+            current["spec"]["suspend"] = bool(request["spec"]["suspend"])
+            self._serial += 1
+            current["metadata"]["resourceVersion"] = str(self._serial)
+            if current["spec"]["suspend"]:
+                uid = current["metadata"]["uid"]
+                for (kind, other), pod in list(self.objects.items()):
+                    owners = pod["metadata"].get("ownerReferences") or ()
+                    phase = (pod.get("status") or {}).get("phase")
+                    if (
+                        kind == "pod"
+                        and any(o["uid"] == uid for o in owners)
+                        and phase
+                        not in (
+                            "Succeeded",
+                            "Failed",
+                        )
+                    ):
+                        self._serial += 1
+                        pod["metadata"]["resourceVersion"] = str(self._serial)
+                        self._remove("pod", other)
+            return 200, copy.deepcopy(current)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
             # removes a key. Anything else in a patch is refused.
@@ -412,21 +472,37 @@ class FakeCluster:
         container = query.get("container") or (names[0] if len(names) == 1 else "")
         if container not in names:
             return self._status(400, "BadRequest", f"container {container!r} is not valid")
-        if (pod_name, container) not in self.printed:
+        if (pod_name, container) not in self.printed and not self._began(pod, container):
             return self._status(400, "BadRequest", f"container {container!r} is waiting to start")
+        if (pod_name, container) in self.unreadable:  # the kubelet could not give it
+            return self._status(400, "BadRequest", f"container {container!r}: log not readable")
         since = query.get("sinceSeconds")
         if since is not None and not since.isdigit():
             return self._status(400, "BadRequest", "sinceSeconds: not a whole number")
         start = time.time() - int(since) if since is not None else None
         text = "".join(
             (f"{rfc3339(at)} " if query.get("timestamps") == "true" else "") + line
-            for at, line in self.printed[(pod_name, container)]
+            for at, line in self.printed.get((pod_name, container), ())
             if start is None or at >= start
         )
         limit = query.get("limitBytes")
         if limit is not None:
             text = text.encode()[: int(limit)].decode(errors="ignore")
         return 200, text
+
+    @staticmethod
+    def _began(pod: Mapping[str, Any], container: str) -> bool:
+        """Whether the pod's status says the container started (running or terminated): its
+        log is there, empty when it printed nothing, as the kubelet answers it."""
+        status = pod.get("status") or {}
+        for made in [
+            *(status.get("initContainerStatuses") or ()),
+            *(status.get("containerStatuses") or ()),
+        ]:
+            state = made.get("state") or {}
+            if made.get("name") == container and ("running" in state or "terminated" in state):
+                return True
+        return False
 
     def _create(self, resource: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         name = (body.get("metadata") or {}).get("name", "")
@@ -463,6 +539,12 @@ class FakeCluster:
                     "uid": str(uuid.uuid4()),
                     "labels": dict((template.get("metadata") or {}).get("labels") or {}),
                     "ownerReferences": [self._owner(stored)],
+                    "resourceVersion": str(self._serial),
+                    **(
+                        {"finalizers": list(held)}
+                        if (held := (template.get("metadata") or {}).get("finalizers"))
+                        else {}
+                    ),
                 },
                 "spec": copy.deepcopy(template["spec"]),
                 "status": {"phase": "Pending"},
@@ -488,6 +570,12 @@ class FakeCluster:
         return {"kind": kind, "apiVersion": version, "metadata": {}, "items": items}
 
     def _remove(self, resource: str, name: str, *, cascade: bool = True) -> None:
+        held = self.objects.get((resource, name))
+        if held is not None and held["metadata"].get("finalizers"):
+            # As the API server does: an object with finalizers is only marked for deletion,
+            # and goes once they are all taken off.
+            held["metadata"].setdefault("deletionTimestamp", "2026-01-01T00:00:00Z")
+            return
         gone = self.objects.pop((resource, name), None)
         if gone is None or not cascade:
             return
@@ -576,9 +664,16 @@ class FakeCluster:
         exit_code: int = 0,
         container: str = "push",
         exits: Mapping[str, int] | None = None,
+        messages: Mapping[str, str] | None = None,
+        condition: bool = True,
+        running: Sequence[str] = (),
     ) -> None:
-        """The Job's pod ran: `container` ended with this exit status and termination message,
-        the others with the status `exits` gives them (success by default) and none.
+        """The Job's pod ran: `container` ended with this exit status and termination message
+        (but those named in `running`, which still run, and the Job reads as running), the
+        others with the status `exits` gives them (success by default) and the message
+        `messages` gives them (none by default). With `condition` false the pod's containers
+        have ended but the Job controller has not yet set the Job's condition: it still reads
+        as running.
 
         As the kubelet does, the message is cut at the container's share: 4096 bytes at most,
         and 12 KiB across the pod's containers, init containers included, shared equally. A
@@ -586,19 +681,38 @@ class FakeCluster:
         mistake of the test's subject.
         """
         with self._lock:
-            assert not self.unstartable(job), f"the pod cannot start: {self.unstartable(job)}"
             pod = self._pod_of(job)
+            started = bool((pod.get("status") or {}).get("containerStatuses"))
+            # A pod that started already (its secret deleted since) goes on running.
+            assert started or not self.unstartable(job), (
+                f"the pod cannot start: {self.unstartable(job)}"
+            )
             names = [made["name"] for made in pod["spec"]["containers"]]
             assert container in names, f"the pod has no container {container}: {names}"
             count = len(pod["spec"].get("initContainers", ())) + len(names)
             cut = message.encode()[: min(4096, 12288 // count)].decode(errors="ignore")
             others = dict(exits or {})
+            said = {name: text for name, text in (messages or {}).items() if name != container}
+            assert set(said) <= set(names), f"the pod has no container of {sorted(said)}"
 
             def ended(made: dict[str, Any]) -> dict[str, Any]:
+                if made["name"] in running:
+                    return {
+                        "name": made["name"],
+                        "image": made["image"],
+                        "imageID": made["image"],
+                        "ready": True,
+                        "restartCount": 0,
+                        "state": {"running": {"startedAt": "2026-01-01T00:00:00Z"}},
+                    }
                 code = exit_code if made["name"] == container else others.get(made["name"], 0)
                 terminated = {"exitCode": code, "reason": "Completed" if code == 0 else "Error"}
                 if made["name"] == container:
                     terminated["message"] = cut
+                elif made["name"] in said:
+                    share = min(4096, 12288 // count)
+                    text = said[made["name"]].encode()[:share].decode(errors="ignore")
+                    terminated["message"] = text
                 return {
                     "name": made["name"],
                     "image": made["image"],
@@ -616,6 +730,10 @@ class FakeCluster:
                 ],
                 "containerStatuses": [ended(made) for made in pod["spec"]["containers"]],
             }
+            if running:
+                pod["status"]["phase"] = "Running"
+            if not condition or running:
+                return
             done = {"type": "Complete", "status": "True"}
             failed = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
             self.objects[("job", job)]["status"] = (
@@ -642,11 +760,50 @@ class FakeCluster:
                 else:
                     kept.append((now, part))
 
-    def fail(self, job: str, reason: str = "DeadlineExceeded") -> None:
-        """The Job failed without its worker reporting; its pods are gone."""
+    def fail(self, job: str, reason: str = "DeadlineExceeded", *, gone: bool = False) -> None:
+        """The Job failed without its worker reporting (its deadline, say): the Job controller
+        deletes its pod. A pod held until collected stays, marked for deletion, its containers
+        ended (killed, those still running) and what each had written kept; any other is gone,
+        and so is a held one with `gone` (let go since: its results were collected)."""
         with self._lock:
             uid = self.objects[("job", job)]["metadata"]["uid"]
-            self.objects.pop(("pod", self._pod_of(job)["metadata"]["name"]))
+            pod = self._pod_of(job)
+            if pod["metadata"].get("finalizers") and not gone:
+                status = pod.setdefault("status", {})
+                for kind in ("initContainerStatuses", "containerStatuses"):
+                    for made in status.get(kind) or ():
+                        if (made.get("state") or {}).get("terminated") is None and made.get(
+                            "state"
+                        ):
+                            made["state"] = {"terminated": {"exitCode": 137, "reason": "Error"}}
+                bound = pod["spec"].get("nodeName") or status.get("containerStatuses")
+                if bound:
+                    # As the kubelet reports a pod it killed: every container of its spec has a
+                    # terminated status, one that never started or reported too (exit 137).
+                    for kind, key in (
+                        ("initContainerStatuses", "initContainers"),
+                        ("containerStatuses", "containers"),
+                    ):
+                        have = {made["name"] for made in status.get(kind) or ()}
+                        status[kind] = [
+                            *(status.get(kind) or ()),
+                            *(
+                                {
+                                    "name": made["name"],
+                                    "image": made["image"],
+                                    "imageID": made["image"],
+                                    "ready": False,
+                                    "restartCount": 0,
+                                    "state": {"terminated": {"exitCode": 137, "reason": "Error"}},
+                                }
+                                for made in pod["spec"].get(key) or ()
+                                if made["name"] not in have
+                            ),
+                        ]
+                status["phase"] = "Failed" if bound else status.get("phase", "Pending")
+                self._remove("pod", pod["metadata"]["name"])
+            else:
+                self.objects.pop(("pod", pod["metadata"]["name"]))
             self.objects[("job", job)]["status"] = {
                 "failed": 1,
                 "conditions": [{"type": "Failed", "status": "True", "reason": reason}],
@@ -713,3 +870,18 @@ def add_credential_secrets(cluster: FakeCluster, annotations: dict[str, str] | N
     from sortyard.secrets.kubernetes import STAGING
 
     cluster.add_secret(STAGING, {})
+
+
+def collect_delete(jobs: Any, name: str) -> None:
+    """Delete the Job `name` the one way the port has (`delete_collected`): letting go only the
+    pods its results read now, as R4's rule does after collecting them. A Job that is gone
+    already is not an error."""
+    from sortyard.lane.jobs import SUCCEEDED, JobStatus
+
+    jobs.delete_collected(name, jobs.results(name) or JobStatus(SUCCEEDED))
+
+
+def collect_delete_earlier(jobs: Any, item: str, dispatch: int) -> None:
+    """`collect_delete` of every Job of the item whose dispatch is below `dispatch`."""
+    for name in jobs.earlier(item, dispatch):
+        collect_delete(jobs, name)

@@ -31,7 +31,10 @@ Three things happen here that no single adapter owns:
   `UNREAD_FIRST_AFTER`: then "not read" is recorded first, and the item ends and frees its slot.
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
-  and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+  and the step stops: its Jobs, already collected, are left to whoever answers it
+  (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet, or a sweep that
+  failed before it collected them (its Jobs not listed), is never left: the step is retried
+  until it is (escalated once past the limit too).
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -44,6 +47,12 @@ Three things happen here that no single adapter owns:
   person's granted request that sent the item there, else the item's latest run, else whoever
   admitted it) and resolves the credential it would run on; the binding and the credential's
   id and scope go on the recorded transition (`detail.stage_run`). Resolved, not enforced.
+  Its Event names the run's parties (SY-DEC-028 (4).1): the item workflow sending the item
+  there (an automatic fix after a review names its own inherited run), or taking it out on an
+  outcome, on behalf of the principal the run is bound to, with its acting identity and the
+  run's id, read from that stay's own run, not from the item's latest activity. What the
+  worker did is recorded from its Job's own result (`worker_acts`): its push when the result
+  names a pushed head, a failed result's too, and its report, as the worker's service account.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -76,7 +85,7 @@ from sortyard.kernel.item import (
     Record,
     register,
 )
-from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.ledger import ACTOR, Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import (
     CAPACITY_NEED,
@@ -116,7 +125,7 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
-from sortyard.lane.jobs import Jobs, JobsError
+from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -137,6 +146,10 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+_STAY_RUN = (
+    "SELECT detail -> 'stage_run' FROM sortyard.item_run"
+    " WHERE (workspace_id, item_id, sequence, state) = (%s, %s, %s, %s)"
+)
 #: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
 #: what the transition records of it, or None (no binding).
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
@@ -226,6 +239,8 @@ def build(
     tracer: Spans | None = None,
     stage_run: StageRun | None = None,
     resolved_run: worker.ResolvedRun | None = None,
+    credential_use: worker.CredentialUse | None = None,
+    worker_acts: worker.WorkerActs | None = None,
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
@@ -241,12 +256,16 @@ def build(
     `exporter` sends it once the item has ended; without it nothing is kept or sent.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
-    records of it, or None when the run has no binding; none: no run is bound.
+    records of it, or None when the run has no binding; none: no run is bound. `filed` reads
+    the review finding an item admitted from a filed backlog entry came from, by (tenant, item),
+    for its brief (sy-review-findings-filed); none: no item is briefed with one.
+    `credential_use` records each worker Job attempt's use of the stored credential it was
+    made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
+    (`worker.CredentialUse`); none: none recorded.
+    `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
+    stay's run (`worker.WorkerActs`); none: none recorded.
     `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
-    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`).
-    `filed` reads the review finding an item admitted from a filed backlog entry came from,
-    by (tenant, item), for its brief (sy-review-findings-filed); none: no item is briefed
-    with one."""
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
@@ -288,7 +307,12 @@ def build(
         last_findings=getattr(items, "last_findings", None),
         traced=None if tracer is None else JobTraces(connect),
         resolved=resolved_run,
+        used=credential_use,
+        acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
+        drained=lambda tenant, item, dispatch, job, status=None: log_drained(
+            tenant, item, dispatch, job, status
+        ),
     )
     merged = merged_states(table)
 
@@ -389,6 +413,18 @@ def build(
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
+    def collecting(look: Look) -> Look:
+        """After the item's last worker observation (its CI, its merge) collection goes on: each
+        look first audits every Job still there from its containers' own results
+        (`Launcher.collect_only`: an earlier Job kept while its push ran can push or report
+        during CI), deleting none; the item's end deletes them once final."""
+
+        def looked(stay: Payload) -> Payload | None:
+            launcher.collect_only(str(stay["tenant"]), str(stay["item"]))
+            return look(stay)
+
+        return looked
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
@@ -396,10 +432,10 @@ def build(
         # item's table does not take for the state then ends the stay as a failure.
         EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
         REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
-        CI_OWNER: lambda stay: (
-            ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+        CI_OWNER: collecting(
+            lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),
-        MERGE_OWNER: lambda stay: reopened(merge, stay),
+        MERGE_OWNER: collecting(lambda stay: reopened(merge, stay)),
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
@@ -431,6 +467,37 @@ def build(
             return transition
         return {**transition, "detail": {**transition["detail"], "stage_run": dict(run)}}
 
+    def parties(actor: Payload, run: Any) -> Payload | None:
+        if not isinstance(run, Mapping) or not run.get("principal_id") or not run.get("id"):
+            return None
+        return {
+            "actor": actor,
+            "on_behalf_of": {"kind": "principal", "id": run["principal_id"]},
+            "acting_identity_id": run.get("acting_identity_id"),
+            "run_id": run["id"],
+        }
+
+    def acted_on(tenant: str, item: str, transition: Payload) -> Payload | None:
+        """The stage run a transition of the item workflow acts on (SY-DEC-028 (4).1), and on
+        whose behalf: the run of the bound stay it sends the item into (an automatic fix after
+        a review's findings names the inherited fix run), else the run of the bound stay an
+        outcome takes it out of; each from that run's own stored binding, never the item's
+        latest actor. Its actor is the item workflow: what the worker did (its push and report)
+        is recorded from the Job's own result (`worker_acts`), never read off an outcome the
+        workflow took (a launcher's unrunnable is no Job's)."""
+        if transition["state"] in worker.MODES:
+            entered = parties(ACTOR, (transition.get("detail") or {}).get("stage_run"))
+            if entered is not None:
+                return entered
+        left = transition.get("from_state")
+        if stage_run and left in worker.MODES and transition.get("cause") == "outcome":
+            with connect() as conn:
+                row = conn.execute(
+                    _STAY_RUN, [tenant, item, int(transition["sequence"]) - 1, left]
+                ).fetchone()
+            return parties(ACTOR, None if row is None else row[0])
+        return None
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if (
@@ -447,8 +514,20 @@ def build(
                 got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
                 named = {k: got[k] for k in ("provider", "model") if k in got}
                 transition = {**transition, "detail": {**transition["detail"], **named}}
+        if transition["state_kind"] == "terminal" and transition.get("lifecycle") == "merged":
+            # Merged: the item's end all the same, so every Job of it is collected and deleted
+            # once final (`Launcher.sweep`) before the end is recorded; one kept (still
+            # running, or not read) retries the step until it is collected.
+            try:
+                kept = launcher.collect_all(tenant, item)
+            except DeleteRefused as error:  # every result collected: only the deletes are left
+                label = worker.item_label(tenant, item)
+                ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+                kept = []
+            if kept:
+                raise JobsError(f"Jobs kept until their containers' results are collected: {kept}")
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
-            ledger.record(transition)
+            ledger.record(transition, acted_on(tenant, item, transition))
             person = transition["owner"] == PERSON_OWNER
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.
@@ -494,12 +573,31 @@ def build(
         if (read or waited >= UNREAD_FIRST_AFTER) and not done:  # ends while cleanup is retried
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
+        # What each Job's worker did (a running build that pushed, say) is audited from its
+        # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
+        # the one rule every deletion takes): one whose results are not collected yet (still
+        # running, or not read) is kept, its token revoked, and the step is retried until it is
+        # collected, past the limit too (escalated once then), whatever the item's state. Only a
+        # delete the cluster refuses of Jobs all collected already (`DeleteRefused`) is escalated
+        # once and no longer retried: nothing is lost. A sweep that failed otherwise (its Jobs
+        # not listed, a token not revoked) has collected nothing for sure: retried, never left.
+        label = worker.item_label(tenant, item)
+        past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         try:
-            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
-        except JobsError as error:  # past the limit: escalated once, then no longer retried
-            if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+            kept = launcher.collect_all(tenant, item)
+        except DeleteRefused as error:  # past the limit: escalated once, then no longer retried
+            if not past:
                 raise
             return ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+        except JobsError as error:  # not collected: retried until it is, escalated once past it
+            if past:
+                ledger.escalate(transition, {"job_collection_pending": str(error), "jobs": label})
+            raise
+        if kept:
+            pending = f"Jobs kept until their containers' results are collected: {kept}"
+            if past:
+                ledger.escalate(transition, {"job_collection_pending": pending, "jobs": label})
+            raise JobsError(pending)
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
@@ -558,7 +656,11 @@ def build(
         None
         if mask is None
         else LogCollector(
-            jobs=log_jobs or jobs, logs=JobLogs(connect), stays=items.open_stays, mask=mask
+            jobs=log_jobs or jobs,
+            logs=JobLogs(connect),
+            stays=items.open_stays,
+            mask=mask,
+            audit=launcher.audit_ended,
         )
     )
     exporter = None if tracer is None else TraceExporter(tracer, connect)
@@ -585,6 +687,20 @@ def build(
             for step, text in read.items()
             for line in text.splitlines()
         ]
+
+    def log_drained(
+        tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
+    ) -> bool:
+        """Whether every pod of the Job that `status` read and collected (each final) had its
+        log read to its end into the kept log, read now, whatever a cached marker says (a
+        collector pass may be between passes, or have marked it before a last line): what a
+        sweep asks before letting a Job's pods go (R4). Without a collector no log is kept,
+        and none is lost by a delete."""
+        if collector is None:
+            return True
+        if dispatch is None or status is None:
+            return False  # its log cannot be found: kept, never deleted with its lines
+        return collector.final_read(tenant, item, dispatch, job, status)
 
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

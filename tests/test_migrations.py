@@ -79,6 +79,7 @@ INFRASTRUCTURE = {
     "job_log_cursor",
     "trace_job",
     "trace_sent",
+    "trace_part_sent",
     "withdrawn_pull",
     "model_credential",
     "credential_setting",

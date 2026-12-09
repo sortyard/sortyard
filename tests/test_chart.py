@@ -30,7 +30,7 @@ from sortyard.services.api import load_lanes
 from tests import pg
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import PEM
-from tests.fake_jobs import CONTRACT, FakeCluster
+from tests.fake_jobs import CONTRACT, FakeCluster, collect_delete, collect_delete_earlier
 from tests.fences import seed
 from tests.runtime_harness import LANE as LANE_TEXT
 from tests.worker_harness import LANE, TOKEN
@@ -1334,13 +1334,13 @@ def exercised_port() -> set[tuple[str, str, str]]:
         jobs.secret_minted("sy-one-1")
         jobs.refresh_secret("sy-one-1", TOKEN, "2")
         jobs.launch(job("sy-one-2", 2), brief="{}", token=lambda: TOKEN, stamp="1")
-        jobs.delete_earlier("one", 2)
+        collect_delete_earlier(jobs, "one", 2)
         cluster.finish("sy-one-2", "{}")
         jobs.status("sy-one-2")
         cluster.write("sy-one-2", "agent", "a line\n")
         assert "a line" in (jobs.logs("sy-one-2", {}, 1024) or {})["agent"]
         jobs.delete_secret("sy-one-2")
-        jobs.delete("sy-one-2")
+        collect_delete(jobs, "sy-one-2")
         assert cluster.violations == []
         exchanges = list(cluster.exchanges)
     # That was the whole port: every operation its contract fragment holds was made.
