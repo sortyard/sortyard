@@ -558,7 +558,10 @@ What an agent command may rely on, and what it must not:
   never committed), of whole numbers from 0 to 10^12 by these names, each optional: `turns`,
   `tool_calls`, `compactions`, `peak_context_tokens`, `input_tokens`, `output_tokens`,
   `cache_read_tokens`, `cache_write_tokens`, `duration_ms`, and the limits it ran with,
-  `max_turns` and `max_tool_calls` (`sortyard.telemetry.STATS`). The worker reads it (4 KiB at
+  `max_turns` and `max_tool_calls`, and its shell commands by class, never their text:
+  `cmd_<class>_calls` and `cmd_<class>_seconds` for each class of `pytest_all` (the whole
+  suite), `pytest_files` (named test files), `git`, `build`, `lint` and `other`
+  (`sortyard.telemetry.STATS`). The worker reads it (4 KiB at
   most, a regular file) once the command has ended, keeps those numbers alone and puts them on
   the result as `stats`; the kernel puts them on the Job's span. Anything else in it is dropped.
   The stats are the command's own account, shown and never relied on. Whatever the command
