@@ -16330,6 +16330,218 @@
         "x-sortyard-mcp-tool": "list_items"
       }
     },
+    "/v1/workspaces/{workspace_id}/item-throughput": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getItemThroughput",
+        "summary": "How a project's items moved over the last days, computed on the call",
+        "tags": [
+          "Work"
+        ],
+        "description": "Computed from sortyard.item_run of one project on every call; nothing is stored or cached. The window is the last `days` UTC days, today included: from midnight UTC `days - 1` days before today to now, the response's `computed_at`: the whole response is read from one snapshot of the ledger and cut off at that one instant (a stay entered after it is not counted; a stay left after it is still open). `daily` lists every day of the window, oldest first, a day with nothing in it included with zeros: `merged` counts the items that entered one of their merged states that day (the states of the item's pinned state table whose lifecycle is merged, else the image table's), `withdrawn` the items that entered any other terminal state that day (an item that ended without merging, whatever its table names that state), `escalations` the stays entered that day in a state a person owns (the shipped table's `escalated`). `merge_hours_median` and `merge_hours_p90` are over the elapsed hours (independent of any time zone) from admission (the item's first recorded stay) to merge of the items merged that day: the median is the middle value, or the mean of the two middle values for an even count; p90 is nearest-rank (the value at rank ceil(0.9 n), counting from 1, of the sorted hours). Both are null on a day with no merge. `hours_by_state` sums, per state, each stay's hours inside the window only: a stay that began before the window counts from its start, an open stay counts to now; terminal states are not counted. `oldest_open` names, per state kind, the open (not terminal) item that has been longest in its current state, with its age in that state; a kind with no open item is absent. Only items of this workspace and of `project_id` are counted; a token confined to another project is refused (403). A query parameter given with an empty value (`days=`) is validated as given, never read as absent.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": true,
+            "description": "The project whose items are counted.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "description": "How many UTC days the window spans, today included: 1 to 90 (default 7).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90,
+              "default": 7
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "project_id",
+                    "days",
+                    "window_start",
+                    "computed_at",
+                    "daily",
+                    "hours_by_state",
+                    "oldest_open"
+                  ],
+                  "properties": {
+                    "project_id": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    },
+                    "days": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 90
+                    },
+                    "window_start": {
+                      "description": "Midnight UTC of the window's first day.",
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "computed_at": {
+                      "description": "Now, as the numbers were computed: the window's end.",
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "daily": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "date",
+                          "merged",
+                          "withdrawn",
+                          "escalations",
+                          "merge_hours_median",
+                          "merge_hours_p90"
+                        ],
+                        "properties": {
+                          "date": {
+                            "description": "The UTC day.",
+                            "type": "string",
+                            "format": "date"
+                          },
+                          "merged": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "withdrawn": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "escalations": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "merge_hours_median": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "merge_hours_p90": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    },
+                    "hours_by_state": {
+                      "description": "State name to hours spent in it inside the window.",
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "number",
+                        "minimum": 0
+                      }
+                    },
+                    "oldest_open": {
+                      "description": "State kind to the open item longest in its current state of that kind.",
+                      "type": "object",
+                      "propertyNames": {
+                        "enum": [
+                          "queue",
+                          "work",
+                          "need",
+                          "decision"
+                        ]
+                      },
+                      "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "item_id",
+                          "state",
+                          "entered_at",
+                          "age_seconds"
+                        ],
+                        "properties": {
+                          "item_id": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "entered_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "age_seconds": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "x-sortyard-mcp-tool": "get_item_throughput"
+      }
+    },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog": {
       "parameters": [
         {

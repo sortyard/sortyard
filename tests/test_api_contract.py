@@ -138,6 +138,21 @@ def test_the_implemented_set_is_the_spec_s_unmarked_operations() -> None:
     assert implemented == unmarked
 
 
+def test_get_item_throughput_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 6 (sy-api-throughput): getItemThroughput is a spec operation and a routed one, for
+    admin, operator, viewer and conductor."""
+    roles = {"admin", "operator", "viewer", "conductor"}
+    method, path, op = SPEC_OPS["getItemThroughput"]
+    assert (method, path) == ("GET", "/v1/workspaces/{workspace_id}/item-throughput")
+    assert set(op["x-sortyard-roles"]) == roles
+    assert "x-sortyard-status" not in op
+    assert {p["name"] for p in op["parameters"]} == {"project_id", "days"}
+    routed = permissions.OPERATIONS["getItemThroughput"]
+    assert (routed.method, routed.path, set(routed.roles)) == (method, path, roles)
+    # listThroughputWindows is left as it is: specified, not built.
+    assert SPEC_OPS["listThroughputWindows"][2]["x-sortyard-status"] == "design"
+
+
 def test_the_phase_1_surface_is_routed() -> None:
     assert set(permissions.OPERATIONS) >= PHASE_1
 
@@ -243,6 +258,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "listRuns",
     ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
+    if op_id == "getItemThroughput":
+        path += "?project_id=proj-a&days=3"
     body: Any = BODIES.get(op_id)
     if op_id == "createTask":
         # A sensor files sensor tasks, a grooming agent grooming tasks (createTask's rule).
@@ -428,6 +445,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getProjectQueue", "grooming-agent", 200),
     ("listProjectAsks", "grooming-agent", 200),
     ("listItems", "viewer", 200),
+    ("getItemThroughput", "conductor", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
     ("listItemRuns", "grooming-agent", 200),
