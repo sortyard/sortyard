@@ -24,7 +24,7 @@ from sortyard.kernel.item import RED_ON_BASE, UNRELATED, send_outcome
 from sortyard.kernel.ledger import event_for
 from sortyard.kernel.preflight import NEED_OWNER
 from sortyard.kernel.states import load, shipped_text
-from sortyard.lane.github import BASE_GREEN, CiAdapter, base_green
+from sortyard.lane.github import BASE_GREEN, CONFLICTED, CiAdapter, base_green
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
 from sortyard.services import worker as entry
 from tests.test_item_workflow import Fakes, kernel, stopped_or_merged, until
@@ -236,6 +236,21 @@ def test_an_unrelated_failure_answer_is_one_decision_carrying_both_outputs() -> 
     assert all(why not in json.dumps(e) and TEST not in json.dumps(e) for e in served)
     shown = served[-1]["facts"]["decision"]["question"]
     assert shown["outcome"] == UNRELATED and shown["detail"]["answers"] == {"codes": "u"}
+
+
+def test_a_conflict_fix_merges_the_base_and_is_not_asked_for_the_old_failure() -> None:
+    """A red head in conflict with its base (sy-red-conflict-merges-base): the fix merges the
+    base. It is not told to reproduce the old head's failed checks, and it is not offered the
+    unrelated-failure answer, which would send a pushed merge to a decision. The red checks
+    are evidence only (`red_checks`); a `failed` beside the conflict changes nothing."""
+    config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+    outcomes = sorted(TABLE.states["fixing-checks"].next)
+    conflicted = {"head": H, "finding": CONFLICTED + H, "outcomes": outcomes}
+    for stay in ({**conflicted, "red_checks": ["test"]}, {**conflicted, "failed": ["test"]}):
+        made = brief(FIX, Work(LANE, REPO, {"outcome": "o"}), {**CALL, "detail": stay}, config)
+        assert "merge origin/main" in made["text"], made["text"][:400]
+        assert "reproduce the failed checks here" not in made["text"]
+        assert "unrelated" not in made and UNRELATED_RULE not in made["text"]
 
 
 def test_the_fixer_is_asked_for_and_the_worker_reads_an_unrelated_failure_answer() -> None:
