@@ -7,7 +7,7 @@ that fill the surface's data model. Its spec is::
      "a2ui": [...],                          # A2UI v1.0 createSurface / updateComponents messages
      "bindings": [{"path": "/item",          # a JSON pointer into the data model
                    "operation": "getItem",   # an operationId the API routes
-                   "params": {"item_id": "{item_id}"},   # literals, or "{route param}"
+                   "params": {"item_id": "{item_id}"},   # literals, "{route param}" or "{now-24h}"
                    "refresh_seconds": 30}]}  # optional: how often the console reads again
 
 `errors` names every way a spec breaks these rules (empty when it holds):
@@ -24,7 +24,9 @@ that fill the surface's data model. Its spec is::
   (a view is read by whoever opens it, so it may only read what a viewer may), gives every
   path parameter of that operation and no parameter the operation does not take; the
   workspace is the view's own and is never a parameter; refresh_seconds, when present, is an
-  integer in range (null is not "absent").
+  integer in range (null is not "absent"); a parameter value ``{now-<hours>h}`` (1 to 8760
+  hours) is the instant that many hours before each read, in RFC 3339 UTC, as the console
+  fills it at every read (a view's "the last day" holds no date).
 
 The installed API holds no spec/ directory, so the schemas and each operation's query
 parameters are read from the packaged bundle ``schemas.json`` beside this module.
@@ -70,6 +72,9 @@ VIEW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _SEGMENT = r"(?:[a-z0-9][a-z0-9-]*|\{[a-z][a-z0-9_]*\})"
 ROUTE = re.compile(rf"/|(?:/{_SEGMENT})+")
 _PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+#: A relative instant, "{now-24h}": filled by the console at each read (console runtime.ts).
+NOW_AGO = re.compile(r"now-([1-9][0-9]{0,3})h")
+NOW_AGO_MAX_HOURS = 8760
 #: A JSON pointer below the root, with no segment the console's data model refuses.
 _POINTER = re.compile(r"(?:/(?:[^/~]|~[01])*)+")
 _REFUSED_SEGMENTS = {"__proto__", "constructor", "prototype"}
@@ -367,7 +372,13 @@ def _binding_errors(i: int, binding: Any, params_of_route: set[str]) -> list[str
             continue
         if isinstance(value, str) and value.startswith("{") and value.endswith("}"):
             ref = value[1:-1]
-            if ref not in params_of_route:
+            ago = NOW_AGO.fullmatch(ref)
+            if ago is not None:
+                if int(ago[1]) > NOW_AGO_MAX_HOURS:
+                    out.append(f"{where}/params/{key}: {{now-<hours>h}} is at most 8760 hours")
+                elif key in path_params:
+                    out.append(f"{where}/params/{key}: {{now-<hours>h}} is a query value only")
+            elif ref not in params_of_route:
                 out.append(f"{where}/params/{key}: the route has no parameter {ref!r}")
         elif key in path_params and (value == "" or str(value) in (".", "..")):
             out.append(f"{where}/params/{key}: an empty, . or .. path segment")
