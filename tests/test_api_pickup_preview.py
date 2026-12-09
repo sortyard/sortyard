@@ -15,10 +15,15 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import pytest
+
 from sortyard.engine import Engine
+from sortyard.kernel.scheduler import Scheduler
 from sortyard.services import kernel
 from tests.api_harness import WS, Response
 from tests.pg import requires_postgres
@@ -460,22 +465,68 @@ def test_finding_an_item_with_no_open_stay_asks_nothing_as_the_observer_does(
     run(scenario, tmp_path)
 
 
+def asked(monkeypatch: pytest.MonkeyPatch, w: World, slow: str, holders: tuple[str, ...]) -> Any:
+    """The items whose scheduler call has returned, each once per call (the kernel service runs in
+    this process, its scheduler on the engine's step threads).
+
+    The workflow records an item's queue state, then asks the scheduler in a separate activity,
+    so an item can read `admitted` with no slot while its ask is still to come. Here `slow`'s
+    first ask is held until every one of `holders` is withdrawn (at most a few seconds), as a
+    busy runner can hold it: an ask that lands after the slots are freed grants the item, ahead
+    of the preview and of the observer pass the test compares it with. The test waits for the
+    asks themselves, not for the state."""
+    call = Scheduler.__call__
+    done: list[str] = []
+    started: set[str] = set()
+    lock = threading.Lock()
+
+    def slowed(self: Scheduler, payload: Any) -> Any:
+        item = str(payload["item"])
+        with lock:
+            first = item == slow and item not in started
+            started.add(item)
+        if first:
+            until = time.monotonic() + 5.0
+            while time.monotonic() < until and any(
+                state(w, holder) != "withdrawn" for holder in holders
+            ):
+                time.sleep(0.05)
+        try:
+            return call(self, payload)
+        finally:
+            with lock:
+                done.append(item)
+
+    monkeypatch.setattr(Scheduler, "__call__", slowed)
+    return done
+
+
 def test_finding_once_its_stay_is_open_the_item_asks_first_again(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    holders = ("S1", "S2", "H1")
+
     async def scenario(w: World, service: Service) -> None:
+        done = asked(monkeypatch, w, slow="X", holders=holders)
         # Both lanes full: S1 and S2 hold walwarden, H1 harbor.
         w.held |= {"H1", "X", "Z", "A2", "B"}
         admit(w, "H1", lane=HARBOR)
         await full_lane(w, service)
         await drive(w, service, lambda: state(w, "H1") == "building", "H1 building")
         # X, Z (waiting on X), A2 and B are admitted and record their open stays while every
-        # slot is held, so the scheduler, which each asks as it records, grants none of them.
+        # slot is held, so the scheduler, which each asks after it records, grants none of them.
+        # The test waits for those asks to have returned, not only for the recorded state: an
+        # ask still to come when the slots are freed would grant ahead of the preview.
+        waiting = ("X", "Z", "A2", "B")
         admit(w, "X")
         admit(w, "Z", "X")
         admit(w, "A2")
         admit(w, "B", lane=HARBOR)
-        await wait(w, queued(w, "X", "Z", "A2", "B"), "X, Z, A2 and B in their open stays")
+        await wait(
+            w,
+            lambda: queued(w, *waiting)() and set(waiting) <= set(done),
+            "X, Z, A2 and B in their open stays, each having asked the scheduler",
+        )
         # The slots are freed with no observer pass: nothing asks the scheduler meanwhile.
         for item in ("S1", "S2", "H1"):
             withdraw(w, item)
@@ -484,7 +535,7 @@ def test_finding_once_its_stay_is_open_the_item_asks_first_again(
             lambda: state(w, "S1") == state(w, "S2") == state(w, "H1") == "withdrawn",
             "S1, S2 and H1 withdrawn",
         )
-        assert not set(slotted(w)) & {"X", "Z", "A2", "B"}
+        assert not set(slotted(w)) & set(waiting)
         doc = shown(w)
         # CASE 2: X, with its open stay, is granted first on walwarden (held-first), then A2;
         # B on harbor.
