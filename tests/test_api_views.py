@@ -1213,3 +1213,305 @@ def test_case_4_a_chains_viewer_of_another_project_gets_its_refusal_not_p_s_item
     for b in got.body["spec"]["bindings"]:
         own = chains_api.ws("GET", _binding_path(b, {"project_id": CHAINS_Q}, now), "q-viewer")
         assert own.status == 200 and [r["id"] for r in own.body["items"]] == ["ELSE"]
+
+
+# --- the delivery view (sy-console-view-delivery, owner intent I96) -------------------------
+#
+# A user opens /delivery/{project_id}: the console reads the built-in view through getView and
+# reads its bindings (listRuns state=merged, listRuns open=true, getItemThroughput days=14) as the
+# viewer, with the route's project. Every value the view shows is named against its read's
+# response schema in spec/openapi.json, and these tests check that from the spec itself.
+
+DELIVERY_P, DELIVERY_Q = "proj-b", "proj-a"
+OPENAPI: dict[str, Any] = json.loads((ROOT / "spec" / "openapi.json").read_text())
+
+
+def _delivery_view() -> dict[str, Any]:
+    return views.builtin_views()["delivery"]
+
+
+def _response_schema(operation_id: str) -> dict[str, Any]:
+    for item in OPENAPI["paths"].values():
+        for op in item.values():
+            if isinstance(op, dict) and op.get("operationId") == operation_id:
+                schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+                return _deref(schema)
+    raise KeyError(operation_id)
+
+
+def _deref(schema: dict[str, Any]) -> dict[str, Any]:
+    ref = schema.get("$ref")
+    while isinstance(ref, str) and ref.startswith("#/"):
+        node: Any = OPENAPI
+        for seg in ref[2:].split("/"):
+            node = node[seg]
+        schema, ref = node, node.get("$ref")
+    return schema
+
+
+def _field(schema: dict[str, Any], segments: list[str]) -> dict[str, Any]:
+    """The schema of a path under a response, by its declared properties (array items by index);
+    a KeyError names a segment the response does not declare."""
+    for seg in segments:
+        schema = _deref(schema)
+        if schema.get("type") == "array" and seg.isdigit():
+            schema = schema["items"]
+        else:
+            props = schema.get("properties") or {}
+            if seg not in props:
+                raise KeyError(f"{seg} is not a field of {sorted(props)}")
+            schema = props[seg]
+    return _deref(schema)
+
+
+def _bound_fields(spec_: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
+    """Every value the view shows: (component id, operation, path under that read's response).
+    Every "@path" anywhere in a component, nested properties included (a column's header, a
+    table's empty message, a chart's labels); and the row-relative selectors over a bound list:
+    a Table's column keys and link fields, a Chart's x and y of each point."""
+    by_path = {b["path"]: b["operation"] for b in spec_["bindings"]}
+
+    def split(pointer: Any) -> tuple[str, list[str]]:
+        assert isinstance(pointer, str) and pointer.startswith("/"), pointer
+        for bound, op in by_path.items():
+            if pointer == bound or pointer.startswith(bound + "/"):
+                return op, [s for s in pointer[len(bound) :].split("/") if s]
+        raise AssertionError(f"{pointer} is under no binding")
+
+    def paths(value: Any) -> Iterator[Any]:
+        if isinstance(value, dict):
+            if "@path" in value:
+                yield value["@path"]
+            for v in value.values():
+                yield from paths(v)
+        elif isinstance(value, list):
+            for v in value:
+                yield from paths(v)
+
+    out: list[tuple[str, str, list[str]]] = []
+    for c in components(spec_):
+        out += [(c["id"], *split(p)) for p in paths(c)]
+        if c["component"] == "Table":
+            op, rows = split(c["rows"]["@path"])
+            keys = [col["key"] for col in c["columns"]]
+            keys += [f["field"] for f in c.get("linkFields", [])]
+            out += [(c["id"], op, [*rows, "0", k]) for k in keys]
+        elif c["component"] == "Chart":
+            op, data = split(c["data"]["@path"])
+            out += [(c["id"], op, [*data, "0", c[axis]]) for axis in ("x", "y")]
+    return out
+
+
+def _check_bound_fields(spec_: dict[str, Any]) -> None:
+    for cid, op_id, path in _bound_fields(spec_):
+        try:
+            _field(_response_schema(op_id), path)
+        except KeyError as e:
+            raise AssertionError(f"{cid}: {op_id} {'/'.join(path)}: {e}") from None
+
+
+#: When the delivery fixture seeded its stays (the times the reads must return).
+_DELIVERY_SEEDED: dict[str, datetime] = {}
+
+
+@pytest.fixture
+def delivery_api() -> Iterator[Api]:
+    """P holds MERGED (admitted, then merged an hour ago) and BUILD (open, building); Q holds
+    ELSE (merged too). Viewers confined to P and to Q: 'p-viewer' and 'q-viewer'."""
+    for handle in running_api():
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        books.create_item(tenant=WS, item="MERGED", project=DELIVERY_P, title="Shipped change")
+        books.create_item(tenant=WS, item="BUILD", project=DELIVERY_P, title="Being built")
+        books.create_item(tenant=WS, item="ELSE", project=DELIVERY_Q, title="Another project")
+        now = datetime.now(UTC)
+        _DELIVERY_SEEDED["now"] = now
+        _record(books, "MERGED", ["admitted", "merged"], now - timedelta(hours=1))
+        _record(books, "BUILD", ["admitted", "building"], now - timedelta(hours=2))
+        _record(books, "ELSE", ["admitted", "merged"], now - timedelta(hours=1))
+        for name, project in (("p-viewer", DELIVERY_P), ("q-viewer", DELIVERY_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+def _read_delivery(api: Api, role: str, project: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """getView at /delivery/{project}, then each binding as the console reads it."""
+    got = api.ws("GET", "/views/delivery", role)
+    assert got.status == 200, got.body
+    now = datetime.now(UTC)
+    return got.body, {
+        b["path"]: api.ws("GET", _binding_path(b, {"project_id": project}, now), role)
+        for b in got.body["spec"]["bindings"]
+    }
+
+
+@requires_postgres
+def test_delivery_case_1_the_view_validates_and_binds_only_response_fields(
+    delivery_api: Api,
+) -> None:
+    got = delivery_api.ws("GET", "/views/delivery", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == _delivery_view()
+    assert (view["id"], view["builtin"]) == ("delivery", True)
+    spec_ = view["spec"]
+    assert spec_["route"] == "/delivery/{project_id}"
+    assert views.errors(spec_) == []
+    assert not any(e.startswith("delivery.json") for e in views.builtin_errors())
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = [c["component"] for c in components(spec_)]
+    assert set(shown) <= names and {"Table", "Chart"} <= set(shown), shown
+    # The bindings: listRuns and getItemThroughput only, each a GET a viewer may call.
+    assert {b["operation"] for b in spec_["bindings"]} == {"listRuns", "getItemThroughput"}
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    params = {b["path"]: (b["operation"], b["params"]) for b in spec_["bindings"]}
+    assert params == {
+        "/merged": ("listRuns", {"project_id": "{project_id}", "state": "merged"}),
+        "/open": ("listRuns", {"project_id": "{project_id}", "open": "true"}),
+        "/throughput": ("getItemThroughput", {"project_id": "{project_id}", "days": 14}),
+    }
+    # Every value shown is a field of its read's response schema in spec/openapi.json.
+    _check_bound_fields(spec_)
+    tables = {c["id"]: c for c in components(spec_) if c["component"] == "Table"}
+    assert set(tables) == {"merged", "open"}
+    for t in tables.values():
+        assert [col["key"] for col in t["columns"]] == ["item_id", "title", "state", "entered_at"]
+        assert t["route"] == "/items/{item_id}"
+        assert t["linkFields"] == [{"name": "item_id", "field": "item_id"}]
+        assert t.get("empty")
+    (chart,) = [c for c in components(spec_) if c["component"] == "Chart"]
+    assert (chart["kind"], chart["data"]["@path"], chart["x"], chart["y"]) == (
+        "bar",
+        "/throughput/daily",
+        "date",
+        "merged",
+    )
+
+    # The check finds a field a read lacks wherever the view names one: a pull request link
+    # column; and a bound path in a nested property (a column header, a table's empty message,
+    # a chart's labels) or at a table's rows or a chart's data.
+    def breaks(cid: str, change: Any) -> None:
+        doc = copy.deepcopy(spec_)
+        (c,) = [c for c in components(doc) if c["id"] == cid]
+        change(c)
+        with pytest.raises(AssertionError, match=r"no_such_field|pr_url"):
+            _check_bound_fields(doc)
+
+    bad = {"@path": "/throughput/no_such_field"}
+    pr_column = {"key": "pr_url", "header": "PR", "kind": "text"}
+    breaks("merged", lambda c: c["columns"].append(pr_column))
+    breaks("merged", lambda c: c["linkFields"].append({"name": "pr", "field": "pr_url"}))
+    breaks("merged", lambda c: c["columns"][0].update(header={"@path": "/merged/no_such_field"}))
+    breaks("open", lambda c: c.update(empty={"@path": "/open/no_such_field"}))
+    breaks("open", lambda c: c.update(rows={"@path": "/open/no_such_field"}))
+    breaks("merges", lambda c: c.update(xLabel=bad))
+    breaks("merges", lambda c: c.update(label=bad))
+    breaks("merges", lambda c: c.update(y="no_such_field"))
+    breaks("merges", lambda c: c.update(data={"@path": "/throughput/daily/0/no_such_field"}))
+
+
+@requires_postgres
+def test_delivery_case_2_a_viewer_reads_the_view_and_its_reads_return_p_s_rows(
+    delivery_api: Api,
+) -> None:
+    view, replies = _read_delivery(delivery_api, "p-viewer", DELIVERY_P)
+    assert {p: r.status for p, r in replies.items()} == {
+        "/merged": 200,
+        "/open": 200,
+        "/throughput": 200,
+    }, {p: r.body for p, r in replies.items()}
+    answers = {p: r.body for p, r in replies.items()}
+    tables = {c["id"]: c for c in components(view["spec"]) if c["component"] == "Table"}
+
+    def rows(table: str) -> list[dict[str, Any]]:
+        got = resolve(answers, tables[table]["rows"]["@path"])
+        assert isinstance(got, list)
+        return [{col["key"]: r[col["key"]] for col in tables[table]["columns"]} for r in got]
+
+    # The seeded stays, whole: MERGED was admitted 50 and merged 40 minutes before the seed time,
+    # BUILD admitted 110 and building 100 minutes before it. state=merged is MERGED's merged stay
+    # alone; open=true is every stay not yet left, newest first: MERGED's merged stay (a terminal
+    # stay is never left) and BUILD's building one, and neither admitted stay (both were left).
+    seeded = _DELIVERY_SEEDED["now"]
+    at = {
+        "MERGED": seeded - timedelta(minutes=40),
+        "BUILD": seeded - timedelta(minutes=100),
+    }
+
+    def when(rs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**r, "entered_at": datetime.fromisoformat(r["entered_at"])} for r in rs]
+
+    merged = rows("merged")
+    assert when(merged) == [
+        {
+            "item_id": "MERGED",
+            "title": "Shipped change",
+            "state": "merged",
+            "entered_at": at["MERGED"],
+        },
+    ]
+    opened = rows("open")
+    assert when(opened) == [
+        {
+            "item_id": "MERGED",
+            "title": "Shipped change",
+            "state": "merged",
+            "entered_at": at["MERGED"],
+        },
+        {
+            "item_id": "BUILD",
+            "title": "Being built",
+            "state": "building",
+            "entered_at": at["BUILD"],
+        },
+    ]
+    shown = json.dumps(merged + opened)
+    assert "ELSE" not in shown and "Another project" not in shown
+    # The chart: P's one merge, on its day, in the 14-day window.
+    tp = answers["/throughput"]
+    assert (tp["project_id"], tp["days"]) == (DELIVERY_P, 14)
+    (chart,) = [c for c in components(view["spec"]) if c["component"] == "Chart"]
+    daily = resolve(answers, chart["data"]["@path"])
+    by_day = {d[chart["x"]]: d[chart["y"]] for d in daily}
+    merge_day = at["MERGED"].astimezone(UTC).date().isoformat()
+    assert len(by_day) == 14 and by_day[merge_day] == 1
+    assert all(n == 0 for day, n in by_day.items() if day != merge_day)
+
+
+@requires_postgres
+def test_delivery_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_rows(
+    delivery_api: Api,
+) -> None:
+    refusal = delivery_api.ws("GET", f"/runs?project_id={DELIVERY_P}", "q-viewer")
+    assert refusal.status == 403 and refusal.body["reason_code"] == "project_scope"
+    _, replies = _read_delivery(delivery_api, "q-viewer", DELIVERY_P)
+    assert set(replies) == {"/merged", "/open", "/throughput"}
+    for path, reply in replies.items():
+        assert (reply.status, reply.body) == (403, refusal.body), path
+        for secret in ("MERGED", "BUILD", "Shipped change", "daily"):
+            assert secret not in json.dumps(reply.body), path
+    # The same view on its own project reads Q's rows, and only those.
+    _, own = _read_delivery(delivery_api, "q-viewer", DELIVERY_Q)
+    assert all(r.status == 200 for r in own.values()), {p: r.body for p, r in own.items()}
+    assert [r["item_id"] for r in own["/merged"].body["items"]] == ["ELSE"]
+    assert sum(d["merged"] for d in own["/throughput"].body["daily"]) == 1
