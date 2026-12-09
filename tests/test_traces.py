@@ -59,6 +59,8 @@ BUILD_STATS = {
     "cmd_pytest_files_seconds": 95,
     "cmd_git_calls": 9,
     "cmd_git_seconds": 3,
+    "cmd_pytest_all_failed": 1,
+    "cmd_pytest_files_failed": 2,
 }
 # What a stats file may hold beside its numbers, none of which may leave the Job.
 JUNK = {"note": SECRET, "cost_usd": 1.5, "cache_write_tokens": -1, "turns_left": 4}
