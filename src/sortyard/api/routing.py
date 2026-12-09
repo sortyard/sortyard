@@ -30,6 +30,9 @@ from sortyard.api.store import ApiError, Conn
 log = logging.getLogger("sortyard.api")
 
 PROBLEM = "application/problem+json"
+#: Operations whose handlers see a query parameter given with an empty value (`?since=`) as
+#: given, so they refuse it as malformed (400) instead of reading it as absent.
+KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput"})
 JSON = "application/json"
 BODY_TYPES = {"application/json", "application/merge-patch+json"}
 
@@ -208,7 +211,8 @@ def _authorized(
             principal=principal,
             workspace_id=workspace_id,
             params=params,
-            query=dict(parse_qsl(query_string)),
+            query=dict(parse_qsl(query_string, keep_blank_values=op.operation_id in KEEPS_BLANK)),
+            blank=frozenset(k for k, v in parse_qsl(query_string, keep_blank_values=True) if not v),
             body=body,
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,

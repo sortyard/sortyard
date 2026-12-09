@@ -80,12 +80,22 @@ _OPERATIONS = [
         "/projects/{project_id}/asks",
         "admin operator viewer conductor grooming-agent",
     ),
+    # The pickup preview (I96): what the scheduler grants next in a project, and why each
+    # queued item waits. A read; the project is a query parameter.
+    _op(
+        "getPickupPreview",
+        "GET",
+        "/pickup-preview",
+        "admin operator viewer conductor grooming-agent",
+    ),
     _op(
         "listItems",
         "GET",
         "/projects/{project_id}/items",
         "admin operator viewer conductor grooming-agent",
     ),
+    # A project's throughput (owner intent I96), computed from its item runs on each call.
+    _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
     _op(
         "getItemTimeline",
         "GET",
@@ -96,6 +106,13 @@ _OPERATIONS = [
         "listItemRuns",
         "GET",
         "/items/{item_id}/runs",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    # Stays across one project's items, newest first (sy-api-runs): no stay's detail (R7).
+    _op(
+        "listRuns",
+        "GET",
+        "/runs",
         "admin operator viewer filer conductor grooming-agent",
     ),
     _op(

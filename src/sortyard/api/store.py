@@ -151,7 +151,7 @@ class Page:
         if not 1 <= limit <= 500:
             raise bad_request("limit must be between 1 and 500")
         offset = 0
-        if query.get("cursor"):
+        if "cursor" in query:  # given empty (an operation that keeps blanks) is malformed
             try:
                 decoded = base64.urlsafe_b64decode(query["cursor"].encode()).decode()
                 kind, _, value = decoded.partition(":")

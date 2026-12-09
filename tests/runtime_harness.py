@@ -310,6 +310,7 @@ async def world(
     actions: Mapping[str, str] | None = None,
     stored: bool = False,
     doctrine: str = "",
+    more_lanes: Mapping[str, str] | None = None,
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
@@ -322,6 +323,8 @@ async def world(
     lanes = tmp_path / "lanes"
     lanes.mkdir()
     (lanes / "walwarden.toml").write_text(LANE)
+    for name, text in (more_lanes or {}).items():  # more lane files, by file name
+        (lanes / f"{name}.toml").write_text(text)
     (tmp_path / "app.pem").write_bytes(PEM)
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)

@@ -2,13 +2,13 @@
 // catalog, the surface, then each binding read with the session token and the route parameters and
 // written at its data-model path (updateDataModel), read again every refresh_seconds (minimum 5)
 // while the page is visible. A binding that fails shows its error in place of its data; the others
-// still render. Only GET reads a binding names are made, through apiGet: nothing is ever written.
+// still render. A list answer is read through all its pages (next_cursor). Only GET reads a binding names are made, through apiGet: nothing is ever written.
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { boundPaths, failedAt, type FailedBinding } from "../catalog/components";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
-import { BindingError, bindingUrl, paramsFromPositional, refreshMs, viewErrors, type ViewTarget } from "./runtime";
+import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, refreshMs, truncated, viewErrors, type ViewTarget } from "./runtime";
 
 type Load = { state: "loading" } | { state: "failed"; message: string } | { state: "refused"; errors: string[] } | { state: "ready"; view: ConsoleView };
 
@@ -89,7 +89,8 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       } catch (e) {
         return answer(i, { ok: false, error: describe(e) });
       }
-      apiGet<unknown>(url).then(
+      // A list's every page is read (next_cursor), so no row is left out unseen.
+      readAllPages(url, (u) => apiGet<unknown>(u)).then(
         (value) => settle(i, n) && answer(i, { ok: true, value }),
         (e) => !(e instanceof Unauthorized) && settle(i, n) && answer(i, { ok: false, error: describe(e) }),
       );
@@ -194,9 +195,20 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     const first = [...surfaces.keys()][0];
     if (first === undefined) return out;
     const unbound = failed.filter((f) => ![...surfaces.values()].some((paths) => [...paths].some((p) => failedAt(f, p))));
-    if (unbound.length) out[first] = <>{unbound.map((f) => f.error)}</>;
+    // A list longer than the pages the console reads says so: its rows are never cut silently.
+    const partial = bindings.flatMap((b, i) => {
+      const a = answers[i];
+      return a?.ok && truncated(a.value) ? [<BindingPartial key={`partial ${b.path}`} binding={b} />] : [];
+    });
+    if (unbound.length || partial.length)
+      out[first] = (
+        <>
+          {unbound.map((f) => f.error)}
+          {partial}
+        </>
+      );
     return out;
-  }, [failed, surfaces]);
+  }, [answers, bindings, failed, surfaces]);
 
   return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} failed={failed} />;
 }
@@ -205,6 +217,14 @@ function BindingAlert({ binding, error }: { binding: Binding; error: string }) {
   return (
     <p role="alert" data-binding={binding.path} className="rounded border border-red-300 px-2 py-1 text-sm text-red-700 dark:text-red-300">
       {binding.path} ({binding.operation}): {error}
+    </p>
+  );
+}
+
+function BindingPartial({ binding }: { binding: Binding }) {
+  return (
+    <p role="status" data-binding={binding.path} className="rounded border border-amber-300 px-2 py-1 text-sm text-amber-800 dark:text-amber-300">
+      {binding.path} ({binding.operation}): more rows than the first {MAX_PAGES} pages; only those are shown
     </p>
   );
 }

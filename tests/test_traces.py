@@ -59,6 +59,8 @@ BUILD_STATS = {
     "cmd_pytest_files_seconds": 95,
     "cmd_git_calls": 9,
     "cmd_git_seconds": 3,
+    "cmd_pytest_all_failed": 1,
+    "cmd_pytest_files_failed": 2,
 }
 # What a stats file may hold beside its numbers, none of which may leave the Job.
 JUNK = {"note": SECRET, "cost_usd": 1.5, "cache_write_tokens": -1, "turns_left": 4}
@@ -233,6 +235,13 @@ def check_trace(w: World, otlp: FakeCollector) -> None:
         said = [line["text"] for line in read.body["lines"] if line["container"] == "clone"]
         assert f"sortyard-worker: trace_id={trace} span_id={span.id}" in said
         assert read.body["trace_id"] == trace  # kept on the log itself
+        # The kept log masks credentials, never the counts of model tokens in the push line
+        # (lead direction 2026-12-08 9:50 PM ET: the stats were `***` there).
+        if span.name == "job build":
+            pushed = [line["text"] for line in read.body["lines"] if line["container"] == "push"]
+            assert any('"input_tokens":120000' in text for text in pushed), pushed
+            assert any('"peak_context_tokens":91234' in text for text in pushed), pushed
+            assert all('_tokens":***' not in text for text in pushed), pushed
 
     # Names, numbers and flags only: no credential, and none of the item's text, was sent.
     sent = otlp.sent()
@@ -602,6 +611,15 @@ def test_stats_fit_the_termination_message() -> None:
     failed = {"outcome": "failed", "reason": "x" * 500}
     assert worker._with_stats(failed, most)["stats"] == most
     assert len(worker._fit(worker._with_stats(failed, most))) <= worker.RESULT_BUDGET
+    # Where the command-class numbers would not fit beside the others, they go first, and the
+    # others are kept as they were before those were added.
+    base = {k: v for k, v in most.items() if not k.startswith("cmd_")}
+    finding = {"text": ""}
+    tight: dict[str, Any] = {"outcome": "findings", "head": "a" * 40, "findings": [finding]}
+    room = worker.RESULT_BUDGET - len(worker._fit(worker._with_stats(tight, base)))
+    finding["text"] = "y" * room
+    assert worker._with_stats(tight, base)["stats"] == base  # base stats alone just fit
+    assert worker._with_stats(tight, most)["stats"] == base  # the cmd_* ones go first
     full = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": "y" * 2700}]}
     assert "stats" not in worker._with_stats(full, most)
     assert telemetry.clean_stats({"turns": True, "tool_calls": 2.0, "compactions": 10**13}) == {}

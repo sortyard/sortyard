@@ -9,6 +9,9 @@ import GET_OPERATIONS from "./get-operations.json";
 export const REFRESH_MIN_SECONDS = 5;
 const CATALOG = new Set(REGISTRY.map((e) => e.name));
 const PLACEHOLDER = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+/** A relative instant, "{now-24h}": that many hours before each read (sortyard/console/views.py NOW_AGO). */
+const NOW_AGO = /^\{now-([1-9][0-9]{0,3})h\}$/;
+const NOW_AGO_MAX_HOURS = 8760;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The template's parameter names, in order ("/projects/{project_id}" → ["project_id"]). */
@@ -123,17 +126,25 @@ export class BindingError extends Error {}
 
 /**
  * The URL a binding reads: its GET operation's path with the workspace and the binding's params
- * (literals, or "{name}" taken from the route parameters) filled in; params the path does not take
+ * (literals, "{name}" taken from the route parameters, or "{now-<hours>h}": that long before now)
+ * filled in; params the path does not take
  * go in the query string. Throws BindingError when the binding names no GET operation or a route
  * parameter the page does not have.
  */
-export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<string, string>): string {
+export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<string, string>, now: () => number = Date.now): string {
   const ops = GET_OPERATIONS as Record<string, string>;
   const template = Object.hasOwn(ops, b.operation) ? ops[b.operation] : undefined;
   if (!template) throw new BindingError(`${b.operation} is not an operation the console can read`);
   const values: Record<string, string> = { workspace_id: workspaceId };
   for (const [k, v] of Object.entries(b.params ?? {})) {
     if (k === "workspace_id") throw new BindingError("the workspace is never a binding parameter");
+    // "{now-<hours>h}" is filled at each read, so a refreshing binding keeps its window current.
+    const ago = typeof v === "string" ? NOW_AGO.exec(v)?.[1] : undefined;
+    if (ago !== undefined) {
+      if (Number(ago) > NOW_AGO_MAX_HOURS) throw new BindingError(`${v} is more than ${NOW_AGO_MAX_HOURS} hours`);
+      values[k] = new Date(now() - Number(ago) * 3_600_000).toISOString();
+      continue;
+    }
     const ref = typeof v === "string" ? PLACEHOLDER.exec(v)?.[1] : undefined;
     if (ref !== undefined && !Object.hasOwn(routeParams, ref)) throw new BindingError(`the route has no parameter ${ref}`);
     values[k] = ref !== undefined ? routeParams[ref] : String(v);
@@ -151,6 +162,41 @@ export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<
   const query = new URLSearchParams(Object.entries(values).filter(([k]) => !used.has(k))).toString();
   return query ? `${path}?${query}` : path;
 }
+
+/** The most pages of one list a binding reads at each read (MAX_PAGES × the API's page size). */
+export const MAX_PAGES = 20;
+
+/** The URL of the page after `cursor` of a list read at `url` (its other query values kept). */
+export function pageUrl(url: string, cursor: string): string {
+  const at = url.indexOf("?");
+  const query = new URLSearchParams(at < 0 ? "" : url.slice(at + 1));
+  query.set("cursor", cursor);
+  return `${at < 0 ? url : url.slice(0, at)}?${query.toString()}`;
+}
+
+const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } => isObject(v) && Array.isArray(v.items);
+
+/**
+ * A binding's whole answer: a list operation's answer ({items, next_cursor}) is read page after
+ * page through next_cursor, so the data model holds every item, not the first page's. After
+ * MAX_PAGES pages the answer keeps the last next_cursor, which the page shows as rows not read.
+ */
+export async function readAllPages(url: string, get: (url: string) => Promise<unknown>): Promise<unknown> {
+  const first = await get(url);
+  if (!isPage(first)) return first;
+  const items = [...first.items];
+  let next = first.next_cursor;
+  for (let pages = 1; typeof next === "string" && next !== "" && pages < MAX_PAGES; pages++) {
+    const page = await get(pageUrl(url, next));
+    if (!isPage(page)) throw new BindingError("a later page of the list is not a list");
+    items.push(...page.items);
+    next = page.next_cursor;
+  }
+  return { ...first, items, next_cursor: typeof next === "string" && next !== "" ? next : null };
+}
+
+/** Whether an answer is a list with more items than were read (its next_cursor is still set). */
+export const truncated = (v: unknown): boolean => isPage(v) && typeof v.next_cursor === "string" && v.next_cursor !== "";
 
 /** A binding's refresh period in ms, never under the minimum; null when it does not refresh. */
 export const refreshMs = (b: Binding): number | null =>

@@ -559,11 +559,13 @@ What an agent command may rely on, and what it must not:
   `tool_calls`, `compactions`, `peak_context_tokens`, `input_tokens`, `output_tokens`,
   `cache_read_tokens`, `cache_write_tokens`, `duration_ms`, and the limits it ran with,
   `max_turns` and `max_tool_calls`, and its shell commands by class, never their text:
-  `cmd_<class>_calls` and `cmd_<class>_seconds` for each class of `pytest_all` (the whole
+  `cmd_<class>_calls`, `cmd_<class>_seconds` and `cmd_<class>_failed` (non-zero exits) for each
+  class of `pytest_all` (the whole
   suite), `pytest_files` (named test files), `git`, `build`, `lint` and `other`
   (`sortyard.telemetry.STATS`). The worker reads it (4 KiB at
   most, a regular file) once the command has ended, keeps those numbers alone and puts them on
-  the result as `stats`; the kernel puts them on the Job's span. Anything else in it is dropped.
+  the result as `stats` when they fit the result's budget (the `cmd_*` ones are dropped first
+  when they do not); the kernel puts them on the Job's span. Anything else in it is dropped.
   The stats are the command's own account, shown and never relied on. Whatever the command
   writes, the worker records what it knows itself: the measured `duration_ms`, the
   `agent_seconds` it gave the command, and `max_turns` and `max_tool_calls` when the brief sets
