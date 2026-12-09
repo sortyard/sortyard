@@ -454,9 +454,12 @@ async def serve(
     stop: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     collect_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    upkeep_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> int:
-    """Run the worker, the observer loop and the log collector's loop (paced by
-    `collect_sleep`) until `stop` is set (0) or one of them ends (1)."""
+    """Run the worker, the observer loop, the log collector's loop (paced by
+    `collect_sleep`) and the credential upkeep (paced by `upkeep_sleep`, never by the
+    observer's `sleep`, so a pass of one is never taken for the other's) until `stop` is set
+    (0) or one of them ends (1)."""
     tracer = (
         telemetry.Tracer(
             SERVICE,
@@ -501,7 +504,8 @@ async def serve(
     if isinstance(jobs, KubeJobs) and settings.credential_store == "kubernetes":
         tasks.append(
             asyncio.create_task(
-                credential_upkeep(settings, jobs, settings.interval, sleep), name="credentials"
+                credential_upkeep(settings, jobs, settings.interval, upkeep_sleep),
+                name="credentials",
             )
         )
     stopping: asyncio.Task[Any] = asyncio.create_task(stop.wait())
