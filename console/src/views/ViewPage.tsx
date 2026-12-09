@@ -3,12 +3,12 @@
 // written at its data-model path (updateDataModel), read again every refresh_seconds (minimum 5)
 // while the page is visible. A binding that fails shows its error in place of its data; the others
 // still render. A list answer is read through all its pages (next_cursor). Only GET reads a binding names are made, through apiGet: nothing is ever written.
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { boundPaths, failedAt, type FailedBinding } from "../catalog/components";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
-import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, refreshMs, truncated, viewErrors, type ViewTarget } from "./runtime";
+import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, readMorePages, refreshMs, truncated, viewErrors, type ViewTarget } from "./runtime";
 
 type Load = { state: "loading" } | { state: "failed"; message: string } | { state: "refused"; errors: string[] } | { state: "ready"; view: ConsoleView };
 
@@ -67,6 +67,15 @@ type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefi
 function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspaceId: string; params: Record<string, string> }) {
   const bindings = useMemo(() => view.spec.bindings ?? [], [view]);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
+  // How many pages of each binding's list a read takes: MAX_PAGES, and MAX_PAGES more each time the
+  // viewer reads on past the limit, so a refresh keeps the rows they already reached.
+  const pages = useRef<Record<number, number>>({});
+  // Reads the next MAX_PAGES pages of a binding's list from the cursor its answer kept.
+  const more = useRef<(i: number) => void>(() => {});
+  const [reading, setReading] = useState<Record<number, boolean>>({});
+  // The answers on screen, for reading on from the cursor the shown answer kept.
+  const shownRef = useRef(answers);
+  shownRef.current = answers;
 
   useEffect(() => {
     let live = true;
@@ -90,9 +99,37 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
         return answer(i, { ok: false, error: describe(e) });
       }
       // A list's every page is read (next_cursor), so no row is left out unseen.
-      readAllPages(url, (u) => apiGet<unknown>(u)).then(
+      readAllPages(url, (u) => apiGet<unknown>(u), pages.current[i] ?? MAX_PAGES).then(
         (value) => settle(i, n) && answer(i, { ok: true, value }),
         (e) => !(e instanceof Unauthorized) && settle(i, n) && answer(i, { ok: false, error: describe(e) }),
+      );
+    };
+    // Reading on: the same GET read from the answer's retained next_cursor, its rows added to the
+    // answer's; it is numbered like any read, so a refresh that lands later still wins, and the
+    // refreshes after it read as many pages as the viewer has reached.
+    more.current = (i: number) => {
+      const b = bindings[i];
+      const a = shownRef.current[i];
+      if (!b || !a?.ok) return;
+      let url: string;
+      try {
+        url = bindingUrl(b, workspaceId, params);
+      } catch (e) {
+        return answer(i, { ok: false, error: describe(e) });
+      }
+      const n = ++latest[i];
+      pages.current[i] = (pages.current[i] ?? MAX_PAGES) + MAX_PAGES;
+      setReading((r) => ({ ...r, [i]: true }));
+      const done = () => live && setReading((r) => ({ ...r, [i]: false }));
+      readMorePages(url, (u) => apiGet<unknown>(u), a.value).then(
+        (value) => {
+          done();
+          if (settle(i, n)) answer(i, { ok: true, value });
+        },
+        (e) => {
+          done();
+          if (!(e instanceof Unauthorized) && settle(i, n)) answer(i, { ok: false, error: describe(e) });
+        },
       );
     };
     const visible = () => document.visibilityState !== "hidden";
@@ -198,7 +235,9 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // A list longer than the pages the console reads says so: its rows are never cut silently.
     const partial = bindings.flatMap((b, i) => {
       const a = answers[i];
-      return a?.ok && truncated(a.value) ? [<BindingPartial key={`partial ${b.path}`} binding={b} />] : [];
+      return a?.ok && truncated(a.value)
+        ? [<BindingPartial key={`partial ${b.path}`} binding={b} pages={pages.current[i] ?? MAX_PAGES} reading={!!reading[i]} onMore={() => more.current(i)} />]
+        : [];
     });
     if (unbound.length || partial.length)
       out[first] = (
@@ -208,7 +247,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
         </>
       );
     return out;
-  }, [answers, bindings, failed, surfaces]);
+  }, [answers, bindings, failed, reading, surfaces]);
 
   return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} failed={failed} />;
 }
@@ -221,10 +260,16 @@ function BindingAlert({ binding, error }: { binding: Binding; error: string }) {
   );
 }
 
-function BindingPartial({ binding }: { binding: Binding }) {
+// A list cut at its page limit says so and lets the viewer read on from the cursor it kept.
+function BindingPartial({ binding, pages, reading, onMore }: { binding: Binding; pages: number; reading: boolean; onMore: () => void }) {
   return (
-    <p role="status" data-binding={binding.path} className="rounded border border-amber-300 px-2 py-1 text-sm text-amber-800 dark:text-amber-300">
-      {binding.path} ({binding.operation}): more rows than the first {MAX_PAGES} pages; only those are shown
-    </p>
+    <div className="flex items-center gap-2 rounded border border-amber-300 px-2 py-1 text-sm text-amber-800 dark:text-amber-300">
+      <p role="status" data-binding={binding.path}>
+        {binding.path} ({binding.operation}): more rows than the first {pages} pages; only those are shown
+      </p>
+      <button type="button" className="rounded border border-amber-400 px-2" disabled={reading} onClick={onMore}>
+        {reading ? "Reading more rows…" : `Show the next ${MAX_PAGES} pages`}
+      </button>
+    </div>
   );
 }

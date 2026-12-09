@@ -10,6 +10,7 @@ import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
 import PICKUP from "../../../src/sortyard/console/views/pickup.json";
 import RUNS from "../../../src/sortyard/console/views/runs.json";
+import REQUESTS from "../../../src/sortyard/console/views/requests.json";
 import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
@@ -1493,5 +1494,135 @@ describe("the built-in overview view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(OVERVIEW.spec)).toEqual([]);
+  });
+});
+
+// The built-in requests view (src/sortyard/console/views/requests.json,
+// sy-console-view-requests), as the API serves it: opened at its own route, its listBacklog
+// and listItems bindings fill its two tables.
+describe("the built-in requests view", () => {
+  const REQUESTS_VIEW = { ...REQUESTS, builtin: true };
+  const BACKLOG = [
+    { id: "ask-top", project_id: "p1", title: "Asked first", rank: 1, state: "open", item_id: null },
+    { id: "ask-next", project_id: "p1", title: "Asked next", rank: 2, state: "open", item_id: null },
+    { id: "ask-gone", project_id: "p1", title: "Dropped ask", rank: 7, state: "dropped", item_id: null },
+  ];
+  const ITEMS = [
+    { id: "REQ-1", title: "Being built", milestone_id: null, lane: "l", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
+    { id: "REQ-2", title: "Merged one", milestone_id: null, lane: "l", repository: "o/r", state: "merged", state_kind: "terminal", entered_at: "2026-12-08T23:00:00Z" },
+  ];
+  function mockRequests(backlog: unknown[], items: unknown[]) {
+    return mockApi(REQUESTS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/requests") return Response.json(REQUESTS_VIEW);
+      const m = /^\/v1\/workspaces\/ws-1\/projects\/([^/?]+)\/(backlog|items)(\?|$)/.exec(u);
+      if (!m) return undefined;
+      if (m[1] !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      return Response.json({ items: m[2] === "backlog" ? backlog : items, next_cursor: null });
+    });
+  }
+
+  test("/requests/{project_id} renders the backlog and every item, each item row linking to its item", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-09T02:00:00Z"));
+    const fn = mockRequests(BACKLOG, ITEMS);
+    history.replaceState(null, "", "/console/requests/p1");
+    render(<App />);
+    expect(await screen.findByText("Backlog")).toBeTruthy();
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[0]).getByText("ask-top")).toBeTruthy();
+      expect(within(t[1]).getByText("REQ-2")).toBeTruthy();
+      return t;
+    });
+    const backlog = within(tables[0]);
+    for (const h of ["Rank", "Entry", "Title", "State"]) expect(backlog.getByText(h)).toBeTruthy();
+    const backlogRows = backlog.getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(backlogRows).toEqual([
+      ["1", "ask-top", "Asked first", "open"],
+      ["2", "ask-next", "Asked next", "open"],
+      ["7", "ask-gone", "Dropped ask", "dropped"],
+    ]);
+    expect(backlog.queryAllByRole("link")).toHaveLength(0);
+    const items = within(tables[1]);
+    for (const h of ["Item", "Title", "State", "Entered"]) expect(items.getByText(h)).toBeTruthy();
+    const itemRows = items.getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(itemRows).toEqual([
+      ["REQ-1", "Being built", "building", "1h"],
+      ["REQ-2", "Merged one", "merged", "3h"],
+    ]);
+    expect(items.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/REQ-1", "#/items/REQ-2"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    const reads = urls(fn).filter((u) => u.includes("/projects/"));
+    expect(reads).toContain("/v1/workspaces/ws-1/projects/p1/backlog");
+    expect(reads).toContain("/v1/workspaces/ws-1/projects/p1/items");
+  });
+
+  test("with no backlog and no items it shows the empty states, not an error", async () => {
+    mockRequests([], []);
+    history.replaceState(null, "", "/console/requests/p1");
+    render(<App />);
+    expect(await screen.findByText("Nothing in this project's backlog")).toBeTruthy();
+    expect(await screen.findByText("No items in this project")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // listItems answers 50 rows a page and the console reads 20 pages at a time: a project with
+  // more items than that says so, and the viewer reads on from the kept cursor through the same
+  // GET read until every item is on screen; a refresh keeps the pages they reached. The backlog
+  // (listBacklog) is cut and read on the same way.
+  test("past the page limit the viewer reads on from the kept cursor until every row is shown", async () => {
+    const TOTAL = 2001;
+    // Thousands of rows render slowly beside the rest of the suite.
+    const LONG = { timeout: 20_000 };
+    const row = (k: number) => ({ ...ITEMS[0], id: `REQ-${k}`, title: `Item ${k}` });
+    const ask = (k: number) => ({ ...BACKLOG[0], id: `ask-${k}`, rank: k });
+    const page = (u: string, mk: (k: number) => unknown, total: number) => {
+      const at = Number(new URL(u, "http://x").searchParams.get("cursor") ?? "0");
+      const end = Math.min(at + 50, total);
+      return Response.json({ items: Array.from({ length: end - at }, (_, k) => mk(at + k)), next_cursor: end < total ? String(end) : null });
+    };
+    const fn = mockApi(REQUESTS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/requests") return Response.json(REQUESTS_VIEW);
+      const m = /^\/v1\/workspaces\/ws-1\/projects\/([^/?]+)\/(backlog|items)(\?|$)/.exec(u);
+      if (!m) return undefined;
+      if (m[1] !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
+      return m[2] === "items" ? page(u, row, TOTAL) : page(u, ask, 1001);
+    });
+    history.replaceState(null, "", "/console/requests/p1");
+    render(<App />);
+    const notice = (path: string) => screen.queryAllByRole("status").find((n) => n.getAttribute("data-binding") === path);
+    const more = (path: string) => within(notice(path)!.parentElement!).getByRole("button");
+    // The table itself shows 500 rows at a time: every row it holds is shown before counting.
+    const itemLinks = () => {
+      const t = within(screen.getAllByRole("table")[1]);
+      for (let b = t.queryByText("show more rows"); b; b = t.queryByText("show more rows")) fireEvent.click(b);
+      return t.getAllByRole("link");
+    };
+    await waitFor(() => expect(itemLinks()).toHaveLength(1000), LONG);
+    expect(notice("/items")?.textContent).toMatch(/more rows than the first 20 pages/);
+    expect(notice("/backlog")?.textContent).toMatch(/more rows than the first 20 pages/);
+    // Reading on: the next 20 pages, from the cursor the first read kept.
+    fireEvent.click(more("/items"));
+    await waitFor(() => expect(itemLinks()).toHaveLength(2000), LONG);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/projects/p1/items?cursor=1000");
+    expect(notice("/items")?.textContent).toMatch(/more rows than the first 40 pages/);
+    fireEvent.click(more("/items"));
+    await waitFor(() => expect(itemLinks()).toHaveLength(TOTAL), LONG);
+    expect(notice("/items")).toBeUndefined();
+    expect(within(screen.getAllByRole("table")[1]).getByText("REQ-2000").closest("a")?.getAttribute("href")).toBe("#/items/REQ-2000");
+    // The backlog reads on the same way.
+    fireEvent.click(more("/backlog"));
+    await waitFor(() => {
+      const t = within(screen.getAllByRole("table")[0]);
+      for (let b = t.queryByText("show more rows"); b; b = t.queryByText("show more rows")) fireEvent.click(b);
+      expect(t.getByText("ask-1000")).toBeTruthy();
+    }, LONG);
+    expect(notice("/backlog")).toBeUndefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+  }, 60_000);
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(REQUESTS.spec)).toEqual([]);
   });
 });

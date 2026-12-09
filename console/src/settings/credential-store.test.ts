@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { slugifyCredentialName } from "./credential-store";
+import { heldRevision, slugifyCredentialName } from "./credential-store";
 
 // The console mirror of slots.slugify in the API: the same typed names slugify the
 // same way, so the name the page promises ("Will be stored as: ...") is the name the
@@ -26,4 +26,22 @@ test("a typed credential name is slugified, never refused for its shape", () => 
     expect(slugifyCredentialName(typed), typed).toBe(expected);
     expect(slugifyCredentialName(expected), typed).toBe(expected);
   }
+});
+
+// R3: a rotation gives the revision listed with the value it replaces, and adding a removed
+// name again gives its tombstone's; a name never written gives none.
+test("a write gives the revision its name was listed or removed at", () => {
+  const kinds = [
+    {
+      kind: "byok/anthropic",
+      keys: ["ANTHROPIC_API_KEY"],
+      credentials: [{ name: "team", set: true, keys: ["ANTHROPIC_API_KEY"], revision: 4 } as never],
+      removed: [{ name: "old-team", revision: 7 }],
+    },
+  ];
+  expect(heldRevision(kinds, "byok/anthropic", "team")).toBe(4);
+  expect(heldRevision(kinds, "byok/anthropic", "Old Team")).toBe(7);
+  expect(heldRevision(kinds, "byok/anthropic", "new")).toBeUndefined();
+  expect(heldRevision(kinds, "byok/openai", "team")).toBeUndefined();
+  expect(heldRevision(null, "byok/anthropic", "team")).toBeUndefined();
 });
