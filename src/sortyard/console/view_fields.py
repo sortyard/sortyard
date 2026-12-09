@@ -9,20 +9,28 @@ and y of each point). Every view test uses this one walker, so no two walkers di
 
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 from collections.abc import Iterator
 from typing import Any
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-VIEWS_DIR = ROOT / "src" / "sortyard" / "console" / "views"
-OPENAPI: dict[str, Any] = json.loads((ROOT / "spec" / "openapi.json").read_text())
+from sortyard.console.views import SPEC
+
+VIEWS_DIR = pathlib.Path(__file__).with_name("views")
+
+
+@functools.cache
+def _openapi() -> dict[str, Any]:
+    """spec/openapi.json, read when first needed (a checkout's: the check is run by its tests)."""
+    out: dict[str, Any] = json.loads((SPEC / "openapi.json").read_text())
+    return out
 
 
 def _deref(schema: dict[str, Any]) -> dict[str, Any]:
     ref = schema.get("$ref")
     while isinstance(ref, str) and ref.startswith("#/"):
-        node: Any = OPENAPI
+        node: Any = _openapi()
         for seg in ref[2:].split("/"):
             node = node[seg.replace("~1", "/").replace("~0", "~")]
         schema, ref = node, node.get("$ref")
@@ -31,7 +39,7 @@ def _deref(schema: dict[str, Any]) -> dict[str, Any]:
 
 def response_schema(operation_id: str) -> dict[str, Any]:
     """The 200 application/json response schema of a GET operation in spec/openapi.json."""
-    for item in OPENAPI["paths"].values():
+    for item in _openapi()["paths"].values():
         for op in item.values():
             if isinstance(op, dict) and op.get("operationId") == operation_id:
                 schema = op["responses"]["200"]["content"]["application/json"]["schema"]

@@ -28,10 +28,9 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, permissions
 from sortyard.api.handlers import STATE_KINDS
-from sortyard.console import views
+from sortyard.console import view_fields, views
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import load
-from tests import view_fields
 from tests.api_harness import WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
 
@@ -980,7 +979,7 @@ CHAINS_P, CHAINS_Q = "proj-ch", "proj-chq"
 
 def _unbound_values(view: dict[str, Any]) -> list[str]:
     """Every value the view shows that is not a field of its bound read's 200 response schema in
-    spec/openapi.json, by the one shared check (tests/view_fields.py): every updateComponents
+    spec/openapi.json, by the one shared check (sortyard.console.view_fields): each updateComponents
     message, each data-model path at any depth and each Table's row fields."""
     return view_fields.unbound_values(view["spec"])
 
@@ -1162,7 +1161,7 @@ def _delivery_view() -> dict[str, Any]:
 
 
 def _check_bound_fields(spec_: dict[str, Any]) -> None:
-    """The one shared field check (tests/view_fields.py), over every updateComponents message."""
+    """The one shared field check (sortyard.console.view_fields): every updateComponents."""
     view_fields.check_bound_fields(spec_)
 
 
@@ -1375,7 +1374,7 @@ def test_delivery_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_ro
 
 # --- the field-check rule, one shared check (sy-console-view-delivery's review findings) ---------
 # Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json.
-# One check (tests/view_fields.py) walks every updateComponents message of a view, and every
+# One check (sortyard.console.view_fields) walks every updateComponents message of a view, and every
 # built-in view file is checked by it here, as a viewer reads it through getView.
 
 
