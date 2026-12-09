@@ -795,12 +795,32 @@ class CiAdapter(_Adapter):
             on_base = self._on_base(call, token, target, names, red["output"])
             if on_base is not None:  # no fix: the item waits on the base going green
                 return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
-        if (
-            state == "red"
-            and not call.get("runless")
-            and self._updated(token, target.repository, pull)
-        ):
-            return _waiting("red: branch updated from its base", failed=names, **named, **seen)
+        if state == "red" and not call.get("runless"):
+            if self._updated(token, target.repository, pull):
+                return _waiting("red: branch updated from its base", failed=names, **named, **seen)
+            # GitHub refused the update (422): nothing to update, a conflict, or a head that
+            # moved. The pull request read before is not evidence of which (its mergeable may be
+            # stale, or not computed yet), so it is read again now.
+            again = self._port.find_pull(token, target.repository, branch_of(call["item"]))
+            if again is None or again.head != pull.head or again.base != pull.base:
+                return _waiting("red: the pull request moved while it was read", **seen)
+            if again.mergeable is None:
+                return _waiting("red: GitHub has not computed whether it merges yet", **seen)
+            if again.mergeable is False:
+                # A conflict with the base: no update and no check will run on a newer head
+                # until the base is merged in. The red read is of a head that stays behind, so
+                # the fix is the base merged in (a new head, checked afresh), not an answer to
+                # that old head's failure (seen on sy-console-view-requests 12-09: a recheck
+                # re-read a stale red and its fix could only answer unrelated-failure; SY-DEC-040
+                # P2: a stage is entered only on input it has not seen). The red checks are kept
+                # as evidence only: `failed` would ask the fix to reproduce them and to answer
+                # unrelated-failure.
+                why = (
+                    f"red, and the pull request conflicts with its base {target.base}: GitHub "
+                    "will not bring it up to date until the base is merged into the branch"
+                )
+                conflicted = {"finding": CONFLICTED + pull.head, "reason": why, "red_checks": names}
+                return Observation("red", {**seen, **named, **conflicted})
         waited = stay.get(BASE_GREEN) if isinstance(stay, Mapping) else None
         if state == "red" and isinstance(waited, Mapping) and waited.get("head") == pull.head:
             # Back from the base-green wait with the base at the commit it was red on (a run

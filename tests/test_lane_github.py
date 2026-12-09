@@ -32,6 +32,7 @@ from sortyard.kernel.item import Owner, register, send_outcome, start_item
 from sortyard.kernel.preflight import Probe
 from sortyard.lane.github import (
     CI_OWNER,
+    CONFLICTED,
     MERGE_OWNER,
     UNMERGEABLE,
     UNMERGEABLE_LOOKS,
@@ -199,8 +200,9 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
 def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_answered() -> None:
     """SY-V3-RED-FIXED-ON-BASE: a red head whose branch is behind its base is brought up to date
     from the base, and the stay waits for the checks of the new head, so a check whose cause is
-    already fixed on the base goes green with no fix. A red head GitHub will not update (up to
-    date, or in conflict with its base) is answered red at once."""
+    already fixed on the base goes green with no fix. A red head GitHub will not update is
+    answered red at once: with the failing checks' finding when it is up to date, and with the
+    conflict's finding when it conflicts with its base, so its fix merges the base."""
     with world() as w:
         w.checks = ("pr-tests",)
         ci = CiAdapter(w.port, w.target_of)
@@ -242,12 +244,39 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert still is not None and still["outcome"] == "red"
         assert still["detail"]["finding"] == red["detail"]["finding"]
 
-        # Behind and in conflict with its base: GitHub cannot update it, so red at once.
+        # Behind and in conflict with its base: GitHub cannot update it, so red at once, and
+        # the finding is the conflict (the fix merges the base: a new head, checked afresh),
+        # not the old head's failure again (SY-DEC-040 P2).
         w.fake.push(w.repo, "main")
         pull.conflict = True
+        # The refusal alone is not evidence of a conflict: the pull request is read again, and
+        # while GitHub has not computed whether it merges, the stay waits.
+        pull.computing = 2  # the first read and the read after the refusal
+        look = ci.observe(checking)
+        assert look.outcome is None and "not computed" in look.detail["waiting"]
+        # A head that moved between the two reads: the stay waits and looks again.
+        real_find = w.port.find_pull
+        reads: list[int] = []
+
+        def moving(*args: Any) -> Any:
+            found = real_find(*args)
+            reads.append(1)
+            if len(reads) == 2 and found is not None:
+                return dataclasses.replace(found, head="f" * 40)
+            return found
+
+        setattr(w.port, "find_pull", moving)  # noqa: B010 (a stub in place of the method)
+        look = ci.observe(checking)
+        assert look.outcome is None and "moved" in look.detail["waiting"]
+        setattr(w.port, "find_pull", real_find)  # noqa: B010
+        # Read again as conflicting: the conflict's finding, the red checks kept as evidence
+        # only (no `failed`, which would ask the fix to reproduce them).
         conflicted = ci(checking)
         assert conflicted is not None and conflicted["outcome"] == "red"
-        assert pull.updates == 1
+        assert conflicted["detail"]["finding"] == CONFLICTED + landed
+        assert conflicted["detail"]["finding"] != red["detail"]["finding"]
+        assert conflicted["detail"]["red_checks"] == ["pr-tests"]
+        assert "failed" not in conflicted["detail"] and pull.updates == 1
 
 
 def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() -> None:
