@@ -19,6 +19,8 @@ export interface SubscriptionCredential {
   access_expires_at: string | null;
   // Whether Jobs can run on it now (SY-DEC-031); absent from an API that predates it.
   capacity?: Credential["capacity"];
+  // The slot revision the listed value was written at (R3): a removal gives it back.
+  revision?: number | null;
 }
 
 export interface Subscription {
@@ -82,8 +84,14 @@ export const submitCode = (workspaceId: string, flow: Flow, code: string) =>
 export const cancel = (workspaceId: string, flow: Flow) =>
   apiSend<Flow>("DELETE", `${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`);
 
-export const remove = (workspaceId: string, provider: Provider, name: string) =>
-  apiSend<void>("DELETE", `${ws(workspaceId)}/credentials/byos/${provider}/${encodeURIComponent(name)}`);
+/** Remove a subscription, giving the revision listed with it (R3): a removal sent against an
+ * old listing never removes a credential signed in or written since. */
+export const remove = (workspaceId: string, provider: Provider, name: string, revision?: number | null) =>
+  apiSend<void>(
+    "DELETE",
+    `${ws(workspaceId)}/credentials/byos/${provider}/${encodeURIComponent(name)}` +
+      (typeof revision === "number" ? `?revision=${revision}` : ""),
+  );
 
 /** How long to wait between polls; tests shorten it. */
 export const timing = { pollMs: (seconds: number | undefined) => Math.max(1, seconds ?? 2) * 1000 };

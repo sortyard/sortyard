@@ -114,13 +114,17 @@ entry names the credential, its keys and who wrote or removed it. A body over 64
 
 The chart settings:
 
-- `kernel.credentialStore`: empty or `kubernetes` uses the default store. With the kernel on,
-  or with `kubernetes` named explicitly, the chart makes four empty Secrets
-  `sortyard-credential-*` in the worker namespace, when the workers run in the release's
-  cluster. It also lets the API get, update and patch those four and nothing else; it never
-  creates or deletes a Secret. The Secrets carry `helm.sh/resource-policy: keep`, so an upgrade
-  leaves what was written and an uninstall leaves the Secrets. A later install of a release of
-  the same name and namespace takes them back.
+- `kernel.credentialStore`: empty or `kubernetes` uses the default store. Each value is a
+  Secret of its own, never modified (`immutable`, labelled `sortyard.io/credential`), in the
+  namespace `kernel.credentials.namespace` (default `sortyard-credentials`), which the chart
+  makes when `kernel.credentials.createNamespace` is true (kept on uninstall). Which value a
+  credential holds, and its revision, are the database's: every write is one compare-and-set
+  that moves the credential to its new value (runner doctrine R3). The chart gives the API and
+  the kernel each a Role there to create, get and delete Secrets, and nothing else; no pod
+  mounts one: the kernel copies the value a Job was chosen on into the Job's own immutable
+  Secret `<job>-credential`, deleted with the Job. The four Secrets `sortyard-credential-*` an
+  earlier release wrote in the worker namespace are still made and only read: at an upgrade the
+  kernel carries each value in them over to a value of its own, once.
 - `kernel.credentialWorkspace`: the store is the installation's, so its credentials belong to one
   workspace. The API answers the credential operations only there, and any other workspace gets
   404. Empty means nothing is shared by default, and every credential operation answers 503
@@ -140,13 +144,15 @@ Security).
 Claude Code signs in by authorize link and code (`startClaudeSignIn`, `pollClaudeSignIn` until it
 shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows, `pollClaudeSignIn` until
 complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
-claude CLI, such as a lane's worker image, by digest. The kernel starts a short Job from it that
-runs `claude setup-token` and writes the token to `byos/claude/<name>` (as
-`CLAUDE_CODE_OAUTH_TOKEN`) itself, so the token never passes through the API; the Job needs
-egress to claude.ai and console.anthropic.com. The chart then makes the channel Secret
-`sortyard-sign-in-claude` and the Job's service account `<release>-sign-in`, which may get and
-patch that Secret and patch `sortyard-credential-byos-claude`, nothing else; the API gets the
-channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
+claude CLI, such as a lane's worker image built on this release, by digest. The kernel starts a
+short Job from it that runs `claude setup-token` and stages the token in the Secret
+`sortyard-sign-in-claude-staged`; the kernel stores it to `byos/claude/<name>` (as
+`CLAUDE_CODE_OAUTH_TOKEN`) as a compare-and-set on the revision the Job was given at launch, so
+the token never passes through the API, and a Job whose credential was removed or written since
+writes nothing. The Job needs egress to claude.ai and console.anthropic.com. The chart then
+makes the channel Secret `sortyard-sign-in-claude`, the staging Secret and the Job's service
+account `<release>-sign-in`, which may get and patch the channel and patch the staging Secret,
+nothing else; the API gets the channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
 
 A workspace-wide admin or operator starts, polls and cancels either sign-in (Codex completes
 when a poll finds the code approved at the issuer; Claude also takes `submitClaudeSignIn` with

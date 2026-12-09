@@ -186,6 +186,13 @@ kernel:
   # API on exactly those. With any other store, or the workers in another cluster, it makes none
   # (register an estate's own store).
   credentialStore: ""
+  # R3: with the kubernetes store, each credential value is a Secret of its own, never modified,
+  # in this namespace (SORTYARD_CREDENTIALS_NAMESPACE); the API and the kernel get create, get
+  # and delete on Secrets there alone. createNamespace: the chart makes it (kept on uninstall);
+  # false when the estate makes it.
+  credentials:
+    namespace: sortyard-credentials
+    createNamespace: true
   # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
   # credential API (credentials, subscriptions, sign-ins) answers only there, any other workspace
   # gets 404; the kernel gets it too, so Jobs never run on a credential registered as another
@@ -194,13 +201,15 @@ kernel:
   credentialWorkspace: ""
   # Claude Code sign-in from the console (Settings > Subscriptions). Claude Code has no device
   # code: a short Job runs `claude setup-token`, shows its authorize link and takes back the
-  # code the person pastes, and writes the token to the credential store itself. The kernel
-  # starts that Job (the API holds no Job rights), from `image`: an image that holds both
-  # `sortyard-worker` and the claude CLI, such as a lane's worker image (by digest). Empty: off,
-  # and starting a Claude sign-in answers 503. Needs the kernel on and the kubernetes store with
-  # the workers in this cluster; the chart then makes the channel Secret
-  # sortyard-sign-in-claude and the Job's service account <release>-sign-in, which may get and
-  # patch that Secret and patch sortyard-credential-byos-claude, nothing else.
+  # code the person pastes, and stages the token (R3: it never writes a credential); the kernel
+  # stores it as a compare-and-set on the slot's revision. The kernel starts that Job (the API
+  # holds no Job rights), from `image`: an image that holds both `sortyard-worker` of this
+  # release and the claude CLI, such as a lane's worker image built on it (by digest). Empty:
+  # off, and starting a Claude sign-in answers 503. Needs the kernel on and the kubernetes store
+  # with the workers in this cluster; the chart then makes the channel Secret
+  # sortyard-sign-in-claude, the staging Secret sortyard-sign-in-claude-staged and the Job's
+  # service account <release>-sign-in, which may get and patch the channel and patch the
+  # staging Secret, nothing else.
   signIn:
     image: ""
   # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
@@ -259,7 +268,13 @@ kernel:
     # one by reference to its Secret (an API key as the environment variable of its name, in
     # place of the lane secret of that name; a login file mounted read-only at
     # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
-    # (DECISIONS.md SY-DEC-031). With no stored credential of those kinds the Job runs as before.
+    # (DECISIONS.md SY-DEC-031). `envFrom` (optional) lists Secrets imported whole into the
+    # agent's environment. A Job given a stored credential gets no other model credential (R1):
+    # of the lane's secrets and the template's `secrets` and `envFrom`, every one reading a
+    # model credential source is left off (one of the credential store's Secrets, the `models`
+    # Secret, or the Secret and key a model variable or MODEL_API_KEY is read from, under any
+    # name), and the rest (a deploy token, trace settings) pass as configured. With no stored
+    # credential of those kinds the Job runs as before.
     providers: {}
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git

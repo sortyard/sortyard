@@ -1,60 +1,92 @@
-"""The default CredentialStore: one Secret per credential kind in the worker namespace.
+"""The default CredentialStore: each value a Secret of its own in the credentials namespace.
 
-Secret `sortyard-credential-<kind with / as ->` (e.g. `sortyard-credential-byok-anthropic`)
-holds every named credential of its kind: the files of credential `<name>` under the keys
-`<name>.<file>`, its last write as the label `updated-at.sortyard.io/<name>` (epoch seconds) and
-what a keeper last reported of it as `status.sortyard.io/<name>`, so the names, stamps and
-statuses are read from metadata without the data. A worker
-mounts one credential by its keys (a projected item renames `<name>.<file>` to `<file>`).
+R3 (runner doctrine): every value a write brings is written to a new Secret, which is never
+modified (`immutable: true`), in the namespace SORTYARD_CREDENTIALS_NAMESPACE (the chart's
+`sortyard-credentials`); the compare-and-set in the database then moves the slot's pointer to
+it (`sortyard.secrets.revision.write`), so a value and its revision take effect in one database
+transaction, or not at all. Each carries the label `sortyard.io/credential` (R1 recognises a
+credential Secret by it, never by its name) and the slot's kind and name as labels. The API and
+the kernel may create, get and delete Secrets in that namespace alone; nothing patches one.
 
-The chart creates the four Secrets, empty, and keeps them (`helm.sh/resource-policy: keep`,
-no `data` in the template, so an upgrade leaves the values written here alone); the API's Role
-may get, update and patch exactly those four names, and never create or delete a Secret. So
-this store only reads and merge-patches: a put sets one name's keys and stamp, a remove sets
-them to null, and other names in the Secret are untouched. A merge patch is not an apply and
-carries no annotation, so no `last-applied-configuration` copy of a value is ever made. Every
-call but `read` asks for metadata only (`PartialObjectMetadata`), so the API never receives a
-credential's value, not even in the answer to its own write.
+A Job's pod cannot reference a Secret of another namespace, so a Job is never given a value by
+reference to it: the launcher copies the value it chose into the Job's own immutable Secret in
+the worker namespace (`sortyard.lane.jobs.KubeJobs.launch`).
 
-Merge patch, not the get-and-replace the first spec of this store named: owner intent I106 put
-any number of named credentials of a kind in one Secret, and a replace must carry the whole
-Secret's data, which the API may not read. A merge patch writes one name's keys and leaves its
-siblings' values alone without ever reading them.
+The earlier release kept every named credential of a kind in one Secret of the worker
+namespace (`sortyard-credential-<kind>`, merge-patched in place). Those are only read now, by
+the kernel, to carry each value over once (`legacy`, `revision.adopt`).
+
+A sign-in Job never writes a slot: it stages its token in the staging Secret (`stage`,
+`STAGING`), which the kernel service stores as a compare-and-set like any write.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import os
-import secrets
+import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets.slots import RETIRED, data_key, default_name, keys_of, secret_name, split
-from sortyard.secrets.store import CredentialStoreError, RetiredCredential
+from sortyard.lane.jobs import (
+    CREDENTIAL_LABEL,
+    JSON_PATCH,
+    MERGE_PATCH,
+    METADATA_ONLY,
+    JobsError,
+    KubeJobs,
+)
+from sortyard.secrets.slots import data_key, keys_of, secret_name, split
+from sortyard.secrets.store import CredentialStoreError
 
-LABEL = "sortyard.io/credential"
+# Every credential Secret carries it (R1 recognises one by it): a value of the store, and a
+# Job's own copy of the value it runs on.
+LABEL = CREDENTIAL_LABEL
+# The slot a value was written for, as two labels (a label value holds no `/`).
+KIND_LABEL, NAME_LABEL = "sortyard.io/credential-kind", "sortyard.io/credential-name"
+# The namespace the values are kept in (the chart's `sortyard-credentials`).
+CREDENTIALS_NAMESPACE_ENV, CREDENTIALS_NAMESPACE = (
+    "SORTYARD_CREDENTIALS_NAMESPACE",
+    "sortyard-credentials",
+)
+# Labels of the earlier release's shared Secrets (read by `legacy` only).
 STAMP = "updated-at.sortyard.io/"
-# What a keeper last reported of a credential (e.g. `valid`, `expired`), as a label value; a
-# write of a new value clears it.
-STATUS = "status.sortyard.io/"
-# The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
-# sign-in recorded about that write is bound to. A write without one clears it.
-REVISION = "revision.sortyard.io/"
-# A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
-# within the second of the write before it is a new write all the same.
-GENERATION = "generation.sortyard.io/"
-# The seal of a write: its generation, also written in the Secret's data, under the key
-# `<name>.sortyard-seal` (`SEAL_FILE`), by the same patch, with this label saying the data holds
-# it. A worker Job refers to its credential by Secret name and key, which its pod resolves only
-# when it starts; it reads the seal from the same Secret after the credential and runs only when
-# it is the write the launcher chose (sortyard.services.worker), so a pod never runs on a value
-# written at that name since (rotated, or removed and written again by another credential).
-SEALED = "sealed.sortyard.io/"
-SEAL_FILE = "sortyard-seal"
+# ... and the sign-in flow that wrote each value there, when a sign-in did.
+WRITER = "revision.sortyard.io/"
+# What a keeper last reported of a value (e.g. `valid`, `expired`): a label it sets on the
+# value's own Secret (a label is not the value, so an immutable Secret takes it). A new value is
+# a new Secret, so a write clears it.
+STATUS_LABEL = "sortyard.io/credential-status"
+# A sign-in Job's token, staged (R3): the Job may not write a slot itself, since its write
+# could not be a compare-and-set on the slot's revision in the database. It stages the token in
+# a Secret of its own (`STAGING`), apart from every credential Secret: the Job's account may
+# patch that Secret alone. Each flow stages under its own key (its flow id: one JSON document
+# holding the slot, the flow, the revision it was given at launch and the files), so a late
+# stage of one flow never overwrites another's. The kernel service stores it
+# (`sign_in_launcher`) only as a compare-and-set against that revision
+# (`sortyard.secrets.revision.write`), then clears it. No worker mounts the staging Secret.
+STAGING = "sortyard-sign-in-claude-staged"
+STAGED_FILE = "sortyard-staged"  # the key an earlier release staged under, in a credential Secret
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
+_FLOW_KEY = re.compile(r"[a-z][a-z0-9-]{0,62}")
+
+
+@dataclass(frozen=True)
+class Staged:
+    """A sign-in Job's staged token (`STAGING`): the slot, the flow, the revision the Job
+    was given (0 when the document is unreadable: never current), the files, and the key and
+    Secret it was staged under."""
+
+    slot: str
+    flow: str
+    revision: int
+    files: dict[str, bytes]
+    raw: str
+    key: str = ""
+    secret: str = STAGING
 
 
 class KubernetesCredentialStore:
@@ -62,8 +94,9 @@ class KubernetesCredentialStore:
         self,
         client: KubeJobs | None = None,
         *,
-        clock: Callable[[], float] = time.time,
+        values: KubeJobs | None = None,
         environ: Mapping[str, str] = os.environ,
+        clock: Any = None,  # unused; kept for callers of the earlier signature
     ) -> None:
         if client is None:
             try:
@@ -76,128 +109,210 @@ class KubernetesCredentialStore:
                     f"(in-cluster configuration missing: {type(error).__name__})"
                 ) from None
         self._client = client
-        self._clock = clock
+        self._values = values or client.in_namespace(credentials_namespace(environ))
         self._path = f"{self._client._core}/secrets"
+        self._values_path = f"{self._values._core}/secrets"
 
-    def _call(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+    def _call(self, client: KubeJobs, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         try:
-            return self._client._call(*args, **kwargs)
+            return client._call(*args, **kwargs)
         except JobsError as error:
             raise CredentialStoreError(str(error)) from None
 
-    def _patch(self, kind: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-        path = f"{self._path}/{secret_name(kind)}"
-        return self._call(
-            "PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH
+    def create(self, ref: str, slot: str, files: Mapping[str, bytes]) -> None:
+        kind, name = split(slot)
+        if set(files) != set(keys_of(kind)):
+            raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
+        labels = {LABEL: "true", KIND_LABEL: kind.replace("/", "-"), NAME_LABEL: name}
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "immutable": True,
+            "metadata": {"name": ref, "labels": labels},
+            "data": {k: base64.b64encode(v).decode() for k, v in files.items()},
+        }
+        # Asked for metadata only: the answer never carries the value back.
+        self._call(
+            self._values, "POST", self._values_path, secret, absent=409, accept=METADATA_ONLY
         )
 
-    def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None
-    ) -> dict[str, Any]:
-        kind, name = split(slot)
-        keys = keys_of(kind)
-        if set(files) != set(keys):
-            raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
-        data: dict[str, str | None] = {data_key(name, key): None for key in RETIRED.get(kind, ())}
-        data |= {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
-        generation = secrets.token_hex(8)
-        data[data_key(name, SEAL_FILE)] = base64.b64encode(generation.encode()).decode()
-        # A new value has no status yet: what a keeper said of the old one is cleared.
-        labels = {
-            STAMP + name: str(int(self._clock())),
-            STATUS + name: None,
-            REVISION + name: revision,
-            GENERATION + name: generation,
-            SEALED + name: generation,
-        }
-        answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
-        if answer is None:
-            raise CredentialStoreError(
-                f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
-                "(a helm upgrade of the release puts it back)"
-            )
-        # Described from the write's own answer (metadata only): no second call can fail after it.
-        return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
-
-    def remove(self, slot: str) -> None:
-        kind, name = split(slot)
-        data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
-        data[data_key(name, SEAL_FILE)] = None
-        labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
-        labels[GENERATION + name] = labels[SEALED + name] = None
-        self._patch(kind, {"metadata": {"labels": labels}, "data": data})
-
-    def seal(self, slot: str, generation: str | None) -> str | None:
-        """Seal the write of a credential whose generation is ``generation`` (None: a write
-        from before SY-DEC-031, which has none) when it was made before writes were sealed
-        (`SEALED`): its generation (a new one if it has none) in its data and its label, by one
-        patch conditional on the Secret not having changed since it was read (metadata only).
-        Kernel-side: the worker pool calls it before it offers the credential to a Job. The
-        write's seal; None when that write is not there (removed, or written again since) or
-        another write came first (the next look tries again)."""
-        kind, name = split(slot)
-        found = self._call(
-            "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
+    def discard(self, ref: str) -> None:
+        self._call(
+            self._values,
+            "DELETE",
+            f"{self._values_path}/{ref}",
+            {"propagationPolicy": "Background"},
+            absent=404,
         )
-        meta = (found or {}).get("metadata") or {}
-        labels = meta.get("labels") or {}
-        if not _described(kind, name, labels)["set"]:
-            return None
-        if (labels.get(GENERATION + name) or None) != generation:
-            return None  # another write than the one listed
-        if seal := _seal_of(name, labels):
-            return seal
-        made = generation or secrets.token_hex(8)
-        patch = {
-            "metadata": {
-                "resourceVersion": meta.get("resourceVersion"),
-                "labels": {GENERATION + name: made, SEALED + name: made},
-            },
-            "data": {data_key(name, SEAL_FILE): base64.b64encode(made.encode()).decode()},
-        }
-        try:
-            self._patch(kind, patch)
-        except CredentialStoreError:  # written in between (a conflict): not sealed this time
-            return None
-        return made
 
-    def list(self, kind: str) -> list[dict[str, Any]]:
+    def fetch(self, ref: str) -> dict[str, bytes]:
+        found = self._call(self._values, "GET", f"{self._values_path}/{ref}", absent=404)
+        if found is None:
+            raise CredentialStoreError(f"credential value {ref} is not there")
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        if labels.get(LABEL) != "true":
+            raise CredentialStoreError(f"{ref} is not a credential value")
+        kind = str(labels.get(KIND_LABEL, "")).replace("-", "/", 1)
+        data = found.get("data") or {}
+        keys = keys_of(kind) if kind in _kinds() else tuple(data)
+        if any(k not in data for k in keys):
+            raise CredentialStoreError(f"credential value {ref} does not hold its kind's files")
+        return {k: base64.b64decode(data[k]) for k in keys}
+
+    def status(self, ref: str) -> str | None:
+        """What a keeper last reported of the value object ``ref`` (its `STATUS_LABEL`), read
+        as metadata only (never the value); None when none is reported or it is gone."""
         found = self._call(
-            "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
+            self._values, "GET", f"{self._values_path}/{ref}", absent=404, accept=METADATA_ONLY
         )
         labels = ((found or {}).get("metadata") or {}).get("labels") or {}
-        names = sorted(label.removeprefix(STAMP) for label in labels if label.startswith(STAMP))
-        described = [{"name": name, **_described(kind, name, labels)} for name in names]
-        return [entry for entry in described if entry["set"]]
+        return str(labels[STATUS_LABEL]) if labels.get(STATUS_LABEL) else None
 
-    def describe(self, slot: str) -> dict[str, Any]:
-        kind, name = split(slot)
-        found = self._call(
-            "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
-        )
-        return _described(kind, name, ((found or {}).get("metadata") or {}).get("labels") or {})
-
-    def read(self, slot: str) -> dict[str, bytes]:
-        kind, name = (slot, "") if slot in _kinds() else split(slot)
-        found = self._call("GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
-        if not name:
-            labels = (found.get("metadata") or {}).get("labels") or {}
-            names = [k.removeprefix(STAMP) for k, v in labels.items() if k.startswith(STAMP)]
-            name = default_name(n for n in names if _iso(labels[STAMP + n]) is not None) or ""
-        data = found.get("data") or {}
-        wanted = {key: data.get(data_key(name, key)) for key in keys_of(kind)}
-        if (
-            name
-            and None in wanted.values()
-            and any(data_key(name, k) in data for k in RETIRED.get(kind, ()))  # even empty
-        ):
-            raise RetiredCredential(
-                f"credential {kind}/{name} holds only a file of an earlier format "
-                f"({', '.join(RETIRED[kind])}): sign in again or set it anew"
+    def legacy_names(self, kind: str) -> list[str]:
+        """The names the earlier release's shared Secret of ``kind`` holds a credential under
+        (its stamps), read as metadata only: what `revision.adopt` decides whether it must read
+        the values at all by."""
+        found = (
+            self._call(
+                self._client,
+                "GET",
+                f"{self._path}/{secret_name(kind)}",
+                absent=404,
+                accept=METADATA_ONLY,
             )
-        if not name or None in wanted.values():
-            raise CredentialStoreError(f"credential {kind}/{name or '<default>'} is not set")
-        return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
+            or {}
+        )
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        return sorted(
+            label.removeprefix(STAMP)
+            for label, stamp in labels.items()
+            if label.startswith(STAMP) and _iso(stamp) is not None
+        )
+
+    def legacy_writers(self, kind: str) -> dict[str, str]:
+        """The sign-in flow the earlier release recorded as the writer of each value in its
+        shared Secret of ``kind`` (its `revision.sortyard.io/<name>` labels), read as metadata
+        only."""
+        found = (
+            self._call(
+                self._client,
+                "GET",
+                f"{self._path}/{secret_name(kind)}",
+                absent=404,
+                accept=METADATA_ONLY,
+            )
+            or {}
+        )
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        return {
+            label.removeprefix(WRITER): str(value)
+            for label, value in labels.items()
+            if label.startswith(WRITER) and value
+        }
+
+    def legacy(self, kind: str) -> dict[str, dict[str, bytes] | None]:
+        """What the earlier release's shared Secret of ``kind`` holds (kernel-side, once per
+        slot, to carry it over): each named credential's files, or None when it holds only an
+        earlier format's (`RETIRED`) or an incomplete set. Empty when the Secret is gone."""
+        found = (
+            self._call(self._client, "GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
+        )
+        labels = (found.get("metadata") or {}).get("labels") or {}
+        data = found.get("data") or {}
+        out: dict[str, dict[str, bytes] | None] = {}
+        for label, stamp in labels.items():
+            if not label.startswith(STAMP) or _iso(stamp) is None:
+                continue
+            name = label.removeprefix(STAMP)
+            wanted = {k: data.get(data_key(name, k)) for k in keys_of(kind)}
+            if None in wanted.values():
+                out[name] = None  # an earlier format's (`RETIRED`) or incomplete: sign in again
+            else:
+                out[name] = {k: base64.b64decode(str(v)) for k, v in wanted.items()}
+        return out
+
+    def stage(self, slot: str, files: dict[str, bytes], flow: str, revision: int) -> None:
+        """A sign-in Job's token for ``slot``, with the flow it serves and the revision it was
+        given at launch, under the flow's own key of the staging Secret (`STAGING`): one merge
+        patch of one data key (the Job may not read the Secret, nor write any credential
+        Secret). It is not a write of the slot: the kernel service stores it, or refuses it,
+        by the slot's revision in the database."""
+        kind, _ = split(slot)
+        if set(files) != set(keys_of(kind)):
+            raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
+        if not _FLOW_KEY.fullmatch(flow):
+            raise ValueError("a sign-in flow id is letters, digits and dashes")
+        document = json.dumps(
+            {
+                "slot": slot,
+                "flow": flow,
+                "revision": revision,
+                "files": {k: base64.b64encode(v).decode() for k, v in files.items()},
+            }
+        )
+        patch = {"data": {flow: base64.b64encode(document.encode()).decode()}}
+        path = f"{self._path}/{STAGING}"
+        if (
+            self._call(
+                self._client,
+                "PATCH",
+                path,
+                patch,
+                absent=404,
+                accept=METADATA_ONLY,
+                content=MERGE_PATCH,
+            )
+            is None
+        ):
+            raise CredentialStoreError(f"the sign-in staging Secret {STAGING} does not exist")
+
+    def staged(self, kind: str) -> list[Staged]:
+        """The sign-in tokens of ``kind`` staged (kernel-side; it reads the data): each flow's
+        in the staging Secret, and any an earlier release staged in the credential Secret."""
+        out: list[Staged] = []
+        found = self._call(self._client, "GET", f"{self._path}/{STAGING}", absent=404) or {}
+        for key, raw in sorted((found.get("data") or {}).items()):
+            if not raw:
+                continue
+            try:
+                doc = json.loads(base64.b64decode(raw))
+                files = {k: base64.b64decode(v) for k, v in doc["files"].items()}
+                held, flow, slot = int(doc["revision"]), str(doc["flow"]), str(doc["slot"])
+                if flow != key or split(slot)[0] != kind:
+                    if split(slot)[0] != kind and flow == key:
+                        continue  # another kind's
+                    raise ValueError(key)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                files, held, flow, slot = {}, 0, key, f"{kind}/{key.lower()}"[:80]
+            out.append(Staged(slot, flow, held, files, raw, key, STAGING))
+        legacy = (
+            self._call(self._client, "GET", f"{self._path}/{secret_name(kind)}", absent=404) or {}
+        )
+        suffix = "." + STAGED_FILE
+        for key, raw in sorted((legacy.get("data") or {}).items()):
+            if key.endswith(suffix) and raw:
+                # An earlier release's: never stored (its revision is no flow's here); cleared.
+                name = key.removesuffix(suffix)
+                out.append(Staged(f"{kind}/{name}", "", 0, {}, raw, key, secret_name(kind)))
+        return out
+
+    def unstage(self, staged: Staged) -> None:
+        """Clear ``staged``, only while its Secret still holds that very document (a JSON patch
+        that tests it first): a token staged since under that key is left for its own turn."""
+        key = "/data/" + staged.key.replace("~", "~0").replace("/", "~1")
+        ops = [{"op": "test", "path": key, "value": staged.raw}, {"op": "remove", "path": key}]
+        try:
+            self._client._call(
+                "PATCH",
+                f"{self._path}/{staged.secret}",
+                ops,
+                absent=(404, 422),
+                accept=METADATA_ONLY,
+                content=JSON_PATCH,
+            )
+        except JobsError as error:
+            raise CredentialStoreError(str(error)) from None
 
 
 def namespace_of(environ: Mapping[str, str]) -> str | None:
@@ -206,29 +321,10 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
     return environ.get(NAMESPACE_ENV) or None
 
 
-def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
-    """One credential as its Secret's labels tell it: set, keys, updated_at and status,
-    `revision` when its last write gave one, the write's `generation` (none before
-    SY-DEC-031) and its `seal` (none before writes were sealed)."""
-    updated = _iso(labels.get(STAMP + name))
-    if updated is None:
-        return {"set": False, "keys": [], "updated_at": None, "status": None}
-    status = labels.get(STATUS + name) or None
-    found = {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
-    if labels.get(REVISION + name):
-        found["revision"] = labels[REVISION + name]
-    if labels.get(GENERATION + name):
-        found["generation"] = labels[GENERATION + name]
-    if seal := _seal_of(name, labels):
-        found["seal"] = seal
-    return found
-
-
-def _seal_of(name: str, labels: Mapping[str, str]) -> str | None:
-    """The seal of a credential's last write (`SEALED`): its generation, when the write put it
-    in the data too; None for a write made before writes were sealed."""
-    generation = labels.get(GENERATION + name)
-    return generation if generation and labels.get(SEALED + name) == generation else None
+def credentials_namespace(environ: Mapping[str, str]) -> str:
+    """The namespace credential values are kept in: SORTYARD_CREDENTIALS_NAMESPACE, else the
+    chart's `sortyard-credentials`."""
+    return environ.get(CREDENTIALS_NAMESPACE_ENV) or CREDENTIALS_NAMESPACE
 
 
 def _kinds() -> tuple[str, ...]:

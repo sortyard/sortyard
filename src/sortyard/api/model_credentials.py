@@ -20,9 +20,11 @@ from typing import Any
 
 from sortyard import credential_precedence as cp
 from sortyard import principals as p
-from sortyard.api.credentials import credential_access, open_store
+from sortyard.api.credentials import credential_access, query_revision, slots_of
 from sortyard.api.handlers import Reply, Request, handles, load_item, object_body
 from sortyard.api.store import ApiError, Doc, unprocessable
+from sortyard.secrets import revision as slot_revision
+from sortyard.secrets.slots import personal_name
 
 NOT_OWNER = (
     "a personal credential is its owner's alone: no role reads, uses, rotates or removes "
@@ -45,8 +47,10 @@ def _caller(req: Request) -> p.Member:
     return found
 
 
-def _shown(found: cp.Credential) -> Doc:
-    """A registered credential as answered: never a value."""
+def _shown(found: cp.Credential, conn: Any = None) -> Doc:
+    """A registered credential as answered: never a value. With its slot's revision (R3): what
+    a rotation of it gives back."""
+    row = slot_revision.current(conn, found.id) if conn is not None else None
     return {
         "id": found.id,
         "scope": found.scope,
@@ -56,6 +60,7 @@ def _shown(found: cp.Credential) -> Doc:
         "usable": not found.pending and found.revoked_at is None,
         "expires_at": None if found.expires_at is None else found.expires_at.isoformat(),
         "revoked_at": None if found.revoked_at is None else found.revoked_at.isoformat(),
+        "revision": row.revision if row is not None else None,
     }
 
 
@@ -63,11 +68,27 @@ def _shown(found: cp.Credential) -> Doc:
 def list_personal_credentials(req: Request) -> Reply:
     member = _caller(req)
     own = [
-        _shown(c)
+        _shown(c, req.conn)
         for c in cp.credentials(req.conn, req.workspace_id)
         if c.scope == cp.PERSONAL and c.owner_id == member.principal_id
     ]
-    return Reply(200, {"items": sorted(own, key=lambda c: c["id"])})
+    # The member's removed personal credentials (tombstones, R3), each with the revision a new
+    # write of it gives.
+    removed = [
+        {"id": row[0], "revision": row[1]}
+        for row in req.conn.execute(
+            "SELECT slot, revision FROM sortyard.credential_slot WHERE deleted"
+            " AND split_part(slot, '/', 3) LIKE %s ORDER BY slot",
+            [_personal_prefix(req.workspace_id, member.principal_id) + "%"],
+        ).fetchall()
+    ]
+    return Reply(200, {"items": sorted(own, key=lambda c: c["id"]), "removed": removed})
+
+
+def _personal_prefix(workspace_id: str, principal_id: str) -> str:
+    """The start every store name of ``principal_id``'s personal credentials in the workspace
+    has (`slots.personal_name`)."""
+    return personal_name(workspace_id, principal_id, "x")[:-1]
 
 
 def _target(req: Request) -> tuple[str, str, str]:
@@ -84,9 +105,18 @@ def set_personal_credential(req: Request) -> Reply:
     member = _caller(req)
     provider, kind, name = _target(req)
     body = object_body(req)
-    if set(body) != {"files"} or not isinstance(body["files"], dict):
-        raise unprocessable('the body must be {"files": {...}} and nothing else', "credential_body")
-    secrets = open_store(credential_access(req))
+    if set(body) - {"revision"} != {"files"} or not isinstance(body["files"], dict):
+        raise unprocessable(
+            'the body must be {"files": {...}} and, for a credential set or removed before,'
+            ' "revision"',
+            "credential_body",
+        )
+    # R3: a write of a slot that holds a value or was removed gives the revision it read (the
+    # listing's `revision`, or a removed one's under `removed`).
+    held = body.get("revision")
+    if "revision" in body and (not isinstance(held, int) or isinstance(held, bool) or held < 1):
+        raise unprocessable("revision must be the slot's revision, an integer", "credential_body")
+    secrets = slots_of(req, credential_access(req))
     if req.connect is None:
         raise ApiError(503, "Service Unavailable", "no database to commit to", "database")
     # set_credential commits as it goes (the row before the value): on a connection of its own.
@@ -101,8 +131,10 @@ def set_personal_credential(req: Request) -> Reply:
             name=name,
             files=body["files"],
             secrets=secrets,
+            connect=req.connect,
+            revision=held,
         )
-    return Reply(201 if added else 200, _shown(made))
+    return Reply(201 if added else 200, _shown(made, req.conn))
 
 
 @handles("removePersonalCredential")
@@ -110,8 +142,13 @@ def remove_personal_credential(req: Request) -> Reply:
     member = _caller(req)
     provider, kind, name = _target(req)
     slot = cp.slot_of(cp.PERSONAL, member.principal_id, provider, kind, name, req.workspace_id)
-    secrets = open_store(credential_access(req))
-    cp.remove_credential(req.conn, member, None, slot, secrets=secrets)
+    secrets = slots_of(req, credential_access(req))
+    # The revision the remover read (`?revision=`, R3): required while the credential holds a
+    # value, so a removal sent against an old listing never removes a value written since.
+    held = query_revision(req)
+    cp.remove_credential(
+        req.conn, member, None, slot, secrets=secrets, connect=req.connect, revision=held
+    )
     return Reply(204)
 
 

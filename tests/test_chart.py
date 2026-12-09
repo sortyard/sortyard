@@ -851,6 +851,13 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("Role", "sy-sortyard-api"),
         ("RoleBinding", "sy-sortyard-api"),
         *(("Secret", name) for name in secret_names()),
+        # The credentials namespace (R3) and the API's and the kernel's Roles there (tested in
+        # test_the_credentials_namespace_grants_the_api_and_the_kernel_secrets_there_alone).
+        ("Namespace", "sortyard-credentials"),
+        ("Role", "sy-sortyard-api-credentials"),
+        ("RoleBinding", "sy-sortyard-api-credentials"),
+        ("Role", "sy-sortyard-kernel-credentials"),
+        ("RoleBinding", "sy-sortyard-kernel-credentials"),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -1410,10 +1417,15 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
             {"kind": "ServiceAccount", "name": "sy-sortyard-kernel", "namespace": NAMESPACE}
         ]
         kinds = [d["kind"] for d in docs]
-        # The kernel's Role, and the API's for the credential Secrets (tested on its own).
-        roles = sorted(d["metadata"]["name"] for d in by_kind(docs, "Role"))
+        # The kernel's Role, and the API's for the credential Secrets (tested on its own); and
+        # their Roles in the credentials namespace (R3, tested on their own).
+        roles = sorted(
+            d["metadata"]["name"]
+            for d in by_kind(docs, "Role")
+            if d["metadata"]["namespace"] != "sortyard-credentials"
+        )
         assert roles == ["sy-sortyard-api", "sy-sortyard-kernel"]
-        assert kinds.count("RoleBinding") == 2
+        assert kinds.count("RoleBinding") == 4
         assert not {"ClusterRole", "ClusterRoleBinding"} & set(kinds)
         deploy = named(docs, "Deployment", "sy-sortyard-kernel")
         env = env_of(container_of(deploy, "kernel"))
@@ -1638,10 +1650,53 @@ def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib
                 client = KubeJobs(cluster.url, str(namespace_of(env)), token=lambda: cluster.token)
                 return KubernetesCredentialStore(client, environ=env)
 
-            store(started["api"]).put("byos/codex/default", {"auth.json": b'{"k": 1}'})
+            # Each value a Secret of its own in the credentials namespace (R3), which both
+            # are given.
+            assert {env["SORTYARD_CREDENTIALS_NAMESPACE"] for env in started.values()} == {
+                cluster.credentials_namespace
+            }
+            ref = "sortyard-credential-v-0123456789abcdef01234567"
+            store(started["api"]).create(ref, "byos/codex/default", {"auth.json": b'{"k": 1}'})
             assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
-            assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
+            assert store(started["kernel"]).fetch(ref) == {"auth.json": b'{"k": 1}'}
             assert cluster.violations == []
+
+
+def test_the_credentials_namespace_grants_the_api_and_the_kernel_secrets_there_alone(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R3: each credential value is a Secret of its own in the credentials namespace, which the
+    chart makes (kept on uninstall); the API and the kernel each get create, get and delete on
+    Secrets there and nothing else, bound to their own service accounts. An estate that makes
+    the namespace itself turns createNamespace off; with the kernel off and no kubernetes store,
+    none of it renders."""
+    docs = render(*kernel_values(tmp_path))
+    on = keyed(docs)
+    space = on[("Namespace", "sortyard-credentials")]
+    assert space["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    for who in ("api", "kernel"):
+        role = on[("Role", f"sy-sortyard-{who}-credentials")]
+        assert role["metadata"]["namespace"] == "sortyard-credentials"
+        assert role["rules"] == [
+            {"apiGroups": [""], "resources": ["secrets"], "verbs": ["create", "get", "delete"]}
+        ]
+        binding = on[("RoleBinding", f"sy-sortyard-{who}-credentials")]
+        assert binding["metadata"]["namespace"] == "sortyard-credentials"
+        assert binding["roleRef"]["name"] == f"sy-sortyard-{who}-credentials"
+        assert binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": f"sy-sortyard-{who}", "namespace": NAMESPACE}
+        ]
+    # Nothing else is granted in that namespace, and no other Role names it.
+    assert sorted(
+        name
+        for (kind, name), d in on.items()
+        if kind in ("Role", "RoleBinding")
+        and d["metadata"].get("namespace") == "sortyard-credentials"
+    ) == sorted(f"sy-sortyard-{w}-credentials" for w in ("api", "api", "kernel", "kernel"))
+    made = keyed(render(*kernel_values(tmp_path, credentials={"createNamespace": False})))
+    assert ("Namespace", "sortyard-credentials") not in made
+    assert ("Role", "sy-sortyard-kernel-credentials") in made
+    assert not [k for k in keyed(render(*RELEASE)) if k[0] in ("Namespace", "Role")]
 
 
 def test_worker_providers_render_and_an_install_without_them_renders_the_same_manifests(
@@ -1760,7 +1815,7 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     tmp_path: pathlib.Path,
 ) -> None:
     """With kernel.signIn.image: the channel Secret, the sign-in Job's service account whose
-    Role reaches only the channel (get, patch) and the Claude credential (patch), the API's
+    Role reaches only the channel (get, patch) and the staging Secret (patch), the API's
     Role on the channel too (and still no Job rights), and the kernel told the image and the
     account. Without it: none of that."""
     for namespace in ("", "lanes"):
@@ -1785,10 +1840,20 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
             {
                 "apiGroups": [""],
                 "resources": ["secrets"],
-                "resourceNames": ["sortyard-credential-byos-claude"],
+                "resourceNames": ["sortyard-sign-in-claude-staged"],
                 "verbs": ["patch"],
             },
         ]
+        # The Job stages its token apart from every credential Secret (R3): no credential
+        # Secret is any rule's.
+        assert not [
+            name
+            for rule in role["rules"]
+            for name in rule["resourceNames"]
+            if name.startswith("sortyard-credential-")
+        ]
+        staging = on[("Secret", "sortyard-sign-in-claude-staged")]
+        assert staging["metadata"]["namespace"] == where and "data" not in staging
         binding = on[("RoleBinding", "sy-sortyard-sign-in")]
         assert binding["subjects"] == [
             {"kind": "ServiceAccount", "name": "sy-sortyard-sign-in", "namespace": where}
