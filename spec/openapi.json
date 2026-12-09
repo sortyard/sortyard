@@ -4,7 +4,7 @@
     "title": "Sortyard API",
     "version": "0.1.0-phase0",
     "summary": "The one door the operator console, agents (MCP) and the conductor all use.",
-    "description": "Sortyard API, Phase 0 (design draft §4, §7). Resource shapes are the frozen §3 JSON Schemas beside this file, referenced, never re-declared. Every operation names the roles that may invoke it in `x-sortyard-roles` and as alternative `security` requirements; agent-invocable operations are exposed as MCP tools named by `x-sortyard-mcp-tool`. An operation the API service does not yet route is marked `x-sortyard-status: design`: its shape and roles are the design, and the service answers a call to it with HTTP 404 and the JSON body `{\"error\": \"not_found\"}`, as for any path it does not route. Every other operation is implemented, in src/sortyard/api/permissions.py, and spec/test_openapi.py and tests/test_api_contract.py hold the two sets to each other. The permission matrix is summarised in PERMISSIONS.md; open questions are recorded in NOTES.md. Every mutation writes an AuditLog entry and ledger Events.",
+    "description": "Sortyard API, Phase 0 (design draft \u00a74, \u00a77). Resource shapes are the frozen \u00a73 JSON Schemas beside this file, referenced, never re-declared. Every operation names the roles that may invoke it in `x-sortyard-roles` and as alternative `security` requirements; agent-invocable operations are exposed as MCP tools named by `x-sortyard-mcp-tool`. An operation the API service does not yet route is marked `x-sortyard-status: design`: its shape and roles are the design, and the service answers a call to it with HTTP 404 and the JSON body `{\"error\": \"not_found\"}`, as for any path it does not route. Every other operation is implemented, in src/sortyard/api/permissions.py, and spec/test_openapi.py and tests/test_api_contract.py hold the two sets to each other. The permission matrix is summarised in PERMISSIONS.md; open questions are recorded in NOTES.md. Every mutation writes an AuditLog entry and ledger Events.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -25,35 +25,35 @@
   "tags": [
     {
       "name": "Admin",
-      "description": "Installation, workspaces, operators, role bindings, tokens, secrets references, credential custody, integrator configuration, audit log (§3.1, §3.7a, §3.9)."
+      "description": "Installation, workspaces, operators, role bindings, tokens, secrets references, credential custody, integrator configuration, audit log (\u00a73.1, \u00a73.7a, \u00a73.9)."
     },
     {
       "name": "Work",
-      "description": "Projects, repos, tasks, milestones, sequencing and decisions (§3.2, §3.3, §3.3a, §3.5)."
+      "description": "Projects, repos, tasks, milestones, sequencing and decisions (\u00a73.2, \u00a73.3, \u00a73.3a, \u00a73.5)."
     },
     {
       "name": "Evidence",
-      "description": "Event ledger, decision log, pickup preview, evals, alerts and throughput windows (§3.8, §6)."
+      "description": "Event ledger, decision log, pickup preview, evals, alerts and throughput windows (\u00a73.8, \u00a76)."
     },
     {
       "name": "Pipeline",
-      "description": "Chains, stage runs, escalations, execution bindings, self-heal, mirrors and the shipping leg (§3.3, §3.7, §3.7a, §3.7b, §3.8)."
+      "description": "Chains, stage runs, escalations, execution bindings, self-heal, mirrors and the shipping leg (\u00a73.3, \u00a73.7, \u00a73.7a, \u00a73.7b, \u00a73.8)."
     },
     {
       "name": "Definitions",
-      "description": "Versioned definitions materialised from git (§5.1): archetypes, workflows, roles, context recipes, agents, evals, scorecard batteries."
+      "description": "Versioned definitions materialised from git (\u00a75.1): archetypes, workflows, roles, context recipes, agents, evals, scorecard batteries."
     },
     {
       "name": "Policies",
-      "description": "Policy, PrioritizationPolicy and SequencingPolicy definitions (§3.5, §3.6)."
+      "description": "Policy, PrioritizationPolicy and SequencingPolicy definitions (\u00a73.5, \u00a73.6)."
     },
     {
       "name": "Extensions",
-      "description": "The extension registry: skills, integrations, sensors and packs (§3.7a)."
+      "description": "The extension registry: skills, integrations, sensors and packs (\u00a73.7a)."
     },
     {
       "name": "Tuning",
-      "description": "Live-editable lanes and conductor configuration (§3.4, §5.3)."
+      "description": "Live-editable lanes and conductor configuration (\u00a73.4, \u00a75.3)."
     }
   ],
   "paths": {
@@ -1090,7 +1090,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Projects pin an archetype version and inherit updates explicitly: diff + accept (§3.2).",
+        "description": "Projects pin an archetype version and inherit updates explicitly: diff + accept (\u00a73.2).",
         "requestBody": {
           "required": true,
           "content": {
@@ -1661,7 +1661,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Only `backlog` or `todo` are accepted as the initial state (409 otherwise). A sensor token may create only `origin: sensor` tasks in its own project; a grooming token only `origin: grooming`. No token may hold both task.create and task.claim (§7).",
+        "description": "Only `backlog` or `todo` are accepted as the initial state (409 otherwise). A sensor token may create only `origin: sensor` tasks in its own project; a grooming token only `origin: grooming`. No token may hold both task.create and task.claim (\u00a77).",
         "requestBody": {
           "required": true,
           "content": {
@@ -1905,11 +1905,11 @@
       ],
       "post": {
         "operationId": "markTaskReady",
-        "summary": "Mark a groomed Task todo (backlog → todo)",
+        "summary": "Mark a groomed Task todo (backlog \u2192 todo)",
         "tags": [
           "Work"
         ],
-        "description": "Refused with 409 unless the task is schedulable from its recorded state alone (§3.5).",
+        "description": "Refused with 409 unless the task is schedulable from its recorded state alone (\u00a73.5).",
         "responses": {
           "200": {
             "description": "OK",
@@ -1981,11 +1981,11 @@
       ],
       "post": {
         "operationId": "claimTask",
-        "summary": "Claim a Task for a lane (todo → claimed)",
+        "summary": "Claim a Task for a lane (todo \u2192 claimed)",
         "tags": [
           "Work"
         ],
-        "description": "Creates the task's Chain pinned to the current workflow version. Refused with 409 when the binding is unbound (§3.7b) or the lane is full. The claim is written to the DecisionLog with its inputs.",
+        "description": "Creates the task's Chain pinned to the current workflow version. Refused with 409 when the binding is unbound (\u00a73.7b) or the lane is full. The claim is written to the DecisionLog with its inputs.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2074,7 +2074,7 @@
       ],
       "post": {
         "operationId": "advanceTask",
-        "summary": "Advance a claimed Task (claimed → in_progress → in_review → merging → done)",
+        "summary": "Advance a claimed Task (claimed \u2192 in_progress \u2192 in_review \u2192 merging \u2192 done)",
         "tags": [
           "Work"
         ],
@@ -2175,7 +2175,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Hand-back is a decision, not a defect (§3.3); the task loses eligibility and gains a SelfHeal (§3.8).",
+        "description": "Hand-back is a decision, not a defect (\u00a73.3); the task loses eligibility and gains a SelfHeal (\u00a73.8).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2575,7 +2575,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Returns a claimed, blocked or handed-back task to todo; releases its lane slot (§6 view 3).",
+        "description": "Returns a claimed, blocked or handed-back task to todo; releases its lane slot (\u00a76 view 3).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2671,7 +2671,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A drag within a milestone rewrites its sequence; across milestones it moves the task and appends it (§6 view 1). Priority tier is never changed here. Records a SequenceChange; the Pickup Preview re-derives immediately (§3.3a).",
+        "description": "A drag within a milestone rewrites its sequence; across milestones it moves the task and appends it (\u00a76 view 1). Priority tier is never changed here. Records a SequenceChange; the Pickup Preview re-derives immediately (\u00a73.3a).",
         "requestBody": {
           "required": true,
           "content": {
@@ -3593,7 +3593,7 @@
       "post": {
         "operationId": "createDecision",
         "summary": "Create a Decision",
-        "description": "Creates an open Decision. The body must have `state: open` and no resolution fields (`DecisionCreate`); an answered or defaulted Decision cannot be created, so the conductor cannot bypass the operator-only answer (§7). Refused with 422.",
+        "description": "Creates an open Decision. The body must have `state: open` and no resolution fields (`DecisionCreate`); an answered or defaulted Decision cannot be created, so the conductor cannot bypass the operator-only answer (\u00a77). Refused with 422.",
         "tags": [
           "Work"
         ],
@@ -3857,7 +3857,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Refused with 409 before `decide_by` or when already resolved (§3.3 no-tap doctrine).",
+        "description": "Refused with 409 before `decide_by` or when already resolved (\u00a73.3 no-tap doctrine).",
         "responses": {
           "200": {
             "description": "OK",
@@ -4630,7 +4630,7 @@
         "tags": [
           "Pipeline"
         ],
-        "description": "A build-worker token reads only the packet of the stage run it was issued for (§7).",
+        "description": "A build-worker token reads only the packet of the stage run it was issued for (\u00a77).",
         "responses": {
           "200": {
             "description": "OK",
@@ -4709,7 +4709,7 @@
         "tags": [
           "Pipeline"
         ],
-        "description": "A build-worker token submits only the result of the stage run it was issued for, once (§7). Workers never push: outputs are branch/patch refs in their clone.",
+        "description": "A build-worker token submits only the result of the stage run it was issued for, once (\u00a77). Workers never push: outputs are branch/patch refs in their clone.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5331,7 +5331,7 @@
         "tags": [
           "Pipeline"
         ],
-        "description": "Recorded by the conductor on every pass, before it may claim (§3.7b).",
+        "description": "Recorded by the conductor on every pass, before it may claim (\u00a73.7b).",
         "requestBody": {
           "required": true,
           "content": {
@@ -5745,7 +5745,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A non-frontier model run must stop with `stopped_non_frontier` and a mismatch report (§3.5).",
+        "description": "A non-frontier model run must stop with `stopped_non_frontier` and a mismatch report (\u00a73.5).",
         "requestBody": {
           "required": true,
           "content": {
@@ -6262,7 +6262,7 @@
         "tags": [
           "Evidence"
         ],
-        "description": "A sensor token files findings only in its own project (§7).",
+        "description": "A sensor token files findings only in its own project (\u00a77).",
         "requestBody": {
           "required": true,
           "content": {
@@ -6841,7 +6841,7 @@
         "tags": [
           "Evidence"
         ],
-        "description": "Queued; the EvalRun is recorded by the Eval Runner on observed evidence only. One heavy eval at a time per host; when the eval cannot run its absent-state applies and the verdict is `absent`, never `fail` (§3.8).",
+        "description": "Queued; the EvalRun is recorded by the Eval Runner on observed evidence only. One heavy eval at a time per host; when the eval cannot run its absent-state applies and the verdict is `absent`, never `fail` (\u00a73.8).",
         "requestBody": {
           "required": true,
           "content": {
@@ -7454,7 +7454,7 @@
         "tags": [
           "Evidence"
         ],
-        "description": "Every claim / skip / hand-back / merge / stall with the inputs it computed from (§3.8).",
+        "description": "Every claim / skip / hand-back / merge / stall with the inputs it computed from (\u00a73.8).",
         "parameters": [
           {
             "name": "task_id",
@@ -7648,28 +7648,30 @@
       ],
       "get": {
         "operationId": "getPickupPreview",
-        "x-sortyard-status": "design",
-        "summary": "Pickup Preview: what will be claimed next, and why",
+        "summary": "Pickup Preview: what a project's lanes will grant next, and why each queued item waits",
         "tags": [
-          "Evidence"
+          "Work"
         ],
-        "description": "The derivability view (§6 view 2, §3.5): the current queue in computed order with per-item reason codes and execution-binding state, plus a simulation of the next claims. Derived from the same inputs the conductor's next pass uses.",
+        "description": "The pickup preview (owner intent I96, DESIGN \u00a76 view 2), read from the kernel's own records: the queue, the lane slot grants and the lanes this deployment runs. `queue` is every queued item of the project that holds no slot, in the project queue's order (getProjectQueue's: link order, a blocker before what it blocks), each with one reason code: `eligible` (its blockers are merged and its lane has a free slot), `held-dependency` (a blocked_by item not yet merged, named in `blockers`), `held-ended-blocker` (a blocked_by item that ended unmerged, e.g. withdrawn, named in `blockers`; only a person relinking or withdrawing the item clears it), `lane-full` (its blockers are merged but every slot of its lane is held), or `lane-not-run` (its lane is not one this deployment runs). `slots` is the project's items holding a slot, with their states. `next_claims` is the first `claims` eligible items in the order the scheduler grants them slots as the observer's passes ask, every lane shown together (each lane's order held-first, then admission order; a pass asks in admission order; `sortyard.kernel.scheduler.ranking` and `grant_order`), computed by the scheduler's own ordering; an eligible item past its lane's free slots is not in it. All of it is read from one snapshot of the database. Another project's items never appear: a blocker in another project counts in its item's reason and is not named, and another project's items count in a lane's `free` only. `lane_id` narrows the preview to one lane (404 for a lane this deployment does not run). A malformed or empty parameter (`project_id` not an id, `claims=`, `lane_id=`) is refused with 400. The preview writes nothing.",
         "parameters": [
           {
             "name": "project_id",
             "in": "query",
-            "required": false,
+            "required": true,
             "schema": {
-              "$ref": "task.schema.json#/properties/project_id"
-            }
+              "$ref": "common.schema.json#/$defs/id"
+            },
+            "description": "The project previewed."
           },
           {
             "name": "lane_id",
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "task.schema.json#/properties/lane_id"
-            }
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Only this lane (a lane file's `lane`)."
           },
           {
             "name": "claims",
@@ -7678,11 +7680,10 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
-              "description": "Length of the next-claims simulation; defaults to ConductorConfig `pickup_preview_length`.",
-              "x-sortyard-api-defined": true
+              "maximum": 50,
+              "default": 10
             },
-            "description": "Length of the next-claims simulation."
+            "description": "How many next claims to give: 1 to 50, 10 when absent."
           }
         ],
         "responses": {
@@ -8232,7 +8233,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8255,7 +8256,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8480,7 +8481,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8503,7 +8504,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8728,7 +8729,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8751,7 +8752,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8976,7 +8977,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8999,7 +9000,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9222,7 +9223,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9245,7 +9246,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9468,7 +9469,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9491,7 +9492,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9644,7 +9645,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Changes nothing (§6 view 7).",
+        "description": "Changes nothing (\u00a76 view 7).",
         "requestBody": {
           "required": true,
           "content": {
@@ -9815,7 +9816,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9838,7 +9839,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10074,7 +10075,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10097,7 +10098,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10333,7 +10334,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10356,7 +10357,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10592,7 +10593,7 @@
         "tags": [
           "Policies"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10615,7 +10616,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10846,7 +10847,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10869,7 +10870,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11094,7 +11095,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11117,7 +11118,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11436,7 +11437,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11459,7 +11460,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11684,7 +11685,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11707,7 +11708,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11932,7 +11933,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11955,7 +11956,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12180,7 +12181,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12203,7 +12204,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12616,7 +12617,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12639,7 +12640,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -12864,7 +12865,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12887,7 +12888,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13112,7 +13113,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -13135,7 +13136,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13360,7 +13361,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (\u00a75.1a). Refused with 409 while the sync controller reports `definitions: stale` (\u00a75.1b): the system keeps running on the last materialised versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -13383,7 +13384,7 @@
             }
           },
           "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
+            "description": "Git mode (\u00a75.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13760,7 +13761,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "RFC 7396 JSON merge patch over a Lane. The merged result must validate against lane.schema.json or the request is refused with 422. Effective on the next conductor decision; audit-logged (§5.3).",
+          "description": "RFC 7396 JSON merge patch over a Lane. The merged result must validate against lane.schema.json or the request is refused with 422. Effective on the next conductor decision; audit-logged (\u00a75.3).",
           "content": {
             "application/merge-patch+json": {
               "schema": {
@@ -13932,7 +13933,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "RFC 7396 JSON merge patch over a ConductorConfig. The merged result must validate against conductor-config.schema.json or the request is refused with 422. Effective on the next conductor decision; audit-logged (§5.3).",
+          "description": "RFC 7396 JSON merge patch over a ConductorConfig. The merged result must validate against conductor-config.schema.json or the request is refused with 422. Effective on the next conductor decision; audit-logged (\u00a75.3).",
           "content": {
             "application/merge-patch+json": {
               "schema": {
@@ -14083,7 +14084,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Store custody of a GitHub write credential requires an approval Decision (§3.7a).",
+        "description": "Store custody of a GitHub write credential requires an approval Decision (\u00a73.7a).",
         "requestBody": {
           "required": true,
           "content": {
@@ -14615,7 +14616,7 @@
         "tags": [
           "Pipeline"
         ],
-        "description": "The Integrator lands only behind its fence: proof receipt passed for the exact (base, candidate) pair, verify approval of the exact head, tree identity asserted (§3.7a). The landing is recorded as ledger Events.",
+        "description": "The Integrator lands only behind its fence: proof receipt passed for the exact (base, candidate) pair, verify approval of the exact head, tree identity asserted (\u00a73.7a). The landing is recorded as ledger Events.",
         "requestBody": {
           "required": true,
           "content": {
@@ -14781,7 +14782,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "References, scopes and rotation state only; values never transit this API (§3.7a).",
+        "description": "References, scopes and rotation state only; values never transit this API (\u00a73.7a).",
         "requestBody": {
           "required": true,
           "content": {
@@ -15604,7 +15605,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Only for an `agent-service-account` RoleBinding. The permission set is the agent role's column of the matrix (PERMISSIONS.md). Issuance refuses (422) any token whose permissions would include both task creation and claiming — the queue-poisoning vector (§7).",
+        "description": "Only for an `agent-service-account` RoleBinding. The permission set is the agent role's column of the matrix (PERMISSIONS.md). Issuance refuses (422) any token whose permissions would include both task creation and claiming \u2014 the queue-poisoning vector (\u00a77).",
         "requestBody": {
           "required": true,
           "content": {
@@ -15614,7 +15615,7 @@
                 "properties": {
                   "agent_role": {
                     "$ref": "#/components/schemas/AgentRole",
-                    "description": "The §7 agent role the token carries.",
+                    "description": "The \u00a77 agent role the token carries.",
                     "x-sortyard-api-defined": true
                   },
                   "project_id": {
@@ -21601,7 +21602,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights ∩ identity_rights`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights \u2229 identity_rights`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23318,12 +23319,12 @@
       "operatorSession": {
         "type": "openIdConnect",
         "openIdConnectUrl": "https://sortyard.internal/.well-known/openid-configuration",
-        "description": "Human operators via the installation's OIDC provider (§3.1). The listed role is the operator's RoleBinding role: admin, operator, viewer or filer (§3.9); a filer files backlog entries and reads, and nothing else."
+        "description": "Human operators via the installation's OIDC provider (\u00a73.1). The listed role is the operator's RoleBinding role: admin, operator, viewer or filer (\u00a73.9); a filer files backlog entries and reads, and nothing else."
       },
       "serviceAccountToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Scoped service-account token issued per agent role (§7): conductor, build-worker, sensor or grooming-agent. The listed role is the token's agent role."
+        "description": "Scoped service-account token issued per agent role (\u00a77): conductor, build-worker, sensor or grooming-agent. The listed role is the token's agent role."
       },
       "inviteeAssertion": {
         "type": "http",
@@ -23339,7 +23340,7 @@
         "schema": {
           "$ref": "common.schema.json#/$defs/id"
         },
-        "description": "Tenancy boundary (§3.1)."
+        "description": "Tenancy boundary (\u00a73.1)."
       },
       "cursor": {
         "name": "cursor",
@@ -23403,7 +23404,7 @@
         "description": "Cursor of the next page; null on the last page."
       },
       "DecisionCreate": {
-        "description": "Create input for a Decision (§3.3, §7). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
+        "description": "Create input for a Decision (\u00a73.3, \u00a77). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
         "allOf": [
           {
             "$ref": "decision.schema.json"
@@ -23446,7 +23447,7 @@
           "sensor",
           "grooming-agent"
         ],
-        "description": "§7 agent roles of agent-service-account RoleBindings."
+        "description": "\u00a77 agent roles of agent-service-account RoleBindings."
       },
       "ServiceAccountToken": {
         "type": "object",
@@ -23499,7 +23500,7 @@
           "packet_hash",
           "items"
         ],
-        "description": "An assembled context packet (§3.7a): content-hashed, in recipe order.",
+        "description": "An assembled context packet (\u00a73.7a): content-hashed, in recipe order.",
         "properties": {
           "packet_hash": {
             "$ref": "common.schema.json#/$defs/content_hash"
@@ -23567,68 +23568,178 @@
       },
       "PickupPreview": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
+          "project_id",
+          "lane_id",
           "computed_at",
+          "lanes",
           "queue",
-          "next_claims",
-          "inputs"
+          "slots",
+          "next_claims"
         ],
         "properties": {
-          "computed_at": {
-            "$ref": "common.schema.json#/$defs/timestamp"
+          "project_id": {
+            "$ref": "common.schema.json#/$defs/id"
           },
-          "inputs": {
-            "$ref": "decision-log.schema.json#/properties/inputs"
+          "lane_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The lane asked for, or null for every lane."
+          },
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lanes": {
+            "type": "array",
+            "description": "Each lane shown, with its slot count and how many no item holds (any project's).",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "lane",
+                "slots",
+                "free"
+              ],
+              "properties": {
+                "lane": {
+                  "type": "string"
+                },
+                "slots": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "free": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
           },
           "queue": {
             "type": "array",
-            "description": "Every visible task in computed order — ineligible ones included (HARNESS-238).",
+            "description": "The project's queued items holding no slot, in queue order.",
             "items": {
               "$ref": "#/components/schemas/PickupPreviewItem"
             }
           },
+          "slots": {
+            "type": "array",
+            "description": "The project's items holding a slot, in grant order.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "item_id",
+                "title",
+                "lane",
+                "state",
+                "state_kind",
+                "granted_at"
+              ],
+              "properties": {
+                "item_id": {
+                  "$ref": "common.schema.json#/$defs/id"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "lane": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state_kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "granted_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          },
           "next_claims": {
             "type": "array",
-            "description": "Simulation of the next claims, in order.",
+            "description": "The next eligible items in the order the scheduler grants them slots, at most `claims`.",
             "items": {
-              "$ref": "#/components/schemas/PickupPreviewItem"
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "item_id",
+                "lane"
+              ],
+              "properties": {
+                "item_id": {
+                  "$ref": "common.schema.json#/$defs/id"
+                },
+                "lane": {
+                  "type": "string"
+                }
+              }
             }
           }
         }
       },
       "PickupPreviewItem": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
-          "task_id",
+          "item_id",
+          "title",
+          "lane",
+          "state",
           "position",
-          "eligible",
-          "reason_codes"
+          "reason",
+          "blockers"
         ],
         "properties": {
-          "task_id": {
-            "$ref": "common.schema.json#/$defs/ref"
+          "item_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "title": {
+            "type": "string"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its queue state, or null for an item whose workflow has not recorded its first state."
           },
           "position": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Its place in the queue shown, from 0."
           },
-          "eligible": {
-            "type": "boolean"
+          "reason": {
+            "enum": [
+              "eligible",
+              "held-dependency",
+              "held-ended-blocker",
+              "lane-full",
+              "lane-not-run"
+            ]
           },
-          "reason_codes": {
-            "$ref": "decision-log.schema.json#/properties/reason_codes"
-          },
-          "lane_id": {
-            "$ref": "common.schema.json#/$defs/ref"
-          },
-          "execution_binding_id": {
-            "$ref": "common.schema.json#/$defs/ref"
-          },
-          "binding_state": {
-            "$ref": "execution-binding.schema.json#/properties/state"
-          },
-          "unbound_reasons": {
-            "$ref": "execution-binding.schema.json#/properties/unbound_reasons"
+          "blockers": {
+            "type": "array",
+            "description": "For `held-dependency` and `held-ended-blocker`: the blockers of the project that hold it.",
+            "items": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
           }
         }
       },
@@ -24088,7 +24199,7 @@
         }
       },
       "ActingIdentity": {
-        "description": "An acting identity (digital twin, agent) of one principal. What it may do is `principal_rights ∩ rights`, computed at each check.",
+        "description": "An acting identity (digital twin, agent) of one principal. What it may do is `principal_rights \u2229 rights`, computed at each check.",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -24470,7 +24581,7 @@
         }
       },
       "Unprocessable": {
-        "description": "The object does not validate against its §3 schema.",
+        "description": "The object does not validate against its \u00a73 schema.",
         "content": {
           "application/problem+json": {
             "schema": {

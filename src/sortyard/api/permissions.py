@@ -80,6 +80,14 @@ _OPERATIONS = [
         "/projects/{project_id}/asks",
         "admin operator viewer conductor grooming-agent",
     ),
+    # The pickup preview (I96): what the scheduler grants next in a project, and why each
+    # queued item waits. A read; the project is a query parameter.
+    _op(
+        "getPickupPreview",
+        "GET",
+        "/pickup-preview",
+        "admin operator viewer conductor grooming-agent",
+    ),
     _op(
         "listItems",
         "GET",

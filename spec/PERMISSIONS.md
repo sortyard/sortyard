@@ -103,7 +103,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getEvent` | GET | `/v1/workspaces/{workspace_id}/events/{seq}` | design | `get_event` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listDecisionLog` | GET | `/v1/workspaces/{workspace_id}/decision-log` | implemented | `read_decision_log` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `getDecisionLogEntry` | GET | `/v1/workspaces/{workspace_id}/decision-log/{decision_log_id}` | implemented | `get_decision_log_entry` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
-| `getPickupPreview` | GET | `/v1/workspaces/{workspace_id}/pickup-preview` | design | `get_pickup_preview` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
+| `getPickupPreview` | GET | `/v1/workspaces/{workspace_id}/pickup-preview` | implemented | `get_pickup_preview` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `listAuditLog` | GET | `/v1/workspaces/{workspace_id}/audit-log` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `getAuditLogEntry` | GET | `/v1/workspaces/{workspace_id}/audit-log/{audit_log_id}` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `listMirrors` | GET | `/v1/workspaces/{workspace_id}/mirrors` | design | `list_mirrors` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
