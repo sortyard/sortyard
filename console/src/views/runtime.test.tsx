@@ -847,31 +847,58 @@ describe("the built-in delivery view", () => {
     item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
     dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
   });
-  const MERGED = [
+  // Every stay of the project, as the ledger keeps them: a stay not yet left has left_at null,
+  // and a terminal (merged) stay is never left. listRuns filters these as the API does: state=
+  // keeps one state, open=true keeps every stay with left_at null (merged ones included), newest first.
+  const STAYS = [
+    stay({ item_id: "SHIP-1", title: "Shipped change", sequence: 1, entered_at: "2026-12-08T08:00:00Z", left_at: "2026-12-08T10:00:00Z" }),
     stay({ item_id: "SHIP-1", title: "Shipped change", sequence: 3, state: "merged", state_kind: "terminal", owner: null, entered_at: "2026-12-08T10:00:00Z" }),
     stay({ item_id: "SHIP-2", title: "Another shipped change", sequence: 4, state: "merged", state_kind: "terminal", owner: null, entered_at: "2026-12-07T09:00:00Z" }),
+    stay({ item_id: "BUILD-7", title: "Being built", sequence: 1, entered_at: "2026-12-09T00:00:00Z", left_at: "2026-12-09T01:00:00Z" }),
+    stay({ item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 1, entered_at: "2026-12-09T01:00:00Z" }),
   ];
-  const OPEN = [stay({ item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 1, entered_at: "2026-12-09T01:00:00Z" })];
+  // getItemThroughput's daily list always holds each of the window's 14 days, zero counts included.
   const daily = (merged: Record<string, number>) =>
     Array.from({ length: 14 }, (_, i) => {
       const date = `2026-12-${String(i + 1).padStart(2, "0")}`;
       return { date, merged: merged[date] ?? 0, withdrawn: 0, escalations: 0, merge_hours_median: null, merge_hours_p90: null };
     });
-  function mockDelivery(merged: unknown[], open: unknown[], days: unknown[]) {
-    return mockApi(DELIVERY_VIEW, (u) => {
+  type Stay = ReturnType<typeof stay>;
+  function mockDelivery(stays: Stay[], days: unknown[]) {
+    // Each binding read the mock answers, by its URL: the test waits for every one of them to be
+    // answered and read before it looks at what they rendered.
+    const answered: Promise<unknown>[] = [];
+    const reply = (body: unknown, status = 200) => {
+      const r = Response.json(body, { status });
+      answered.push(r.clone().text());
+      return r;
+    };
+    const newest = (rs: Stay[]) => [...rs].sort((x, y) => String(y.entered_at).localeCompare(String(x.entered_at)));
+    const fn = mockApi(DELIVERY_VIEW, (u) => {
       if (u === "/v1/workspaces/ws-1/views/delivery") return Response.json(DELIVERY_VIEW);
       const url = new URL(u, "http://x");
       const q = url.searchParams;
       if (url.pathname === "/v1/workspaces/ws-1/item-throughput") {
-        if (q.get("project_id") !== "p1" || q.get("days") !== "14") return Response.json({ detail: "not the view's read" }, { status: 403 });
-        return Response.json({ project_id: "p1", days: 14, window_start: "2026-12-01T00:00:00+00:00", computed_at: "2026-12-14T12:00:00+00:00", window: { merged: 0, merge_hours_median: null, merge_hours_p90: null }, daily: days, hours_by_state: {}, oldest_open: {} });
+        if (q.get("project_id") !== "p1" || q.get("days") !== "14") return reply({ detail: "not the view's read" }, 403);
+        return reply({ project_id: "p1", days: 14, window_start: "2026-12-01T00:00:00+00:00", computed_at: "2026-12-14T12:00:00+00:00", window: { merged: 0, merge_hours_median: null, merge_hours_p90: null }, daily: days, hours_by_state: {}, oldest_open: {} });
       }
       if (url.pathname !== "/v1/workspaces/ws-1/runs") return undefined;
-      if (q.get("project_id") !== "p1") return Response.json({ detail: "wrong project" }, { status: 403 });
-      if (q.get("state") === "merged") return Response.json({ items: merged, next_cursor: null });
-      if (q.get("open") === "true") return Response.json({ items: open, next_cursor: null });
-      return undefined;
+      if (q.get("project_id") !== "p1") return reply({ detail: "wrong project" }, 403);
+      const state = q.get("state");
+      const open = q.get("open");
+      const items = stays.filter((s) => (state === null || s.state === state) && (open === null || (s.left_at === null) === (open === "true")));
+      return reply({ items: newest(items), next_cursor: null });
     });
+    // Resolves once all three binding reads were answered, their bodies read and the console's
+    // handling of them flushed.
+    const settled = async () => {
+      await waitFor(() => expect(answered).toHaveLength(3));
+      await act(async () => {
+        await Promise.all(answered);
+        for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+    return { fn, settled };
   }
   const cellsOf = (table: HTMLElement, header: string) => {
     const heads = within(table).getAllByRole("columnheader").map((h) => h.textContent ?? "");
@@ -884,7 +911,7 @@ describe("the built-in delivery view", () => {
   };
 
   test("/delivery/{project_id} renders the merged items, the open stays and merges per day, rows linking to their items", async () => {
-    const fn = mockDelivery(MERGED, OPEN, daily({ "2026-12-07": 1, "2026-12-08": 1 }));
+    const { fn, settled } = mockDelivery(STAYS, daily({ "2026-12-07": 1, "2026-12-08": 1 }));
     history.replaceState(null, "", "/console/delivery/p1");
     const { container } = render(<App />);
     expect(await screen.findByText("Merged items")).toBeTruthy();
@@ -895,17 +922,19 @@ describe("the built-in delivery view", () => {
       expect(within(t[1]).getByText("BUILD-7")).toBeTruthy();
       return t;
     });
+    await settled();
     const [merged, open] = tables;
     expect(cellsOf(merged, "Item")).toEqual(["SHIP-1", "SHIP-2"]);
     expect(cellsOf(merged, "Title")).toEqual(["Shipped change", "Another shipped change"]);
     expect(cellsOf(merged, "State")).toEqual(["merged", "merged"]);
     expect(cellsOf(merged, "Merged at")).toEqual(["2026-12-08T10:00:00Z", "2026-12-07T09:00:00Z"]);
-    expect(cellsOf(open, "Item")).toEqual(["BUILD-7"]);
-    expect(cellsOf(open, "Title")).toEqual(["Being built"]);
-    expect(cellsOf(open, "State")).toEqual(["building"]);
-    expect(cellsOf(open, "Entered")).toEqual(["2026-12-09T01:00:00Z"]);
+    // Open stays: every stay not yet left, the merged ones included, newest first.
+    expect(cellsOf(open, "Item")).toEqual(["BUILD-7", "SHIP-1", "SHIP-2"]);
+    expect(cellsOf(open, "Title")).toEqual(["Being built", "Shipped change", "Another shipped change"]);
+    expect(cellsOf(open, "State")).toEqual(["building", "merged", "merged"]);
+    expect(cellsOf(open, "Entered")).toEqual(["2026-12-09T01:00:00Z", "2026-12-08T10:00:00Z", "2026-12-07T09:00:00Z"]);
     expect(within(merged).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/SHIP-1", "#/items/SHIP-2"]);
-    expect(within(open).getByText("BUILD-7").closest("a")?.getAttribute("href")).toBe("#/items/BUILD-7");
+    expect(within(open).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/BUILD-7", "#/items/SHIP-1", "#/items/SHIP-2"]);
     // The chart of merges per day draws one bar per day with a merge.
     await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
     await waitFor(() => expect(container.querySelectorAll("path.recharts-rectangle").length).toBe(2));
@@ -918,14 +947,25 @@ describe("the built-in delivery view", () => {
   });
 
   test("with no data each table shows its empty state, not an error", async () => {
-    mockDelivery([], [], []);
+    // As the API answers a project with no stays: both lists empty, and 14 days of zero merges.
+    const { fn, settled } = mockDelivery([], daily({}));
     history.replaceState(null, "", "/console/delivery/p1");
     const { container } = render(<App />);
-    expect(await screen.findByText("No merged items in this project")).toBeTruthy();
-    expect(await screen.findByText("No open stays in this project")).toBeTruthy();
-    await waitFor(() => expect(container.textContent).toContain("No data"));
+    expect(await screen.findByText("Merged items")).toBeTruthy();
+    await settled();
+    const reads = urls(fn);
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&state=merged");
+    expect(reads).toContain("/v1/workspaces/ws-1/runs?project_id=p1&open=true");
+    expect(reads).toContain("/v1/workspaces/ws-1/item-throughput?project_id=p1&days=14");
+    // After the reads settled: each table holds only its empty message, and nothing is an error.
+    const [merged, open] = screen.getAllByRole("table");
+    expect(within(merged).getAllByRole("row").slice(1).map((r) => r.textContent)).toEqual(["No merged items in this project"]);
+    expect(within(open).getAllByRole("row").slice(1).map((r) => r.textContent)).toEqual(["No open stays in this project"]);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(container.querySelector(".recharts-bar")).toBeNull();
+    expect(container.textContent).not.toMatch(/HTTP \d|unavailable|cannot be shown/i);
+    // The chart plots the 14 days it was given, each at zero: no bar is drawn.
+    await waitFor(() => expect(container.querySelector(".recharts-wrapper")).not.toBeNull());
+    expect(container.querySelectorAll("path.recharts-rectangle")).toHaveLength(0);
   });
 
   test("its spec keeps the console's rules", () => {
