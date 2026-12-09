@@ -1025,7 +1025,7 @@ def manifest(
             "activeDeadlineSeconds": deadline,
             # The pod is held (`COLLECT_FINALIZER`) until the launcher has collected its
             # containers' results: the Job's deadline, an eviction or a garbage collector
-            # deletes it only once `Jobs.delete` lets it go.
+            # deletes it only once `Launcher.release` lets it go.
             "template": {
                 "metadata": {"labels": labels, "finalizers": [COLLECT_FINALIZER]},
                 "spec": pod,
@@ -1933,45 +1933,62 @@ class Launcher:
         return bool(status.final), status, dispatch
 
     def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
-        """The one rule for every path that deletes a Job of the item's dispatches before
-        `dispatch` (a later dispatch's launch and observation, the item's end): each one's tokens
-        are revoked, then its secret deleted only as the version read (a refresh written after
-        the read is read and revoked first), so no token of an earlier Job is live; then its
-        containers' results are collected (`_collect`), and it is deleted only once they are
-        final or its pod is known never to start. Any other is kept, its token revoked, and
-        collected again by the next look. Answers the names kept."""
+        """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
+        observation, the item's end): each one's tokens are revoked, then its secret deleted
+        only as the version read (a refresh written after the read is read and revoked first),
+        so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
+        deletes it only once its results are collected. Answers the names kept."""
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
         kept, refused = [], []
         for job in earlier:
             try:
-                final, status, number = self._collected(tenant, item, job)
-                # Its log too, read to its end into the kept log before it goes (a review's
-                # whole result may be there alone): not drained yet is not collected.
-                # A pod that never started printed nothing: the one exception, recorded.
-                if final and status is not None and not status.unstarted and self._drained:
-                    final = self._drained(tenant, item, number, job, status)
-            except JobsError:  # not read: not collected, so kept and read again
-                final = False
-            if not final:
-                kept.append(job)
-                continue
-            try:
-                # Only the pod versions read and collected are let go: a pod that appeared or
-                # changed since keeps the Job (`KubeJobs.delete_collected`).
-                delete = getattr(self._jobs, "delete_collected", None)
-                if delete is not None and status is not None:
-                    delete(job, status)
-                else:
-                    self._jobs.delete(job)
-            except Uncollected:  # a pod not collected as read: kept, collected again
-                kept.append(job)
+                if not self.release(tenant, item, job):
+                    kept.append(job)
             except JobsError as error:  # collected already: the others are swept all the same
                 refused.append(f"{job}: {error}")
         if refused and not kept:  # every result collected: only the deletes are left
             raise DeleteRefused("; ".join(refused))
         return kept
+
+    def release(self, tenant: str, item: str, job: str) -> bool:
+        """R4, collect before delete: the one rule, and the one place, by which a Job is
+        deleted (`Jobs.delete_collected` has no other caller). Whether the Job is gone.
+
+        Its results are read fresh now (`Jobs.results`: the Job and every pod of it, each
+        container's own state, never a cached status), whatever the item's state, and its push,
+        report and credential use audited from them (`_collected`). It is deleted only when all
+        of these hold, else kept, to be collected again by the next look, with no time limit:
+
+        - every pod of it is final as read (its every container has ended), or it will never
+          start: the one exception, recorded as a `delete` entry, with nothing else to collect;
+        - every one of those pods had its log read to its end into the kept log, and each line
+          read was kept there (`drained`: asked now, never a cached marker);
+        - the cluster lets go only the pod versions read here (`delete_collected`): a pod that
+          appeared or changed since keeps the Job.
+
+        A read that fails is not a collection: kept (False). A delete the cluster refuses of a
+        Job collected already raises `JobsError` (nothing of it is lost)."""
+        try:
+            final, status, number = self._collected(tenant, item, job)
+        except JobsError:  # not read: not collected
+            return False
+        if status is None:
+            return True  # gone already: nothing is left to read
+        if not final:
+            return False
+        if not status.unstarted and self._drained is not None:
+            try:
+                if not self._drained(tenant, item, number, job, status):
+                    return False
+            except JobsError:
+                return False
+        try:
+            self._jobs.delete_collected(job, status)
+        except Uncollected:  # a pod not collected as read: kept, collected again
+            return False
+        return True
 
     def collect_only(self, tenant: str, item: str) -> None:
         """A look after the item's last worker observation (its CI, its merge): every Job of the
@@ -2311,9 +2328,9 @@ class WorkerProbe:
     attempt's timeout) and reads each need's result from its termination message. A Job that
     does not report, fails, or reports nothing for a need fails that need, with why. Launching
     is idempotent by name, and the Job is not deleted on reading: a retried preflight step
-    reads the Job the first try made, which goes with the item's next launch
-    (`Jobs.delete_earlier`) or its TTL. Nothing a probe returns holds a credential's value: the
-    pod reports only whether a variable is set.
+    reads the Job the first try made, which goes with the item's next launch (`Launcher.sweep`,
+    R4's rule) or its TTL. Nothing a probe returns holds a credential's value: the pod reports
+    only whether a variable is set.
     """
 
     def __init__(

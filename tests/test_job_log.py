@@ -40,7 +40,7 @@ from sortyard.redaction import masked
 from sortyard.services import cli
 from tests.api_harness import ITEM as SEEDED
 from tests.api_harness import WS, Api, running_api
-from tests.fake_jobs import FakeCluster
+from tests.fake_jobs import FakeCluster, collect_delete
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 from tests.test_api_contract import check_response
@@ -169,7 +169,9 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
             assert rest.body["lines"] == body["lines"][2:] and rest.body["complete"] is True
 
             # The Job and its pod are deleted: the log is read the same.
-            KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token).delete(job)
+            collect_delete(
+                KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token), job
+            )
             assert w.cluster.names("job") == [] and w.cluster.names("pod") == []
             assert w.api.ws("GET", f"/items/{ITEM}/log", "viewer").body == body
             code, again = await asyncio.to_thread(run_logs, ITEM)

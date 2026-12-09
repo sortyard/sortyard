@@ -41,7 +41,7 @@ from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
 from sortyard.lane.jobs import RUNNING, Jobs, JobStatus
-from sortyard.lane.worker import FAILOVERS, job_name
+from sortyard.lane.worker import FAILOVERS, item_label, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
 
@@ -157,6 +157,11 @@ def _open_key(text: str) -> bool:
     return bool(opened) and not _KEY_END.search(text, opened[-1])
 
 
+def failover_names(first: str) -> list[str]:
+    """The names a dispatch's Jobs may have: its first Job's, then each failover's."""
+    return [first, *(f"{first}-f{n}" for n in range(1, FAILOVERS + 1))]
+
+
 class LogCollector:
     """Reads and keeps every unfinished dispatch log, a pass at a time."""
 
@@ -210,17 +215,13 @@ class LogCollector:
             await sleep(interval)
 
     def _chain(self, tenant: str, item: str, dispatch: int) -> list[str]:
-        """The dispatch's Jobs that exist: the first, then its failovers, in order."""
+        """The dispatch's Jobs that exist: the first, then its failovers, in order. Listed by
+        the item's label, so a failover is found though an earlier Job of the chain was
+        deleted already (a sweep deletes each once collected, while a later one still runs)."""
         first = job_name(tenant, item, dispatch)
-        names = [first, *(f"{first}-f{n}" for n in range(1, FAILOVERS + 1))]
-        found = []
-        for name in names:
-            if self._jobs.get(name) is None:
-                if name != first:
-                    break
-                continue
-            found.append(name)
-        return found
+        order = {name: n for n, name in enumerate(failover_names(first))}
+        listed = self._jobs.earlier(item_label(tenant, item), dispatch + 1)
+        return sorted((name for name in listed if name in order), key=order.__getitem__)
 
     def _results(self, name: str) -> JobStatus | None:
         """The Job's status with each of its pods as read now (`KubeJobs.results`)."""
@@ -264,9 +265,11 @@ class LogCollector:
         self, tenant: str, item: str, dispatch: int, job: str, status: JobStatus
     ) -> bool:
         """Before the Job's pods are let go (R4): each pod `status` read and collected, every
-        one final, has its log read to its end into the kept log now, whatever a cached marker
-        says (`drained`, the log's end). Whether every one was read (a pod not final, or whose
-        log could not be read, keeps the Job)."""
+        one final, has its log read to its end now, whatever a cached marker says (`drained`,
+        the log's end), and every line read is in the kept log: each container's cursor there
+        reaches the last line read. A line the kept log did not take (it had ended already)
+        is not collected, so the Job is kept; only lines past the dispatch's cap (`LOG_CAP`,
+        cut with its marker line) are not kept by design. Whether every one was."""
         if status.unstarted:
             return True  # its pods never started: they printed nothing
         pods = tuple(getattr(status, "pods", ()) or ())
@@ -274,9 +277,30 @@ class LogCollector:
             return False
         self._logs.open(tenant, item, dispatch)
         for pod in pods:
-            if self._read_pod(tenant, item, dispatch, job, pod.name, final=True) is None:
+            reached: dict[str, Cursor] = {}
+            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=True, into=reached)
+            if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
         return True
+
+    def _kept_to(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        pod: str,
+        reached: Mapping[str, Cursor],
+    ) -> bool:
+        """Whether the kept log holds every line read of the Job's pod `pod`, by container up
+        to `reached`, or was cut at its cap first."""
+        if not reached:
+            return True
+        state = self._logs.state(tenant, item, dispatch)
+        if state.truncated or not state.kept:
+            return True
+        cursors = self._logs.cursors(tenant, item, dispatch, f"{job}/{pod}")
+        return all(step in cursors and cursors[step] >= cursor for step, cursor in reached.items())
 
     def _read(
         self,
@@ -302,10 +326,19 @@ class LogCollector:
         return kept
 
     def _read_pod(
-        self, tenant: str, item: str, dispatch: int, job: str, pod: str, *, final: bool
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        pod: str,
+        *,
+        final: bool,
+        into: dict[str, Cursor] | None = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
-        pod: `job/pod`); None: the pod is gone."""
+        pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
+        the last line read (whether the kept log took it or not)."""
         key = f"{job}/{pod}"
         cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
@@ -319,6 +352,8 @@ class LogCollector:
         for step, text in read.items():
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)
+            if cursor is not None and into is not None:
+                into[step] = cursor
             if cursor is not None:
                 kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
         return kept

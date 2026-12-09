@@ -773,3 +773,18 @@ def add_credential_secrets(cluster: FakeCluster, annotations: dict[str, str] | N
         made["labels"] = {LABEL: "true"}
         if annotations:
             made["annotations"] = dict(annotations)
+
+
+def collect_delete(jobs: Any, name: str) -> None:
+    """Delete the Job `name` the one way the port has (`delete_collected`): letting go only the
+    pods its results read now, as R4's rule does after collecting them. A Job that is gone
+    already is not an error."""
+    from sortyard.lane.jobs import SUCCEEDED, JobStatus
+
+    jobs.delete_collected(name, jobs.results(name) or JobStatus(SUCCEEDED))
+
+
+def collect_delete_earlier(jobs: Any, item: str, dispatch: int) -> None:
+    """`collect_delete` of every Job of the item whose dispatch is below `dispatch`."""
+    for name in jobs.earlier(item, dispatch):
+        collect_delete(jobs, name)

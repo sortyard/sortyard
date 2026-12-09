@@ -16,8 +16,9 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - read the **logs** of the containers of a Job's pod, each line stamped with when it was
   printed, from a time on and up to a size: what the kernel keeps of a dispatch (owner intent
   I123, the job-log addendum; `sortyard.lane.worker.Launcher.observe`).
-- **delete** the per-job secret alone, a Job with everything it created, or every earlier
-  dispatch's Job of an item (found by label).
+- **delete** the per-job secret alone, or a Job with everything it created, letting go only
+  the pods collected as read (`delete_collected`, whose one caller is R4's rule,
+  `sortyard.lane.worker.Launcher.release`).
 - read when a Secret's token was minted, from its metadata only, and **refresh** the token of
   a per-job secret that exists, keeping the tokens it replaced (`REPLACED_KEY`): they live on at
   GitHub until they expire or are revoked;
@@ -68,9 +69,9 @@ SWEEPS = 5
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
 # On each worker Job's pod: held until the launcher has collected its containers' results and
-# lets it go (`KubeJobs.delete`), so a pod that started is never removed with its results unread
-# (the Job's deadline, an eviction, the garbage collector), and a Job that has ended with no pod
-# listed had none, or had it collected already: positive evidence, not an absence.
+# lets it go (`KubeJobs.delete_collected`), so a pod that started is never removed with its
+# results unread (the Job's deadline, an eviction, the garbage collector), and a Job that has
+# ended with no pod listed had none, or had it collected already: positive evidence.
 COLLECT_FINALIZER = "sortyard.dev/collect"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
@@ -159,11 +160,15 @@ class Jobs(Protocol):
         """Delete the per-job secret of the Job; one that is gone already is not an error, and
         a Secret of the name the Job does not own is not deleted."""
 
-    def delete(self, name: str) -> None:
-        """Delete the Job with its pods, brief and per-job secret."""
+    def results(self, name: str) -> JobStatus | None:
+        """The Job's status with what each of its pods' containers that has ended wrote, read
+        fresh, whatever its Job-level condition says; nothing when no Job has the name."""
 
-    def delete_earlier(self, item: str, dispatch: int) -> None:
-        """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+    def delete_collected(self, name: str, collected: JobStatus) -> None:
+        """Delete the Job with its pods, brief and per-job secret, letting go only the pod
+        versions `collected` read, each final; anything else listed now refuses the whole
+        delete (`Uncollected`). The port's one delete of a Job: its one caller is R4's rule
+        (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
@@ -550,15 +555,12 @@ class KubeJobs:
         options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
         self._call("DELETE", path, options, absent=(404, 409))
 
-    def delete(self, name: str) -> None:
-        self.delete_collected(name, None)
-
-    def delete_collected(self, name: str, collected: JobStatus | None) -> None:
+    def delete_collected(self, name: str, collected: JobStatus) -> None:
         """Delete the Job with everything it made, once its pods are let go: only the pod
         versions `collected` read (`results`), each final, are; any other pod listed now (a
         replacement, one changed since the read, one whose container still runs) refuses the
-        whole delete (`JobsError`), and the Job is kept, to be collected again. With nothing
-        collected, every pod listed must be final as read now."""
+        whole delete (`Uncollected`), and the Job is kept, to be collected again. There is no
+        other delete of a Job: what was collected is always given (R4)."""
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
@@ -569,26 +571,19 @@ class KubeJobs:
             self._call("DELETE", f"{self._batch}/jobs/{name}", options, absent=(404, 409))
         self._delete(f"{self._core}/configmaps/{name}")
 
-    def _release(self, name: str, collected: JobStatus | None) -> Mapping[str, Any] | None:
+    def _release(self, name: str, collected: JobStatus) -> Mapping[str, Any] | None:
         """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read),
         only once its controller can add no pod and every pod listed after that was collected
-        as that version, or (nothing collected given) is final as read now. The Job, read
-        fresh here, has ended (its Complete or Failed condition: its controller makes no pod
-        after it); a Job still active is let go only when its every pod will never start (the
-        one exception), and then only once it is suspended, so its controller makes none in
-        between. Answers the Job as read (its uid is the delete's precondition), None when it
-        is gone. Called only by `delete_collected`."""
+        as that version. The Job, read fresh here, has ended (its Complete or Failed condition:
+        its controller makes no pod after it); a Job still active is let go only when its every
+        pod will never start (the one exception), and then only once it is suspended, so its
+        controller makes none in between. Answers the Job as read (its uid is the delete's
+        precondition), None when it is gone. Called only by `delete_collected`."""
         job = self.get(name)
         suspended = False
         # Gone: no controller adds a pod; any left of it is let go only as below.
         if job is not None and _phase(job) == RUNNING:
-            listed = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
-            never = (
-                collected.unstarted
-                if collected is not None
-                else bool(listed) and all(_never_starts(pod) for pod in listed)
-            )
-            if not never:
+            if not collected.unstarted:
                 raise Uncollected(
                     f"DELETE {self._batch}/jobs/{name} refused: it is still active, its"
                     " controller can add pods (kept)"
@@ -601,9 +596,7 @@ class KubeJobs:
             job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) or job
             suspended = True
         pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
-        taken = {
-            (pod.uid, pod.version) for pod in (collected.pods if collected else ()) if pod.final
-        }
+        taken = {(pod.uid, pod.version) for pod in collected.pods if pod.final}
         for pod in pods:
             meta = pod.get("metadata") or {}
             mine = (meta.get("uid"), meta.get("resourceVersion")) in taken or (
@@ -611,7 +604,7 @@ class KubeJobs:
                 # start, as read now, has nothing to collect.
                 suspended and _never_starts(pod)
             )
-            if not (mine if collected is not None else _pod_final(pod)):
+            if not mine:
                 raise Uncollected(
                     f"DELETE {self._batch}/jobs/{name} refused: its pod {meta.get('name')}"
                     " has results not collected (kept)"
@@ -639,10 +632,6 @@ class KubeJobs:
             if number.isdigit() and int(number) < dispatch:
                 names.append(str(job["metadata"]["name"]))
         return names
-
-    def delete_earlier(self, item: str, dispatch: int) -> None:
-        for name in self.earlier(item, dispatch):
-            self.delete(name)
 
     def _own_secret(self, name: str) -> dict[str, Any] | None:
         """The Job's own per-job secret with its data; None when gone or not the Job's."""
