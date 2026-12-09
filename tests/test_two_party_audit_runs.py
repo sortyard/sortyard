@@ -2161,10 +2161,27 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
     - TPR8-UNSTARTED's build pod never starts. Withdrawn, its Job is deleted: the one
       exception, recorded as a `delete` AuditLog entry on its run, with both parties."""
     from sortyard.lane import runtime
+    from sortyard.lane import worker as lane_worker
     from tests.test_lane_worker import HEAD, result
 
     monkeypatch.setattr(runtime, "CLEANUP_ESCALATE_AFTER", 0)
     monkeypatch.setattr(runtime, "UNREAD_FIRST_AFTER", 0)
+    # The step that ends a withdrawn item records `withdrawn` first, then collects its Jobs and
+    # escalates the one it keeps, on one of the engine's step threads. So the state can read
+    # `withdrawn` while that step is still collecting, and the escalation lands a moment later.
+    # On a busy CI runner that moment was longer than the observer passes this test once
+    # counted (sortyard CI run 48234364548). Its first collection is slowed here so the window
+    # is always open, and the test waits for the escalation itself, not a number of passes.
+    collect = lane_worker.Launcher.collect_all
+    slowed: set[str] = set()
+
+    def slow_collect(self: Any, tenant: str, item: str) -> list[str]:
+        if item == "TPR8-RUNNING" and item not in slowed:
+            slowed.add(item)
+            time.sleep(3.0)
+        return collect(self, tenant, item)
+
+    monkeypatch.setattr(lane_worker.Launcher, "collect_all", slow_collect)
 
     async def body(w: Any, service: Any, folk: Any) -> None:
         from tests.runtime_harness import drive
@@ -2172,6 +2189,14 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
         alice, token = folk["alice"]
         olivia = folk["olivia"][1]
         w.held = {"TPR8-RUNNING", "TPR8-UNSTARTED"}
+
+        def pending() -> list[dict[str, Any]]:
+            return [
+                e
+                for e in _events(w, "TPR8-RUNNING")
+                if "job_collection_pending" in (e.get("facts") or {})
+            ]
+
         _admit(w, token, "TPR8-RUNNING")
         _admit(w, token, "TPR8-UNSTARTED")
         await drive(
@@ -2200,14 +2225,12 @@ def test_case_8_flow_deletion_reads_fresh_status_waits_past_any_limit_and_record
             ),
             "both withdrawn, the unstarted Job deleted",
         )
+        # The cleanup past its limit is escalated (within the harness deadline), and the Job is
+        # still kept after it, pass after pass: push runs.
+        await drive(w, service, lambda: bool(pending()), "the kept Job's cleanup escalated")
         await _passes(w, service, 3)
         assert _jobs_of(w, "TPR8-RUNNING") == [name]  # kept past the limit: push runs
-        pending = [
-            e
-            for e in _events(w, "TPR8-RUNNING")
-            if "job_collection_pending" in (e.get("facts") or {})
-        ]
-        assert pending, "the cleanup past its limit is escalated, and the Job still kept"
+        assert len(pending()) == 1, "escalated once, and the Job still kept"
         unstarted = _first(w, token, "TPR8-UNSTARTED")
         (deleted,) = _uses(w, unstarted["id"], ("delete",))
         assert deleted["after"]["reason"] == "its pod never started"
