@@ -824,6 +824,77 @@ describe("the built-in runs view", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  // sy-console-view-runs-finding-4217978162f26432: a listRuns answer longer than the console's
+  // page limit (MAX_PAGES, 20) is read on by the viewer from its kept next_cursor, and a refresh
+  // reads again from the start as many pages as the viewer reached; a list read whole is as before.
+  describe("load more and refresh", () => {
+    // The last day: 25 pages of 2 stays (cursor "d:<page>"); the open stays: one page.
+    function mockDay(total: { pages: number }) {
+      return mockApi(RUNS_VIEW, (u) => {
+        if (u === "/v1/workspaces/ws-1/views/runs") return Response.json(RUNS_VIEW);
+        if (!u.startsWith("/v1/workspaces/ws-1/runs?")) return undefined;
+        const q = new URL(u, "http://x").searchParams;
+        if (q.get("open") === "true") return Response.json({ items: [], next_cursor: null });
+        const p = Number((q.get("cursor") ?? "d:0").slice(2));
+        const rows = [0, 1].map((k) => ({ ...DAY[1], item_id: `DAY-${p * 2 + k}` }));
+        return Response.json({ items: rows, next_cursor: p + 1 < total.pages ? `d:${p + 1}` : null });
+      });
+    }
+    const dayIds = () => within(screen.getAllByRole("table")[1]).getAllByRole("link").map((a) => a.textContent);
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `DAY-${i}`);
+    const notice = () => screen.queryAllByRole("status").find((n) => n.getAttribute("data-binding") === "/day");
+    const loadMore = () => screen.queryByRole("button", { name: /load more/i });
+    const dayReads = (fn: ReturnType<typeof mockApi>) => urls(fn).filter((u) => u.includes("since="));
+
+    test("CASE 1-2: 'load more' reads pages 21-25 in order, and a refresh reads all 25 again from the start", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const total = { pages: 25 };
+      const fn = mockDay(total);
+      history.replaceState(null, "", "/console/runs/p1");
+      render(<App />);
+      await waitFor(() => expect(dayIds()).toEqual(ids(40)));
+      expect(notice()?.textContent).toMatch(/more rows/);
+      expect(loadMore()).toBeTruthy();
+      expect(dayReads(fn)).toHaveLength(20);
+      // CASE 1: the next pages, from the kept cursor, appended in order.
+      fireEvent.click(loadMore()!);
+      await waitFor(() => expect(dayIds()).toEqual(ids(50)));
+      expect(dayReads(fn).slice(20, 21)[0]).toContain("cursor=d%3A20");
+      expect(dayReads(fn)).toHaveLength(25);
+      expect(notice()).toBeUndefined();
+      expect(loadMore()).toBeNull();
+      // CASE 2: the day's refresh (60 s) reads from page one the 25 pages loaded, not 20 (and,
+      // when the list has grown meanwhile, not past them either: what was loaded is what is kept).
+      total.pages = 27;
+      const before = dayReads(fn).length;
+      await act(async () => void vi.advanceTimersByTime(60_000));
+      await waitFor(() => expect(dayReads(fn).length).toBe(before + 25));
+      const again = dayReads(fn).slice(before);
+      expect(again[0]).not.toContain("cursor=");
+      expect(again[24]).toContain("cursor=d%3A24");
+      await waitFor(() => expect(notice()?.textContent).toMatch(/more rows than the first 25 pages/));
+      expect(dayIds()).toEqual(ids(50));
+      expect(dayReads(fn)).toHaveLength(before + 25);
+      // And the grown list reads on from there.
+      fireEvent.click(loadMore()!);
+      await waitFor(() => expect(dayIds()).toEqual(ids(54)));
+      expect(notice()).toBeUndefined();
+      expect(loadMore()).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    test("CASE 3: a list read whole within 20 pages shows no notice and no control", async () => {
+      const fn = mockDay({ pages: 20 });
+      history.replaceState(null, "", "/console/runs/p1");
+      render(<App />);
+      await waitFor(() => expect(dayIds()).toEqual(ids(40)));
+      expect(dayReads(fn)).toHaveLength(20);
+      expect(notice()).toBeUndefined();
+      expect(loadMore()).toBeNull();
+      expect(screen.queryByRole("button", { name: /next 20 pages/i })).toBeNull();
+    });
+  });
+
   test("with no stays it shows the empty states, not an error", async () => {
     mockRuns([], []);
     history.replaceState(null, "", "/console/runs/p1");

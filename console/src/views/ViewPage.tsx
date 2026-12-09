@@ -118,15 +118,27 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
         return answer(i, { ok: false, error: describe(e) });
       }
       const n = ++latest[i];
-      pages.current[i] = (pages.current[i] ?? MAX_PAGES) + MAX_PAGES;
+      // The shown answer stopped at its page limit, so it read exactly `had` pages. A refresh that
+      // starts while this read is under way already reads the pages it may reach; once it lands,
+      // refreshes read exactly the pages it reached (no more when the list ended sooner, and none
+      // added when it failed).
+      const had = pages.current[i] ?? MAX_PAGES;
+      const asked = had + MAX_PAGES;
+      pages.current[i] = asked;
+      const count = { pages: 0 };
+      const reached = (p: number) => {
+        if (pages.current[i] === asked) pages.current[i] = p;
+      };
       setReading((r) => ({ ...r, [i]: true }));
       const done = () => live && setReading((r) => ({ ...r, [i]: false }));
-      readMorePages(url, (u) => apiGet<unknown>(u), a.value).then(
+      readMorePages(url, (u) => apiGet<unknown>(u), a.value, MAX_PAGES, count).then(
         (value) => {
+          reached(had + count.pages);
           done();
           if (settle(i, n)) answer(i, { ok: true, value });
         },
         (e) => {
+          reached(had);
           done();
           if (!(e instanceof Unauthorized) && settle(i, n)) answer(i, { ok: false, error: describe(e) });
         },
@@ -268,7 +280,7 @@ function BindingPartial({ binding, pages, reading, onMore }: { binding: Binding;
         {binding.path} ({binding.operation}): more rows than the first {pages} pages; only those are shown
       </p>
       <button type="button" className="rounded border border-amber-400 px-2" disabled={reading} onClick={onMore}>
-        {reading ? "Reading more rows…" : `Show the next ${MAX_PAGES} pages`}
+        {reading ? "Loading more rows…" : `Load more (the next ${MAX_PAGES} pages)`}
       </button>
     </div>
   );
