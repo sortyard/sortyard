@@ -21,24 +21,51 @@ VIEWS_DIR = pathlib.Path(__file__).with_name("views")
 
 
 @functools.cache
-def _openapi() -> dict[str, Any]:
-    """spec/openapi.json, read when first needed (a checkout's: the check is run by its tests)."""
-    out: dict[str, Any] = json.loads((SPEC / "openapi.json").read_text())
+def _document(name: str) -> dict[str, Any]:
+    """A spec document by its file name under spec/ (openapi.json or a *.schema.json it
+    references), read when first needed (a checkout's: the check is run by its tests)."""
+    out: dict[str, Any] = json.loads((SPEC / name).read_text())
     return out
 
 
-def _deref(schema: dict[str, Any]) -> dict[str, Any]:
+def _openapi() -> dict[str, Any]:
+    return _document("openapi.json")
+
+
+def _unescape(seg: str) -> str:
+    return seg.replace("~1", "/").replace("~0", "~")
+
+
+#: A schema node with the document it sits in, so a relative "$ref" resolves against that file.
+Node = tuple[dict[str, Any], str]
+
+
+def _deref(schema: dict[str, Any], doc: str = "openapi.json") -> Node:
+    """Follow "$ref" to the schema it names: a fragment in the same document ("#/..."), another
+    spec document ("task.schema.json") or a fragment of one ("common.schema.json#/$defs/id")."""
+    seen: set[tuple[str, str]] = set()
     ref = schema.get("$ref")
-    while isinstance(ref, str) and ref.startswith("#/"):
-        node: Any = _openapi()
-        for seg in ref[2:].split("/"):
-            node = node[seg.replace("~1", "/").replace("~0", "~")]
+    while isinstance(ref, str):
+        target, _, fragment = ref.partition("#")
+        if target:
+            name = pathlib.PurePosixPath(doc).parent / target
+            doc = str(name)
+        if (doc, fragment) in seen:
+            raise KeyError(f"{ref} is a reference cycle")
+        seen.add((doc, fragment))
+        node: Any = _document(doc)
+        if fragment:
+            if not fragment.startswith("/"):
+                raise KeyError(f"{ref} is not a JSON Pointer reference")
+            for seg in fragment[1:].split("/"):
+                node = node[_unescape(seg)]
         schema, ref = node, node.get("$ref")
-    return schema
+    return schema, doc
 
 
-def response_schema(operation_id: str) -> dict[str, Any]:
-    """The 200 application/json response schema of a GET operation in spec/openapi.json."""
+def response_schema(operation_id: str) -> Node:
+    """The 200 application/json response schema of a GET operation in spec/openapi.json, with
+    the document it sits in."""
     for item in _openapi()["paths"].values():
         for op in item.values():
             if isinstance(op, dict) and op.get("operationId") == operation_id:
@@ -47,15 +74,17 @@ def response_schema(operation_id: str) -> dict[str, Any]:
     raise KeyError(f"no operation {operation_id}")
 
 
-def field(schema: dict[str, Any], segments: list[str]) -> dict[str, Any]:
+def field(node: Node, segments: list[str]) -> dict[str, Any]:
     """The schema of a path under a response, by its declared properties (array items by index);
-    a KeyError names a segment the response does not declare."""
+    a KeyError names a segment the response does not declare. Every segment counts, an empty one
+    ("/throughput//days") included: it names a property called "", which no response declares."""
+    schema, doc = node
     for raw in segments:
-        seg = raw.replace("~1", "/").replace("~0", "~")
-        schema = _deref(schema)
+        seg = _unescape(raw)
+        schema, doc = _deref(schema, doc)
         if schema.get("type") == "array":
             if not seg.isdigit():
-                raise KeyError(f"{seg} is not an index of a list")
+                raise KeyError(f"{seg!r} is not an index of a list")
             schema = schema["items"]
         else:
             props = schema.get("properties") or {}
@@ -68,8 +97,8 @@ def field(schema: dict[str, Any], segments: list[str]) -> dict[str, Any]:
             if isinstance(values, dict) and names is not None and seg in names:
                 schema = values
                 continue
-            raise KeyError(f"{seg} is not a field of {sorted(props) or names or []}")
-    return _deref(schema)
+            raise KeyError(f"{seg!r} is not a field of {sorted(props) or names or []}")
+    return _deref(schema, doc)[0]
 
 
 def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, Any]]:
@@ -105,11 +134,13 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
             return None
         for bound, op in sorted(by_path.items(), key=lambda kv: -len(kv[0])):
             if pointer == bound or pointer.startswith(bound + "/"):
-                segments = [s for s in pointer[len(bound) :].split("/") if s] + list(extra)
+                # The pointer's own segments below the binding, empty ones kept (RFC 6901).
+                rest = pointer[len(bound) :]
+                segments = (rest.split("/")[1:] if rest else []) + list(extra)
                 try:
                     return field(response_schema(op), segments)
                 except KeyError as e:
-                    shown = "/".join([pointer.rstrip("/"), *extra])
+                    shown = "/".join([pointer, *extra])
                     problems.append(f"{where}: {shown}: {op}: {e.args[0]}")
                     return None
         problems.append(f"{where}: {pointer}: under no binding")

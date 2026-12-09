@@ -1384,35 +1384,87 @@ def plain_api() -> Iterator[Api]:
     yield from running_api()
 
 
+def _with_later_update(base: dict[str, Any], component: dict[str, Any]) -> dict[str, Any]:
+    """The view with a second updateComponents message: the component, and the surface root
+    again with the component as its last child, so it is shown."""
+    out = copy.deepcopy(base)
+    root = copy.deepcopy(next(c for c in components(out) if c["id"] == "root"))
+    root["children"] = [*root["children"], component["id"]]
+    out["a2ui"].append(
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": out["a2ui"][0]["createSurface"]["surfaceId"],
+                "components": [root, component],
+            },
+        }
+    )
+    return out
+
+
+def _store_view(handle: Api, view_id: str, doc: dict[str, Any]) -> None:
+    with handle.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.console_view"
+            " (workspace_id, id, title, route, spec, version, created_by)"
+            " VALUES (%s, %s, %s, %s, %s, 1, %s)",
+            [WS, view_id, view_id, doc["route"], Jsonb(doc), Jsonb(ACTOR)],
+        )
+
+
 @requires_postgres
-def test_field_check_case_1_a_later_message_s_bad_path_fails_the_shared_check(api: Api) -> None:
-    got = api.ws("GET", "/views/throughput", "viewer")
-    assert got.status == 200, got.body
-    spec_ = got.body["spec"]
-    view_fields.check_bound_fields(spec_)
-    # A second updateComponents message, catalog-valid, binding a path the read lacks.
-    later: dict[str, Any] = {
-        "version": "1.0",
-        "updateComponents": {
-            "surfaceId": spec_["a2ui"][0]["createSurface"]["surfaceId"],
-            "components": [
-                {"id": "late", "component": "Text", "text": {"@path": "/throughput/no_such_field"}}
-            ],
-        },
+def test_field_check_case_1_a_later_message_s_bad_path_fails_the_shared_check(
+    plain_api: Api,
+) -> None:
+    shipped = views.builtin_views()["throughput"]["spec"]
+    late = {"id": "late", "component": "Text"}
+    variants = {
+        # Bad: a path the read's response lacks, an empty segment ("" is no field of
+        # /throughput), and a path under no binding.
+        "late-bad": {**late, "text": {"@path": "/throughput/no_such_field"}},
+        "late-empty": {**late, "text": {"@path": "/throughput//window/merged"}},
+        "late-unbound": {**late, "text": {"@path": "/nowhere/merged"}},
+        # Good: a path the first message binds.
+        "late-good": {**late, "text": {"@path": "/throughput/window/merged"}},
     }
-    bad = copy.deepcopy(spec_)
-    bad["a2ui"].append(later)
-    assert views.errors(bad) == []
-    with pytest.raises(AssertionError, match=r"late/text: /throughput/no_such_field"):
-        view_fields.check_bound_fields(bad)
-    # The same message binding only paths the first message binds passes.
-    first = [p for c in components(spec_) for _, p in view_fields._path_bindings(c, "")]
-    assert first
-    good = copy.deepcopy(spec_)
-    later["updateComponents"]["components"][0]["text"] = {"@path": first[0]}
-    good["a2ui"].append(later)
-    assert views.errors(good) == []
-    view_fields.check_bound_fields(good)
+    for view_id, component in variants.items():
+        doc = _with_later_update(shipped, component)
+        assert views.errors(doc) == [], view_id
+        _store_view(plain_api, view_id, doc)
+    served = {}
+    for view_id in variants:
+        got = plain_api.ws("GET", f"/views/{view_id}", "viewer")
+        assert got.status == 200, (view_id, got.body)
+        assert got.body["builtin"] is False
+        served[view_id] = got.body["spec"]
+    with pytest.raises(AssertionError, match=r"late/text: /throughput/no_such_field: "):
+        view_fields.check_bound_fields(served["late-bad"])
+    with pytest.raises(AssertionError, match=r"late/text: /throughput//window/merged: .*'' is not"):
+        view_fields.check_bound_fields(served["late-empty"])
+    with pytest.raises(AssertionError, match=r"late/text: /nowhere/merged: under no binding"):
+        view_fields.check_bound_fields(served["late-unbound"])
+    view_fields.check_bound_fields(served["late-good"])
+
+
+@requires_postgres
+def test_field_check_case_1_a_read_whose_response_is_another_schema_file_is_checked_there(
+    plain_api: Api,
+) -> None:
+    """getTask's 200 response is a $ref to task.schema.json: its fields are that file's."""
+    shipped = views.builtin_views()["throughput"]["spec"]
+    for view_id, pointer in (("task-good", "/task/title"), ("task-bad", "/task/no_such_field")):
+        late = {"id": "late", "component": "Text", "text": {"@path": pointer}}
+        doc = _with_later_update(shipped, late)
+        task = {"path": "/task", "operation": "getTask", "params": {"task_id": "T-1"}}
+        doc["bindings"] = [*doc["bindings"], task]
+        _store_view(plain_api, view_id, doc)
+    good = plain_api.ws("GET", "/views/task-good", "viewer")
+    assert good.status == 200, good.body
+    view_fields.check_bound_fields(good.body["spec"])
+    bad = plain_api.ws("GET", "/views/task-bad", "viewer")
+    assert bad.status == 200, bad.body
+    with pytest.raises(AssertionError, match=r"late/text: /task/no_such_field: getTask: "):
+        view_fields.check_bound_fields(bad.body["spec"])
 
 
 @requires_postgres
