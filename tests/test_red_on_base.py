@@ -287,6 +287,7 @@ def test_an_unrelated_failure_answer_beside_a_commit_is_not_dropped(tmp_path: pa
     assert result == {
         "outcome": UNRELATED,
         "head": pushed,
+        "pushed": pushed,
         "answers": {"codes": "-,u", "reasons": {"1": "red on main too"}},
     }
 

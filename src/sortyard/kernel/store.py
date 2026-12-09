@@ -574,10 +574,14 @@ def _open_log(conn: Conn, tenant: str, item: str, dispatch: int) -> None:
 @dataclass(frozen=True)
 class LogState:
     """Where a dispatch's log stands: `done` once nothing more is kept (ended, or cut at the
-    cap), and the Jobs read to the end after they ended (`drained`)."""
+    cap), the Jobs read to the end after they ended (`drained`), and whether it was cut."""
 
     done: bool
     drained: tuple[str, ...] = ()
+    #: Cut at the cap (`LOG_CAP`, with its marker line): what came after is not kept by design.
+    truncated: bool = False
+    #: Whether logs are kept at all (migration 0026 applied): before it none is, and none lost.
+    kept: bool = True
 
 
 _KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
@@ -610,13 +614,15 @@ class JobLogs:
     def state(self, tenant: str, item: str, dispatch: int) -> LogState:
         with self._connect() as conn:
             if not logs_ready(conn):
-                return LogState(True)
+                return LogState(True, kept=False)
             row = conn.execute(
-                "SELECT truncated OR complete_at IS NOT NULL, drained FROM sortyard.job_log"
-                f" WHERE {_KEY}",
+                "SELECT truncated OR complete_at IS NOT NULL, drained, truncated"
+                f" FROM sortyard.job_log WHERE {_KEY}",
                 (tenant, item, dispatch),
             ).fetchone()
-        return LogState(True) if row is None else LogState(bool(row[0]), tuple(row[1]))
+        if row is None:
+            return LogState(True)
+        return LogState(bool(row[0]), tuple(row[1]), bool(row[2]))
 
     def cursors(self, tenant: str, item: str, dispatch: int, job: str) -> dict[str, Cursor]:
         """By container of the Job: where its log was kept to."""

@@ -397,6 +397,7 @@ def run_worker(
     block_sigterm: bool = False,
     forward: Callable[[str, str], None] | None = None,
     stats: bool = False,
+    start_key: str | None = None,
     legacy_key: bool = False,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
@@ -411,20 +412,39 @@ def run_worker(
     `forward`, each line a step prints (standard output and standard error, as they come) is
     handed to it with the step's name while the step runs: its container's log.
 
-    The result's `stats` (the run's numbers, which the worker now always adds: I123, traces) are
-    set aside unless `stats`, so a test of what else the result says compares it whole; the
-    trace tests and the runtime harness, which hand the result on as the termination message,
-    keep them.
+    The result's `stats` (the run's numbers, which the worker now always adds: I123, traces) and
+    its `ran` (the evidence that the agent ran, which every result after a sealed sentinel
+    carries: SY-DEC-028 (4).1) are set aside unless `stats`, so a test of what else the result
+    says compares it whole; the trace tests and the runtime harness, which hand the result on as
+    the termination message, keep them.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
+    if start_key:  # the Job attempt's start key, which the pod gives clone and push only
+        trusted["SORTYARD_START_KEY"] = start_key
     if legacy_key:  # a Job from before R10: no memory-backed key volumes
         for env in (trusted, untrusted):
             env.pop("SORTYARD_SEAL_DIR", None)
             env.pop("SORTYARD_VERIFY_DIR", None)
     status, text = 0, ""
+    # A Job on a stored credential runs `agent` and `witness` side by side, as its pod does: the
+    # agent starts only once the witness listens, and the witness alone writes the sealed start
+    # record, to its own message (`witness-result.json`), never push's (R2).
+    beside = isinstance(brief.get("credential_use"), dict)
+    witnessing: subprocess.Popen[str] | None = None
     for step in ("clone", "agent", "push"):
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
         env = untrusted if step == "agent" else trusted
+        if beside and step == "agent":
+            env = {**env, "SORTYARD_RESULT": str(root / "agent-result.json")}
+            witnessing = subprocess.Popen(
+                [sys.executable, "-m", "sortyard.services.worker", "witness"],
+                env={**trusted, "SORTYARD_RESULT": str(root / "witness-result.json")},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        if step == "push" and witnessing is not None:
+            witnessing.communicate(timeout=120)
         sigterm = _block_sigterm if block_sigterm and step == "agent" else None
         if forward is None:
             done = subprocess.run(
@@ -439,15 +459,22 @@ def run_worker(
         else:
             done = _streamed(argv, env, sigterm, functools.partial(forward, step))
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
-        status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
-            assert status == 0, "the agent container always exits 0"
-        elif status != 0:
+            assert done.returncode == 0, "the agent container always exits 0"
+            if not beside:  # the agent container's own termination message, kept beside it
+                (root / "agent-result.json").write_text((root / "result.json").read_text())
+            continue
+        status, text = done.returncode, (root / "result.json").read_text()
+        if status != 0:
+            if witnessing is not None:
+                witnessing.kill()
             break
     if not stats:
-        result = json.loads(text)
-        if isinstance(result, dict) and "stats" in result:
-            kept = {k: v for k, v in result.items() if k != "stats"}
+        from sortyard.lane.jobs import result_line
+
+        result = json.loads(result_line(text))
+        if isinstance(result, dict) and {"stats", "ran", "used"} & result.keys():
+            kept = {k: v for k, v in result.items() if k not in ("stats", "ran", "used")}
             text = json.dumps(kept, separators=(",", ":"))
     return status, text
 
