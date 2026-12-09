@@ -43,7 +43,7 @@ const VIEW = {
   },
 };
 
-type Handler = (url: string) => Response | undefined;
+type Handler = (url: string) => Response | Promise<Response> | undefined;
 function mockApi(view: unknown, handler: Handler = () => undefined) {
   let n = 0;
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
@@ -936,19 +936,26 @@ describe("the built-in delivery view", () => {
       return { date, merged: merged[date] ?? 0, withdrawn: 0, escalations: 0, merge_hours_median: null, merge_hours_p90: null };
     });
   type Stay = ReturnType<typeof stay>;
-  function mockDelivery(stays: Stay[], days: unknown[]) {
-    // Each binding read the mock answers, by its URL: the test waits for every one of them to be
-    // answered and read before it looks at what they rendered.
-    const answered: Promise<unknown>[] = [];
-    const reply = (body: unknown, status = 200) => {
+  // `delayMs` answers a read later than the others, by its URL (0: at once).
+  function mockDelivery(stays: Stay[], days: unknown[], delayMs: (url: URL) => number = () => 0) {
+    // Each binding read's answer, as the console reads its body: settled() waits until the
+    // console has read every one, whenever its answer arrives.
+    const processed: Promise<unknown>[] = [];
+    let url = new URL("http://x");
+    const reply = (body: unknown, status = 200): Response | Promise<Response> => {
       const r = Response.json(body, { status });
-      answered.push(r.clone().text());
-      return r;
+      const json = r.json.bind(r);
+      const text = r.text.bind(r);
+      const record = <T,>(p: Promise<T>) => (processed.push(p.catch(() => undefined)), p);
+      r.json = () => record(json());
+      r.text = () => record(text());
+      const ms = delayMs(url);
+      return ms > 0 ? new Promise<Response>((done) => setTimeout(() => done(r), ms)) : r;
     };
     const newest = (rs: Stay[]) => [...rs].sort((x, y) => String(y.entered_at).localeCompare(String(x.entered_at)));
     const fn = mockApi(DELIVERY_VIEW, (u) => {
       if (u === "/v1/workspaces/ws-1/views/delivery") return Response.json(DELIVERY_VIEW);
-      const url = new URL(u, "http://x");
+      url = new URL(u, "http://x");
       const q = url.searchParams;
       if (url.pathname === "/v1/workspaces/ws-1/item-throughput") {
         if (q.get("project_id") !== "p1" || q.get("days") !== "14") return reply({ detail: "not the view's read" }, 403);
@@ -961,12 +968,13 @@ describe("the built-in delivery view", () => {
       const items = stays.filter((s) => (state === null || s.state === state) && (open === null || (s.left_at === null) === (open === "true")));
       return reply({ items: newest(items), next_cursor: null });
     });
-    // Resolves once all three binding reads were answered, their bodies read and the console's
-    // handling of them flushed.
+    // Resolves only once the console has processed every bound read's response: each body was
+    // read by the console (not a copy of it), and what follows a read (the console's own promise
+    // chain and React's render) was flushed.
     const settled = async () => {
-      await waitFor(() => expect(answered).toHaveLength(3));
+      await waitFor(() => expect(processed.length).toBeGreaterThanOrEqual(DELIVERY.spec.bindings.length), { timeout: 5000 });
       await act(async () => {
-        await Promise.all(answered);
+        await Promise.all(processed);
         for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
       });
     };
@@ -1038,6 +1046,21 @@ describe("the built-in delivery view", () => {
     // The chart plots the 14 days it was given, each at zero: no bar is drawn.
     await waitFor(() => expect(container.querySelector(".recharts-wrapper")).not.toBeNull());
     expect(container.querySelectorAll("path.recharts-rectangle")).toHaveLength(0);
+  });
+
+  // settled() waits for every bound read: the open stays' read answers 300 ms after the others,
+  // and its rows, not the table's empty placeholder, are what is shown once settled() resolves.
+  test("settled() waits for a bound read whose answer arrives later than the others", async () => {
+    const { settled } = mockDelivery(STAYS, daily({}), (u) => (u.searchParams.get("open") === "true" ? 300 : 0));
+    history.replaceState(null, "", "/console/delivery/p1");
+    render(<App />);
+    expect(await screen.findByText("Merged items")).toBeTruthy();
+    await settled();
+    const [merged, open] = screen.getAllByRole("table");
+    expect(cellsOf(merged, "Item")).toEqual(["SHIP-1", "SHIP-2"]);
+    expect(cellsOf(open, "Item")).toEqual(["BUILD-7", "SHIP-1", "SHIP-2"]);
+    expect(within(open).queryByText("No open stays in this project")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   test("its spec keeps the console's rules", () => {
