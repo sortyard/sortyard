@@ -1,0 +1,51 @@
+{
+  "id": "overview",
+  "title": "Overview",
+  "spec": {
+    "route": "/overview/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "overview", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "overview",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "projects_title", "projects", "tiles_title", "tiles", "decision_title", "decision", "need_title", "need"]},
+            {"id": "title", "component": "Heading", "text": "Overview", "level": 1},
+            {"id": "projects_title", "component": "Heading", "text": "Open items by project", "level": 2},
+            {"id": "projects", "component": "Table", "rows": {"@path": "/projects/items"}, "columns": [{"key": "project_id", "header": "Project", "kind": "link"}, {"key": "counts/queue", "header": "Queue", "kind": "count"}, {"key": "counts/work", "header": "Work", "kind": "count"}, {"key": "counts/need", "header": "Need", "kind": "count"}, {"key": "counts/decision", "header": "Decision", "kind": "count"}], "route": "/overview/{project_id}", "linkFields": [{"name": "project_id", "field": "project_id"}], "empty": "No projects with items yet"},
+            {"id": "tiles_title", "component": "Heading", "text": "This project", "level": 2},
+            {"id": "tiles", "component": "Row", "children": ["merged_today", "oldest_queue_tile", "oldest_work_tile", "oldest_need_tile", "oldest_decision_tile"]},
+            {"id": "merged_today", "component": "Stat", "label": "Merged today (UTC)", "value": {"@path": "/today/window/merged"}},
+            {"id": "oldest_queue_tile", "component": "Card", "child": "oldest_queue_group"},
+            {"id": "oldest_queue_group", "component": "Column", "children": ["oldest_queue", "oldest_queue_age"]},
+            {"id": "oldest_queue", "component": "Stat", "label": "Oldest open item in the queue", "value": {"@path": "/today/oldest_open/queue/item_id"}, "delta": {"@path": "/today/oldest_open/queue/state"}},
+            {"id": "oldest_queue_age", "component": "Stat", "label": "Seconds in its state", "value": {"@path": "/today/oldest_open/queue/age_seconds"}},
+            {"id": "oldest_work_tile", "component": "Card", "child": "oldest_work_group"},
+            {"id": "oldest_work_group", "component": "Column", "children": ["oldest_work", "oldest_work_age"]},
+            {"id": "oldest_work", "component": "Stat", "label": "Oldest open item in work", "value": {"@path": "/today/oldest_open/work/item_id"}, "delta": {"@path": "/today/oldest_open/work/state"}},
+            {"id": "oldest_work_age", "component": "Stat", "label": "Seconds in its state", "value": {"@path": "/today/oldest_open/work/age_seconds"}},
+            {"id": "oldest_need_tile", "component": "Card", "child": "oldest_need_group"},
+            {"id": "oldest_need_group", "component": "Column", "children": ["oldest_need", "oldest_need_age"]},
+            {"id": "oldest_need", "component": "Stat", "label": "Oldest open item waiting on a person", "value": {"@path": "/today/oldest_open/need/item_id"}, "delta": {"@path": "/today/oldest_open/need/state"}},
+            {"id": "oldest_need_age", "component": "Stat", "label": "Seconds in its state", "value": {"@path": "/today/oldest_open/need/age_seconds"}},
+            {"id": "oldest_decision_tile", "component": "Card", "child": "oldest_decision_group"},
+            {"id": "oldest_decision_group", "component": "Column", "children": ["oldest_decision", "oldest_decision_age"]},
+            {"id": "oldest_decision", "component": "Stat", "label": "Oldest open item awaiting a decision", "value": {"@path": "/today/oldest_open/decision/item_id"}, "delta": {"@path": "/today/oldest_open/decision/state"}},
+            {"id": "oldest_decision_age", "component": "Stat", "label": "Seconds in its state", "value": {"@path": "/today/oldest_open/decision/age_seconds"}},
+            {"id": "decision_title", "component": "Heading", "text": "Waiting on a decision", "level": 2},
+            {"id": "decision", "component": "Table", "rows": {"@path": "/decision/items"}, "columns": [{"key": "id", "header": "Item", "kind": "link"}, {"key": "title", "header": "Title", "kind": "text"}, {"key": "state", "header": "State", "kind": "state"}, {"key": "lane", "header": "Lane", "kind": "text"}, {"key": "entered_at", "header": "Entered", "kind": "text"}], "route": "/items/{id}", "linkFields": [{"name": "id", "field": "id"}], "empty": "No items waiting on a decision"},
+            {"id": "need_title", "component": "Heading", "text": "Waiting on a person", "level": 2},
+            {"id": "need", "component": "Table", "rows": {"@path": "/need/items"}, "columns": [{"key": "id", "header": "Item", "kind": "link"}, {"key": "title", "header": "Title", "kind": "text"}, {"key": "state", "header": "State", "kind": "state"}, {"key": "lane", "header": "Lane", "kind": "text"}, {"key": "entered_at", "header": "Entered", "kind": "text"}], "route": "/items/{id}", "linkFields": [{"name": "id", "field": "id"}], "empty": "No items waiting on a person"}
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {"path": "/projects", "operation": "listItemProjects", "refresh_seconds": 30},
+      {"path": "/today", "operation": "getItemThroughput", "params": {"project_id": "{project_id}", "days": 1}, "refresh_seconds": 60},
+      {"path": "/decision", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "decision"}, "refresh_seconds": 30},
+      {"path": "/need", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "need"}, "refresh_seconds": 30}
+    ]
+  }
+}
