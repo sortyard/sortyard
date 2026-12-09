@@ -795,12 +795,23 @@ class CiAdapter(_Adapter):
             on_base = self._on_base(call, token, target, names, red["output"])
             if on_base is not None:  # no fix: the item waits on the base going green
                 return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
-        if (
-            state == "red"
-            and not call.get("runless")
-            and self._updated(token, target.repository, pull)
-        ):
-            return _waiting("red: branch updated from its base", failed=names, **named, **seen)
+        if state == "red" and not call.get("runless"):
+            if self._updated(token, target.repository, pull):
+                return _waiting("red: branch updated from its base", failed=names, **named, **seen)
+            if pull.mergeable is False:
+                # GitHub refused the update for a conflict with the base: no update and no
+                # check will run on a newer head until the base is merged in. The red read is
+                # of a head that is behind and stays so, so the fix is the base merged in (a new
+                # head, checked afresh), not an answer to a failure of that old head (seen on
+                # sy-console-view-requests 12-09: a recheck re-read a stale red and its fix
+                # could only answer unrelated-failure; SY-DEC-040 P2: a stage is entered only
+                # on input it has not seen).
+                why = (
+                    f"red, and the pull request conflicts with its base {target.base}: GitHub "
+                    "will not bring it up to date until the base is merged into the branch"
+                )
+                conflicted = {"finding": CONFLICTED + pull.head, "reason": why, "failed": names}
+                return Observation("red", {**seen, **named, **conflicted})
         waited = stay.get(BASE_GREEN) if isinstance(stay, Mapping) else None
         if state == "red" and isinstance(waited, Mapping) and waited.get("head") == pull.head:
             # Back from the base-green wait with the base at the commit it was red on (a run
