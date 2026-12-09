@@ -171,6 +171,14 @@ def test_case_2_open_state_and_since_keep_some_stays(api: Api) -> None:
         ("BUILD", 1),
         ("DONE", 4),
     ]
+    # since is the instant asked, whatever RFC 3339 form names it: an offset, more fraction
+    # digits than Postgres keeps (all zero: the same instant), or a leap second.
+    for same in ("2026-12-01T14:00:00+01:00", "2026-12-01T13:00:00.0000000000Z"):
+        assert runs(api, f"project_id={P}&since={same.replace('+', '%2B')}") == kept, same
+    assert len(runs(api, f"project_id={P}&since=2016-12-31T23:59:60Z")) == 6
+    # A nanosecond after the merged stay entered: that stay precedes the cutoff, so it goes.
+    after = runs(api, f"project_id={P}&since=2026-12-01T13:00:00.000000001Z")
+    assert [(r["item_id"], r["sequence"]) for r in after] == [("BUILD", 2), ("BUILD", 1)]
 
 
 @requires_postgres
@@ -209,7 +217,24 @@ def test_case_5_scope_roles_and_bad_queries(api: Api) -> None:
     assert api.ws("GET", f"/runs?project_id={Q}", "grooming-agent").status == 200
     # A role without the read.
     assert api.ws("GET", f"/runs?project_id={Q}", "sensor").status == 403
-    for bad in ("since=yesterday", "since=2026-12-01T09:00:00", "limit=0", "limit=x", "open=1"):
+    malformed = (
+        "since=yesterday",
+        "since=2026-12-01T09:00:00",
+        "since=2026-12-01T09:00:00%2B00:60",  # an offset's minutes run 00-59
+        "since=2026-12-01T09:00:00%2B24:00",
+        "since=2026-12-01T09:00:60Z",  # a leap second ends a UTC day only
+        "limit=0",
+        "limit=x",
+        "open=1",
+        # Given, but empty: malformed, never read as absent.
+        "since=",
+        "limit=",
+        "open=",
+        "state=",
+        "cursor=",
+        "since",
+    )
+    for bad in malformed:
         reply = api.ws("GET", f"/runs?project_id={P}&{bad}", "viewer")
         assert reply.status == 400, (bad, reply.status, reply.body)
     assert api.ws("GET", "/runs", "viewer").status == 400

@@ -19,7 +19,7 @@ import re
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from psycopg import sql
@@ -1773,27 +1773,54 @@ _RUNS = (
     "   AND (%s::timestamptz IS NULL OR r.entered_at >= %s::timestamptz)"
     " ORDER BY r.entered_at DESC, r.item_id DESC, r.sequence DESC LIMIT %s OFFSET %s"
 )
-#: An RFC 3339 date-time: a date, a time and a zone offset (or Z), seconds' fractions allowed.
+#: An RFC 3339 date-time (section 5.6): a date, a time with seconds (60 only for a leap second)
+#: and any number of fraction digits, and a zone offset (Z, or hours 00-23 and minutes 00-59).
 RFC3339 = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?"
-    r"([Zz]|[+-][0-9]{2}:[0-9]{2})"
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]+))?"
+    r"(?:[Zz]|(?P<sign>[+-])(?P<off_hour>[0-9]{2}):(?P<off_minute>[0-9]{2}))"
 )
+_SINCE = "since is an RFC 3339 date-time with a zone offset"
 
 
 def _since(raw: str | None) -> datetime | None:
+    """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
+    than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
+    the time asked; a leap second (:60) is the instant after the minute's last, as Postgres
+    reads it. Every field is checked against its range; nothing out of range is normalized."""
     if raw is None:
         return None
+    found = RFC3339.fullmatch(raw)
+    if found is None:
+        raise store.bad_request(_SINCE)
+    hour, minute, second = (int(found[k]) for k in ("hour", "minute", "second"))
+    offset = timedelta(0)
+    if found["sign"]:
+        off_hour, off_minute = int(found["off_hour"]), int(found["off_minute"])
+        if off_hour > 23 or off_minute > 59:
+            raise store.bad_request(_SINCE)
+        offset = timedelta(hours=off_hour, minutes=off_minute)
+        if found["sign"] == "-":
+            offset = -offset
+    # A leap second is the last second of a UTC day, 23:59:60Z, at whatever offset it is given.
+    in_utc = (hour * 60 + minute - offset // timedelta(minutes=1)) % (24 * 60)
+    if second > 60 or (second == 60 and in_utc != 23 * 60 + 59):
+        raise store.bad_request(_SINCE)
+    fraction = found["fraction"] or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    finer = fraction[6:].strip("0") != ""
     try:
-        if not RFC3339.fullmatch(raw):
-            raise ValueError(raw)
-        head, dot, rest = raw.partition(".")
-        if dot:  # Python reads at most microseconds: keep six digits of the fraction
-            digits = re.match(r"[0-9]+", rest)
-            assert digits is not None
-            raw = f"{head}.{digits.group()[:6]:0<6}{rest[digits.end() :]}"
-        return datetime.fromisoformat(raw.upper().replace("Z", "+00:00"))
+        when = datetime.fromisoformat(found["date"]).replace(
+            hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
+        )
     except ValueError:
-        raise store.bad_request("since is an RFC 3339 date-time with a zone offset") from None
+        raise store.bad_request(_SINCE) from None
+    if second == 60:  # the leap second: the minute's end, its next instant in Postgres
+        when = when.replace(microsecond=0) + timedelta(seconds=1)
+        finer = False
+    elif finer:
+        when += timedelta(microseconds=1)
+    return when - offset
 
 
 @handles("listRuns")
@@ -1804,7 +1831,9 @@ def list_runs(req: Request) -> Reply:
     if not project_id:
         raise store.bad_request("project_id is required")
     in_project_scope(req.principal, project_id)
-    state = req.query.get("state") or None
+    state = req.query.get("state")
+    if state == "":
+        raise store.bad_request("state names a state")
     raw_open = req.query.get("open")
     if raw_open not in (None, "true", "false"):
         raise store.bad_request("open is true or false")
