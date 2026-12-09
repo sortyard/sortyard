@@ -290,7 +290,9 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         c.startswith("helm --kube-context some-cluster --namespace sortyard-smoke uninstall")
         for c in calls
     ), calls
-    (delete,) = [c for c in calls if " delete " in c]
+    # The replica's credential namespace (labelled here too) is deleted after it, the same way.
+    delete, credentials = [c for c in calls if " delete " in c]
+    assert "--raw /api/v1/namespaces/sortyard-smoke-credentials -f -" in credentials
     assert delete.startswith(
         "kubectl --context some-cluster --namespace sortyard-smoke delete "
         "--raw /api/v1/namespaces/sortyard-smoke -f -"

@@ -22,7 +22,10 @@
 # loaded: the cluster pulls them. With SORTYARD_REPLICA_CONTEXT also given, the replica goes into
 # that existing cluster instead of a kind cluster, in its own namespace (default sortyard-smoke,
 # which `up` creates and labels; `down` then uninstalls the release and deletes that namespace
-# only, and refuses one `up` did not create). Docker and kind are then not needed; openssl is.
+# only, and refuses one `up` did not create). Its credential store gets a namespace of its own
+# there too, <namespace>-credentials, made and labelled the same way and deleted by `down` with
+# the release only when `up` made it, so an install's sortyard-credentials namespace and its
+# credential Roles are never asked for. Docker and kind are then not needed; openssl is.
 #
 # What it deploys is charts/sortyard itself (with replica/values.yaml layered on): the API
 # Deployment + Service, Postgres StatefulSet + Service + password Secret, the migration Job,
@@ -46,6 +49,9 @@ CONTEXT=${SORTYARD_REPLICA_CONTEXT:-}
 if [[ -n $CONTEXT ]]; then
     KIND=false
     NAMESPACE=${SORTYARD_REPLICA_NAMESPACE:-sortyard-smoke}
+    # The credential store's namespace (the chart's kernel.credentials.namespace): the replica's
+    # own, never the sortyard-credentials of an install already in the cluster.
+    CREDENTIALS_NAMESPACE=$NAMESPACE-credentials
 else
     KIND=true
     CONTEXT=kind-$CLUSTER
@@ -196,16 +202,23 @@ check_images() {
     fi
 }
 
+# ensure_owned_namespace NS: NS exists with the replica's label, made here if missing; a
+# namespace of that name the script did not make stops it.
+ensure_owned_namespace() {
+    if ! k get namespace "$1" >/dev/null 2>&1; then
+        say "creating namespace '$1' in context $CONTEXT"
+        # Made with its label in one request: no namespace is ever left unlabelled.
+        k create namespace "$1" --dry-run=client -o yaml |
+            k label --local -f - "$OWNED_LABEL=true" -o yaml | k create -f - >/dev/null
+    fi
+    [[ $(k get namespace "$1" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
+        die "namespace $1 exists and was not made by this script: choose another (SORTYARD_REPLICA_NAMESPACE)"
+}
+
 ensure_cluster() {
     if ! $KIND; then
-        if ! k get namespace "$NAMESPACE" >/dev/null 2>&1; then
-            say "creating namespace '$NAMESPACE' in context $CONTEXT"
-            # Made with its label in one request: no namespace is ever left unlabelled.
-            k create namespace "$NAMESPACE" --dry-run=client -o yaml |
-                k label --local -f - "$OWNED_LABEL=true" -o yaml | k create -f - >/dev/null
-        fi
-        [[ $(k get namespace "$NAMESPACE" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
-            die "namespace $NAMESPACE exists and was not made by this script: choose another (SORTYARD_REPLICA_NAMESPACE)"
+        ensure_owned_namespace "$NAMESPACE"
+        ensure_owned_namespace "$CREDENTIALS_NAMESPACE"
         return 0
     fi
     if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
@@ -328,9 +341,17 @@ deploy_chart() {
     else
         image_values=(--set image.tag="$TAG")
     fi
+    # In an existing cluster the credential store is the replica's own namespace, which `up`
+    # made and labelled (so the chart does not make it, and `down` can delete it).
+    local credential_values=()
+    if ! $KIND; then
+        credential_values=(--set "kernel.credentials.namespace=$CREDENTIALS_NAMESPACE"
+            --set kernel.credentials.createNamespace=false)
+    fi
     h upgrade --install "$RELEASE" "$ROOT/charts/sortyard" \
         -f "$ROOT/replica/values.yaml" \
         "${image_values[@]}" \
+        ${credential_values[@]+"${credential_values[@]}"} \
         --set-file "kernel.lanes.$LANE=$lane_file" \
         --timeout "${TIMEOUT}s"
     rm -f "$lane_file"
@@ -638,6 +659,13 @@ Next:
 EOF
 }
 
+# delete_namespace NS UID: delete NS only if it is still the namespace with UID.
+delete_namespace() {
+    printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' "$2" |
+        k delete --raw "/api/v1/namespaces/$1" -f - >/dev/null
+    k wait --for=delete "namespace/$1" --timeout="${TIMEOUT}s" >/dev/null 2>&1 || true
+}
+
 down() {
     if ! $KIND; then
         # The label is read with the namespace's uid, and the delete is bound to that uid: a
@@ -650,10 +678,20 @@ down() {
         [[ $owned == true && -n $uid ]] ||
             die "namespace $NAMESPACE was not made by this script: not deleting it"
         say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
+        # The credential namespace is read before anything is deleted, the same way.
+        local cred_owned cred_uid
+        read -r cred_owned cred_uid < <(k get namespace "$CREDENTIALS_NAMESPACE" \
+            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" \
+            2>/dev/null || true) || true
+        say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
         h uninstall "$RELEASE" --wait >/dev/null 2>&1 || true
-        printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' "$uid" |
-            k delete --raw "/api/v1/namespaces/$NAMESPACE" -f - >/dev/null
-        k wait --for=delete "namespace/$NAMESPACE" --timeout="${TIMEOUT}s" >/dev/null 2>&1 || true
+        delete_namespace "$NAMESPACE" "$uid"
+        if [[ $cred_owned == true && -n $cred_uid ]]; then
+            say "deleting credential namespace '$CREDENTIALS_NAMESPACE'"
+            delete_namespace "$CREDENTIALS_NAMESPACE" "$cred_uid"
+        elif [[ -n $cred_uid ]]; then
+            say "namespace $CREDENTIALS_NAMESPACE was not made by this script: not deleting it"
+        fi
         return 0
     fi
     command -v kind >/dev/null 2>&1 || die "kind: not found ($KIND_URL)"

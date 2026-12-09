@@ -310,7 +310,9 @@ for a collector that needs an ingestion key; the chart does not set it.
 `replica/replica.sh` installs a second release into a scratch namespace of your cluster, with
 the published images, a fake GitHub and the scripted worker, then admits two items and waits
 for each to be built by a worker Job, reviewed, and merged (the second across a deletion of
-the kernel pod). It touches only that namespace, which it creates, and `down` deletes it.
+the kernel pod). It touches only that namespace and its credential store's namespace
+(`<namespace>-credentials`, never your install's `sortyard-credentials`), which it creates, and
+`down` deletes both.
 It needs `kubectl`, `helm`, `curl` and `openssl`; no Docker.
 
 ```sh
