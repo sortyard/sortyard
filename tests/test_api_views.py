@@ -401,6 +401,170 @@ def test_views_are_read_by_admin_operator_and_viewer_only(api: Api) -> None:
         assert api.ws("GET", "/views/board", role).status == 403, role
 
 
+# --- the Pickup Preview view (sy-console-view-pickup; owner intent I96) ----------------------
+#
+# A built-in view that holds no data: the console fills it from getPickupPreview. These cases
+# read it as the console does: getView at its route, then each binding's GET with the route's
+# parameters, as the same session.
+
+GET_OPERATIONS: dict[str, str] = json.loads(
+    (ROOT / "console" / "src" / "views" / "get-operations.json").read_text()
+)
+
+
+def binding_path(binding: dict[str, Any], route: dict[str, str]) -> str:
+    """The request a binding makes (console/src/views/runtime.ts bindingUrl): its operation's
+    path, path parameters filled, the rest as the query; "{name}" values from the route."""
+    template = GET_OPERATIONS[binding["operation"]]
+    query: dict[str, str] = {}
+    for name, raw in (binding.get("params") or {}).items():
+        value = str(raw)
+        if value.startswith("{") and value.endswith("}"):
+            value = route[value[1:-1]]
+        if "{" + name + "}" in template:
+            template = template.replace("{" + name + "}", urllib.parse.quote(value, safe=""))
+        else:
+            query[name] = value
+    path = template.replace("{workspace_id}", WS)
+    return path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+
+
+def open_view(api: Api, role: str, view_id: str, route: dict[str, str]) -> dict[str, Any]:
+    """getView, then every binding read as the console reads it: {binding path: Response}."""
+    view = api.ws("GET", f"/views/{view_id}", role)
+    assert view.status == 200, view.body
+    return {
+        b["path"]: api.call("GET", binding_path(b, route), role)
+        for b in view.body["spec"]["bindings"]
+    }
+
+
+def resolve(data: dict[str, Any], path: str) -> Any:
+    """A data-model path, read in the bindings' answers (the console's data model)."""
+    for bound, value in data.items():
+        if path == bound or path.startswith(bound + "/"):
+            for seg in path[len(bound) :].split("/")[1:]:
+                value = value[int(seg)] if isinstance(value, list) else value[seg]
+            return value
+    raise KeyError(path)
+
+
+def pickup_components() -> list[dict[str, Any]]:
+    return components(views.builtin_views()["pickup"]["spec"])
+
+
+def test_pickup_case_1_the_pickup_view_ships_and_keeps_the_rules() -> None:
+    builtin = views.builtin_views()
+    assert "pickup" in builtin, "src/sortyard/console/views/pickup.json is not packaged"
+    view = builtin["pickup"]
+    assert view["builtin"] is True and view["route"] == "/pickup/{project_id}"
+    assert views.errors(view["spec"]) == []
+    assert views.builtin_errors() == []
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {ref["$ref"].rsplit("/", 1)[1] for ref in catalog["oneOf"]}
+    assert {c["component"] for c in pickup_components()} <= names
+    bindings = view["spec"]["bindings"]
+    assert bindings and {b["operation"] for b in bindings} == {"getPickupPreview"}
+    assert "viewer" in permissions.OPERATIONS["getPickupPreview"].roles
+    assert all(b["params"] == {"project_id": "{project_id}"} for b in bindings)
+    # The queue with each item's reason, the next claims, and the lanes with slots, free and held.
+    tables = {c["rows"]["@path"]: c for c in pickup_components() if c["component"] == "Table"}
+    assert "reason" in {col["key"] for col in tables["/preview/queue"]["columns"]}
+    assert "item_id" in {col["key"] for col in tables["/preview/next_claims"]["columns"]}
+    lanes = [col["key"] for col in tables["/preview/lanes"]["columns"]]
+    assert lanes == ["lane", "slots", "free", "held"]
+    # No component binds one entry of a list (a fixed count of per-lane tiles).
+    assert not [c for c in pickup_components() if "/lanes/" in json.dumps(c)]
+
+
+def _scoped_viewer(api: Api, project: str) -> str:
+    """A viewer confined to one project (a project-scoped RoleBinding); its token's name."""
+    name = f"viewer-{project}"
+    api.insert(
+        "operator",
+        {
+            "id": f"op-{name}",
+            "workspace_id": WS,
+            "subject": f"oidc|{name}",
+            "display_name": name,
+            "state": "active",
+        },
+    )
+    rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+    rb["scope"] = {"kind": "project", "ref": project}
+    api.insert("role_binding", rb)
+    with api.db() as conn:
+        api.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+    return name
+
+
+@requires_postgres
+def test_pickup_case_2_a_viewer_opens_the_view_and_reads_the_projects_preview(
+    tmp_path: pathlib.Path,
+) -> None:
+    from tests import test_api_pickup_preview as pp
+
+    async def scenario(w: Any, service: Any) -> None:
+        await pp.full_lane_and_three_queued(w, service)
+        data = open_view(w.api, "viewer", "pickup", {"project_id": "proj-a"})
+        assert {p: r.status for p, r in data.items()} == {"/preview": 200}
+        answers = {p: r.body for p, r in data.items()}
+        preview = answers["/preview"]
+        assert preview["project_id"] == "proj-a"
+        direct = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer").body
+        assert {**preview, "computed_at": None} == {**direct, "computed_at": None}
+        # Every path the view's components bind reads the seeded items.
+        queue = resolve(answers, "/preview/queue")
+        assert [(q["item_id"], q["reason"], q["blockers"]) for q in queue] == [
+            ("D", "held-ended-blocker", ["W"]),
+            ("A", "lane-full", []),
+            ("B", "held-dependency", ["S1"]),
+        ]
+        assert resolve(answers, "/preview/next_claims") == []
+        held = resolve(answers, "/preview/slots")
+        assert sorted((s["item_id"], s["lane"]) for s in held) == [("S1", pp.LANE), ("S2", pp.LANE)]
+        assert resolve(answers, "/preview/lanes") == [
+            {"lane": pp.LANE, "slots": 2, "free": 0, "held": 2}
+        ]
+        for c in pickup_components():
+            if c["component"] == "Table":
+                assert isinstance(resolve(answers, c["rows"]["@path"]), list), c["id"]
+
+    pp.run(scenario, tmp_path)
+
+
+@requires_postgres
+def test_pickup_case_4_a_viewer_of_another_project_gets_its_refusal(
+    tmp_path: pathlib.Path,
+) -> None:
+    from tests import test_api_pickup_preview as pp
+    from tests.runtime_harness import drive
+
+    async def scenario(w: Any, service: Any) -> None:
+        await pp.full_lane(w, service)
+        pp.admit(w, "P")
+        pp.admit(w, "Q", project_id="proj-b")
+        await drive(w, service, pp.queued(w, "P", "Q"), "P and Q queued")
+        b_viewer = _scoped_viewer(w.api, "proj-b")
+        # The view itself is readable; the binding on proj-a is refused, as proj-a's own reads
+        # refuse this viewer, and nothing of proj-a's comes back.
+        data = open_view(w.api, b_viewer, "pickup", {"project_id": "proj-a"})
+        refused = data["/preview"]
+        own = w.api.ws("GET", "/projects/proj-a/queue", b_viewer)
+        assert own.status == 403
+        assert (refused.status, refused.body) == (own.status, own.body)
+        assert refused.body["reason_code"] == "project_scope"
+        for item in ("P", "S1", "S2"):
+            assert item not in json.dumps(refused.body)
+        # On its own project the same view reads proj-b's data, and only that.
+        mine = open_view(w.api, b_viewer, "pickup", {"project_id": "proj-b"})["/preview"]
+        assert mine.status == 200, mine.body
+        assert [q["item_id"] for q in mine.body["queue"]] == ["Q"]
+        assert mine.body["slots"] == []
+
+    pp.run(scenario, tmp_path)
+
+
 # --- the built-in throughput view (sy-console-view-throughput, owner intent I96) -------------
 
 THROUGHPUT_PROJECT = "proj-tp"
