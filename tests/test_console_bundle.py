@@ -350,3 +350,26 @@ def test_a_file_and_its_gz_are_not_both_counted(tmp_path: Path) -> None:
     sources = {n for n in names if not (n.endswith(".gz") and n[:-3] in names)}
     assert all(f"{n}.gz" in names for n in sources)
     assert shipped_gzip_total() == sum((STATIC / f"{n}.gz").stat().st_size for n in sources)
+
+
+def test_no_css_class_comes_only_from_a_test_file() -> None:
+    """Tailwind builds the shipped stylesheet from the console's sources, never from its Vitest
+    files (console/src/index.css `@source not`): a word only a test file holds (a comment saying
+    "shadow root", say) is not a class of the built CSS. So a change of console tests alone
+    changes nothing shipped, which is why the fail-on-base guard does not hold it (#316)."""
+    require_built()
+    src = CONSOLE / "src"
+    tests = [p for p in src.rglob("*") if p.is_file() and re.search(r"\.test\.tsx?$", p.name)]
+    sources = [
+        p
+        for p in [*src.rglob("*"), CONSOLE / "index.html"]
+        if p.is_file() and p not in tests and p.suffix in {".ts", ".tsx", ".css", ".html"}
+    ]
+
+    def words(paths: list[Path]) -> set[str]:
+        return {w for p in paths for w in re.findall(r"[a-z][a-z0-9-]*", p.read_text())}
+
+    only_in_tests = words(tests) - words(sources)
+    css = "".join(p.read_text() for p in (STATIC / "assets").glob("*.css"))
+    emitted = {w for w in only_in_tests if re.search(r"\." + re.escape(w) + r"\s*\{", css)}
+    assert not emitted, f"classes built from test files only: {sorted(emitted)}"

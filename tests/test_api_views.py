@@ -2133,3 +2133,33 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_rows(
     assert [r["id"] for r in own["/backlog"].body["items"]] == ["rq-else"]
     assert own["/items"].status == 200
     assert "RQ-ELSE" in [r["id"] for r in own["/items"].body["items"]]
+
+
+# --- reading on past the page limit (sy-console-view-runs-finding-4217978162f26432) ----------
+#
+# The console reads a list binding up to MAX_PAGES pages and lets the viewer load more from the
+# answer's kept next_cursor (console/src/views/ViewPage.tsx; CASE 1-3 in runtime.test.tsx). CASE 4:
+# every value a built-in view shows is still a field of its read's response schema (the one shared
+# check), and every list a view binds declares next_cursor, the one field its 'load more' control
+# reads, in that same response schema.
+
+
+def test_load_more_case_4_builtin_views_keep_the_field_check_lists_declare_next_cursor() -> None:
+    paged: set[str] = set()
+    for f in view_fields.builtin_view_files():
+        spec_ = json.loads(f.read_text())["spec"]
+        view_fields.check_bound_fields(spec_)
+        assert view_fields.unbound_values(spec_) == [], f.name
+        for b in spec_.get("bindings") or []:
+            node = view_fields.response_schema(b["operation"])
+            props = node[0].get("properties") or {}
+            # A list read whole in one answer (no next_cursor) never shows the control.
+            if "items" not in props or "next_cursor" not in props:
+                continue
+            paged.add(b["operation"])
+            items = view_fields.field(node, ["items"])
+            assert items.get("type") == "array", (f.name, b["operation"])
+            cursor = view_fields.field(node, ["next_cursor"])
+            assert "string" in json.dumps(cursor), (f.name, b["operation"], cursor)
+    # The runs view's listRuns bindings, and the requests view's lists, read on this way.
+    assert {"listRuns", "listItems"} <= paged
