@@ -114,6 +114,10 @@ class Exchange:
 @dataclass
 class FakeCluster:
     namespace: str = "lanes"
+    # The namespace credential values are kept in (R3, src/sortyard/secrets/kubernetes.py),
+    # served beside the worker namespace; its objects are `credential_values`.
+    credentials_namespace: str = "sortyard-credentials"
+    credential_values: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     token: str = "cluster-token"
     contract: Contract = field(default_factory=Contract)
     objects: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -130,6 +134,8 @@ class FakeCluster:
     # Secret), by name: the launcher's R1 check reads the value of an entry no reference rule
     # left off (a deploy token, trace settings) to see that it holds no model credential.
     lane_secret_reads: list[str] = field(default_factory=list)
+    # Reads of a credential value in the credentials namespace (the launcher's copy, R3).
+    credential_value_reads: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
@@ -271,7 +277,16 @@ class FakeCluster:
                 self.violations.append(f"{what}: request body: {errors}")
                 return self._status(422, "Invalid", "; ".join(errors))
         if where["namespace"] != self.namespace:
-            return self._status(404, "NotFound", "no such namespace")
+            if where["namespace"] != self.credentials_namespace:
+                return self._status(404, "NotFound", "no such namespace")
+            # The credentials namespace: the same API, on its own objects.
+            held, self.objects = self.objects, self.credential_values
+            space = self.namespace
+            self.namespace = self.credentials_namespace
+            try:
+                return self._operate(method, operation, where, query, headers, request)
+            finally:
+                self.objects, self.namespace = held, space
         resource = operation["operationId"].rsplit("Namespaced", 1)[1].lower()  # job, secret...
         if (method, resource) in self.refuse:
             return self._status(self.refuse[(method, resource)], "Forbidden", "refused by script")
@@ -284,12 +299,23 @@ class FakeCluster:
                 return self._status(406, "NotAcceptable", "not a media type the log is in")
             return self._log(name, query)
         if method == "POST":
-            return self._create(resource, request)
+            status, made = self._create(resource, request)
+            if status < 300 and headers.get("Accept") == METADATA_ONLY:
+                return status, {
+                    "kind": PARTIAL,
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": copy.deepcopy(made["metadata"]),
+                }
+            return status, made
         if operation["operationId"].startswith("list"):
             return 200, self._list(resource, query.get("labelSelector", ""))
         current = self.objects.get((resource, name))
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
+        if method in ("PATCH", "PUT") and resource == "secret" and current.get("immutable"):
+            # An immutable Secret's data is never changed (the API server refuses it).
+            self.violations.append(f"{what}: a write of immutable Secret {name}")
+            return self._status(422, "Invalid", "field is immutable when `immutable` is set")
         if method == "DELETE":
             # A uid precondition, as the API server holds it: 409 Conflict on another object;
             # and a resourceVersion one: 409 Conflict on another version of the object.
@@ -449,6 +475,11 @@ class FakeCluster:
                     "apiVersion": "meta.k8s.io/v1",
                     "metadata": copy.deepcopy(current["metadata"]),
                 }
+            if self.namespace == self.credentials_namespace:
+                # A credential value read by the launcher to copy it into a Job's own Secret
+                # (R3): the one value read the kernel makes, counted apart.
+                self.credential_value_reads += 1
+                return 200, copy.deepcopy(current)
             self.secret_data_reads += 1
             owners = current["metadata"].get("ownerReferences") or ()
             if any(o.get("kind") == "Job" and o.get("name") == name for o in owners):

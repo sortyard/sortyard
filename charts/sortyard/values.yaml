@@ -186,6 +186,13 @@ kernel:
   # API on exactly those. With any other store, or the workers in another cluster, it makes none
   # (register an estate's own store).
   credentialStore: ""
+  # R3: with the kubernetes store, each credential value is a Secret of its own, never modified,
+  # in this namespace (SORTYARD_CREDENTIALS_NAMESPACE); the API and the kernel get create, get
+  # and delete on Secrets there alone. createNamespace: the chart makes it (kept on uninstall);
+  # false when the estate makes it.
+  credentials:
+    namespace: sortyard-credentials
+    createNamespace: true
   # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
   # credential API (credentials, subscriptions, sign-ins) answers only there, any other workspace
   # gets 404; the kernel gets it too, so Jobs never run on a credential registered as another

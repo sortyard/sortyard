@@ -70,9 +70,9 @@ from sortyard.lane.worker import (
     _kept,
     agent_seconds,
     capacity_back,
-    clean_reader,
     item_label,
     job_name,
+    label_check,
     manifest,
     outcome_of,
     probes,
@@ -1558,6 +1558,7 @@ def stored_world(connect: Any) -> Iterator[tuple[World, Any]]:
     from sortyard.secrets.kubernetes import KubernetesCredentialStore
     from sortyard.services.credential_pool import StoreCredentialPool
     from tests.fake_jobs import add_credential_secrets
+    from tests.fences import Planted
 
     with world(WorkerConfig(agents=AGENTS, providers=STORED)) as w:
         w.cluster.add_secret("anthropic-api-key", {"ANTHROPIC_API_KEY": LANE_SECRET_VALUE})
@@ -1565,7 +1566,7 @@ def stored_world(connect: Any) -> Iterator[tuple[World, Any]]:
         with connect() as conn:
             conn.execute("DELETE FROM sortyard.credential_capacity")
         client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-        store = KubernetesCredentialStore(client, clock=lambda: w.now)
+        store = Planted(KubernetesCredentialStore(client), connect)
         w.pool = StoreCredentialPool(store, connect, clock=lambda: w.now)
         yield w, store
 
@@ -1976,8 +1977,8 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     }
     chosen = {"agent": ["claude"], "secrets": ["ANTHROPIC_API_KEY"], "credential": key}
     chosen["kinds"] = ["byos/claude", "byok/anthropic"]
-    # The launcher reads the value of an entry no reference rule leaves off (R1, `clean`).
-    clean = clean_reader({"deploy-token": {"DEPLOY_TOKEN": LANE_SECRET_VALUE}}.get)
+    # The launcher reads the labels of an entry no reference rule leaves off (R1, `clean`).
+    clean = label_check({"deploy-token": {}}.get)
     pod = manifest("j", lane, config, 60, chosen=chosen, clean=clean)["spec"]["template"]["spec"]
     (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
     env = {e["name"]: e for e in agent["env"]}

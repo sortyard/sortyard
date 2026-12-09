@@ -125,6 +125,9 @@ spec:
             # variable, so the API and the kernel open the same store).
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
+            # Where each credential value is kept, a Secret of its own (R3).
+            - name: SORTYARD_CREDENTIALS_NAMESPACE
+              value: {{ include "sortyard.credentials.namespace" . | quote }}
             {{- end }}
             {{- if $signIn }}
             # Claude sign-in is on: the kernel starts its Job, and the API talks to the Job

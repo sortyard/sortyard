@@ -296,3 +296,11 @@ so only the same entry twice overlaps).
         path: {{ $key | toString | quote }}
 {{- end }}
 {{- end -}}
+
+{{- /*
+The namespace credential values are kept in (R3: each value a Secret of its own, never
+modified; src/sortyard/secrets/kubernetes.py). Only the API and the kernel have rights there.
+*/ -}}
+{{- define "sortyard.credentials.namespace" -}}
+{{- .Values.kernel.credentials.namespace | default "sortyard-credentials" -}}
+{{- end -}}

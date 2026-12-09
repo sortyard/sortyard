@@ -1822,12 +1822,9 @@ def _failover_chain(w: Any, launcher: Any, stay: Any, first: str, n: int) -> lis
     next stored credential. The Jobs' names, in order; the last one runs."""
     from datetime import UTC, datetime
 
-    from sortyard.lane.jobs import KubeJobs
-    from sortyard.secrets.kubernetes import KubernetesCredentialStore
     from tests.test_lane_worker import result
 
-    client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-    store = KubernetesCredentialStore(client, clock=lambda: w.now)
+    store = w.pool.store  # the world's store (tests.fences.Planted)
     for spare in range(n):
         store.put(f"byok/anthropic/spare{spare}", {"ANTHROPIC_API_KEY": b"sk-SPARE"})
     chain = [first]
