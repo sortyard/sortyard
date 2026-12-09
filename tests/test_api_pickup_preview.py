@@ -18,6 +18,8 @@ import pathlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from sortyard.engine import Engine
+from sortyard.services import kernel
 from tests.api_harness import WS, Response
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_FILE
@@ -397,5 +399,97 @@ def test_a_project_id_with_a_trailing_newline_is_refused(tmp_path: pathlib.Path)
         doc = shown(w)
         assert doc["project_id"] == "proj-a"
         assert doc["queue"]
+
+    run(scenario, tmp_path)
+
+
+async def next_pass(w: World) -> list[str]:
+    """One pass of the kernel service's own observer (as `serve` builds it), with no worker
+    running: the slots that pass granted, in grant order."""
+    settings = w.settings()
+    engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
+    observer = kernel.assemble(settings).observer(engine)
+    before = slotted(w)
+    await observer.run_pass()
+    return slotted(w)[len(before) :]
+
+
+async def service_pass(w: World, service: Service) -> list[str]:
+    """The running service's next observer pass: the slots it granted, in grant order."""
+    before = slotted(w)
+    await service.run_pass()
+    return slotted(w)[len(before) :]
+
+
+def test_finding_an_item_with_no_open_stay_asks_nothing_as_the_observer_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def scenario(w: World, service: Service) -> None:
+        # Both lanes full; A2 queued on walwarden and B, admitted after it, on harbor; then
+        # every slot is freed. Nothing after this needs a Job run.
+        w.held |= {"H1", "A2", "B", "X", "Z"}
+        admit(w, "H1", lane=HARBOR)
+        await full_lane(w, service)
+        await drive(w, service, lambda: state(w, "H1") == "building", "H1 building")
+        admit(w, "A2")
+        admit(w, "B", lane=HARBOR)
+        await drive(w, service, queued(w, "A2", "B"), "A2 and B queued")
+        for item in ("S1", "S2", "H1"):
+            withdraw(w, item)
+        await wait(
+            w,
+            lambda: state(w, "S1") == state(w, "S2") == state(w, "H1") == "withdrawn",
+            "S1, S2 and H1 withdrawn",
+        )
+        await service.kill()
+
+        # X is admitted with nothing running its workflow: it has no state, so no open stay.
+        # Z waits on X, so X ranks first on walwarden (held-first), before A2.
+        admit(w, "X")
+        admit(w, "Z", "X")
+        assert state(w, "X") is None
+        doc = shown(w)
+        assert {(q["item_id"], q["lane"]) for q in doc["queue"]} >= {("X", LANE), ("A2", LANE)}
+        # CASE 1: A2 waits behind X, which asks nothing yet; B is granted.
+        assert claims(doc) == ["B"]
+        # CASE 3: the observer's next pass grants just that, and nothing after it.
+        assert await next_pass(w) == claims(doc)
+        assert claims(shown(w)) == []
+        assert await next_pass(w) == []
+
+    run(scenario, tmp_path)
+
+
+def test_finding_once_its_stay_is_open_the_item_asks_first_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def scenario(w: World, service: Service) -> None:
+        # Both lanes full: S1 and S2 hold walwarden, H1 harbor.
+        w.held |= {"H1", "X", "Z", "A2", "B"}
+        admit(w, "H1", lane=HARBOR)
+        await full_lane(w, service)
+        await drive(w, service, lambda: state(w, "H1") == "building", "H1 building")
+        # X, Z (waiting on X), A2 and B are admitted and record their open stays while every
+        # slot is held, so the scheduler, which each asks as it records, grants none of them.
+        admit(w, "X")
+        admit(w, "Z", "X")
+        admit(w, "A2")
+        admit(w, "B", lane=HARBOR)
+        await wait(w, queued(w, "X", "Z", "A2", "B"), "X, Z, A2 and B in their open stays")
+        # The slots are freed with no observer pass: nothing asks the scheduler meanwhile.
+        for item in ("S1", "S2", "H1"):
+            withdraw(w, item)
+        await wait(
+            w,
+            lambda: state(w, "S1") == state(w, "S2") == state(w, "H1") == "withdrawn",
+            "S1, S2 and H1 withdrawn",
+        )
+        assert not set(slotted(w)) & {"X", "Z", "A2", "B"}
+        doc = shown(w)
+        # CASE 2: X, with its open stay, is granted first on walwarden (held-first), then A2;
+        # B on harbor.
+        assert claims(doc) == ["X", "A2", "B"]
+        # CASE 3: the service's next observer pass grants in that order.
+        assert await service_pass(w, service) == claims(doc)
 
     run(scenario, tmp_path)
