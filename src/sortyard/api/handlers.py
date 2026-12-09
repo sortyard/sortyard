@@ -19,7 +19,7 @@ import re
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from psycopg import sql
@@ -1343,6 +1343,142 @@ def list_item_projects(req: Request) -> Reply:
             counts[row["kind"]] += row["n"]
     return Reply(
         200, {"items": [{"project_id": p, "counts": c} for p, c in sorted(projects.items())]}
+    )
+
+
+# --- item throughput (owner intent I96): computed on each call, never stored ---------------
+#
+# One project's item_run rows, read whole on every call: per UTC day of the window the items
+# merged and withdrawn and the escalations entered, with the hours from admission to merge of
+# that day's merges; the hours spent per state over the window; and, now, the oldest open item
+# of each state kind. Nothing here is cached or written.
+
+#: The states whose entry the daily counts count (the shipped table's terminal states).
+MERGED, WITHDRAWN = "merged", "withdrawn"
+#: An escalation is a stay entered in a state a person owns (the shipped table's escalated).
+ESCALATION_OWNER = "person"
+
+_THROUGHPUT_ENTRIES = (
+    "SELECT r.item_id, r.state, r.owner, r.entered_at, f.entered_at AS admitted_at"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " LEFT JOIN sortyard.item_run AS f"
+    "   ON (f.workspace_id, f.item_id, f.sequence) = (r.workspace_id, r.item_id, 1)"
+    " WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "   AND r.entered_at >= %(start)s AND r.entered_at < %(end)s"
+    "   AND (r.state IN (%(merged)s, %(withdrawn)s) OR r.owner = %(person)s)"
+)
+
+_THROUGHPUT_STATE_HOURS = (
+    "SELECT r.state, sum(extract(epoch FROM"
+    "   least(coalesce(r.left_at, %(now)s), %(now)s) - greatest(r.entered_at, %(start)s)"
+    " )) AS seconds"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s AND r.state_kind <> 'terminal'"
+    "   AND r.entered_at < %(now)s AND coalesce(r.left_at, %(now)s) > %(start)s"
+    " GROUP BY r.state ORDER BY r.state"
+)
+
+_THROUGHPUT_OLDEST = (
+    "SELECT DISTINCT ON (state_kind) id, state, state_kind, entered_at"
+    " FROM sortyard.item"
+    " WHERE workspace_id = %(ws)s AND project_id = %(project)s"
+    "   AND state_kind IS NOT NULL AND state_kind <> 'terminal' AND entered_at <= %(now)s"
+    " ORDER BY state_kind, entered_at, position"
+)
+
+
+def _hours(seconds: float) -> float:
+    return round(seconds / 3600, 4)
+
+
+def nearest_rank(values: Sequence[float], percent: int) -> float:
+    """The nearest-rank percentile: the smallest value with at least `percent`% of the values
+    at or below it (rank ceil(percent/100 * n), from 1)."""
+    ordered = sorted(values)
+    rank = max(1, -(-percent * len(ordered) // 100))
+    return ordered[rank - 1]
+
+
+def median(values: Sequence[float]) -> float:
+    """The middle value; with an even count, the mean of the two middle values."""
+    ordered, half = sorted(values), len(values) // 2
+    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+@handles("getItemThroughput")
+def get_item_throughput(req: Request) -> Reply:
+    """How a project's items moved over the last `days` UTC days (today included), computed
+    from its sortyard.item_run rows on this call."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    raw = req.query.get("days", "7")
+    if not WHOLE.fullmatch(raw) or not 1 <= int(raw) <= 90:
+        raise store.bad_request("days is a whole number from 1 to 90")
+    days = int(raw)
+    (now,) = req.conn.execute("SELECT now()").fetchone()  # type: ignore[misc]
+    now = now.astimezone(UTC)
+    first = now.date() - timedelta(days=days - 1)
+    start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+    end = start + timedelta(days=days)
+    args = {
+        "ws": req.workspace_id,
+        "project": project_id,
+        "start": start,
+        "end": end,
+        "now": now,
+        "merged": MERGED,
+        "withdrawn": WITHDRAWN,
+        "person": ESCALATION_OWNER,
+    }
+    dates = [first + timedelta(days=n) for n in range(days)]
+    counts = {d: {"merged": 0, "withdrawn": 0, "escalations": 0} for d in dates}
+    to_merge: dict[Any, list[float]] = {d: [] for d in dates}
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        entries = cursor.execute(_THROUGHPUT_ENTRIES, args).fetchall()
+        state_hours = cursor.execute(_THROUGHPUT_STATE_HOURS, args).fetchall()
+        oldest = cursor.execute(_THROUGHPUT_OLDEST, args).fetchall()
+    for row in entries:
+        day = row["entered_at"].astimezone(UTC).date()
+        if row["state"] == MERGED:
+            counts[day]["merged"] += 1
+            admitted = row["admitted_at"] or row["entered_at"]
+            to_merge[day].append((row["entered_at"] - admitted).total_seconds() / 3600)
+        elif row["state"] == WITHDRAWN:
+            counts[day]["withdrawn"] += 1
+        if row["owner"] == ESCALATION_OWNER:
+            counts[day]["escalations"] += 1
+    daily = [
+        {
+            "date": d.isoformat(),
+            **counts[d],
+            "merge_hours_median": round(median(to_merge[d]), 4) if to_merge[d] else None,
+            "merge_hours_p90": round(nearest_rank(to_merge[d], 90), 4) if to_merge[d] else None,
+        }
+        for d in dates
+    ]
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "days": days,
+            "window_start": start.isoformat(),
+            "computed_at": now.isoformat(),
+            "daily": daily,
+            "hours_by_state": {r["state"]: _hours(float(r["seconds"])) for r in state_hours},
+            "oldest_open": {
+                r["state_kind"]: {
+                    "item_id": r["id"],
+                    "state": r["state"],
+                    "entered_at": r["entered_at"].isoformat(),
+                    "age_seconds": int((now - r["entered_at"]).total_seconds()),
+                }
+                for r in oldest
+            },
+        },
     )
 
 

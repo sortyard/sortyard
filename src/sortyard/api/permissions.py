@@ -86,6 +86,8 @@ _OPERATIONS = [
         "/projects/{project_id}/items",
         "admin operator viewer conductor grooming-agent",
     ),
+    # A project's throughput (owner intent I96), computed from its item runs on each call.
+    _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
     _op(
         "getItemTimeline",
         "GET",
