@@ -32,7 +32,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, asks, ledger, states
+from sortyard.kernel import admission, asks, ledger, scheduler, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
@@ -59,6 +59,7 @@ from sortyard.kernel.store import (
     latest_input,
     log_dispatch,
     longest_check,
+    merged_of,
     pins_ready,
     read_log,
     scope_of,
@@ -1254,6 +1255,161 @@ def list_project_asks(req: Request) -> Reply:
     return Reply(
         200,
         {"asks": [{**ask, **questions.get(ask["item_id"], own)} for ask in found]},
+    )
+
+
+#: The pickup preview's reason codes, one per queued item (getPickupPreview).
+ELIGIBLE, HELD_DEPENDENCY, HELD_ENDED_BLOCKER, LANE_FULL, LANE_NOT_RUN = (
+    "eligible",
+    "held-dependency",
+    "held-ended-blocker",
+    "lane-full",
+    "lane-not-run",
+)
+#: How many next claims the pickup preview gives by default, and at most.
+PREVIEW_CLAIMS, PREVIEW_CLAIMS_MAX = 10, 50
+
+# A project's queued items that hold no grant, in queue (admission) order: the items the
+# scheduler reads as queued, an admitted item with no state yet within its window included.
+_PREVIEW_QUEUE = (
+    "SELECT i.id, i.title, s.lane, i.state FROM sortyard.item AS i"
+    " JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " WHERE i.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR s.lane = %s)"
+    "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > now() - %s)"
+    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
+    "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+    " ORDER BY i.position"
+)
+
+# A project's items holding a slot that have not ended (an ended item's slot is free).
+_PREVIEW_SLOTS = (
+    "SELECT i.id, i.title, g.lane, i.state, i.state_kind, g.granted_at"
+    " FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
+    " WHERE g.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR g.lane = %s)"
+    "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+    " ORDER BY g.granted_at, i.position"
+)
+
+
+def _preview_blockers(req: Request, items: list[str]) -> dict[str, list[tuple[str, bool, bool]]]:
+    """By item: its blockers that are not merged, each (id, ended, in the item's project)."""
+    if not items:
+        return {}
+    rows = req.conn.execute(
+        "SELECT l.item_id, l.blocked_by, b.state_kind = 'terminal' AS ended,"
+        "       b.project_id = i.project_id AS here"
+        " FROM sortyard.item_link AS l"
+        " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (l.workspace_id, l.item_id)"
+        " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+        " LEFT JOIN sortyard.item_spec AS bs"
+        "   ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+        " WHERE l.workspace_id = %s AND l.item_id = ANY(%s)"
+        f"  AND NOT COALESCE(b.state = ANY({merged_of('bs', pins_ready(req.conn))}), false)"
+        " ORDER BY l.item_id, l.blocked_by",
+        (req.workspace_id, items, states.merged_states()),
+    ).fetchall()
+    found: dict[str, list[tuple[str, bool, bool]]] = {}
+    for item, blocker, ended, here in rows:
+        found.setdefault(item, []).append((blocker, bool(ended), bool(here)))
+    return found
+
+
+@handles("getPickupPreview")
+def get_pickup_preview(req: Request) -> Reply:
+    """What the scheduler will grant next in a project, and why each queued item waits (I96,
+    DESIGN section 6 view 2). A read of the kernel's own records (the queue, the slot grants and
+    the lanes this deployment runs) through the scheduler's own order
+    (`sortyard.kernel.scheduler.ranking`); it writes nothing. Another project's items are never
+    shown: a blocker there is counted in its item's reason, not named, and its items holding or
+    taking a lane's slots count in that lane's free slots only."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    lane_id = req.query.get("lane_id") or None
+    raw = req.query.get("claims", str(PREVIEW_CLAIMS))
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= PREVIEW_CLAIMS_MAX:
+        raise store.bad_request(f"claims is an integer from 1 to {PREVIEW_CLAIMS_MAX}")
+    claims = int(raw)
+    lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
+    if lane_id is not None and lane_id not in lanes:
+        raise not_found("lane", lane_id)
+    window = scheduler.FIRST_RECORD_WINDOW
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        computed_at = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
+        queued = cursor.execute(
+            _PREVIEW_QUEUE, (req.workspace_id, project_id, lane_id, lane_id, window)
+        ).fetchall()
+        holders = cursor.execute(
+            _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
+        ).fetchall()
+    lane_names: set[str] = {str(row["lane"]) for row in [*queued, *holders]}
+    if lane_id is not None:
+        lane_names.add(lane_id)
+    shown = sorted(lane_names & set(lanes))
+    # The scheduler's order per lane: the place of each item its free slots take.
+    rank: dict[str, int] = {}
+    free: dict[str, int] = {}
+    merged = states.merged_states()
+    for name in shown:
+        free[name] = scheduler.free_slots(req.conn, lanes[name])
+        for place, (tenant, item, _) in enumerate(scheduler.ranking(req.conn, lanes[name], merged)):
+            if tenant == req.workspace_id:
+                rank[item] = place
+    blockers = _preview_blockers(req, [row["id"] for row in queued])
+    queue: list[Doc] = []
+    for position, row in enumerate(queued):
+        waits = blockers.get(row["id"], [])
+        ended = [b for b in waits if b[1]]
+        if ended:
+            reason, named = HELD_ENDED_BLOCKER, ended
+        elif waits:
+            reason, named = HELD_DEPENDENCY, waits
+        elif row["lane"] not in lanes:
+            reason, named = LANE_NOT_RUN, []
+        elif row["id"] in rank:
+            reason, named = ELIGIBLE, []
+        else:
+            reason, named = LANE_FULL, []
+        queue.append(
+            {
+                "item_id": row["id"],
+                "title": row["title"],
+                "lane": row["lane"],
+                "state": row["state"],
+                "position": position,
+                "reason": reason,
+                "blockers": [b[0] for b in named if b[2]],
+            }
+        )
+    eligible = [doc for doc in queue if doc["reason"] == ELIGIBLE]
+    eligible.sort(key=lambda doc: (rank[doc["item_id"]], doc["position"]))
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "lane_id": lane_id,
+            "computed_at": computed_at.isoformat(),
+            "lanes": [
+                {"lane": name, "slots": lanes[name].slots, "free": free[name]} for name in shown
+            ],
+            "queue": queue,
+            "slots": [
+                {
+                    "item_id": row["id"],
+                    "title": row["title"],
+                    "lane": row["lane"],
+                    "state": row["state"],
+                    "state_kind": row["state_kind"],
+                    "granted_at": row["granted_at"].isoformat(),
+                }
+                for row in holders
+            ],
+            "next_claims": [
+                {"item_id": doc["item_id"], "lane": doc["lane"]} for doc in eligible[:claims]
+            ],
+        },
     )
 
 

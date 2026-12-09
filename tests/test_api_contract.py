@@ -236,7 +236,12 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
-    if op_id in ("getEffectiveDefinition", "listDefinitionVersions", "getDefinitionVersion"):
+    if op_id in (
+        "getEffectiveDefinition",
+        "listDefinitionVersions",
+        "getDefinitionVersion",
+        "getPickupPreview",
+    ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
     body: Any = BODIES.get(op_id)
     if op_id == "createTask":
@@ -422,6 +427,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
     ("listProjectAsks", "grooming-agent", 200),
+    ("getPickupPreview", "viewer", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),

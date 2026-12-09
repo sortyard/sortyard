@@ -87,6 +87,28 @@ _HELD = (
 )
 
 
+def free_slots(conn: Conn, lane: Lane) -> int:
+    """How many of the lane's slots no item that has not ended holds."""
+    held = conn.execute(_HELD, {"lane": lane.name}).fetchone()
+    assert held is not None
+    return max(0, lane.slots - int(held[0]))
+
+
+def ranking(conn: Conn, lane: Lane, merged: list[str]) -> list[tuple[str, str, str | None]]:
+    """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind)
+    that its free slots take, in the order they are granted (held-first, then admission
+    order). A ready item past the free slots is not in it. It writes nothing; the scheduler
+    grants the first of it to an item that asks, under the lane's lock, and the pickup preview
+    (getPickupPreview) shows it."""
+    values = {
+        "lane": lane.name,
+        "merged": merged,
+        "window": FIRST_RECORD_WINDOW,
+        "free": free_slots(conn, lane),
+    }
+    return [(row[0], row[1], row[2]) for row in conn.execute(_ready(pins_ready(conn)), values)]
+
+
 def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
     conn.execute(
         "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"
@@ -119,12 +141,7 @@ class Scheduler:
             ).fetchone()
             if granted is not None:
                 return DISPATCHED
-            values = {"lane": lane.name, "merged": self._merged, "window": FIRST_RECORD_WINDOW}
-            held = conn.execute(_HELD, values).fetchone()
-            assert held is not None
-            free = max(0, lane.slots - int(held[0]))
-            ready = _ready(pins_ready(conn))
-            ranked = [tuple(row) for row in conn.execute(ready, {**values, "free": free})]
+            ranked = ranking(conn, lane, self._merged)
             keys = [row[:2] for row in ranked]
             if (tenant, item) not in keys:
                 return None
