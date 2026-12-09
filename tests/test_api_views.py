@@ -13,12 +13,15 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import pathlib
 import urllib.parse
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
@@ -553,3 +556,204 @@ def test_pickup_case_4_a_viewer_of_another_project_gets_its_refusal(
         assert mine.body["slots"] == []
 
     pp.run(scenario, tmp_path)
+
+
+# --- the runs view (sy-console-view-runs) ---------------------------------------------------
+#
+# A user opens /runs/{project_id} in the console: the console reads the built-in view through
+# getView, fills its bindings' parameters from the route (and "{now-24h}" from the clock) and
+# reads each one as the viewer. These tests make the same requests through the real API on a
+# real Postgres, with stays recorded through the kernel's ledger.
+
+RUNS_P, RUNS_Q = "proj-b", "proj-a"
+
+
+def _runs_view() -> dict[str, Any]:
+    return views.builtin_views()["runs"]
+
+
+def _binding_path(binding: dict[str, Any], route: dict[str, str], now: datetime) -> str:
+    """The workspace-relative request the console makes for one binding (runtime.ts bindingUrl)."""
+    operation = permissions.OPERATIONS[binding["operation"]]
+    values: dict[str, str] = {}
+    for key, value in binding.get("params", {}).items():
+        ref = value[1:-1] if isinstance(value, str) and value.startswith("{") else None
+        ago = views.NOW_AGO.fullmatch(ref) if ref else None
+        if ago:
+            values[key] = (now - timedelta(hours=int(ago[1]))).isoformat()
+        else:
+            values[key] = route[ref] if ref else str(value)
+    path = operation.path
+    for key in list(values):
+        if "{" + key + "}" in path:
+            path = path.replace("{" + key + "}", urllib.parse.quote(values.pop(key), safe=""))
+    prefix = "/v1/workspaces/{workspace_id}"
+    assert path.startswith(prefix), path
+    query = urllib.parse.urlencode(values)
+    return path[len(prefix) :] + (f"?{query}" if query else "")
+
+
+def _record(books: Any, item: str, states: list[str], start: datetime) -> None:
+    from tests.verify_table import verify_table
+
+    came_from: str | None = None
+    for sequence, state in enumerate(states, 1):
+        declared = verify_table().state(state)
+        entered = start + timedelta(minutes=10 * sequence)
+        transition: dict[str, Any] = {
+            "item": item,
+            "tenant": WS,
+            "sequence": sequence,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": entered.isoformat(),
+            "from_state": came_from,
+            "from_kind": None if came_from is None else verify_table().state(came_from).kind,
+            "cause": "start" if sequence == 1 else "outcome",
+            "detail": {},
+        }
+        if state == "building":
+            transition |= {
+                "dispatch": 4,
+                "attempt": 1,
+                "action": "build",
+                "deadline": (entered + timedelta(minutes=30)).isoformat(),
+            }
+        books.record(transition)
+        came_from = state
+
+
+@pytest.fixture
+def runs_api() -> Iterator[Api]:
+    """P holds BUILD (open, building, within the last day) and OLD (a stay three days ago);
+    Q holds ELSE (building). Viewers confined to P and to Q are seeded as 'p-viewer' and
+    'q-viewer'."""
+    from sortyard.api import auth
+    from sortyard.kernel.ledger import Ledger
+    from tests.api_harness import role_binding
+
+    for handle in running_api():
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        books.create_item(tenant=WS, item="BUILD", project=RUNS_P, title="Being built")
+        books.create_item(tenant=WS, item="OLD", project=RUNS_P, title="Long ago")
+        books.create_item(tenant=WS, item="ELSE", project=RUNS_Q, title="Another project")
+        now = datetime.now(UTC)
+        _record(books, "OLD", ["admitted"], now - timedelta(days=3))
+        _record(books, "BUILD", ["admitted", "building"], now - timedelta(hours=2))
+        _record(books, "ELSE", ["admitted", "building"], now - timedelta(hours=1))
+        for name, project in (("p-viewer", RUNS_P), ("q-viewer", RUNS_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+@requires_postgres
+def test_case_1_the_runs_view_loads_and_keeps_the_rules(runs_api: Api) -> None:
+    # The view as a viewer of P gets it at its route (getView), against the built-in loader's.
+    got = runs_api.ws("GET", "/views/runs", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == _runs_view()
+    assert view["builtin"] is True and view["id"] == "runs"
+    spec_ = view["spec"]
+    assert spec_["route"] == "/runs/{project_id}"
+    assert views.errors(spec_) == []
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = [c["component"] for c in components(spec_)]
+    assert set(shown) <= names and {"Column", "Heading", "Table"} <= set(shown), shown
+    assert [b["operation"] for b in spec_["bindings"]] == ["listRuns", "listRuns"]
+    assert all("viewer" in permissions.OPERATIONS[b["operation"]].roles for b in spec_["bindings"])
+    params = {b["path"]: b["params"] for b in spec_["bindings"]}
+    assert params == {
+        "/open": {"project_id": "{project_id}", "open": "true"},
+        "/day": {"project_id": "{project_id}", "since": "{now-24h}"},
+    }
+    # Each row links to its item's view.
+    tables = [c for c in components(spec_) if c["component"] == "Table"]
+    assert [t["route"] for t in tables] == ["/items/{item_id}"] * 2
+    assert all(t["linkFields"] == [{"name": "item_id", "field": "item_id"}] for t in tables)
+    # The relative instant is a bounded query value only.
+    doc = copy.deepcopy(spec_)
+    doc["bindings"][1]["params"]["since"] = "{now-9000h}"
+    assert views.errors(doc) == ["bindings/1/params/since: {now-<hours>h} is at most 8760 hours"]
+
+
+@requires_postgres
+def test_case_2_a_viewer_reads_the_runs_view_and_its_bindings_return_p_s_stays(
+    runs_api: Api,
+) -> None:
+    # A viewer confined to P: the view, then each binding the console reads at /runs/P.
+    got = runs_api.ws("GET", "/views/runs", "p-viewer")
+    assert got.status == 200, got.body
+    assert got.body == _runs_view()
+    now = datetime.now(UTC)
+    answers = {}
+    for b in got.body["spec"]["bindings"]:
+        path = _binding_path(b, {"project_id": RUNS_P}, now)
+        reply = runs_api.ws("GET", path, "p-viewer")
+        assert reply.status == 200, (b, reply.body)
+        assert reply.body["next_cursor"] is None
+        answers[b["path"]] = reply.body["items"]
+        # The pages after the first, as the console reads them through next_cursor, hold the rest.
+        paged: list[Any] = []
+        cursor: str | None = ""
+        while cursor is not None:
+            more = f"&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else ""
+            page = runs_api.ws("GET", f"{path}&limit=1{more}", "p-viewer")
+            assert page.status == 200, (b, page.body)
+            paged += page.body["items"]
+            cursor = page.body["next_cursor"]
+        assert paged == answers[b["path"]], b
+    opened = answers["/open"]
+    assert [(r["item_id"], r["state"]) for r in opened] == [
+        ("BUILD", "building"),
+        ("OLD", "admitted"),
+    ]
+    assert (opened[0]["dispatch"], opened[0]["attempt"]) == (4, 1)
+    assert opened[0]["owner"] and opened[0]["deadline"]
+    # The last day: BUILD's two stays, not OLD's of three days ago, nor Q's.
+    assert [(r["item_id"], r["state"]) for r in answers["/day"]] == [
+        ("BUILD", "building"),
+        ("BUILD", "admitted"),
+    ]
+
+
+@requires_postgres
+def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_stays(
+    runs_api: Api,
+) -> None:
+    got = runs_api.ws("GET", "/views/runs", "q-viewer")
+    assert got.status == 200, got.body
+    now = datetime.now(UTC)
+    refusal = runs_api.ws("GET", f"/runs?project_id={RUNS_P}", "q-viewer")
+    assert refusal.status == 403, refusal.body
+    for b in got.body["spec"]["bindings"]:
+        reply = runs_api.ws("GET", _binding_path(b, {"project_id": RUNS_P}, now), "q-viewer")
+        assert (reply.status, reply.body) == (403, refusal.body), b
+        assert "BUILD" not in json.dumps(reply.body)
+    # Its own project reads.
+    first = got.body["spec"]["bindings"][0]
+    own = runs_api.ws("GET", _binding_path(first, {"project_id": RUNS_Q}, now), "q-viewer")
+    assert own.status == 200 and [r["item_id"] for r in own.body["items"]] == ["ELSE"]
