@@ -1822,8 +1822,9 @@ def _failover_chain(w: Any, launcher: Any, stay: Any, first: str, n: int) -> lis
     next stored credential. The Jobs' names, in order; the last one runs."""
     from datetime import UTC, datetime
 
+    from sortyard.lane.jobs import KubeJobs
     from sortyard.secrets.kubernetes import KubernetesCredentialStore
-    from tests.test_lane_worker import KubeJobs, result
+    from tests.test_lane_worker import result
 
     client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
     store = KubernetesCredentialStore(client, clock=lambda: w.now)
@@ -1996,7 +1997,7 @@ def test_case_5_flow_a_kill_of_push_before_or_after_its_report_neither_loses_nor
     is killed: one before it wrote its report, one after. Each build's agent started on the
     workspace's Claude subscription, so each run records that one use, from the witness's
     sealed start record alone: the kill neither loses it nor makes a second."""
-    from sortyard.lane.worker import RESULT_CONTAINER
+    from sortyard.lane.jobs import RESULT_CONTAINER
 
     killed = {"TPR5-BEFORE": "", "TPR5-AFTER": None}
 
