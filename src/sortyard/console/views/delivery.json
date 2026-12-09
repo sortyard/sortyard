@@ -1,0 +1,72 @@
+{
+  "id": "delivery",
+  "title": "Delivery",
+  "spec": {
+    "route": "/delivery/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "delivery", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "delivery",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "merged_title", "merged", "open_title", "open", "merges_title", "merges"]},
+            {"id": "title", "component": "Heading", "text": "Delivery", "level": 1},
+            {"id": "merged_title", "component": "Heading", "text": "Merged items", "level": 2},
+            {
+              "id": "merged",
+              "component": "Table",
+              "rows": {"@path": "/merged/items"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "link"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "entered_at", "header": "Merged at", "kind": "text"}
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [{"name": "item_id", "field": "item_id"}],
+              "empty": "No merged items in this project"
+            },
+            {"id": "open_title", "component": "Heading", "text": "Open stays", "level": 2},
+            {
+              "id": "open",
+              "component": "Table",
+              "rows": {"@path": "/open/items"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "link"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "entered_at", "header": "Entered", "kind": "text"}
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [{"name": "item_id", "field": "item_id"}],
+              "empty": "No open stays in this project"
+            },
+            {"id": "merges_title", "component": "Heading", "text": "Merges per day, last 14 UTC days", "level": 2},
+            {"id": "merges", "component": "Chart", "kind": "bar", "data": {"@path": "/throughput/daily"}, "x": "date", "y": "merged", "label": "Merged", "xLabel": "Day (UTC)"}
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/merged",
+        "operation": "listRuns",
+        "params": {"project_id": "{project_id}", "state": "merged"},
+        "refresh_seconds": 60
+      },
+      {
+        "path": "/open",
+        "operation": "listRuns",
+        "params": {"project_id": "{project_id}", "open": "true"},
+        "refresh_seconds": 30
+      },
+      {
+        "path": "/throughput",
+        "operation": "getItemThroughput",
+        "params": {"project_id": "{project_id}", "days": 14},
+        "refresh_seconds": 60
+      }
+    ]
+  }
+}

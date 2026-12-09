@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, permissions
 from sortyard.api.handlers import STATE_KINDS
-from sortyard.console import views
+from sortyard.console import view_fields, views
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import load
 from tests.api_harness import WS, Api, role_binding, running_api
@@ -78,6 +78,17 @@ def spec(**over: Any) -> dict[str, Any]:
 def components(doc: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = doc["a2ui"][1]["updateComponents"]["components"]
     return out
+
+
+def every_component(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The components of every updateComponents message, in order (a later message's component
+    with an id already declared replaces it, as the console applies it)."""
+    return [
+        c
+        for m in doc["a2ui"]
+        if "updateComponents" in m
+        for c in m["updateComponents"]["components"]
+    ]
 
 
 # --- the rules ------------------------------------------------------------------------------
@@ -977,80 +988,11 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_stays(
 CHAINS_P, CHAINS_Q = "proj-ch", "proj-chq"
 
 
-def _operation_spec(operation_id: str) -> dict[str, Any]:
-    doc = json.loads((ROOT / "spec" / "openapi.json").read_text())
-    for methods in doc["paths"].values():
-        for method, op in methods.items():
-            if isinstance(op, dict) and op.get("operationId") == operation_id:
-                assert method == "get", operation_id
-                return op
-    raise AssertionError(f"no operation {operation_id}")
-
-
-def _schema_at(schema: dict[str, Any], pointer: str) -> dict[str, Any] | None:
-    """The response-schema node a data-model pointer below a binding names: object properties
-    by name, array items by index; None where it names no field."""
-    node = schema
-    for raw in [s for s in pointer.split("/") if s]:
-        seg = raw.replace("~1", "/").replace("~0", "~")
-        if node.get("type") == "array":
-            if not seg.isdigit():
-                return None
-            node = node["items"]
-        elif seg in node.get("properties", {}):
-            node = node["properties"][seg]
-        else:
-            return None
-    return node
-
-
-def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, str]]:
-    """Every {"@path": ...} at any depth of a component: (where it sits, the pointer)."""
-    if isinstance(value, dict):
-        if "@path" in value:
-            yield where, value["@path"]
-        for k, v in value.items():
-            if k != "@path":
-                yield from _path_bindings(v, f"{where}/{k}")
-    elif isinstance(value, list):
-        for i, v in enumerate(value):
-            yield from _path_bindings(v, f"{where}/{i}")
-
-
 def _unbound_values(view: dict[str, Any]) -> list[str]:
     """Every value the view shows that is not a field of its bound read's 200 response schema in
-    spec/openapi.json: each data-model path at any depth of any component (headers, empty
-    states, text, rows), and each Table's row fields (column keys and link fields) against the
-    items of the list its rows name. Empty when every shown value is a response field."""
-    bindings = {b["path"]: b["operation"] for b in view["spec"]["bindings"]}
-    problems: list[str] = []
-
-    def node_for(pointer: str) -> dict[str, Any] | None:
-        for path, operation in bindings.items():
-            if pointer == path or pointer.startswith(path + "/"):
-                response = _operation_spec(operation)["responses"]["200"]["content"]
-                return _schema_at(response["application/json"]["schema"], pointer[len(path) :])
-        return None
-
-    for message in view["spec"]["a2ui"]:
-        for c in message.get("updateComponents", {}).get("components", []):
-            for where, pointer in _path_bindings(c, c["id"]):
-                if node_for(pointer) is None:
-                    problems.append(f"{where}: {pointer}")
-            if c["component"] != "Table":
-                continue
-            rows = node_for(c["rows"]["@path"])
-            if rows is None or rows.get("type") != "array":
-                problems.append(f"{c['id']}/rows: {c['rows']['@path']} is not a list")
-                continue
-            fields = rows["items"].get("properties", {})
-            for i, col in enumerate(c["columns"]):
-                if col["key"] not in fields:
-                    problems.append(f"{c['id']}/columns/{i}/key: {col['key']}")
-            for i, link in enumerate(c.get("linkFields", [])):
-                if link["field"] not in fields:
-                    problems.append(f"{c['id']}/linkFields/{i}/field: {link['field']}")
-    return problems
+    spec/openapi.json, by the one shared check (sortyard.console.view_fields): each updateComponents
+    message, each data-model path at any depth and each Table's row fields."""
+    return view_fields.unbound_values(view["spec"])
 
 
 @pytest.fixture
@@ -1213,3 +1155,655 @@ def test_case_4_a_chains_viewer_of_another_project_gets_its_refusal_not_p_s_item
     for b in got.body["spec"]["bindings"]:
         own = chains_api.ws("GET", _binding_path(b, {"project_id": CHAINS_Q}, now), "q-viewer")
         assert own.status == 200 and [r["id"] for r in own.body["items"]] == ["ELSE"]
+
+
+# --- the delivery view (sy-console-view-delivery, owner intent I96) -------------------------
+#
+# A user opens /delivery/{project_id}: the console reads the built-in view through getView and
+# reads its bindings (listRuns state=merged, listRuns open=true, getItemThroughput days=14) as the
+# viewer, with the route's project. Every value the view shows is named against its read's
+# response schema in spec/openapi.json, and these tests check that from the spec itself.
+
+DELIVERY_P, DELIVERY_Q = "proj-b", "proj-a"
+
+
+def _delivery_view() -> dict[str, Any]:
+    return views.builtin_views()["delivery"]
+
+
+def _check_bound_fields(spec_: dict[str, Any]) -> None:
+    """The one shared field check (sortyard.console.view_fields): every updateComponents."""
+    view_fields.check_bound_fields(spec_)
+
+
+#: When the delivery fixture seeded its stays (the times the reads must return).
+_DELIVERY_SEEDED: dict[str, datetime] = {}
+
+
+@pytest.fixture
+def delivery_api() -> Iterator[Api]:
+    """P holds MERGED (admitted, then merged an hour ago) and BUILD (open, building); Q holds
+    ELSE (merged too). Viewers confined to P and to Q: 'p-viewer' and 'q-viewer'."""
+    for handle in running_api():
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        books.create_item(tenant=WS, item="MERGED", project=DELIVERY_P, title="Shipped change")
+        books.create_item(tenant=WS, item="BUILD", project=DELIVERY_P, title="Being built")
+        books.create_item(tenant=WS, item="ELSE", project=DELIVERY_Q, title="Another project")
+        now = datetime.now(UTC)
+        _DELIVERY_SEEDED["now"] = now
+        _record(books, "MERGED", ["admitted", "merged"], now - timedelta(hours=1))
+        _record(books, "BUILD", ["admitted", "building"], now - timedelta(hours=2))
+        _record(books, "ELSE", ["admitted", "merged"], now - timedelta(hours=1))
+        for name, project in (("p-viewer", DELIVERY_P), ("q-viewer", DELIVERY_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+def _read_delivery(api: Api, role: str, project: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """getView at /delivery/{project}, then each binding as the console reads it."""
+    got = api.ws("GET", "/views/delivery", role)
+    assert got.status == 200, got.body
+    now = datetime.now(UTC)
+    return got.body, {
+        b["path"]: api.ws("GET", _binding_path(b, {"project_id": project}, now), role)
+        for b in got.body["spec"]["bindings"]
+    }
+
+
+@requires_postgres
+def test_delivery_case_1_the_view_validates_and_binds_only_response_fields(
+    delivery_api: Api,
+) -> None:
+    got = delivery_api.ws("GET", "/views/delivery", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == _delivery_view()
+    assert (view["id"], view["builtin"]) == ("delivery", True)
+    spec_ = view["spec"]
+    assert spec_["route"] == "/delivery/{project_id}"
+    assert views.errors(spec_) == []
+    assert not any(e.startswith("delivery.json") for e in views.builtin_errors())
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = [c["component"] for c in components(spec_)]
+    assert set(shown) <= names and {"Table", "Chart"} <= set(shown), shown
+    # The bindings: listRuns and getItemThroughput only, each a GET a viewer may call.
+    assert {b["operation"] for b in spec_["bindings"]} == {"listRuns", "getItemThroughput"}
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    params = {b["path"]: (b["operation"], b["params"]) for b in spec_["bindings"]}
+    assert params == {
+        "/merged": ("listRuns", {"project_id": "{project_id}", "state": "merged"}),
+        "/open": ("listRuns", {"project_id": "{project_id}", "open": "true"}),
+        "/throughput": ("getItemThroughput", {"project_id": "{project_id}", "days": 14}),
+    }
+    # Every value shown is a field of its read's response schema in spec/openapi.json.
+    _check_bound_fields(spec_)
+    tables = {c["id"]: c for c in components(spec_) if c["component"] == "Table"}
+    assert set(tables) == {"merged", "open"}
+    for t in tables.values():
+        assert [col["key"] for col in t["columns"]] == ["item_id", "title", "state", "entered_at"]
+        assert t["route"] == "/items/{item_id}"
+        assert t["linkFields"] == [{"name": "item_id", "field": "item_id"}]
+        assert t.get("empty")
+    (chart,) = [c for c in components(spec_) if c["component"] == "Chart"]
+    assert (chart["kind"], chart["data"]["@path"], chart["x"], chart["y"]) == (
+        "bar",
+        "/throughput/daily",
+        "date",
+        "merged",
+    )
+
+    # The check finds a field a read lacks wherever the view names one: a pull request link
+    # column; and a bound path in a nested property (a column header, a table's empty message,
+    # a chart's labels) or at a table's rows or a chart's data.
+    def breaks(cid: str, change: Any) -> None:
+        doc = copy.deepcopy(spec_)
+        (c,) = [c for c in components(doc) if c["id"] == cid]
+        change(c)
+        with pytest.raises(AssertionError, match=r"no_such_field|pr_url"):
+            _check_bound_fields(doc)
+
+    bad = {"@path": "/throughput/no_such_field"}
+    pr_column = {"key": "pr_url", "header": "PR", "kind": "text"}
+    breaks("merged", lambda c: c["columns"].append(pr_column))
+    breaks("merged", lambda c: c["linkFields"].append({"name": "pr", "field": "pr_url"}))
+    breaks("merged", lambda c: c["columns"][0].update(header={"@path": "/merged/no_such_field"}))
+    breaks("open", lambda c: c.update(empty={"@path": "/open/no_such_field"}))
+    breaks("open", lambda c: c.update(rows={"@path": "/open/no_such_field"}))
+    breaks("merges", lambda c: c.update(xLabel=bad))
+    breaks("merges", lambda c: c.update(label=bad))
+    breaks("merges", lambda c: c.update(y="no_such_field"))
+    breaks("merges", lambda c: c.update(data={"@path": "/throughput/daily/0/no_such_field"}))
+
+
+@requires_postgres
+def test_delivery_case_2_a_viewer_reads_the_view_and_its_reads_return_p_s_rows(
+    delivery_api: Api,
+) -> None:
+    view, replies = _read_delivery(delivery_api, "p-viewer", DELIVERY_P)
+    assert {p: r.status for p, r in replies.items()} == {
+        "/merged": 200,
+        "/open": 200,
+        "/throughput": 200,
+    }, {p: r.body for p, r in replies.items()}
+    answers = {p: r.body for p, r in replies.items()}
+    tables = {c["id"]: c for c in components(view["spec"]) if c["component"] == "Table"}
+
+    def rows(table: str) -> list[dict[str, Any]]:
+        got = resolve(answers, tables[table]["rows"]["@path"])
+        assert isinstance(got, list)
+        return [{col["key"]: r[col["key"]] for col in tables[table]["columns"]} for r in got]
+
+    # The seeded stays, whole: MERGED was admitted 50 and merged 40 minutes before the seed time,
+    # BUILD admitted 110 and building 100 minutes before it. state=merged is MERGED's merged stay
+    # alone; open=true is every stay not yet left, newest first: MERGED's merged stay (a terminal
+    # stay is never left) and BUILD's building one, and neither admitted stay (both were left).
+    seeded = _DELIVERY_SEEDED["now"]
+    at = {
+        "MERGED": seeded - timedelta(minutes=40),
+        "BUILD": seeded - timedelta(minutes=100),
+    }
+
+    def when(rs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**r, "entered_at": datetime.fromisoformat(r["entered_at"])} for r in rs]
+
+    merged = rows("merged")
+    assert when(merged) == [
+        {
+            "item_id": "MERGED",
+            "title": "Shipped change",
+            "state": "merged",
+            "entered_at": at["MERGED"],
+        },
+    ]
+    opened = rows("open")
+    assert when(opened) == [
+        {
+            "item_id": "MERGED",
+            "title": "Shipped change",
+            "state": "merged",
+            "entered_at": at["MERGED"],
+        },
+        {
+            "item_id": "BUILD",
+            "title": "Being built",
+            "state": "building",
+            "entered_at": at["BUILD"],
+        },
+    ]
+    shown = json.dumps(merged + opened)
+    assert "ELSE" not in shown and "Another project" not in shown
+    # The chart: P's one merge, on its day, in the 14-day window.
+    tp = answers["/throughput"]
+    assert (tp["project_id"], tp["days"]) == (DELIVERY_P, 14)
+    (chart,) = [c for c in components(view["spec"]) if c["component"] == "Chart"]
+    daily = resolve(answers, chart["data"]["@path"])
+    by_day = {d[chart["x"]]: d[chart["y"]] for d in daily}
+    merge_day = at["MERGED"].astimezone(UTC).date().isoformat()
+    assert len(by_day) == 14 and by_day[merge_day] == 1
+    assert all(n == 0 for day, n in by_day.items() if day != merge_day)
+
+
+@requires_postgres
+def test_delivery_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_rows(
+    delivery_api: Api,
+) -> None:
+    refusal = delivery_api.ws("GET", f"/runs?project_id={DELIVERY_P}", "q-viewer")
+    assert refusal.status == 403 and refusal.body["reason_code"] == "project_scope"
+    _, replies = _read_delivery(delivery_api, "q-viewer", DELIVERY_P)
+    assert set(replies) == {"/merged", "/open", "/throughput"}
+    for path, reply in replies.items():
+        assert (reply.status, reply.body) == (403, refusal.body), path
+        for secret in ("MERGED", "BUILD", "Shipped change", "daily"):
+            assert secret not in json.dumps(reply.body), path
+    # The same view on its own project reads Q's rows, and only those.
+    _, own = _read_delivery(delivery_api, "q-viewer", DELIVERY_Q)
+    assert all(r.status == 200 for r in own.values()), {p: r.body for p, r in own.items()}
+    assert [r["item_id"] for r in own["/merged"].body["items"]] == ["ELSE"]
+    assert sum(d["merged"] for d in own["/throughput"].body["daily"]) == 1
+
+
+# --- the field-check rule, one shared check (sy-console-view-delivery's review findings) ---------
+# Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json.
+# One check (sortyard.console.view_fields) walks every updateComponents message of a view, and every
+# built-in view file is checked by it here, as a viewer reads it through getView.
+
+
+@pytest.fixture
+def plain_api() -> Iterator[Api]:
+    """An API with no stored views: every built-in view is served as shipped."""
+    yield from running_api()
+
+
+def _with_later_update(base: dict[str, Any], component: dict[str, Any]) -> dict[str, Any]:
+    """The view with a second updateComponents message: the component, and the surface root
+    again with the component as its last child, so it is shown."""
+    out = copy.deepcopy(base)
+    root = copy.deepcopy(next(c for c in components(out) if c["id"] == "root"))
+    root["children"] = [*root["children"], component["id"]]
+    out["a2ui"].append(
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": out["a2ui"][0]["createSurface"]["surfaceId"],
+                "components": [root, component],
+            },
+        }
+    )
+    return out
+
+
+def _store_view(handle: Api, view_id: str, doc: dict[str, Any]) -> None:
+    with handle.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.console_view"
+            " (workspace_id, id, title, route, spec, version, created_by)"
+            " VALUES (%s, %s, %s, %s, %s, 1, %s)",
+            [WS, view_id, view_id, doc["route"], Jsonb(doc), Jsonb(ACTOR)],
+        )
+
+
+@requires_postgres
+def test_field_check_case_1_a_later_message_s_bad_path_fails_the_shared_check(
+    plain_api: Api,
+) -> None:
+    shipped = views.builtin_views()["throughput"]["spec"]
+    late = {"id": "late", "component": "Text"}
+    variants = {
+        # Bad: a path the read's response lacks, an empty segment ("" is no field of
+        # /throughput), and a path under no binding.
+        "late-bad": {**late, "text": {"@path": "/throughput/no_such_field"}},
+        "late-empty": {**late, "text": {"@path": "/throughput//window/merged"}},
+        "late-unbound": {**late, "text": {"@path": "/nowhere/merged"}},
+        # Good: a path the first message binds.
+        "late-good": {**late, "text": {"@path": "/throughput/window/merged"}},
+    }
+    for view_id, component in variants.items():
+        doc = _with_later_update(shipped, component)
+        assert views.errors(doc) == [], view_id
+        _store_view(plain_api, view_id, doc)
+    served = {}
+    for view_id in variants:
+        got = plain_api.ws("GET", f"/views/{view_id}", "viewer")
+        assert got.status == 200, (view_id, got.body)
+        assert got.body["builtin"] is False
+        served[view_id] = got.body["spec"]
+    with pytest.raises(AssertionError, match=r"late/text: /throughput/no_such_field: "):
+        view_fields.check_bound_fields(served["late-bad"])
+    with pytest.raises(AssertionError, match=r"late/text: /throughput//window/merged: .*'' is not"):
+        view_fields.check_bound_fields(served["late-empty"])
+    with pytest.raises(AssertionError, match=r"late/text: /nowhere/merged: under no binding"):
+        view_fields.check_bound_fields(served["late-unbound"])
+    view_fields.check_bound_fields(served["late-good"])
+
+
+@requires_postgres
+def test_field_check_case_1_a_read_whose_response_is_another_schema_file_is_checked_there(
+    plain_api: Api,
+) -> None:
+    """getTask's 200 response is a $ref to task.schema.json: its fields are that file's."""
+    shipped = views.builtin_views()["throughput"]["spec"]
+    for view_id, pointer in (("task-good", "/task/title"), ("task-bad", "/task/no_such_field")):
+        late = {"id": "late", "component": "Text", "text": {"@path": pointer}}
+        doc = _with_later_update(shipped, late)
+        task = {"path": "/task", "operation": "getTask", "params": {"task_id": "T-1"}}
+        doc["bindings"] = [*doc["bindings"], task]
+        _store_view(plain_api, view_id, doc)
+    good = plain_api.ws("GET", "/views/task-good", "viewer")
+    assert good.status == 200, good.body
+    view_fields.check_bound_fields(good.body["spec"])
+    bad = plain_api.ws("GET", "/views/task-bad", "viewer")
+    assert bad.status == 200, bad.body
+    with pytest.raises(AssertionError, match=r"late/text: /task/no_such_field: getTask: "):
+        view_fields.check_bound_fields(bad.body["spec"])
+
+
+@requires_postgres
+def test_field_check_case_2_every_builtin_view_passes_the_shared_check(plain_api: Api) -> None:
+    files = view_fields.builtin_view_files()
+    names = {f.stem for f in files}
+    expected = {"board", "project", "runs", "throughput", "pickup", "chains", "delivery"}
+    expected |= {"overview"}
+    assert expected <= names
+    for f in files:
+        got = plain_api.ws("GET", f"/views/{f.stem}", "viewer")
+        assert got.status == 200, (f.name, got.body)
+        assert got.body["builtin"] is True, f.name
+        assert got.body["spec"] == json.loads(f.read_text())["spec"], f.name
+        assert view_fields.unbound_values(got.body["spec"]) == [], f.name
+
+
+# --- the overview view (sy-console-view-overview, owner intent I96) -------------------------
+#
+# A user opens /overview/{project_id}: the console reads the built-in view through getView and
+# reads its bindings (listItemProjects; getItemThroughput days=1; listItems state_kind=decision
+# and state_kind=need) as the viewer, with the route's project. Every value the view shows is
+# checked against its read's 200 response schema in spec/openapi.json.
+
+OVERVIEW_P, OVERVIEW_Q = "proj-ov", "proj-else"
+#: When the overview fixture seeded its items.
+_OVERVIEW_SEEDED: dict[str, datetime] = {}
+#: P's items: (id, title, states, lane, hours before the seed time the first state was entered).
+_OVERVIEW_ITEMS = (
+    ("QUEUED", "Waiting its turn", ["admitted"], "python", 5),
+    ("BUILT", "Being built", ["admitted", "building"], "python", 4),
+    ("STUCK", "Needs a person", ["admitted", "building", "escalated"], "web", 3),
+    ("ASK", "Needs a decision", ["admitted", "building", "decision"], "web", 2),
+    ("ASK2", "Another decision", ["admitted", "decision"], "python", 1),
+)
+
+
+@pytest.fixture
+def overview_api() -> Iterator[Api]:
+    """P holds one item in the queue, one in work, one waiting on a person, two awaiting a
+    decision and one merged minutes ago; Q holds ELSE, awaiting a decision. Viewers confined to
+    P and to Q: 'p-viewer' and 'q-viewer'."""
+    for handle in running_api():
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        now = datetime.now(UTC)
+        _OVERVIEW_SEEDED["now"] = now
+        ago = timedelta(hours=1)
+        seeded = [
+            *((i, OVERVIEW_P, t, st, lane, now - h * ago) for i, t, st, lane, h in _OVERVIEW_ITEMS),
+            ("SHIPPED", OVERVIEW_P, "Shipped", ["admitted", "merged"], "python", now - ago / 2.4),
+            (
+                "ELSE",
+                OVERVIEW_Q,
+                "Another project",
+                ["admitted", "decision"],
+                "python",
+                now - 6 * ago,
+            ),
+        ]
+        for item, project, title, states, lane, start in seeded:
+            books.create_item(tenant=WS, item=item, project=project, title=title)
+            with handle.db() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository,"
+                    " base, needs, spec, merged_states) VALUES (%s, %s, %s, 'o/r', 'main', '[]',"
+                    " '{}', %s)",
+                    (WS, item, lane, ["merged"]),
+                )
+            _record(books, item, states, start)
+        for name, project in (("p-viewer", OVERVIEW_P), ("q-viewer", OVERVIEW_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+def _read_overview(api: Api, role: str, project: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """getView at /overview/{project}, then each binding as the console reads it."""
+    got = api.ws("GET", "/views/overview", role)
+    assert got.status == 200, got.body
+    now = datetime.now(UTC)
+    return got.body, {
+        b["path"]: api.ws("GET", _binding_path(b, {"project_id": project}, now), role)
+        for b in got.body["spec"]["bindings"]
+    }
+
+
+def _row_value(row: dict[str, Any], key: str) -> Any:
+    """A Table cell's value: the row field `key`, or a nested one when the key has "/"."""
+    if key in row or "/" not in key:
+        return row[key]
+    value: Any = row
+    for seg in key.split("/"):
+        value = value[seg]
+    return value
+
+
+@requires_postgres
+def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
+    overview_api: Api,
+) -> None:
+    got = overview_api.ws("GET", "/views/overview", "p-viewer")
+    assert got.status == 200, got.body
+    view = got.body
+    assert view == views.builtin_views()["overview"]
+    assert (view["id"], view["builtin"]) == ("overview", True)
+    spec_ = view["spec"]
+    assert spec_["route"] == "/overview/{project_id}"
+    assert views.errors(spec_) == []
+    assert not any(e.startswith("overview.json") for e in views.builtin_errors())
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = [c["component"] for c in every_component(spec_)]
+    assert set(shown) <= names and {"Table", "Stat"} <= set(shown), shown
+    # The bindings: listItemProjects, getItemThroughput and listItems, each a GET a viewer may call.
+    ops = {"listItemProjects", "getItemThroughput", "listItems"}
+    assert {b["operation"] for b in spec_["bindings"]} == ops
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    params = {b["path"]: (b["operation"], b.get("params")) for b in spec_["bindings"]}
+    assert params == {
+        "/projects": ("listItemProjects", None),
+        "/today": ("getItemThroughput", {"project_id": "{project_id}", "days": 1}),
+        "/decision": ("listItems", {"project_id": "{project_id}", "state_kind": "decision"}),
+        "/need": ("listItems", {"project_id": "{project_id}", "state_kind": "need"}),
+    }
+    # Every value shown, in every updateComponents message, is a field of its read's response.
+    updates = [m for m in spec_["a2ui"] if "updateComponents" in m]
+    assert updates
+    _check_bound_fields(spec_)
+    # The projects table: each project's open items by state kind, rows linking to its overview.
+    by_id = {c["id"]: c for c in every_component(spec_)}
+    projects = by_id["projects"]
+    assert projects["rows"] == {"@path": "/projects/items"}
+    assert [c["key"] for c in projects["columns"]] == [
+        "project_id",
+        "counts/queue",
+        "counts/work",
+        "counts/need",
+        "counts/decision",
+    ]
+    assert projects["route"] == "/overview/{project_id}"
+    assert projects["linkFields"] == [{"name": "project_id", "field": "project_id"}]
+    # The tiles: merges today, and the oldest open item of each state kind.
+    assert by_id["merged_today"]["value"] == {"@path": "/today/window/merged"}
+    # One tile per kind (a Card around a Column), so the item, its state and its age stay together.
+    tiles = [f"oldest_{kind}_tile" for kind in ("queue", "work", "need", "decision")]
+    assert by_id["tiles"]["children"] == ["merged_today", *tiles]
+    for kind in ("queue", "work", "need", "decision"):
+        card = by_id[f"oldest_{kind}_tile"]
+        assert (card["component"], card["child"]) == ("Card", f"oldest_{kind}_group")
+        group = by_id[f"oldest_{kind}_group"]
+        assert group["component"] == "Column"
+        assert group["children"] == [f"oldest_{kind}", f"oldest_{kind}_age"]
+        tile, age = by_id[f"oldest_{kind}"], by_id[f"oldest_{kind}_age"]
+        assert tile["value"] == {"@path": f"/today/oldest_open/{kind}/item_id"}
+        assert tile["delta"] == {"@path": f"/today/oldest_open/{kind}/state"}
+        assert age["value"] == {"@path": f"/today/oldest_open/{kind}/age_seconds"}
+    for table in ("decision", "need"):
+        t = by_id[table]
+        assert t["rows"] == {"@path": f"/{table}/items"}
+        assert [c["key"] for c in t["columns"]] == ["id", "title", "state", "lane", "entered_at"]
+        assert t["route"] == "/items/{id}"
+        assert t["linkFields"] == [{"name": "id", "field": "id"}]
+        assert t.get("empty")
+
+    # The check finds a field a read lacks wherever the view names one.
+    def breaks(cid: str, change: Any) -> None:
+        doc = copy.deepcopy(spec_)
+        (c,) = [c for c in components(doc) if c["id"] == cid]
+        change(c)
+        with pytest.raises(AssertionError, match=r"no_such_field|owner|total|stale"):
+            _check_bound_fields(doc)
+
+    total = {"key": "counts/total", "header": "T", "kind": "count"}
+    owner = {"key": "owner", "header": "O", "kind": "text"}
+    breaks("projects", lambda c: c["columns"].append(total))
+    breaks("projects", lambda c: c["columns"].append(owner))
+    breaks("oldest_queue", lambda c: c.update(value={"@path": "/today/oldest_open/stale/item_id"}))
+    breaks("oldest_work", lambda c: c.update(delta={"@path": "/today/oldest_open/work/owner"}))
+    breaks("merged_today", lambda c: c.update(value={"@path": "/today/window/no_such_field"}))
+    breaks("need", lambda c: c["linkFields"].append({"name": "o", "field": "owner"}))
+    breaks("decision", lambda c: c.update(empty={"@path": "/decision/no_such_field"}))
+
+    # A later updateComponents message the catalog accepts is checked as the first is: one that
+    # replaces a shown tile or table with a field its read lacks is found.
+    def breaks_later(component: dict[str, Any], match: str) -> None:
+        doc = copy.deepcopy(spec_)
+        later = {"surfaceId": "overview", "components": [component]}
+        doc["a2ui"].append({"version": "1.0", "updateComponents": later})
+        assert views.errors(doc) == [], views.errors(doc)
+        with pytest.raises(AssertionError, match=match):
+            _check_bound_fields(doc)
+
+    merged = {**by_id["merged_today"], "value": {"@path": "/today/window/nonexistent"}}
+    breaks_later(merged, "merged_today.*nonexistent")
+    need = copy.deepcopy(by_id["need"])
+    need["columns"].append({"key": "owner", "header": "O", "kind": "text"})
+    breaks_later(need, "need.*owner")
+    age = {**by_id["oldest_work_age"], "value": {"@path": "/today/oldest_open/work/stale"}}
+    breaks_later(age, "oldest_work_age.*stale")
+
+
+@requires_postgres
+def test_overview_case_2_the_bound_reads_return_p_s_rows(overview_api: Api) -> None:
+    view, replies = _read_overview(overview_api, "p-viewer", OVERVIEW_P)
+    assert {p: r.status for p, r in replies.items()} == {
+        "/projects": 200,
+        "/today": 200,
+        "/decision": 200,
+        "/need": 200,
+    }, {p: r.body for p, r in replies.items()}
+    answers = {p: r.body for p, r in replies.items()}
+    by_id = {c["id"]: c for c in every_component(view["spec"])}
+
+    def rows(table: str) -> list[dict[str, Any]]:
+        got = resolve(answers, by_id[table]["rows"]["@path"])
+        assert isinstance(got, list)
+        keys = [c["key"] for c in by_id[table]["columns"]]
+        return [{k: _row_value(r, k) for k in keys} for r in got]
+
+    # The projects table: P alone (the viewer is confined to it), its open items by kind.
+    assert rows("projects") == [
+        {
+            "project_id": OVERVIEW_P,
+            "counts/queue": 1,
+            "counts/work": 1,
+            "counts/need": 1,
+            "counts/decision": 2,
+        }
+    ]
+    # The tiles: P's merge today, and the item longest in each kind's state.
+    seeded = _OVERVIEW_SEEDED["now"]
+    merged_at = seeded - timedelta(minutes=5)
+    today = datetime.now(UTC).date()
+    assert resolve(answers, by_id["merged_today"]["value"]["@path"]) == (
+        1 if merged_at.date() == today else 0
+    )
+    # Each item's last state was entered 10 minutes per state after its start.
+    entered = {
+        i: seeded - timedelta(hours=h) + timedelta(minutes=10 * len(st))
+        for i, _, st, _, h in _OVERVIEW_ITEMS
+    }
+    expect = {
+        "queue": ("QUEUED", "admitted"),
+        "work": ("BUILT", "building"),
+        "need": ("STUCK", "escalated"),
+        "decision": ("ASK", "decision"),
+    }
+    for kind, (item, state) in expect.items():
+        tile, age = by_id[f"oldest_{kind}"], by_id[f"oldest_{kind}_age"]
+        assert resolve(answers, tile["value"]["@path"]) == item, kind
+        assert resolve(answers, tile["delta"]["@path"]) == state, kind
+        seconds = resolve(answers, age["value"]["@path"])
+        expected = (datetime.now(UTC) - entered[item]).total_seconds()
+        assert isinstance(seconds, int) and abs(seconds - expected) < 120, (kind, seconds, expected)
+
+    def when(rs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**r, "entered_at": datetime.fromisoformat(r["entered_at"])} for r in rs]
+
+    # The two tables: P's items awaiting a decision and waiting on a person, in creation order.
+    assert when(rows("decision")) == [
+        {
+            "id": "ASK",
+            "title": "Needs a decision",
+            "state": "decision",
+            "lane": "web",
+            "entered_at": entered["ASK"],
+        },
+        {
+            "id": "ASK2",
+            "title": "Another decision",
+            "state": "decision",
+            "lane": "python",
+            "entered_at": entered["ASK2"],
+        },
+    ]
+    assert when(rows("need")) == [
+        {
+            "id": "STUCK",
+            "title": "Needs a person",
+            "state": "escalated",
+            "lane": "web",
+            "entered_at": entered["STUCK"],
+        }
+    ]
+    shown = json.dumps(answers)
+    assert "ELSE" not in shown and OVERVIEW_Q not in shown
+
+
+@requires_postgres
+def test_overview_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_rows(
+    overview_api: Api,
+) -> None:
+    refusal = overview_api.ws("GET", f"/projects/{OVERVIEW_P}/items", "q-viewer")
+    assert refusal.status == 403 and refusal.body["reason_code"] == "project_scope"
+    _, replies = _read_overview(overview_api, "q-viewer", OVERVIEW_P)
+    assert set(replies) == {"/projects", "/today", "/decision", "/need"}
+    # Every read bound to P is refused as P's own read is.
+    for path in ("/today", "/decision", "/need"):
+        reply = replies[path]
+        assert (reply.status, reply.body["reason_code"]) == (403, "project_scope"), path
+    # The projects read names no project: Q's viewer sees Q's counts alone, never P's.
+    assert replies["/projects"].status == 200
+    assert [r["project_id"] for r in replies["/projects"].body["items"]] == [OVERVIEW_Q]
+    for path, reply in replies.items():
+        for secret in (OVERVIEW_P, "QUEUED", "BUILT", "STUCK", "ASK", "Needs a"):
+            assert secret not in json.dumps(reply.body), path
+    # The same view on its own project reads Q's rows, and only those.
+    _, own = _read_overview(overview_api, "q-viewer", OVERVIEW_Q)
+    assert all(r.status == 200 for r in own.values()), {p: r.body for p, r in own.items()}
+    assert [r["id"] for r in own["/decision"].body["items"]] == ["ELSE"]
+    assert own["/need"].body["items"] == []
+    assert own["/today"].body["oldest_open"]["decision"]["item_id"] == "ELSE"
