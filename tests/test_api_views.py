@@ -802,3 +802,243 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_stays(
     first = got.body["spec"]["bindings"][0]
     own = runs_api.ws("GET", _binding_path(first, {"project_id": RUNS_Q}, now), "q-viewer")
     assert own.status == 200 and [r["item_id"] for r in own.body["items"]] == ["ELSE"]
+
+
+# --- the requests view (sy-console-view-requests, owner intent I96) -------------------------
+#
+# A user opens /requests/{project_id} in the console: the console reads the built-in view
+# through getView and reads its two bindings (listBacklog, listItems) as the viewer. These tests
+# make the same requests through the real API on a real Postgres: backlog entries written
+# through the API, items and their stays through the kernel's ledger.
+
+REQ_P, REQ_Q = "proj-b", "proj-a"
+REQUESTS_READS = {"listBacklog", "listItems"}
+
+
+def _requests_view() -> dict[str, Any]:
+    return views.builtin_views()["requests"]
+
+
+def _openapi() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads((ROOT / "spec" / "openapi.json").read_text())
+    return doc
+
+
+def _deref(doc: dict[str, Any], node: Any) -> Any:
+    """Follow in-document $refs (the response schemas name components.schemas by $ref)."""
+    while isinstance(node, dict) and isinstance(node.get("$ref"), str):
+        ref = node["$ref"]
+        if not ref.startswith("#/"):
+            return node
+        node = _resolve(doc, ref[1:])
+    return node
+
+
+def _response_schema(operation_id: str) -> dict[str, Any]:
+    doc = _openapi()
+    for item in doc["paths"].values():
+        get = item.get("get")
+        if isinstance(get, dict) and get.get("operationId") == operation_id:
+            schema = get["responses"]["200"]["content"]["application/json"]["schema"]
+            return _deref(doc, schema)  # type: ignore[no-any-return]
+    raise AssertionError(f"{operation_id} is not a GET operation of spec/openapi.json")
+
+
+def _schema_at(schema: dict[str, Any], segments: list[str]) -> dict[str, Any] | None:
+    """The response schema at a data-model path inside one binding's answer, or None."""
+    doc = _openapi()
+    node: Any = _deref(doc, schema)
+    for seg in segments:
+        props = node.get("properties", {}) if isinstance(node, dict) else {}
+        if seg not in props:
+            return None
+        node = _deref(doc, props[seg])
+    return node if isinstance(node, dict) else None
+
+
+def _requests_tables() -> dict[str, dict[str, Any]]:
+    comps = _requests_view()["spec"]["a2ui"][1]["updateComponents"]["components"]
+    return {c["id"]: c for c in comps if c["component"] == "Table"}
+
+
+@pytest.fixture
+def requests_api() -> Iterator[Api]:
+    """P's backlog holds rq-low, rq-mid, rq-top (ranked to the top) and rq-gone (dropped); P's
+    items are RQ-OPEN (building), RQ-DONE (merged) and RQ-OFF (withdrawn); Q holds rq-else and
+    RQ-ELSE. Viewers confined to P and to Q are seeded as 'p-viewer' and 'q-viewer'."""
+    for handle in running_api():
+        for eid, project in (
+            ("rq-low", REQ_P),
+            ("rq-mid", REQ_P),
+            ("rq-top", REQ_P),
+            ("rq-gone", REQ_P),
+            ("rq-else", REQ_Q),
+        ):
+            body = {
+                "id": eid,
+                "project_id": project,
+                "title": f"Asked for {eid}",
+                "spec": {"outcome": f"{eid} is done"},
+            }
+            made = handle.ws("POST", "/backlog", "operator", body)
+            assert made.status == 201, made.body
+        assert handle.ws("POST", "/backlog/rq-top/rank", "operator", {"to": "top"}).status == 200
+        dropped = handle.ws("POST", "/backlog/rq-gone/drop", "operator", {"reason": "not now"})
+        assert dropped.status == 200, dropped.body
+
+        books = Ledger(functools.partial(psycopg.connect, handle.conninfo))
+        start = datetime.now(UTC) - timedelta(hours=3)
+        for item, project, title, states in (
+            ("RQ-OPEN", REQ_P, "Still building", ["admitted", "building"]),
+            ("RQ-DONE", REQ_P, "Merged already", ["admitted", "merged"]),
+            ("RQ-OFF", REQ_P, "Taken back", ["admitted", "withdrawn"]),
+            ("RQ-ELSE", REQ_Q, "Another project", ["admitted"]),
+        ):
+            books.create_item(tenant=WS, item=item, project=project, title=title)
+            _record(books, item, states, start)
+        for name, project in (("p-viewer", REQ_P), ("q-viewer", REQ_Q)):
+            handle.insert(
+                "operator",
+                {
+                    "id": f"op-{name}",
+                    "workspace_id": WS,
+                    "subject": f"oidc|{name}",
+                    "display_name": name,
+                    "state": "active",
+                },
+            )
+            rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "viewer")
+            rb["scope"] = {"kind": "project", "ref": project}
+            handle.insert("role_binding", rb)
+            with handle.db() as conn:
+                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        yield handle
+
+
+@requires_postgres
+def test_case_1_the_requests_view_validates_and_binds_only_response_fields(
+    requests_api: Api,
+) -> None:
+    """CASE 1: requests.json loads through the built-in view loader and validates against the
+    catalog schema; every binding is listBacklog or listItems, which a viewer may call; every
+    bound path is a field of that read's response schema in spec/openapi.json."""
+    view = _requests_view()
+    assert (view["id"], view["builtin"]) == ("requests", True)
+    assert not any(e.startswith("requests.json") for e in views.builtin_errors())
+    got = requests_api.ws("GET", "/views/requests", "p-viewer")
+    assert got.status == 200, got.body
+    assert got.body == view
+    spec_ = view["spec"]
+    assert spec_["route"] == "/requests/{project_id}"
+    assert views.errors(spec_) == []
+    catalog = json.loads((ROOT / "spec" / "console-catalog.schema.json").read_text())
+    names = {
+        c["properties"]["component"]["const"]
+        for c in catalog["$defs"].values()
+        if isinstance(c, dict) and "const" in c.get("properties", {}).get("component", {})
+    }
+    shown = [c["component"] for c in components(spec_)]
+    assert set(shown) <= names, shown
+
+    bindings = {b["path"]: b for b in spec_["bindings"]}
+    assert {b["operation"] for b in bindings.values()} == REQUESTS_READS
+    for b in bindings.values():
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+        assert b["params"] == {"project_id": "{project_id}"}, b
+
+    # Every bound path, and every field a table shows from it, is in the read's response.
+    tables = _requests_tables()
+    assert set(tables) == {"backlog", "items"}
+    shown_fields: dict[str, list[str]] = {}
+    for table in tables.values():
+        segs = table["rows"]["@path"].strip("/").split("/")
+        binding = bindings["/" + segs[0]]
+        response = _response_schema(binding["operation"])
+        rows = _schema_at(response, segs[1:])
+        assert rows is not None and rows.get("type") == "array", table["rows"]
+        row = _deref(_openapi(), rows["items"])
+        fields = [c["key"] for c in table["columns"]]
+        fields += [f["field"] for f in table.get("linkFields", [])]
+        for field in fields:
+            assert field in row["properties"], (binding["operation"], field)
+        shown_fields[binding["operation"]] = [c["key"] for c in table["columns"]]
+    assert shown_fields == {
+        "listBacklog": ["rank", "id", "title", "state"],
+        "listItems": ["id", "title", "state", "entered_at"],
+    }
+    # Each item row links to its item's view; backlog rows are not items yet.
+    assert tables["items"]["route"] == "/items/{id}"
+    assert tables["items"]["linkFields"] == [{"name": "id", "field": "id"}]
+    assert "route" not in tables["backlog"]
+
+
+@requires_postgres
+def test_case_2_a_viewer_reads_the_requests_view_and_its_bindings_return_p_s_rows(
+    requests_api: Api,
+) -> None:
+    """CASE 2: a viewer of P reads the view at its route with P's id; each bound read returns
+    P's seeded rows with the fields the view names."""
+    got = requests_api.ws("GET", "/views/requests", "p-viewer")
+    assert got.status == 200, got.body
+    data: dict[str, Any] = {}
+    for path, request in _bound_reads(got.body, {"project_id": REQ_P}):
+        reply = requests_api.call("GET", request, token=requests_api.tokens["p-viewer"])
+        assert reply.status == 200, (request, reply.body)
+        data[path.strip("/")] = reply.body
+    tables = _requests_tables()
+    rows = {
+        name: [
+            {c["key"]: r[c["key"]] for c in t["columns"]}
+            for r in _resolve(data, t["rows"]["@path"])
+        ]
+        for name, t in tables.items()
+    }
+    # The backlog in rank order (the open entries first), with its rank, id, title and state.
+    backlog = rows["backlog"]
+    assert [(r["id"], r["state"]) for r in backlog] == [
+        ("rq-top", "open"),
+        ("rq-low", "open"),
+        ("rq-mid", "open"),
+        ("rq-gone", "dropped"),
+    ]
+    opened = [r["rank"] for r in backlog if r["state"] == "open"]
+    assert opened == sorted(opened)
+    assert backlog[0]["title"] == "Asked for rq-top"
+    # Every item of P, ended ones included, with its id, title, state and entry time.
+    items = rows["items"]
+    assert [(r["id"], r["title"], r["state"]) for r in items] == [
+        ("RQ-OPEN", "Still building", "building"),
+        ("RQ-DONE", "Merged already", "merged"),
+        ("RQ-OFF", "Taken back", "withdrawn"),
+    ]
+    assert all(datetime.fromisoformat(r["entered_at"]) for r in items)
+    assert "rq-else" not in json.dumps(data) and "RQ-ELSE" not in json.dumps(data)
+
+
+@requires_postgres
+def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_rows(
+    requests_api: Api,
+) -> None:
+    """CASE 4: a viewer confined to Q opens the view bound to P and gets the refusal P's reads
+    give that viewer, never P's rows."""
+    got = requests_api.ws("GET", "/views/requests", "q-viewer")
+    assert got.status == 200, got.body
+    token = requests_api.tokens["q-viewer"]
+    refusal = requests_api.call("GET", f"/v1/workspaces/{WS}/projects/{REQ_P}/items", token=token)
+    assert refusal.status == 403, refusal.body
+    reads = _bound_reads(got.body, {"project_id": REQ_P})
+    assert len(reads) == 2
+    for _, request in reads:
+        reply = requests_api.call("GET", request, token=token)
+        assert (reply.status, reply.body) == (403, refusal.body), request
+        assert reply.body["reason_code"] == "project_scope"
+        assert "rq-" not in json.dumps(reply.body) and "RQ-" not in json.dumps(reply.body)
+    # Its own project reads through the same view.
+    own = {
+        path: requests_api.call("GET", request, token=token)
+        for path, request in _bound_reads(got.body, {"project_id": REQ_Q})
+    }
+    assert [r["id"] for r in own["/backlog"].body["items"]] == ["rq-else"]
+    assert own["/items"].status == 200
+    assert "RQ-ELSE" in [r["id"] for r in own["/items"].body["items"]]
