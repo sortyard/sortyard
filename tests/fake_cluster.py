@@ -81,8 +81,10 @@ def kubectl(argv: list[str]) -> None:
     verb = rest[0]
     if rest[:2] == ["label", "--local"]:  # label --local -f - k=v -o yaml
         doc = yaml.safe_load(STDIN)
-        k, v = rest[rest.index("-f") + 2].split("=", 1)
-        doc.setdefault("metadata", {}).setdefault("labels", {})[k] = v
+        pairs = rest[rest.index("-f") + 2 : rest.index("-o")]
+        for pair in pairs:
+            k, v = pair.split("=", 1)
+            doc.setdefault("metadata", {}).setdefault("labels", {})[k] = v
         print(yaml.safe_dump(doc))
         return
     if rest[:2] == ["create", "namespace"] and "--dry-run=client" in rest:
@@ -91,6 +93,8 @@ def kubectl(argv: list[str]) -> None:
         )
         return
     if rest[:2] == ["get", "namespace"]:
+        if state.get("unreadable") == rest[2]:
+            fail("Unable to connect to the server: dial tcp: i/o timeout")
         ns = state["namespaces"].get(rest[2])
         if ns is None:
             fail(f'Error from server (NotFound): namespaces "{rest[2]}" not found')
@@ -99,12 +103,10 @@ def kubectl(argv: list[str]) -> None:
             print(rest[2])
             return
         template = out.removeprefix("jsonpath=")
-        label = ns["labels"].get("sortyard.ai/replica", "")
-        sys.stdout.write(
-            template.replace("{.metadata.labels.sortyard\\.ai/replica}", label).replace(
-                "{.metadata.uid}", ns["uid"]
-            )
-        )
+        for name in ("sortyard.ai/replica-of", "sortyard.ai/replica"):
+            field = "{.metadata.labels." + name.replace(".", "\\.", 1) + "}"
+            template = template.replace(field, ns["labels"].get(name, ""))
+        sys.stdout.write(template.replace("{.metadata.uid}", ns["uid"]))
         return
     if rest == ["create", "-f", "-"] or rest == ["apply", "-f", "-"]:
         for doc in [d for d in yaml.safe_load_all(STDIN) if d]:
@@ -122,6 +124,8 @@ def kubectl(argv: list[str]) -> None:
         ns = state["namespaces"].get(name)
         if ns is None:
             fail(f'Error from server (NotFound): namespaces "{name}" not found')
+        if state.get("undeletable") == name:
+            fail("Error from server (InternalError): an error on the server")
         if body["preconditions"]["uid"] != ns["uid"]:
             fail("Error from server (Conflict): precondition failed: UID")
         delete_namespace(state, name)

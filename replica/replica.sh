@@ -23,7 +23,8 @@
 # that existing cluster instead of a kind cluster, in its own namespace (default sortyard-smoke,
 # which `up` creates and labels; `down` then uninstalls the release and deletes that namespace
 # only, and refuses one `up` did not create). Its credential store gets a namespace of its own
-# there too, <namespace>-credentials, made and labelled the same way and deleted by `down` with
+# there too, <namespace>-credentials, made and labelled as that replica's credential store (a label
+# value of its own, and the replica's namespace) and deleted by `down` with
 # the release only when `up` made it, so an install's sortyard-credentials namespace and its
 # credential Roles are never asked for. Docker and kind are then not needed; openssl is.
 #
@@ -61,7 +62,10 @@ fi
 PUBLISHED_IMAGE=${SORTYARD_IMAGE:-}
 PUBLISHED_WORKER=${SORTYARD_REPLICA_WORKER_IMAGE:-}
 # The label `up` puts on a namespace it creates in an existing cluster; `down` deletes only that.
+# Its value is the namespace's role: "true" for the replica's own namespace, "credentials" for
+# its credential store, which also carries OWNED_OF_LABEL naming the replica's namespace.
 OWNED_LABEL=sortyard.ai/replica
+OWNED_OF_LABEL=sortyard.ai/replica-of
 TIMEOUT=${SORTYARD_REPLICA_TIMEOUT:-300}
 RELEASE=sortyard
 IMAGE_REPO=ghcr.io/sortyard/sortyard
@@ -202,23 +206,60 @@ check_images() {
     fi
 }
 
-# ensure_owned_namespace NS: NS exists with the replica's label, made here if missing; a
-# namespace of that name the script did not make stops it.
-ensure_owned_namespace() {
-    if ! k get namespace "$1" >/dev/null 2>&1; then
-        say "creating namespace '$1' in context $CONTEXT"
-        # Made with its label in one request: no namespace is ever left unlabelled.
-        k create namespace "$1" --dry-run=client -o yaml |
-            k label --local -f - "$OWNED_LABEL=true" -o yaml | k create -f - >/dev/null
+# namespace_state NS: "<role>|<replica-of>|<uid>" of NS (its sortyard.ai/replica and
+# sortyard.ai/replica-of labels), or "absent" when the server says it is not found. Any other
+# failure to read it stops the script: an unreadable namespace is never taken as a missing one.
+namespace_state() {
+    local out err
+    err=$(mktemp)
+    if out=$(k get namespace "$1" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}|{.metadata.labels.sortyard\\.ai/replica-of}|{.metadata.uid}" 2>"$err"); then
+        rm -f "$err"
+        printf '%s\n' "$out"
+        return 0
     fi
-    [[ $(k get namespace "$1" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
-        die "namespace $1 exists and was not made by this script: choose another (SORTYARD_REPLICA_NAMESPACE)"
+    if grep -q '(NotFound)' "$err"; then
+        rm -f "$err"
+        echo absent
+        return 0
+    fi
+    cat "$err" >&2
+    rm -f "$err"
+    die "could not read namespace $1"
+}
+
+# owns_namespace ROLE OF STATE: true when STATE (from namespace_state) is a namespace this
+# script made for this replica in ROLE: the workload namespace ("true"), or the credential
+# namespace ("credentials") of the replica whose namespace is OF. Each role has its own label
+# value, so one replica's workload namespace is never taken as another's credential store, nor
+# the other way round.
+owns_namespace() {
+    local role of uid
+    IFS='|' read -r role of uid <<<"$3"
+    [[ -n $uid && $role == "$1" ]] || return 1
+    [[ $1 != credentials || $of == "$2" ]]
+}
+
+# ensure_owned_namespace NS ROLE: NS exists, made by this script for this replica in ROLE (see
+# owns_namespace), made here if missing; any other namespace of that name stops it.
+ensure_owned_namespace() {
+    local state labels=("$OWNED_LABEL=$2")
+    [[ $2 == credentials ]] && labels+=("$OWNED_OF_LABEL=$NAMESPACE")
+    state=$(namespace_state "$1")
+    if [[ $state == absent ]]; then
+        say "creating namespace '$1' in context $CONTEXT"
+        # Made with its labels in one request: no namespace is ever left unlabelled.
+        k create namespace "$1" --dry-run=client -o yaml |
+            k label --local -f - "${labels[@]}" -o yaml | k create -f - >/dev/null
+        state=$(namespace_state "$1")
+    fi
+    owns_namespace "$2" "$NAMESPACE" "$state" ||
+        die "namespace $1 exists and was not made by this script for this replica's $3: choose another (SORTYARD_REPLICA_NAMESPACE)"
 }
 
 ensure_cluster() {
     if ! $KIND; then
-        ensure_owned_namespace "$NAMESPACE"
-        ensure_owned_namespace "$CREDENTIALS_NAMESPACE"
+        ensure_owned_namespace "$NAMESPACE" true namespace
+        ensure_owned_namespace "$CREDENTIALS_NAMESPACE" credentials "credential store"
         return 0
     fi
     if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
@@ -668,29 +709,38 @@ delete_namespace() {
 
 down() {
     if ! $KIND; then
-        # The label is read with the namespace's uid, and the delete is bound to that uid: a
-        # namespace of the same name made in the meantime is not the one deleted.
-        local owned uid
-        # kubectl's jsonpath output has no final newline, so `read` meets end of input and
-        # returns 1 after it has set both names: that status is not a failure here.
-        read -r owned uid < <(k get namespace "$NAMESPACE" \
-            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" || true) || true
-        [[ $owned == true && -n $uid ]] ||
-            die "namespace $NAMESPACE was not made by this script: not deleting it"
-        say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
-        # The credential namespace is read before anything is deleted, the same way.
-        local cred_owned cred_uid
-        read -r cred_owned cred_uid < <(k get namespace "$CREDENTIALS_NAMESPACE" \
-            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" \
-            2>/dev/null || true) || true
-        say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
-        h uninstall "$RELEASE" --wait >/dev/null 2>&1 || true
-        delete_namespace "$NAMESPACE" "$uid"
-        if [[ $cred_owned == true && -n $cred_uid ]]; then
+        # Both namespaces are read (role, owner and uid) before anything is deleted, and each
+        # delete is bound to the uid read: a namespace of the same name made in the meantime is
+        # not the one deleted. A namespace already gone is skipped, so a `down` that stopped
+        # part way is run again to finish; one that cannot be read stops it.
+        local ws cred
+        ws=$(namespace_state "$NAMESPACE")
+        cred=$(namespace_state "$CREDENTIALS_NAMESPACE")
+        if [[ $ws != absent ]]; then
+            owns_namespace true "$NAMESPACE" "$ws" ||
+                die "namespace $NAMESPACE was not made by this script: not deleting it"
+        fi
+        local delete_cred=false
+        if [[ $cred != absent ]]; then
+            if owns_namespace credentials "$NAMESPACE" "$cred"; then
+                delete_cred=true
+            else
+                say "namespace $CREDENTIALS_NAMESPACE was not made by this script for this replica: not deleting it"
+            fi
+        fi
+        [[ $ws != absent ]] || $delete_cred ||
+            die "namespace $NAMESPACE not found: nothing to delete"
+        if [[ $ws != absent ]]; then
+            say "uninstalling release '$RELEASE' (namespace $NAMESPACE, context $CONTEXT)"
+            h uninstall "$RELEASE" --wait >/dev/null 2>&1 || true
+        fi
+        if $delete_cred; then
             say "deleting credential namespace '$CREDENTIALS_NAMESPACE'"
-            delete_namespace "$CREDENTIALS_NAMESPACE" "$cred_uid"
-        elif [[ -n $cred_uid ]]; then
-            say "namespace $CREDENTIALS_NAMESPACE was not made by this script: not deleting it"
+            delete_namespace "$CREDENTIALS_NAMESPACE" "${cred##*|}"
+        fi
+        if [[ $ws != absent ]]; then
+            say "deleting namespace '$NAMESPACE'"
+            delete_namespace "$NAMESPACE" "${ws##*|}"
         fi
         return 0
     fi
