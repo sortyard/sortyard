@@ -20,7 +20,7 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from psycopg import IsolationLevel, sql
@@ -61,6 +61,7 @@ from sortyard.kernel.store import (
     log_dispatch,
     longest_check,
     merged_of,
+    open_stay_keys,
     pins_ready,
     read_log,
     scope_of,
@@ -1361,10 +1362,12 @@ def get_pickup_preview(req: Request) -> Reply:
     """What the scheduler will grant next in a project, and why each queued item waits (I96,
     DESIGN section 6 view 2). A read of the kernel's own records (the queue, the slot grants and
     the lanes this deployment runs), all from one snapshot, through the scheduler's own order
-    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes as the observer's
-    passes ask); it writes nothing. Another project's items are never shown: a blocker there is
-    counted in its item's reason, not named, and its items holding or taking a lane's slots
-    count in that lane's free slots only (a lane's `held` counts this project's holders alone)."""
+    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes for the open
+    stays the scheduler owns, as the observer's passes ask: an item with no open stay yet keeps
+    its place in its lane's ranking but asks nothing); it writes nothing. Another project's
+    items are never shown: a blocker there is counted in its item's reason, not named, and its
+    items holding or taking a lane's slots count in that lane's free slots only (a lane's
+    `held` counts this project's holders alone)."""
     project_id, lane_id, claims = _preview_query(req)
     in_project_scope(req.principal, project_id)
     lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
@@ -1381,6 +1384,11 @@ def get_pickup_preview(req: Request) -> Reply:
             holders = cursor.execute(
                 _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
             ).fetchall()
+        # Who asks the scheduler: the observer's passes ask for every open stay the scheduler
+        # owns, oldest first. An item admitted moments ago whose workflow has not yet recorded
+        # a state keeps its place in its lane's ranking, but asks nothing until it records its
+        # open stay, so nothing is granted to it before then. Ids alone are read (R7).
+        stays = open_stay_keys(conn, scheduler.SCHEDULER_OWNER)
         # The project queue's own order (link order: a blocker before what it blocks).
         place = {
             row["id"]: n for n, row in enumerate(ledger.queue(conn, req.workspace_id, project_id))
@@ -1392,16 +1400,16 @@ def get_pickup_preview(req: Request) -> Reply:
         shown = sorted(lane_names & set(lanes))
         free: dict[str, int] = {}
         ranked: dict[str, list[scheduler.Key]] = {}
-        asked: list[tuple[int, str, str]] = []
         for name in shown:
             free[name] = scheduler.free_slots(conn, lanes[name])
-            ranked[name] = []
-            for tenant, item, _, position in scheduler.ranking(conn, lanes[name], merged):
-                ranked[name].append((tenant, item))
-                asked.append((position, tenant, item))
+            ranked[name] = [
+                (tenant, item)
+                for tenant, item, _, _ in scheduler.ranking(conn, lanes[name], merged)
+            ]
         blockers = _preview_blockers(conn, req.workspace_id, [row["id"] for row in queued])
-    # The order the observer's passes get slots granted, every lane shown together.
-    order = scheduler.grant_order(ranked, [(tenant, item) for _, tenant, item in sorted(asked)])
+    # The order the observer's passes get slots granted, every lane shown together: they ask
+    # for the open stays (`stays`), and the scheduler grants from each lane's ranking.
+    order = scheduler.grant_order(ranked, stays)
     queue: list[Doc] = []
     for position, row in enumerate(queued):
         waits = blockers.get(row["id"], [])
@@ -2150,11 +2158,32 @@ RFC3339 = re.compile(
 _SINCE = "since is an RFC 3339 date-time with a zone offset"
 
 
+# The UTC days that ended with a leap second (IERS Bulletin C, 1972-06-30 to 2016-12-31; none
+# announced since): RFC 3339 allows second 60 only at the end of one of them.
+LEAP_SECOND_DAYS = frozenset(
+    date.fromisoformat(day)
+    for day in (
+        "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31",
+        "1977-12-31", "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30",
+        "1985-06-30", "1987-12-31", "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30",
+        "1994-06-30", "1995-12-31", "1997-06-30", "1998-12-31", "2005-12-31", "2008-12-31",
+        "2012-06-30", "2015-06-30", "2016-12-31",
+    )
+)  # fmt: skip
+
+
+class AfterAll(Exception):
+    """A `since` whose cutoff falls after the latest instant the server can represent: no stay
+    is at or after it."""
+
+
 def _since(raw: str | None) -> datetime | None:
     """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
     than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
-    the time asked; a leap second (:60) is the instant after the minute's last, as Postgres
-    reads it. Every field is checked against its range; nothing out of range is normalized."""
+    the time asked; a leap second (:60, only at the end of a UTC day in LEAP_SECOND_DAYS) is the
+    instant after the minute's last, as Postgres reads it. Every field is checked against its
+    range; nothing out of range is normalized. The offset is applied before rounding; a cutoff
+    after the latest representable instant raises AfterAll, one before the earliest is it."""
     if raw is None:
         return None
     found = RFC3339.fullmatch(raw)
@@ -2169,25 +2198,42 @@ def _since(raw: str | None) -> datetime | None:
         offset = timedelta(hours=off_hour, minutes=off_minute)
         if found["sign"] == "-":
             offset = -offset
-    # A leap second is the last second of a UTC day, 23:59:60Z, at whatever offset it is given.
-    in_utc = (hour * 60 + minute - offset // timedelta(minutes=1)) % (24 * 60)
-    if second > 60 or (second == 60 and in_utc != 23 * 60 + 59):
+    if second > 60:
         raise store.bad_request(_SINCE)
     fraction = found["fraction"] or ""
     micro = int(fraction[:6].ljust(6, "0"))
     finer = fraction[6:].strip("0") != ""
+    # Year 0000 is valid RFC 3339 but not a Python year: read it 400 years on (the Gregorian
+    # calendar repeats every 400 years, exactly 146097 days) and move the instant back after
+    # the offset is applied, so the local year never limits a UTC cutoff Python can hold.
+    date_text, shift = found["date"], timedelta(0)
+    if date_text.startswith("0000-"):
+        date_text, shift = "0400" + date_text[4:], timedelta(days=146097)
     try:
-        when = datetime.fromisoformat(found["date"]).replace(
+        local = datetime.fromisoformat(date_text).replace(
             hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
         )
     except ValueError:
         raise store.bad_request(_SINCE) from None
+    try:
+        when = local - offset - shift
+    except OverflowError:
+        # Past either end of Python's range; no leap second is near either end.
+        if second == 60:
+            raise store.bad_request(_SINCE) from None
+        if local.year > 5000:  # past the end, not the start
+            raise AfterAll from None
+        return datetime.min.replace(tzinfo=UTC)  # before every stay, as the instant asked is
     if second == 60:  # the leap second: the minute's end, its next instant in Postgres
-        when = when.replace(microsecond=0) + timedelta(seconds=1)
-        finer = False
-    elif finer:
-        when += timedelta(microseconds=1)
-    return when - offset
+        if (when.hour, when.minute) != (23, 59) or when.date() not in LEAP_SECOND_DAYS:
+            raise store.bad_request(_SINCE)
+        return when.replace(microsecond=0) + timedelta(seconds=1)
+    if finer:
+        try:
+            when += timedelta(microseconds=1)
+        except OverflowError:
+            raise AfterAll from None
+    return when
 
 
 @handles("listRuns")
@@ -2205,7 +2251,11 @@ def list_runs(req: Request) -> Reply:
     if raw_open not in (None, "true", "false"):
         raise store.bad_request("open is true or false")
     is_open = None if raw_open is None else raw_open == "true"
-    since = _since(req.query.get("since"))
+    try:
+        since = _since(req.query.get("since"))
+    except AfterAll:
+        store.Page.parse(req.query)  # a bad page is still refused
+        return Reply(200, {"items": [], "next_cursor": None})
     paging = store.Page.parse(req.query)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
