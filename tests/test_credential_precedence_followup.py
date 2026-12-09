@@ -798,6 +798,95 @@ def test_case_2_a_poll_crossing_a_removal_never_completes_the_removed_sign_in(
     assert name not in json.dumps(listed)
 
 
+@requires_postgres
+def test_case_4_workspace_bs_own_api_cannot_start_a_sign_in_over_workspace_as_slot(
+    api: Api,
+) -> None:
+    """The backing store is reused after the credential workspace changed: workspace B's API
+    (its credential workspace B, on the same database and cluster) serves B's admin. B's
+    Claude and Codex sign-ins of the slot workspace A holds are refused through B's own API,
+    and B's rotation and removal of it too: A's slot keeps its revision, owner and value, and
+    no Job is started for B."""
+    import functools
+
+    from sortyard.api import auth
+    from sortyard.services import api as api_service
+    from sortyard.services.claude_signin import ApiChannel
+    from sortyard.services.codex_auth import HttpCodexIssuer
+    from tests.api_harness import role_binding
+
+    name, cluster = "r2-workspace-b", cluster_of(api)
+    _signed_in(api, name)
+    slot = f"byos/claude/{name}"
+    held, mine = _slot(api, slot), _stored(api, name)
+    assert held is not None and held[1] == WS
+    assert api.codex is not None
+    codex_slot = f"byos/codex/{name}"
+    body = {"files": {"auth.json": '{"tokens":{}}'}}
+    assert api.ws("PUT", f"/credentials/{codex_slot}", "admin", body).status == 201
+    codex_held = _slot(api, codex_slot)
+    binding = role_binding("rb-r2-b-admin", "operator", "op-r2-b-admin", "admin")
+    binding["workspace_id"] = OTHER_WS
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.operator (doc) VALUES (%s)",
+            [
+                Jsonb(
+                    {
+                        "id": "op-r2-b-admin",
+                        "workspace_id": OTHER_WS,
+                        "subject": "oidc|r2-b-admin",
+                        "display_name": "b-admin",
+                        "state": "active",
+                    }
+                )
+            ],
+        )
+        conn.execute("INSERT INTO sortyard.role_binding (doc) VALUES (%s)", [Jsonb(binding)])
+        token = auth.issue_operator_token(conn, binding["id"]).token
+    jobs = client(cluster)
+    server = api_service.make_server(
+        api_service.Config(
+            host="127.0.0.1",
+            port=0,
+            database_name=str(psycopg.conninfo.conninfo_to_dict(api.conninfo)["dbname"]),
+            credential_workspace=OTHER_WS,
+        ),
+        connect=functools.partial(psycopg.connect, api.conninfo),
+        signal_item=None,
+        kernel=None,
+        credentials=KubernetesCredentialStore(jobs),
+        codex=HttpCodexIssuer(api.codex.url),
+        claude=ApiChannel(jobs),
+    )
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
+    b = Api(f"http://127.0.0.1:{server.server_address[1]}", api.conninfo, {}, cluster)
+    try:
+
+        def as_b(method: str, rest: str, payload: Any = None) -> Any:
+            return b.call(method, f"/v1/workspaces/{OTHER_WS}{rest}", body=payload, token=token)
+
+        jobs_before = set(cluster.names("job"))
+        claude = as_b("POST", START, {"name": name})
+        assert claude.status in (404, 409, 422), claude.body
+        codex = as_b("POST", "/credentials/byos/codex/sign-in", {"name": name})
+        assert codex.status in (404, 409, 422), codex.body
+        token_body = {"files": {KEY: "sk-ant-oat01-workspace-b"}}
+        assert as_b("PUT", f"/credentials/{slot}", token_body).status in (404, 409, 422)
+        assert as_b("DELETE", f"/credentials/{slot}").status in (404, 409, 422)
+        launcher(cluster).pass_once()
+        assert set(cluster.names("job")) == jobs_before
+        assert (_slot(api, slot), _stored(api, name)) == (held, mine)
+        assert _slot(api, codex_slot) == codex_held
+        value = cluster.secret_value("sortyard-credential-byos-codex", f"{name}.auth.json")
+        assert value == '{"tokens":{}}'
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # --- CASE 5 -----------------------------------------------------------------------------------
 
 
