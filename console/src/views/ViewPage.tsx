@@ -59,7 +59,9 @@ export function ViewPage({ workspaceId, target }: { workspaceId: string; target:
   return <ViewSurface key={`${load.view.id} ${JSON.stringify(params)}`} view={load.view} workspaceId={workspaceId} params={params} />;
 }
 
-type Answer = { ok: true; value: unknown } | { ok: false; error: string };
+// A list's answer carries how many of its pages were read, so the page count shown and the count a
+// refresh reads again are always those of the answer on screen.
+type Answer = { ok: true; value: unknown; pages: number } | { ok: false; error: string };
 // The component every surface renders from (A2UI v1.0).
 const ROOT = "root";
 type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefined>;
@@ -67,9 +69,14 @@ type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefi
 function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspaceId: string; params: Record<string, string> }) {
   const bindings = useMemo(() => view.spec.bindings ?? [], [view]);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
-  // How many pages of each binding's list a read takes: MAX_PAGES, and MAX_PAGES more each time the
-  // viewer reads on past the limit, so a refresh keeps the rows they already reached.
+  // How many pages each binding's applied list answer read; set only where an answer is applied
+  // (settle), so a read that loses to a newer answer never changes it.
   const pages = useRef<Record<number, number>>({});
+  // The page limit of a 'load more' still under way, by binding (one at a time: its control is
+  // disabled while it reads), so a refresh starting meanwhile reads the pages it may reach.
+  const pending = useRef<Record<number, { asked: number } | undefined>>({});
+  // How many pages a read of a binding's list takes: MAX_PAGES, or the pages the viewer has reached.
+  const limit = (i: number) => Math.max(MAX_PAGES, pages.current[i] ?? 0, pending.current[i]?.asked ?? 0);
   // Reads the next MAX_PAGES pages of a binding's list from the cursor its answer kept.
   const more = useRef<(i: number) => void>(() => {});
   const [reading, setReading] = useState<Record<number, boolean>>({});
@@ -84,24 +91,28 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // than the refresh period still land as they settle.
     const latest = bindings.map(() => 0);
     const applied = bindings.map(() => 0);
-    const settle = (i: number, n: number) => {
-      if (!live || n <= applied[i]) return false;
+    // Every answer, from every path (a read, a refresh, a 'load more', their failures), is applied
+    // here and only here: a stale one changes nothing, neither the screen nor the page count. A
+    // failure keeps the page count the viewer reached.
+    const settle = (i: number, n: number, a: Answer) => {
+      if (!live || n <= applied[i]) return;
       applied[i] = n;
-      return true;
+      if (a.ok) pages.current[i] = a.pages;
+      setAnswers((all) => ({ ...all, [i]: a }));
     };
-    const answer = (i: number, a: Answer) => setAnswers((all) => ({ ...all, [i]: a }));
     const read = (b: Binding, i: number) => {
       const n = ++latest[i];
       let url: string;
       try {
         url = bindingUrl(b, workspaceId, params);
       } catch (e) {
-        return answer(i, { ok: false, error: describe(e) });
+        return settle(i, n, { ok: false, error: describe(e) });
       }
       // A list's every page is read (next_cursor), so no row is left out unseen.
-      readAllPages(url, (u) => apiGet<unknown>(u), pages.current[i] ?? MAX_PAGES).then(
-        (value) => settle(i, n) && answer(i, { ok: true, value }),
-        (e) => !(e instanceof Unauthorized) && settle(i, n) && answer(i, { ok: false, error: describe(e) }),
+      const count = { pages: 0 };
+      readAllPages(url, (u) => apiGet<unknown>(u), limit(i), count).then(
+        (value) => settle(i, n, { ok: true, value, pages: count.pages }),
+        (e) => !(e instanceof Unauthorized) && settle(i, n, { ok: false, error: describe(e) }),
       );
     };
     // Reading on: the same GET read from the answer's retained next_cursor, its rows added to the
@@ -111,36 +122,32 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       const b = bindings[i];
       const a = shownRef.current[i];
       if (!b || !a?.ok) return;
+      const n = ++latest[i];
       let url: string;
       try {
         url = bindingUrl(b, workspaceId, params);
       } catch (e) {
-        return answer(i, { ok: false, error: describe(e) });
+        return settle(i, n, { ok: false, error: describe(e) });
       }
-      const n = ++latest[i];
-      // The shown answer stopped at its page limit, so it read exactly `had` pages. A refresh that
-      // starts while this read is under way already reads the pages it may reach; once it lands,
-      // refreshes read exactly the pages it reached (no more when the list ended sooner, and none
-      // added when it failed).
-      const had = pages.current[i] ?? MAX_PAGES;
-      const asked = had + MAX_PAGES;
-      pages.current[i] = asked;
+      // The shown answer read `a.pages` pages. A refresh that starts while this read is under way
+      // reads the pages it may reach; once it ends, refreshes read the pages of whichever answer
+      // was applied (settle): this one's when it wins, never a count from one that lost.
+      const asked = { asked: a.pages + MAX_PAGES };
+      pending.current[i] = asked;
       const count = { pages: 0 };
-      const reached = (p: number) => {
-        if (pages.current[i] === asked) pages.current[i] = p;
-      };
       setReading((r) => ({ ...r, [i]: true }));
-      const done = () => live && setReading((r) => ({ ...r, [i]: false }));
+      const done = () => {
+        if (pending.current[i] === asked) pending.current[i] = undefined;
+        if (live) setReading((r) => ({ ...r, [i]: false }));
+      };
       readMorePages(url, (u) => apiGet<unknown>(u), a.value, MAX_PAGES, count).then(
         (value) => {
-          reached(had + count.pages);
           done();
-          if (settle(i, n)) answer(i, { ok: true, value });
+          settle(i, n, { ok: true, value, pages: a.pages + count.pages });
         },
         (e) => {
-          reached(had);
           done();
-          if (!(e instanceof Unauthorized) && settle(i, n)) answer(i, { ok: false, error: describe(e) });
+          if (!(e instanceof Unauthorized)) settle(i, n, { ok: false, error: describe(e) });
         },
       );
     };
@@ -248,7 +255,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     const partial = bindings.flatMap((b, i) => {
       const a = answers[i];
       return a?.ok && truncated(a.value)
-        ? [<BindingPartial key={`partial ${b.path}`} binding={b} pages={pages.current[i] ?? MAX_PAGES} reading={!!reading[i]} onMore={() => more.current(i)} />]
+        ? [<BindingPartial key={`partial ${b.path}`} binding={b} pages={a.pages} reading={!!reading[i]} onMore={() => more.current(i)} />]
         : [];
     });
     if (unbound.length || partial.length)

@@ -181,12 +181,18 @@ const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } =>
  * page through next_cursor, so the data model holds every item, not the first page's. After
  * `maxPages` pages (MAX_PAGES unless the viewer asked for more) the answer keeps the last
  * next_cursor, which the page shows as rows not read, and from which the viewer can read on
- * (readMorePages).
+ * (readMorePages). `read.pages` counts the pages it read.
  */
-export async function readAllPages(url: string, get: (url: string) => Promise<unknown>, maxPages: number = MAX_PAGES): Promise<unknown> {
+export async function readAllPages(
+  url: string,
+  get: (url: string) => Promise<unknown>,
+  maxPages: number = MAX_PAGES,
+  read: { pages: number } = { pages: 0 },
+): Promise<unknown> {
   const first = await get(url);
   if (!isPage(first)) return first;
-  return readOn(url, get, first, [...first.items], first.next_cursor, maxPages - 1);
+  read.pages++;
+  return readOn(url, get, first, [...first.items], first.next_cursor, maxPages - 1, read);
 }
 
 /**
