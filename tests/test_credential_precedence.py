@@ -31,7 +31,7 @@ from sortyard.credential_precedence import Binding, Credential, Setting, resolve
 from sortyard.principals import ActingIdentity, Member
 from sortyard.secrets.slots import NAME, is_reserved, keys_of, personal_name
 from sortyard.services.credential_pool import StoreCredentialPool
-from tests.fences import rising, seed
+from tests.fences import Memory, MemoryValues, rising
 from tests.pg import migrated_database, requires_postgres
 
 WS, OTHER_WS = "ws-a", "ws-b"
@@ -303,7 +303,11 @@ class _Listing:
         self.names = names
 
     def list(self, kind: str) -> list[dict[str, Any]]:
-        return [{"name": n, "set": True, "updated_at": "t"} for n in self.names]
+        # Each listed with the value object its slot points at (R3), as `Slots.list` gives it.
+        return [
+            {"name": n, "set": True, "updated_at": "t", "generation": f"sortyard-credential-v-{n}"}
+            for n in self.names
+        ]
 
 
 class _Registry:
@@ -411,6 +415,7 @@ SYSTEM = {"kind": "system", "id": "test"}
 def conn() -> Iterator[psycopg.Connection[Any]]:
     for db in migrated_database():
         opener = functools.partial(psycopg.connect, psycopg.conninfo.make_conninfo(dbname=db.name))
+        _DB.update(connect=opener, values=MemoryValues())
         with opener(autocommit=True) as c:
             c.execute("INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)])
             for ws in (WS, OTHER_WS):
@@ -424,35 +429,16 @@ def join(conn: psycopg.Connection[Any], subject: str, role: str, ws: str = WS) -
     return p.add_member(conn, ws, pid, role, actor=SYSTEM)
 
 
-class FakeSecrets:
+# The test database's connect and the values every `FakeSecrets` of one test shares (set by
+# the `conn` fixture): a slot's value is its pointer in the database (R3).
+_DB: dict[str, Any] = {}
+
+
+class FakeSecrets(Memory):
+    """The credentials over the test's database, their values in memory."""
+
     def __init__(self) -> None:
-        self.values: dict[str, dict[str, bytes]] = {}
-        self.revisions: dict[str, str] = {}
-
-    def list(self, kind: str) -> list[dict[str, Any]]:
-        return [
-            {"name": slot.rpartition("/")[2], "set": True}
-            | ({"revision": self.revisions[slot]} if slot in self.revisions else {})
-            for slot in sorted(self.values)
-            if slot.rpartition("/")[0] == kind
-        ]
-
-    def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Any = None
-    ) -> Any:
-        self.values[slot] = files
-        self.revisions.pop(slot, None)
-        if revision:
-            self.revisions[slot] = revision
-        return {"set": True}
-
-    def remove(self, slot: str, *, fence: Any = None) -> None:
-        self.values.pop(slot, None)
-        self.revisions.pop(slot, None)
-
-    def describe(self, slot: str) -> dict[str, Any]:
-        found: dict[str, Any] = {"name": slot.rpartition("/")[2], "set": slot in self.values}
-        return found | ({"revision": self.revisions[slot]} if slot in self.revisions else {})
+        super().__init__(_DB["connect"], _DB["values"])
 
 
 class refused:
@@ -473,6 +459,28 @@ class refused:
 TOKEN = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
 
 
+def _listed_revision(
+    conn: psycopg.Connection[Any],
+    actor: Member,
+    scope: str,
+    provider: str,
+    kind: str,
+    name: str,
+    kw: dict[str, Any],
+) -> int | None:
+    """The revision the listing gives for the slot a write would go to: None for one never
+    written (or a write the checks refuse before it reaches the slot)."""
+    from sortyard.secrets import revision
+
+    owner = (kw.get("owner_id") or actor.principal_id) if scope == "personal" else None
+    try:
+        slot = cp.slot_of(scope, owner, provider, kind, name, actor.workspace_id)
+    except (ApiError, ValueError):
+        return None
+    found = revision.current(conn, slot)
+    return found.revision if found and (found.pointer or found.deleted) else None
+
+
 def put(
     conn: psycopg.Connection[Any],
     actor: Member,
@@ -485,8 +493,11 @@ def put(
     identity: ActingIdentity | None = None,
     **kw: Any,
 ) -> tuple[Credential, bool]:
-    """`set_credential` with a value of the credential's own keys."""
+    """`set_credential` with a value of the credential's own keys, giving the slot revision a
+    writer would have read from the listing (R3) when the slot was written before."""
     store_kind = cp.STORE_KIND[(provider, kind)]
+    if "revision" not in kw:
+        kw["revision"] = _listed_revision(conn, actor, scope, provider, kind, name, kw)
     return cp.set_credential(
         conn,
         actor,
@@ -868,7 +879,9 @@ def test_a_slot_is_never_shared_and_a_personal_name_is_per_workspace(
     assert secrets.values == before
     # A value the store holds at a personal slot outside the registry is not taken over.
     stray = FakeSecrets()
-    stray.values[f"byok/openai/{personal_name(WS, bob.principal_id, 'mine')}"] = {"x": b"y"}
+    stray.put(
+        f"byok/openai/{personal_name(WS, bob.principal_id, 'mine')}", {"OPENAI_API_KEY": b"y"}
+    )
     with refused("credential_slot"):
         put(conn, bob, scope="personal", provider="codex", kind="key", name="mine", secrets=stray)
 
@@ -1057,25 +1070,31 @@ def test_the_lane_runtime_binds_and_resolves_each_model_stage_run(
 
 
 class _WatchedSecrets(FakeSecrets):
-    """A store whose write looks, from another connection (the kernel's pool, `sync_shared`),
-    at what the registry has committed for the slot written."""
+    """A store whose write of a value looks, from another connection (the kernel's pool,
+    `sync_shared`), at what the registry has committed for the slot written."""
 
     def __init__(self, dsn: str, fail: bool = False) -> None:
         super().__init__()
         self.dsn, self.fail = dsn, fail
         self.seen: list[tuple[Any, ...] | None] = []
+        values, watch = self.store, self
 
-    def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None, *, fence: Any = None
-    ) -> Any:
-        with psycopg.connect(self.dsn) as other:
-            row = other.execute(
-                "SELECT scope, pending FROM sortyard.model_credential WHERE id = %s", [slot]
-            ).fetchone()
-        self.seen.append(None if row is None else tuple(row))
-        if self.fail:
-            raise RuntimeError("the store is down")
-        return super().put(slot, files, revision, fence=fence)
+        class Watched:
+            def __getattr__(self, attr: str) -> Any:
+                return getattr(values, attr)
+
+            def create(self, ref: str, slot: str, files: Any) -> None:
+                with psycopg.connect(watch.dsn) as other:
+                    row = other.execute(
+                        "SELECT scope, pending FROM sortyard.model_credential WHERE id = %s",
+                        [slot],
+                    ).fetchone()
+                watch.seen.append(None if row is None else tuple(row))
+                if watch.fail:
+                    raise RuntimeError("the store is down")
+                values.create(ref, slot, files)
+
+        self.store = Watched()
 
 
 @requires_postgres
@@ -1164,13 +1183,21 @@ def test_removing_a_credential_removes_its_value_or_nothing(
     with pytest.raises(TypeError):  # no store: no removal that would leave the value behind
         cp.remove_credential(conn, alice, None, made.id)  # type: ignore[call-arg]
 
-    class Down(FakeSecrets):
-        def remove(self, slot: str, *, fence: Any = None) -> None:
-            raise RuntimeError("the store is down")
-
-    with pytest.raises(RuntimeError):
-        cp.remove_credential(conn, alice, None, made.id, secrets=Down())  # type: ignore[arg-type]
-    assert made.id in cp.personal_slots(conn)  # the row stays while the value may
+    # The removal's compare-and-set refused (the slot found held by another workspace): the
+    # row stays with the value, in the one transaction (R3).
+    conn.execute(
+        "UPDATE sortyard.credential_slot SET workspace_id = %s, revision = revision + 1"
+        " WHERE slot = %s",
+        [OTHER_WS, made.id],
+    )
+    with pytest.raises(ApiError):
+        cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+    assert made.id in cp.personal_slots(conn) and made.id in secrets.values
+    conn.execute(
+        "UPDATE sortyard.credential_slot SET workspace_id = %s, revision = revision + 1"
+        " WHERE slot = %s",
+        [WS, made.id],
+    )
     cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
     assert made.id not in secrets.values and cp.get_credential(conn, made.id) is None
 
@@ -1378,6 +1405,7 @@ def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
     secrets = FakeSecrets()
     secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"}, fence=rising(slot))
     assert cp.sync_shared(conn, OTHER_WS, secrets) == []  # type: ignore[arg-type]
+    secrets.remove(slot)  # the store holds nothing there again
     # Not usable while pending: neither unpinned nor pinned.
     found = cp.credentials(conn, WS)
     bound = Binding(WS, owner.principal_id)
@@ -1481,9 +1509,7 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
     for slot in (theirs, ours, plain, gone):
         secrets.put(slot, {"ANTHROPIC_API_KEY": b"x"}, fence=rising(slot))
     # The store holds that sign-in's write: its revision is the flow's id.
-    secrets.put(
-        signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, revision="f-legacy", fence=rising(signed)
-    )
+    secrets.put(signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"}, writer="f-legacy", fence=rising(signed))
 
     @contextlib.contextmanager
     def connect() -> Iterator[psycopg.Connection[Any]]:
@@ -1774,19 +1800,22 @@ def _jobs_store(w: Any, actions: dict[str, str]) -> None:
 
 
 def _mirror(w: Any) -> None:
-    """A value in the Jobs' store at each slot the registry holds a written credential at."""
+    """The value object each slot the registry holds a written credential at points to (R3),
+    made in the Jobs' cluster's store too (the API wrote it to a store of its own)."""
     from sortyard.secrets.kubernetes import KubernetesCredentialStore
     from tests.test_claude_signin import client
 
     store_ = KubernetesCredentialStore(client(w.cluster))
     with psycopg.connect(w.api.conninfo) as conn:
-        slots = [
-            r[0] for r in conn.execute("SELECT id FROM sortyard.model_credential WHERE NOT pending")
-        ]
+        pointed = conn.execute(
+            "SELECT s.slot, s.pointer FROM sortyard.model_credential c"
+            " JOIN sortyard.credential_slot s ON s.slot = c.slot"
+            " WHERE NOT c.pending AND s.pointer IS NOT NULL"
+        ).fetchall()
     answered = w.cluster.secret_data_answers  # the test's own writes, not the kernel's reads
-    for slot in slots:
+    for slot, ref in pointed:
         (key,) = keys_of(slot.rpartition("/")[0])
-        store_.put(slot, {key: f"value-of-{slot}".encode()}, fence=seed(slot))
+        store_.create(ref, slot, {key: f"value-of-{slot}".encode()})
     w.cluster.secret_data_answers = answered
 
 
@@ -2218,11 +2247,13 @@ def test_case_7_rights_through_the_api_and_no_value_read_back(tmp_path: Any) -> 
                 assert _as(w, token, "PUT", path, body).status == 403
                 continue
             assert _as(w, token, "PUT", path, body).status == 201, role
-            assert _as(w, token, "PUT", path, body).status == 200, role  # rotated
             listed = _as(w, token, "GET", f"/principals/{pid}/credentials")
             assert listed.status == 200, listed.body
             ((own,),) = [listed.body["items"]]
             assert (own["scope"], own["provider"], own["kind"]) == ("personal", "claude", "key")
+            # A rotation gives the revision listed with the value it replaces (R3).
+            rotated = {**body, "revision": own["revision"]}
+            assert _as(w, token, "PUT", path, rotated).status == 200, role  # rotated
         # Another principal's: refused to every role, whatever it asks.
         for subject, _ in roles:
             token = folk[subject][1]

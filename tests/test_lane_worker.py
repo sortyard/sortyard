@@ -70,6 +70,7 @@ from sortyard.lane.worker import (
     _kept,
     agent_seconds,
     capacity_back,
+    credential_secret,
     item_label,
     job_name,
     label_check,
@@ -1565,6 +1566,12 @@ def stored_world(connect: Any) -> Iterator[tuple[World, Any]]:
         add_credential_secrets(w.cluster)
         with connect() as conn:
             conn.execute("DELETE FROM sortyard.credential_capacity")
+            # Each world's cluster starts with no value: no slot an earlier test wrote (rows are
+            # never deleted, R3) points at one, holds a workspace or is marked a tombstone.
+            conn.execute(
+                "UPDATE sortyard.credential_slot SET revision = revision + 1, pointer = NULL,"
+                " deleted = false, legacy = false, workspace_id = NULL, writer = NULL"
+            )
         client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         store = Planted(KubernetesCredentialStore(client), connect)
         w.pool = StoreCredentialPool(store, connect, clock=lambda: w.now)
@@ -1582,7 +1589,7 @@ def _agent_spec(w: World, item: str, dispatch: int) -> dict[str, Any]:
 
 
 @requires_postgres
-def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_changes_nothing(
+def test_a_job_runs_on_its_own_copy_of_a_stored_credential_and_an_empty_store_changes_nothing(
     capacity_db: Any,
 ) -> None:
     with stored_world(capacity_db) as (w, store):
@@ -1595,7 +1602,8 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
             "key": "ANTHROPIC_API_KEY",
         }
         assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-0", 1)))
-        # A stored key: the Job reads it from the store's Secret, and the lane secret is gone.
+        # A stored key: the Job reads it from its own copy of the value it was chosen on (R3:
+        # a pod cannot read the credentials namespace), and the lane secret is gone.
         store.put(
             "byok/anthropic/team",
             {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"},
@@ -1603,15 +1611,20 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
         )
         w.launcher().launch(call("ITEM-1", "building", 1))
         spec = _agent_spec(w, "ITEM-1", 1)
+        own = credential_secret(job_name(TENANT, "ITEM-1", 1))
         assert spec["env"]["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
-            "name": "sortyard-credential-byok-anthropic",
-            "key": "team.ANTHROPIC_API_KEY",
+            "name": own,
+            "key": "ANTHROPIC_API_KEY",
         }
+        copied = w.cluster.get("secret", own)
+        assert copied["immutable"] is True
+        assert copied["metadata"]["labels"]["sortyard.io/credential"] == "true"
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-STORED-VALUE"
         assert [e for e in spec["pod"]["containers"][0]["env"] if e["name"] == "ANTHROPIC_API_KEY"]
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         kept = _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
         assert kept["credential"]["slot"] == "byok/anthropic/team"
-        # No value anywhere but the store's Secret: not the brief, the Job or its record.
+        # No value anywhere but the Secrets that hold it: not the brief, the Job or its record.
         held = json.dumps(
             [
                 w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1)),
@@ -1641,10 +1654,12 @@ def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: 
             "readOnly": True,
         }
         (volume,) = [v for v in spec["pod"]["volumes"] if v["name"] == "credential"]
+        own = credential_secret(job_name(TENANT, "ITEM-1", 1))
         assert volume["secret"] == {
-            "secretName": "sortyard-credential-byos-codex",
-            "items": [{"key": "default.auth.json", "path": "auth.json"}],
+            "secretName": own,
+            "items": [{"key": "auth.json", "path": "auth.json"}],
         }
+        assert w.cluster.secret_value(own, "auth.json") == '{"tokens": "LOGIN-VALUE"}'
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         assert "LOGIN-VALUE" not in json.dumps(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
 
@@ -1799,16 +1814,29 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
         assert (made["provider"], made["model"]) == ("claude", "opus")
 
 
-def _retire(w: World, slot: str, login: bytes = b"legacy-login") -> None:
-    """Make the stored byos/claude credential `slot` what an earlier release wrote: only the
-    retired `.credentials.json` (`login`, which the earlier store took even empty), under the
-    same stamp."""
+def _retire(w: World, store: Any, slot: str, login: bytes = b"legacy-login") -> None:
+    """Make the byos/claude credential `slot` what an earlier release left at an upgrade: in its
+    shared Secret, only the retired `.credentials.json` (`login`, which the earlier store took
+    even empty), under its stamp, and no value of its own here yet. The kernel's carry-over
+    (`revision.adopt`) runs: a retired value is never carried over, so the slot holds none."""
+    from sortyard.secrets import revision
+    from sortyard.secrets.kubernetes import STAMP
     from sortyard.secrets.slots import data_key, secret_name, split
 
     kind, name = split(slot)
-    data = w.cluster.objects[("secret", secret_name(kind))]["data"]
-    del data[data_key(name, "CLAUDE_CODE_OAUTH_TOKEN")]
-    data[data_key(name, ".credentials.json")] = base64.b64encode(login).decode()
+    shared = w.cluster.objects[("secret", secret_name(kind))]
+    shared.setdefault("data", {})[data_key(name, ".credentials.json")] = base64.b64encode(
+        login
+    ).decode()
+    shared["metadata"].setdefault("labels", {})[STAMP + name] = "1767225600"
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE sortyard.credential_slot SET pointer = NULL, legacy = true,"
+            " revision = revision + 1 WHERE slot = %s",
+            [slot],
+        )
+    revision.adopt(store._connect, store.store, store.store.legacy, None)
+    assert store.pointer(slot) is None
 
 
 def _allow_claude_reads(w: World) -> None:
@@ -1827,14 +1855,14 @@ def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity
         token = {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"}
         for name in ("default", "old", "spare"):
             store.put(f"byos/claude/{name}", token, fence=rising(f"byos/claude/{name}"))
-        _retire(w, "byos/claude/old")
+        _retire(w, store, "byos/claude/old")
         assert w.pool is not None
         assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == [
             "byos/claude/default",
             "byos/claude/spare",
         ]
         # First pick: `default` retired too, so the token credential `spare` runs.
-        _retire(w, "byos/claude/default")
+        _retire(w, store, "byos/claude/default")
         assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
         assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
         # Failover: from `default` (a token again) past `old` to `spare`, and never to `old`.
@@ -1870,7 +1898,7 @@ def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
                 {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
                 fence=rising(f"byos/claude/{name}"),
             )
-            _retire(w, f"byos/claude/{name}")
+            _retire(w, store, f"byos/claude/{name}")
         assert w.pool is not None
         assert w.pool.usable(["byos/claude"]) == ([], None)
         assert not capacity_back(w.pool, stored_wait(_iso(w.now), ["byos/claude"]))
@@ -1897,7 +1925,7 @@ def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
                 {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
                 fence=rising(f"byos/claude/{name}"),
             )
-        _retire(w, "byos/claude/default", login=b"")
+        _retire(w, store, "byos/claude/default", login=b"")
         assert w.pool is not None
         assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
         assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
@@ -1936,7 +1964,7 @@ def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) 
         assert w.launcher().launch(stay) is None
         assert _slot_of(w, first) == "byos/claude/default"
         w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
-        _retire(w, "byos/claude/default")
+        _retire(w, store, "byos/claude/default")
         good = w.pool
         w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)
         with pytest.raises(CredentialStoreError, match="503"):
@@ -2412,15 +2440,12 @@ def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> No
 
 
 @requires_postgres
-def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch: Any) -> None:
-    """A Job refers to its stored credential by Secret name and key, which its pod resolves when
-    it starts: it carries the seal of the write it was chosen on and reads the Secret's seal
-    after the credential, and the agent runs only when they match. A shared credential removed
-    and another (a personal one, or another workspace's on a reassigned store) written at that
-    name before the pod starts carries another seal."""
+def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any) -> None:
+    """A Job runs on its own copy of the value object its credential was chosen on (R3), made
+    at launch, immutable and owned by the Job: a removal of the credential, or another value
+    written at its name (a personal one, or another workspace's) before the pod starts, never
+    changes what the Job runs on. A launch retried after a lost answer keeps the copy."""
     from sortyard.lane.worker import SEAL_ENV, SEALED_ENV
-    from sortyard.secrets.kubernetes import GENERATION, SEALED
-    from sortyard.services import worker as entry
 
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
@@ -2429,58 +2454,31 @@ def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any, monkeypatch
             {"ANTHROPIC_API_KEY": b"sk-OURS"},
             fence=rising("byok/anthropic/team"),
         )
+        name = job_name(TENANT, "ITEM-1", 1)
+        own = credential_secret(name)
         w.launcher().launch(call("ITEM-1", "building", 1))
-        env = _agent_spec(w, "ITEM-1", 1)["pod"]["containers"][0]["env"]
-        names = [e["name"] for e in env]
-        # The seal is read after the credential.
-        assert names.index("ANTHROPIC_API_KEY") < names.index(SEALED_ENV)
-        by_name = {e["name"]: e for e in env}
-        chosen = by_name[SEAL_ENV]["value"]
-        assert by_name[SEALED_ENV]["valueFrom"]["secretKeyRef"] == {
-            "name": "sortyard-credential-byok-anthropic",
-            "key": "team.sortyard-seal",
-            "optional": True,
-        }
-        assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
-
-        def seal_now() -> str | None:
-            data = w.cluster.get("secret", "sortyard-credential-byok-anthropic").get("data") or {}
-            held = data.get("team.sortyard-seal")
-            return None if held is None else base64.b64decode(held).decode()
-
-        assert seal_now() == chosen
-        # The pod starts on the write it was chosen on: the agent runs.
-        monkeypatch.setenv(SEAL_ENV, chosen)
-        monkeypatch.setenv(SEALED_ENV, seal_now() or "")
-        entry._check_seal()
-        assert SEAL_ENV not in entry._agent_env({}) and SEALED_ENV not in entry._agent_env({})
+        env = {e["name"]: e for e in _agent_spec(w, "ITEM-1", 1)["pod"]["containers"][0]["env"]}
+        assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"]["name"] == own
+        # No seal to check at start: the copy is the write chosen, whatever is written since.
+        assert SEAL_ENV not in env and SEALED_ENV not in env
+        assert w.cluster.unstartable(name) == []
+        made = w.cluster.get("secret", own)
+        assert made["immutable"] is True
+        job = w.cluster.get("job", name)
+        assert made["metadata"]["ownerReferences"][0]["uid"] == job["metadata"]["uid"]
         # Removed, and another credential written at the name before the pod starts.
         store.remove("byok/anthropic/team", fence=rising("byok/anthropic/team"))
-        assert seal_now() is None
-        monkeypatch.delenv(SEALED_ENV)
-        with pytest.raises(entry.WorkerError):
-            entry._check_seal()
         store.put(
             "byok/anthropic/team",
             {"ANTHROPIC_API_KEY": b"sk-SOMEONE-ELSES"},
             fence=rising("byok/anthropic/team"),
         )
-        assert seal_now() not in (None, chosen)
-        monkeypatch.setenv(SEALED_ENV, seal_now() or "")
-        with pytest.raises(entry.WorkerError):
-            entry._check_seal()
-
-        # A write made before writes were sealed is sealed by the pool before it is offered.
-        secret = w.cluster.objects[("secret", "sortyard-credential-byok-anthropic")]
-        del secret["metadata"]["labels"][SEALED + "team"]
-        del secret["data"]["team.sortyard-seal"]
-        generation = secret["metadata"]["labels"][GENERATION + "team"]
-        assert "seal" not in store.describe("byok/anthropic/team")
-        assert w.pool is not None
-        (offered,) = w.pool.usable(["byok/anthropic"])[0]
-        assert offered["seal"] == generation == seal_now()
-        # Another write than the one listed is not sealed for it.
-        assert store.seal("byok/anthropic/team", "not-this-write") is None
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-OURS"
+        # The launch retried (its answer lost): the Job and its copy stay as they were.
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-OURS"
+        assert w.cluster.get("secret", own)["metadata"]["uid"] == made["metadata"]["uid"]
+        assert w.cluster.violations == []
 
 
 def test_the_agent_runs_non_root_on_a_read_only_root_with_the_key_in_memory() -> None:

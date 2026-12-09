@@ -175,22 +175,27 @@ def write(
     files: Mapping[str, bytes] | None,
     *,
     writer: str | None = None,
+    connect: Callable[[], Any] | None = None,
 ) -> int:
     """Write ``files`` to ``slot`` (None: remove its value) as a compare-and-set against
     ``held`` (see the module): the slot's new revision. Refused (nothing made live) when
     ``held`` is not the slot's revision, when a value write gives none for a slot that holds a
     value or was removed, or when another workspace holds the slot. ``conn``: the database's
-    connect callable (each step commits on its own), or a connection (the compare-and-set runs
-    in a savepoint of its transaction). ``writer``: a sign-in's flow id (see `value_ref`)."""
+    connect callable (each step commits on its own), or a connection: the compare-and-set runs
+    in a savepoint of its transaction, so it commits with the caller's own writes (a registry
+    row, its audit) or not at all. ``connect``, with a connection: where the new value's record
+    is committed on its own before its object is made, so an object whose write the caller's
+    transaction rolls back is still collected. ``writer``: a sign-in's flow id (`value_ref`)."""
     kind, _ = split(slot)
     ref = None
+    own: Conn | Callable[[], Any] = connect if connect is not None else conn
     if files is not None:
         if set(files) != set(keys_of(kind)):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
         ref = value_ref(slot, writer, held)
         # Recorded first (committed on its own when given a connect), so the object is never
         # lost track of: a failure from here on leaves it to the collector.
-        with _tx(conn) as tx:
+        with _tx(own) as tx:
             tx.execute(
                 "INSERT INTO sortyard.credential_value (ref, slot, state) VALUES (%s, %s,"
                 " 'pending') ON CONFLICT (ref) DO NOTHING",
@@ -202,7 +207,7 @@ def write(
             return _compare_and_set(tx, slot, workspace_id, held, ref, writer)
     except Refused:
         if ref is not None:
-            with _tx(conn) as tx:
+            with _tx(own) as tx:
                 tx.execute(
                     "UPDATE sortyard.credential_value SET state = 'refused', changed_at = now()"
                     " WHERE ref = %s AND state = 'pending'",
@@ -275,11 +280,12 @@ def _iso(when: datetime | None) -> str | None:
 
 
 def described(found: Slot | None) -> dict[str, Any]:
-    """One credential as its slot's row tells it: set, keys, updated_at and status (None: a
-    keeper's report is not kept here), the slot's `slot_revision`, `revision` (the writer that
-    named itself: a sign-in's flow), and the value it holds (`generation`: what a capacity mark
-    is bound to). Not set: `{set: False, keys: [], updated_at: None, status: None}` with the
-    slot's revision when it has one (a removed slot's)."""
+    """One credential as its slot's row tells it: set, keys, updated_at and status (None here;
+    `Slots` adds a keeper's report of the value, when its store keeps one), the slot's
+    `slot_revision`, `revision` (the writer that named itself: a sign-in's flow), and the value
+    it holds (`generation`: what a capacity mark is bound to). Not set: `{set: False, keys:
+    [], updated_at: None, status: None}` with the slot's revision when it has one (a removed
+    slot's)."""
     if found is None or found.pointer is None:
         out: dict[str, Any] = {"set": False, "keys": [], "updated_at": None, "status": None}
         if found is not None:
@@ -333,15 +339,27 @@ class Slots:
             with self._connect() as own:
                 yield own
 
+    def _status(self, out: dict[str, Any]) -> dict[str, Any]:
+        """``out`` with what a keeper last reported of its value, when the store keeps such
+        reports (`status`, metadata only, never the value)."""
+        report = getattr(self.store, "status", None)
+        if out.get("generation") and callable(report):
+            out["status"] = report(out["generation"])
+        return out
+
     def describe(self, slot: str) -> dict[str, Any]:
         with self._reading() as conn:
-            return described(current(conn, slot))
+            return self._status(described(current(conn, slot)))
 
     def list(self, kind: str) -> list[dict[str, Any]]:
         """Every set credential of ``kind``, by name: `[{name, ...describe}]`."""
         with self._reading() as conn:
             found = rows(conn, kind)
-        return [{"name": split(f.slot)[1], **described(f)} for f in found if f.pointer is not None]
+        return [
+            self._status({"name": split(f.slot)[1], **described(f)})
+            for f in found
+            if f.pointer is not None
+        ]
 
     def removed(self, kind: str) -> builtins.list[dict[str, Any]]:
         """Every removed credential of ``kind`` (a tombstone): `[{name, slot_revision}]`, the
@@ -384,6 +402,18 @@ class Slots:
     ) -> int:
         target: Any = self._connect if self._connect is not None else self._conn
         return write(target, self.store, slot, workspace_id, held, files, writer=writer)
+
+    def write_in(
+        self,
+        conn: Conn,
+        slot: str,
+        workspace_id: str,
+        held: int | None,
+        files: Mapping[str, bytes] | None,
+    ) -> int:
+        """`write` with the compare-and-set in ``conn``'s transaction (it commits with the
+        caller's own writes), the new value's record committed on its own first."""
+        return write(conn, self.store, slot, workspace_id, held, files, connect=self._connect)
 
 
 # -- kernel-side upkeep ----------------------------------------------------------------------

@@ -372,8 +372,10 @@ def poll_codex_sign_in(req: Request) -> Reply:
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
         # The write names the flow, so a retry can tell that it happened. A compare-and-set on
-        # the revision the flow was given at its start (R3), in a savepoint of this request's
-        # transaction: refused, or failed in the store, it moves nothing.
+        # the revision the flow was given at its start (R3), committed on a connection of its
+        # own before this flow's records: a poll whose records then fail is finished by the
+        # next, which finds the slot at this flow's write (the code is single-use). Refused, or
+        # failed in the store, it moves nothing.
         with req.conn.transaction():
             creds.store.write(
                 slot,

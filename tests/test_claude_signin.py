@@ -33,7 +33,7 @@ import psycopg
 import pytest
 
 from sortyard.lane.jobs import KubeJobs
-from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.secrets.kubernetes import STAGING, KubernetesCredentialStore
 from sortyard.services import claude_signin
 from sortyard.services.claude_signin import CHANNEL, PREFIX, ApiChannel, Channel, notes_of, swap
 from sortyard.services.sign_in_launcher import SignInLauncher, job_name
@@ -43,7 +43,6 @@ from tests.fake_jobs import FakeCluster, add_credential_secrets
 from tests.pg import requires_postgres
 
 START = "/credentials/byos/claude/sign-in"
-CLAUDE_SECRET = "sortyard-credential-byos-claude"
 KEY = "CLAUDE_CODE_OAUTH_TOKEN"
 IMAGE = "registry.test/worker@sha256:" + "c" * 64
 
@@ -142,6 +141,23 @@ def _registered(api: Api, slot: str) -> list[tuple[Any, ...]]:
     return [tuple(r) for r in rows]
 
 
+def stored(api: Api, cluster: FakeCluster, name: str) -> str | None:
+    """The token the Claude credential ``name`` holds now (R3): the value object its slot
+    points at in the database, read from the credentials namespace; None when it holds none."""
+    import base64
+
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT pointer FROM sortyard.credential_slot WHERE slot = %s",
+            [f"byos/claude/{name}"],
+        ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    value = cluster.credential_values[("secret", row[0])]
+    assert value["immutable"] is True
+    return base64.b64decode(value["data"][KEY]).decode()
+
+
 def poll(api: Api, flow: str, role: str = "admin") -> Any:
     r = api.ws("GET", f"{START}/{flow}", role)
     assert r.status == 200, r.body
@@ -176,8 +192,7 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
     assert ended == [0]
     done = poll(api, flow)
     assert done["state"] == "complete", done
-    stored = cluster.secret_value(CLAUDE_SECRET, f"team.{KEY}")
-    assert stored == fake_claude_cli.TOKEN
+    assert stored(api, cluster, "team") == fake_claude_cli.TOKEN
     # The code was taken and cleared; neither the code nor the token is in the channel, any
     # API answer or the listing.
     channel = cluster.get("secret", CHANNEL)
@@ -226,9 +241,7 @@ def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_st
     assert failed["reason"].startswith("Claude refused the code"), failed
     # The CLI quoted the code back; neither the reason nor the channel passes it on.
     assert "wrong-code" not in json.dumps([failed, cluster.get("secret", CHANNEL)["metadata"]])
-    assert "default.CLAUDE_CODE_OAUTH_TOKEN" not in (
-        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
-    )
+    assert stored(api, cluster, "default") is None
     # The failed one's Job never claimed the write (the code was refused), and its write is
     # fenced anyway: a new one can start; cancelled, the kernel service deletes its Job.
     job_over(cluster, flow)
@@ -276,14 +289,14 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
     thread.join(timeout=30)
     assert ended == [0]
     assert poll(api, flow, "operator")["state"] == "complete"
-    assert cluster.secret_value(CLAUDE_SECRET, f"op-claude.{KEY}") == fake_claude_cli.TOKEN
+    assert stored(api, cluster, "op-claude") == fake_claude_cli.TOKEN
     assert _registered(api, "byos/claude/op-claude") == [("workspace", False)]
     launcher(cluster).pass_once()
     # A viewer cannot remove it; the operator can.
     path = "/credentials/byos/claude/op-claude"
     assert api.ws("DELETE", path, "viewer").status == 403
     assert api.ws("DELETE", path, "operator").status == 204
-    assert f"op-claude.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    assert stored(api, cluster, "op-claude") is None
     # The operator cancels a sign-in it started.
     again = api.ws("POST", START, "operator", {})
     assert again.status == 201, again.body
@@ -317,14 +330,15 @@ def test_a_credential_removed_while_it_is_signed_in_again_stays_removed(api: Api
     assert _registered(api, slot) == [("workspace", False)]
     flow, thread, ended = awaiting_code()
     assert api.ws("DELETE", path, "admin").status == 204
-    assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    assert stored(api, cluster, "rotated") is None
     assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
     thread.join(timeout=30)
     assert ended == [0]  # the Job staged its token; the kernel service refused it
     failed = poll(api, flow)
     assert failed["state"] == "failed" and "refused" in failed["reason"], failed
-    assert f"rotated.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
-    assert "rotated.sortyard-staged" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    assert stored(api, cluster, "rotated") is None
+    # Nothing of the refused token is left staged (the staging Secret, `STAGING`).
+    assert not (cluster.get("secret", STAGING).get("data") or {})
 
 
 @requires_postgres
@@ -341,9 +355,7 @@ def test_a_cancelled_flows_job_writes_nothing_more(api: Api) -> None:
     # no credential, and the channel still says cancelled for the kernel service.
     thread.join(timeout=30)
     assert ended == [1]
-    assert "late.CLAUDE_CODE_OAUTH_TOKEN" not in (
-        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
-    )
+    assert stored(api, cluster, "late") is None
     assert notes_of(cluster.get("secret", CHANNEL))["state"] == "cancelled"
     # A submit for it is refused, and its body is never quoted back.
     wrong = api.ws("POST", f"{START}/{flow}", "admin", {"good-code": "x"})
@@ -373,9 +385,13 @@ def test_a_token_stored_in_time_completes_the_flow_after_its_deadline(api: Api) 
         )
     done = poll(api, flow)
     assert done["state"] == "complete", done
-    stamp = cluster.get("secret", CLAUDE_SECRET)["metadata"]["labels"][
-        "updated-at.sortyard.io/slow"
-    ]
+    assert stored(api, cluster, "slow") == fake_claude_cli.TOKEN
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT updated_at FROM sortyard.credential_slot WHERE slot = 'byos/claude/slow'"
+        ).fetchone()
+    assert row is not None
+    stamp = int(row[0].timestamp())
     listed = api.ws("GET", "/subscriptions", "admin").body
     (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
     (slow,) = [c for c in claude["credentials"] if c["name"] == "slow"]

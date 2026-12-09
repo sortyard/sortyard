@@ -54,6 +54,10 @@ CREDENTIALS_NAMESPACE_ENV, CREDENTIALS_NAMESPACE = (
 )
 # Labels of the earlier release's shared Secrets (read by `legacy` only).
 STAMP = "updated-at.sortyard.io/"
+# What a keeper last reported of a value (e.g. `valid`, `expired`): a label it sets on the
+# value's own Secret (a label is not the value, so an immutable Secret takes it). A new value is
+# a new Secret, so a write clears it.
+STATUS_LABEL = "sortyard.io/credential-status"
 # A sign-in Job's token, staged (R3): the Job may not write a slot itself, since its write
 # could not be a compare-and-set on the slot's revision in the database. It stages the token in
 # a Secret of its own (`STAGING`), apart from every credential Secret: the Job's account may
@@ -153,6 +157,15 @@ class KubernetesCredentialStore:
         if any(k not in data for k in keys):
             raise CredentialStoreError(f"credential value {ref} does not hold its kind's files")
         return {k: base64.b64decode(data[k]) for k in keys}
+
+    def status(self, ref: str) -> str | None:
+        """What a keeper last reported of the value object ``ref`` (its `STATUS_LABEL`), read
+        as metadata only (never the value); None when none is reported or it is gone."""
+        found = self._call(
+            self._values, "GET", f"{self._values_path}/{ref}", absent=404, accept=METADATA_ONLY
+        )
+        labels = ((found or {}).get("metadata") or {}).get("labels") or {}
+        return str(labels[STATUS_LABEL]) if labels.get(STATUS_LABEL) else None
 
     def legacy(self, kind: str) -> dict[str, dict[str, bytes] | None]:
         """What the earlier release's shared Secret of ``kind`` holds (kernel-side, once per

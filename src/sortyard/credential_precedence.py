@@ -670,12 +670,15 @@ def _fenced_write(
     connect: Callable[[], Any] | None = None,
 ) -> None:
     """A write of ``slot`` (None: its removal) as the one compare-and-set on its revision
-    (`sortyard.secrets.revision.write`), on its own connection when ``connect`` is given: 409
-    when refused."""
+    (`sortyard.secrets.revision.write`), in ``conn``'s transaction, so the slot moves with the
+    registry row and its audit or not at all; the new value's record is committed first on a
+    connection of its own (``connect``, else the store's), so an object a rollback leaves is
+    collected. 409 when refused."""
     from sortyard.secrets import revision
 
+    own = connect or getattr(secrets, "_connect", None)
     try:
-        revision.write(connect or conn, secrets.store, slot, workspace_id, held, files)
+        revision.write(conn, secrets.store, slot, workspace_id, held, files, connect=own)
     except revision.Refused as refused:
         raise store.conflict(str(refused), refused.code) from None
 

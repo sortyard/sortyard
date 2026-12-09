@@ -80,3 +80,56 @@ class Planted(Slots):
 def plant(store: Any, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
     """A value planted in ``store`` (a `Planted`) before any write through the API."""
     return store.put(slot, files, revision)
+
+
+class MemoryValues:
+    """A strict in-memory `CredentialStore` (values only, each written once, never modified):
+    for tests whose store is not the subject. ``objects``: ref -> files."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, dict[str, bytes]] = {}
+        self.created: list[str] = []
+
+    def create(self, ref: str, slot: str, files: Mapping[str, bytes]) -> None:
+        from sortyard.secrets.slots import keys_of, split
+
+        kind, _ = split(slot)
+        if set(files) != set(keys_of(kind)):
+            raise ValueError(f"credential kind {kind!r} takes exactly the keys {keys_of(kind)}")
+        if ref in self.objects:
+            return  # a write retried under its own ref: the object stays as it was
+        self.objects[ref] = dict(files)
+        self.created.append(ref)
+
+    def discard(self, ref: str) -> None:
+        self.objects.pop(ref, None)
+
+    def fetch(self, ref: str) -> dict[str, bytes]:
+        from sortyard.secrets.store import CredentialStoreError
+
+        if ref not in self.objects:
+            raise CredentialStoreError(f"credential value {ref} is not there")
+        return dict(self.objects[ref])
+
+
+class Memory(Planted):
+    """`Planted` over a `MemoryValues` (shared by every `Memory` given the same one), with what
+    the old in-memory fakes answered: ``values`` (slot -> files of every set slot) and
+    ``revisions`` (slot -> the writer that named itself)."""
+
+    def __init__(self, connect: Callable[[], Any], values: MemoryValues | None = None) -> None:
+        super().__init__(values if values is not None else MemoryValues(), connect)
+
+    def _rows(self) -> list[Any]:
+        from sortyard.secrets.slots import KINDS
+
+        with self._reading() as conn:
+            return [row for kind in KINDS for row in revision.rows(conn, kind)]
+
+    @property
+    def values(self) -> dict[str, dict[str, bytes]]:
+        return {r.slot: self.store.fetch(r.pointer) for r in self._rows() if r.pointer}
+
+    @property
+    def revisions(self) -> dict[str, str]:
+        return {r.slot: r.writer for r in self._rows() if r.pointer and r.writer}

@@ -279,13 +279,11 @@ def set_credential(req: Request) -> Reply:
         before={"keys": sorted(keys)} if existed else None,
         after={"keys": sorted(keys)},
     )
-    # The write answers the credential's metadata itself: no store call follows it that could
-    # fail and roll back the audit of a write that was made.
     # The resolver's registry (sortyard.credential_precedence): a workspace-shared credential.
     credential_precedence.register_shared(req.conn, req.workspace_id, slot)
     # The write is a compare-and-set on the slot's revision (R3), moving its pointer to the
-    # value's own new object; it commits on its own connection (a value made live is never
-    # left under a rolled-back revision).
+    # value's own new object, in the request's transaction: the slot moves with its audit and
+    # its registry row, or not at all (a value object a rollback leaves is collected).
     fenced(req, credentials, slot, {k: v.encode() for k, v in files.items()}, held=held)
     found = {"name": name, **_call(lambda: credentials.describe(slot))}
     return Reply(200 if existed else 201, _entry(kind, found, {slot: req.actor}))
@@ -357,10 +355,12 @@ def fenced(
     held: int | None = None,
 ) -> int:
     """A write of ``slot`` from the API (None: its removal), the one compare-and-set on its
-    revision (R3, `sortyard.secrets.revision.write`): 409 when another workspace holds the
-    slot, ``held`` is not the slot's revision, or a write gives none for a slot that needs one;
-    503 when the store fails. The slot's new revision."""
+    revision (R3, `sortyard.secrets.revision.write`) in the request's transaction: 409 when
+    another workspace holds the slot, ``held`` is not the slot's revision, or a write gives
+    none for a slot that needs one; 503 when the store fails. The slot's new revision."""
     try:
-        return int(_call(lambda: credentials.write(slot, req.workspace_id, held, files)))
+        return int(
+            _call(lambda: credentials.write_in(req.conn, slot, req.workspace_id, held, files))
+        )
     except slot_revision.Refused as refused:
         raise store.conflict(str(refused), refused.code) from None

@@ -1789,8 +1789,7 @@ class Launcher:
             return made
         usable, _ = self._credentials.usable(made["kinds"], tenant)
         if any(
-            (found["slot"], found.get("seal")) == (held["slot"], held.get("seal"))
-            for found in usable
+            (found["slot"], found.get("ref")) == (held["slot"], held.get("ref")) for found in usable
         ):
             return made
         if credential := self._credential(str(made.get("provider", "")), made["kinds"], tenant):

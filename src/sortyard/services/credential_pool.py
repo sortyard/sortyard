@@ -128,13 +128,15 @@ class StoreCredentialPool:
             lock_for_read(conn)
             if not self._owned(conn, slot, workspace, run or {}):
                 return None, None
+            held = get_credential(conn, slot)
+            scope = held.scope if held is not None else WORKSPACE
             entry: Mapping[str, Any] | None = self._stored([kind]).get(kind, {}).get(name)
         if entry is None or (kind in RETIRED and self._retired(slot)):
             return None, None
         out = out_of_capacity(self._connect, {slot: entry}, self._clock())
         if slot in out:
             return None, out[slot].isoformat()
-        return _offer(kind, name, entry), None
+        return _offer(kind, name, entry, scope), None
 
     def _owned(self, conn: Any, slot: str, workspace: str | None, run: Mapping[str, Any]) -> bool:
         """Whether the registry holds ``slot`` now as the credential ``run`` resolved to."""
@@ -177,18 +179,22 @@ class StoreCredentialPool:
             conn.execute(EXHAUST, [slot, marker, datetime.fromisoformat(until)])
 
 
-def _offer(kind: str, name: str, entry: Mapping[str, Any]) -> Mapping[str, str]:
+def _offer(
+    kind: str, name: str, entry: Mapping[str, Any], scope: str = WORKSPACE
+) -> Mapping[str, str]:
     """How a Job is given the credential ``name`` of ``kind``: the value object its slot points
-    at (`ref`, copied into the Job's own Secret at launch), its file, and its write's marker.
-    Never a value."""
+    at (`ref`, copied into the Job's own Secret at launch), its file, its write's marker, and
+    its scope as the registry held it at selection (a run's resolved credential may be its
+    principal's personal one, R1). Never a value."""
     (file,) = keys_of(kind)
     return {
         "slot": f"{kind}/{name}",
         "ref": str(entry["generation"]),
         "file": file,
         "marker": marker_of(entry),
-        # The scope captured at selection: every credential offered is the workspace's shared
-        # one (personal and foreign ones are left out). A Job's use is recorded with it, never
-        # the slot's scope at use.
-        "scope": WORKSPACE,
+        # The scope captured at selection: the pool offers the workspace's shared ones alone
+        # (personal and foreign ones are left out); a run's resolved credential is offered
+        # with the scope the registry holds it at. A Job's use is recorded with it, never the
+        # slot's scope at use.
+        "scope": scope,
     }
