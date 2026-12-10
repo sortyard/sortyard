@@ -252,8 +252,7 @@ def renew_filer_token(
     # Lock order is binding, then token: deleting a binding locks it first and cascades to its
     # tokens, so the opposite order here could deadlock with it.
     row = conn.execute(
-        "SELECT workspace_id, role_binding_id, on_behalf_of"
-        " FROM sortyard.api_token WHERE id = %s",
+        "SELECT workspace_id, role_binding_id, on_behalf_of FROM sortyard.api_token WHERE id = %s",
         [principal.token_id],
     ).fetchone()
     if row is None:
