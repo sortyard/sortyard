@@ -122,10 +122,12 @@ silent failure.
   version; re-scoping appends a new version rather than overwriting. ✓
 - **Pins (SY-DEC-040):** a `specifying` state added by a later table version reaches new items
   only; items admitted under a table without it are unaffected (the I116 pinning rule). ✓
-- **Doctrine routing (Class 2):** this design does NOT itself route risky items to the design
-  workflow — that is sy-route-risky-to-local (#280, shipped) at admission and sy-workflow-design
-  (284). The spec stage runs for ordinary asks; a risky ask still routes to local-agent by the
-  #280 rule before it would reach `specifying`. Noted so 283 and 284 stay one rule each.
+- **Doctrine routing (Class 2):** this design does NOT itself route risky items — that is
+  sy-route-risky-to-local (#280, a shortlist entry **still unbuilt**: PR sortyard/sortyard#326 is
+  open; admission has no risk-routing today) and sy-workflow-design (284). Today a risky item is
+  kept off the queue only by its human `runner: local-agent` tag (REGISTRY-REBUILD), not by
+  admission. The spec stage runs for ordinary asks; when #280 lands, a risky ask routes before it
+  would reach `specifying`. Noted so 283 and 284 stay one rule each.
 
 ## What this pass builds vs. what remains (design-first honesty)
 
