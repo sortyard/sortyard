@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 import re
@@ -30,6 +31,7 @@ from psycopg.types.json import Jsonb
 from sortyard import definitions, models, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
+from sortyard.api.permissions import OPERATIONS
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
@@ -3734,6 +3736,13 @@ def keep_pin(
         )
 
 
+@functools.cache
+def known() -> admission.Known:
+    """What a spec's `feasibility` references resolve against: the operations of
+    permissions.OPERATIONS and the properties of the packaged models/schemas.json."""
+    return admission.Known(frozenset(OPERATIONS), schema.fields())
+
+
 def admit_under(
     req: Request,
     asked: admission.Admission,
@@ -3744,7 +3753,7 @@ def admit_under(
     assert req.kernel is not None
     lanes: Mapping[str, Lane] = req.kernel.lanes
     try:
-        return admission.admit(req.conn, lanes, asked, table, pinned)
+        return admission.admit(req.conn, lanes, asked, table, pinned, known())
     except admission.Different as different:
         raise conflict(str(different), "different_item") from None
     except admission.Refused as refused:

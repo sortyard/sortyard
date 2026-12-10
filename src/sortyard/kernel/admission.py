@@ -2,9 +2,11 @@
 
 A machine check before anything is created: the id can be part of a branch name, the project
 (and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test, the lane is known, names the item's project and base branch if it names any
-(`projects`, `bases`), and declares the item's repository and every need, every blocked_by link
-resolves to an item of the same tenant, and the risk tier is one the state table has limits for.
+acceptance test, every `op:` or `field:` reference of its `feasibility` list (if it has one)
+names an operation of the API or a property of a packaged schema, the lane is known, names the
+item's project and base branch if it names any (`projects`, `bases`), and declares the item's
+repository and every need, every blocked_by link resolves to an item of the same tenant, and
+the risk tier is one the state table has limits for.
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
@@ -141,8 +143,79 @@ def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+#: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a
+#: packaged schema, or something the item adds itself (never checked).
+FEASIBILITY_KINDS = ("op", "field", "adds")
+
+
+@dataclass(frozen=True)
+class Known:
+    """What a `feasibility` reference may name: the API's operation ids (the caller's
+    permissions.OPERATIONS) and every `<SchemaName>.<property>` of the packaged
+    models/schemas.json. The kernel imports neither (SY-DEC-010), so its caller gives them;
+    a caller that gives none resolves no `op:` or `field:` reference."""
+
+    operations: frozenset[str] = frozenset()
+    fields: frozenset[str] = frozenset()
+
+
+def _reference(entry: Any) -> tuple[str, str] | None:
+    """An entry's (kind, ref): a string `<kind>:<ref>` or a mapping {kind, ref}; None when it
+    is neither, or its kind is not one known, or its ref is empty."""
+    if isinstance(entry, str):
+        kind, colon, ref = entry.partition(":")
+        if not colon:
+            return None
+    elif isinstance(entry, Mapping) and set(entry) == {"kind", "ref"}:
+        kind, ref = entry["kind"], entry["ref"]
+        if not isinstance(kind, str) or not isinstance(ref, str):
+            return None
+    else:
+        return None
+    kind, ref = kind.strip(), ref.strip()
+    return (kind, ref) if kind in FEASIBILITY_KINDS and ref else None
+
+
+def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> list[str]:
+    """Every reason a spec's `feasibility` list does not hold: an `op:` reference that is no
+    operation in permissions.OPERATIONS, a `field:` reference that is no property in the
+    packaged models/schemas.json, or a value that is not a list of references. A spec with no
+    `feasibility` key gives none; an `adds:` reference is never checked."""
+    if "feasibility" not in spec:
+        return []
+    listed = spec["feasibility"]
+    if not isinstance(listed, list):
+        return [
+            "bad-feasibility: the spec's feasibility is not a list of references"
+            f" ({', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)})"
+        ]
+    known = known or Known()
+    reasons: list[str] = []
+    for place, entry in enumerate(listed):
+        found = _reference(entry)
+        if found is None:
+            reasons.append(
+                f"bad-feasibility: entry {place} ({entry!r}) is not a reference of kind"
+                f" {', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)}"
+            )
+            continue
+        kind, ref = found
+        if (kind == "op" and ref not in known.operations) or (
+            kind == "field" and ref not in known.fields
+        ):
+            reasons.append(
+                f"infeasible-ref: {kind}:{ref} is not an operation in permissions.OPERATIONS"
+                " or a field in models/schemas.json"
+            )
+    return reasons
+
+
 def check(
-    conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
+    conn: Conn,
+    lanes: Mapping[str, Lane],
+    asked: Admission,
+    table: StateTable | None = None,
+    known: Known | None = None,
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can."""
     reasons: list[str] = []
@@ -160,6 +233,7 @@ def check(
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
     reasons.extend(spec_reasons(asked.spec))
+    reasons.extend(feasibility_reasons(asked.spec, known))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
@@ -190,11 +264,11 @@ def check(
             except CapabilityError as error:
                 if not (asks and place and error.rule == "undeclared-need"):
                     reasons.append(str(error))
-    known = conn.execute(
+    items = conn.execute(
         "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
         (asked.tenant, list(asked.blocked_by)),
     ).fetchall()
-    found = {row[0] for row in known} - {asked.item}
+    found = {row[0] for row in items} - {asked.item}
     reasons += [
         f"unresolved-link: blocked_by {link!r} is not an item it can wait on"
         for link in asked.blocked_by
@@ -219,6 +293,7 @@ def admit(
     asked: Admission,
     table: StateTable | None = None,
     pinned: Pinned | None = None,
+    known: Known | None = None,
 ) -> bool:
     """Create the item, its links and its spec; true when created, false when the same item
     was admitted before. `Refused` when it fails the check, `Different` when it differs from
@@ -226,6 +301,7 @@ def admit(
 
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it. `pinned` is written with the spec: the definitions the item runs under.
+    `known` is what the spec's `feasibility` references are resolved against.
     """
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
@@ -273,7 +349,7 @@ def admit(
             )
         return False
     # A new item is checked against what it is admitted with now: the table it will run on.
-    reasons = check(conn, lanes, asked, table)
+    reasons = check(conn, lanes, asked, table, known)
     if reasons:
         raise Refused(reasons)
     if asked.scope is not None and not scoped:  # a scope it cannot record is not dropped
