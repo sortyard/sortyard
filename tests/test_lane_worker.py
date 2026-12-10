@@ -1138,6 +1138,58 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
         assert "CI workflow" not in text
 
 
+def test_build_and_fix_briefs_say_done_means_the_acceptance_tests_pass_then_stop() -> None:
+    """A build spent 92 of 114 minutes after its work was done (sy-brief-stop-when-done)."""
+    with world() as w:
+        launcher = w.launcher()
+        review = {"finding": "k", "findings": [{"key": "k", "text": "t"}], "head": HEAD}
+        single = {"finding": "checks failed: test", "failed": ["test"], "head": HEAD}
+        texts = {}
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 3, None),
+            ("ITEM-2", "fixing", 4, review),
+            ("ITEM-3", "fixing", 5, single),
+        ):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, state, dispatch, detail=detail))
+            texts[item] = " ".join(
+                json.loads(
+                    w.cluster.get("configmap", job_name(TENANT, item, dispatch))["data"][BRIEF_KEY]
+                )["text"].split()
+            )
+        for text in texts.values():
+            assert "Done means" in text and "the spec's acceptance tests pass" in text
+            assert "commit your work and stop" in text
+            assert "do not keep working past that point" in text
+            # nothing existing is removed: the spec, the deadline and the push instruction
+            assert "The item's spec:" in text and "SORTYARD_DEADLINE" in text
+            assert "commit your work as you go" in text
+            assert "Do not push; the worker pushes." in text
+        assert (
+            "Done means the spec's acceptance tests pass. Once they pass, commit your work and stop"
+            in texts["ITEM-1"]
+        )
+        # a fix stops only when its findings are addressed AND the acceptance tests pass: the
+        # tests alone can be green while a finding is still open
+        for item in ("ITEM-2", "ITEM-3"):
+            text = texts[item]
+            assert "Once they pass, commit your work and stop" not in text
+            assert (
+                "Done means both of these hold: every finding or failed check listed here is "
+                "addressed (fixed, or answered as above when this change does not cause it), and "
+                "the spec's acceptance tests pass. Passing acceptance tests alone is not done "
+                "while a finding is open. Only once both hold, commit your work and stop"
+            ) in text
+        assert "Fix each finding listed in findings, and nothing else" in texts["ITEM-2"]
+        assert "if the change does not cause it, commit nothing" in texts["ITEM-3"]
+        assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
+        text = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
+        )["text"]
+        assert "Done means" not in text and "do not keep working" not in text
+        assert "Change nothing." in text
+
+
 def stored_brief(w: Any, dispatch: int, detail: Mapping[str, Any]) -> dict[str, Any]:
     w.launcher().launch(call("ITEM-1", "fixing", dispatch, detail=detail))
     data = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", dispatch))["data"]
