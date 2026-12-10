@@ -38,13 +38,20 @@ yet gets no reply; whoever observes open stays asks again (`sortyard.kernel.obse
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
 from sortyard.kernel.store import Conn, Connect, pins_ready
+
+#: The standing-start gate (SY-DEC-028 (4).2, build entry 7): given (workspace, item), whether
+#: the item may be dispatched unattended. None (the default) is the legacy boundary — the gate is
+#: off and every ready item dispatches as before, so merging the gate halts no queued or
+#: in-flight item. `standing_start.may_dispatch` is the gate; a service turns it on deliberately,
+#: after a live R2 proof, to hold system-admitted items that no standing authorization covers.
+StartGate = Callable[[Conn, str, str], bool]
 
 SCHEDULER_OWNER = "scheduler"
 DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
@@ -151,9 +158,16 @@ def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
 
 class Scheduler:
     def __init__(
-        self, connect: Connect, lanes: Mapping[str, Lane], table: StateTable | None = None
+        self,
+        connect: Connect,
+        lanes: Mapping[str, Lane],
+        table: StateTable | None = None,
+        *,
+        start_gate: StartGate | None = None,
     ) -> None:
         self._connect, self._lanes, self._merged = connect, lanes, merged_states(table)
+        #: The standing-start gate (build entry 7), or None (off: the legacy boundary).
+        self._start_gate = start_gate
 
     def __call__(self, call: Payload) -> Payload | None:
         """`dispatched` when the item holds a slot or is given one now; else nothing."""
@@ -179,6 +193,11 @@ class Scheduler:
             # not dispatched, however many slots are free, and nothing is granted ahead of its
             # ask (a grant is a dispatch: one taken ahead would be dispatched out of order).
             if not takes(keys, (tenant, item)):
+                return None
+            # The standing-start gate (SY-DEC-028 (4).2): a system-admitted item no standing
+            # authorization covers, and no person started, is held here — not dispatched on
+            # widened rights. Off by default (the legacy boundary): merging halts nothing.
+            if self._start_gate is not None and not self._start_gate(conn, tenant, item):
                 return None
             grant(conn, tenant, item, lane.name)
         return DISPATCHED

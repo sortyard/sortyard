@@ -86,6 +86,7 @@ INFRASTRUCTURE = {
     "model_credential",
     "credential_setting",
     "run_binding",
+    "standing_start_authorization",
 }
 
 

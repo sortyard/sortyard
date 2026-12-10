@@ -58,7 +58,13 @@ principal) by the authorized action that made it (`bind_run`), or inherits the w
 binding of the run it follows (`inherit_run`: review after build, fix after a failed check, a
 retry or resume the system makes). A retry by another principal is a new `bind_run`. The
 binding is resolved, not enforced: nothing here holds or refuses a run (build entry 7 does).
-`resolve_run` resolves a run by its own binding and its stage's provider and settings, so a
+Build entry 7 (`sortyard.standing_start`) now enforces this binding: `record_stage_run` calls
+`standing_start.check_transition` before it resolves an **enforced** run (one dispatched under a
+standing start authorization, and the automatic transitions it is inherited into), which holds
+the run if its acting identity is revoked or its rights narrowed. A legacy or in-flight run with
+no binding, or one bound before enforcement (``enforced = false``), is grandfathered: nothing
+holds it. `resolve_run` resolves a run by its own binding and its stage's provider and settings,
+so a
 review resolves independently of its build, and records the credential's id and scope (never
 its value), the step and the reason on the run.
 
@@ -243,6 +249,7 @@ def _pin(
     now: dt.datetime,
     project_id: str | None,
     stored: frozenset[str] | None,
+    allow_personal: bool = True,
 ) -> Resolution:
     found = lookup.get(pin)
     # The detail is read by anyone who reads the item: a personal credential's id stays out.
@@ -257,6 +264,11 @@ def _pin(
         return _stop(step, PIN_REVOKED, f"{shown} is revoked")
     if found.scope == PERSONAL and found.owner_id != binding.principal_id:
         return _stop(step, PIN_UNAUTHORIZED, f"{shown} is another principal's credential")
+    # A run dispatched under a standing authorization that withholds personal credentials
+    # (SY-DEC-028 (4).2, build entry 7): a personal pin stops the stage, it does not fall
+    # through. A person's own run and a legacy run carry consent (allow_personal True).
+    if found.scope == PERSONAL and not allow_personal:
+        return _stop(step, PIN_UNAUTHORIZED, f"{shown} is personal; this run carries no consent")
     allowed = _may_start(member, identity, binding, project_id)
     if not allowed:
         return _stop(
@@ -310,13 +322,19 @@ def resolve(
     now: dt.datetime | None = None,
     project_id: str | None = None,
     stored: Iterable[str] | None = None,
+    allow_personal: bool = True,
 ) -> Resolution:
     """The credential a stage run of ``binding`` uses, by SY-DEC-028 (3).3. ``credentials`` is
     every credential the lookup found (a pin's lookup is by id, whatever its workspace);
     ``member`` and ``identity`` are the bound principal's membership and acting identity as
     stored now (None: not a member; no identity); ``project_id`` the item's project.
     ``stored`` is the ids the credential store holds a value for: a registered credential
-    with none is not usable (None: the store was not read, the registry is trusted)."""
+    with none is not usable (None: the store was not read, the registry is trusted).
+    ``allow_personal`` is whether the run's binding carries consent to a personal credential
+    (SY-DEC-028 (4).2, build entry 7): a person's own run and a legacy run carry it (True); a
+    run dispatched under a standing authorization that withholds personal credentials does not
+    (False), so a personal pin stops the stage (``pin_unauthorized``) and the personal step is
+    skipped — never a silent fall through to a workspace credential the user did not choose."""
     if stage not in STAGES:
         raise ValueError(f"no stage {stage!r}")
     if stage not in MODEL_STAGES:
@@ -338,6 +356,7 @@ def resolve(
                 now=now,
                 project_id=project_id,
                 stored=held,
+                allow_personal=allow_personal,
             )
     allowed = _may_start(member, identity, binding, project_id)
     if not allowed:
@@ -354,11 +373,12 @@ def resolve(
             and (held is None or c.id in held)
         )
 
-    own = [c for c in every if usable(c) and c.scope == PERSONAL]
-    own = [c for c in own if c.owner_id == binding.principal_id]
-    chosen = _pick(own, kind)
-    if chosen is not None:
-        return Resolution(PERSONAL_STEP, chosen)
+    if allow_personal:  # a run with no personal-credential consent skips the personal step
+        own = [c for c in every if usable(c) and c.scope == PERSONAL]
+        own = [c for c in own if c.owner_id == binding.principal_id]
+        chosen = _pick(own, kind)
+        if chosen is not None:
+            return Resolution(PERSONAL_STEP, chosen)
     chosen = _pick([c for c in every if usable(c) and c.scope == WORKSPACE], kind)
     if chosen is not None:
         return Resolution(WORKSPACE_STEP, chosen)
@@ -1154,10 +1174,23 @@ def get_run(conn: Conn, run_id: str) -> Run | None:
     return Run(row[0], row[1], row[2], row[3], Binding(row[1], row[4], row[5]), row[6], row[7])
 
 
-def _insert_run(conn: Conn, run: Run) -> Run:
+def _insert_run(
+    conn: Conn,
+    run: Run,
+    *,
+    authorization_id: str | None = None,
+    enforced: bool = False,
+    allow_personal: bool | None = None,
+) -> Run:
+    """Insert a run binding. ``enforced`` / ``authorization_id`` / ``allow_personal`` are build
+    entry 7's columns (migration 0034): a run `bind_run`/`record_stage_run` makes is unenforced
+    by default (the legacy boundary — enforcement halts no existing work); only the scheduler
+    gate's unattended dispatch (`standing_start.dispatch_binding`) and the enforced runs it is
+    inherited into write ``enforced = true``."""
     conn.execute(
         "INSERT INTO sortyard.run_binding (id, workspace_id, item_id, stage, principal_id,"
-        " acting_identity_id, bound_by, inherited_from) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        " acting_identity_id, bound_by, inherited_from, authorization_id, enforced, allow_personal)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [
             run.id,
             run.workspace_id,
@@ -1167,6 +1200,9 @@ def _insert_run(conn: Conn, run: Run) -> Run:
             run.binding.acting_identity_id,
             run.bound_by,
             run.inherited_from,
+            authorization_id,
+            enforced,
+            allow_personal,
         ],
     )
     return run
@@ -1197,12 +1233,20 @@ def bind_run(
 def inherit_run(conn: Conn, from_run_id: str, *, stage: str, run_id: str | None = None) -> Run:
     """A run made by an automatic transition (review after build, fix after a failed check or
     review or a merge conflict, retry, resume): the whole stored binding of the run it follows,
-    never the principal alone, and never another item's."""
+    never the principal alone, and never another item's. It carries the followed run's
+    enforcement (build entry 7): a transition of an enforced run is itself enforced and keeps the
+    standing authorization id and the personal-credential consent, so the chain is held on
+    revocation or narrowing; a transition of a legacy (unenforced) run stays unenforced."""
     before = get_run(conn, from_run_id)
     if before is None:
         raise store.not_found("run_binding", from_run_id)
     if stage not in STAGES:
         raise store.unprocessable(f"no stage {stage!r}")
+    carried = conn.execute(
+        "SELECT authorization_id, enforced, allow_personal FROM sortyard.run_binding WHERE id = %s",
+        [from_run_id],
+    ).fetchone()
+    authorization_id, enforced, allow_personal = (None, False, None) if carried is None else carried
     run = Run(
         run_id or f"run-{uuid.uuid4().hex}",
         before.workspace_id,
@@ -1212,7 +1256,13 @@ def inherit_run(conn: Conn, from_run_id: str, *, stage: str, run_id: str | None 
         "inherit",
         before.id,
     )
-    return _insert_run(conn, run)
+    return _insert_run(
+        conn,
+        run,
+        authorization_id=authorization_id,
+        enforced=enforced,
+        allow_personal=allow_personal,
+    )
 
 
 def _provider(conn: Conn, workspace_id: str, stage: str) -> str:
@@ -1266,6 +1316,14 @@ def resolve_run(
             held = stored_slots(secrets)
         except CredentialStoreError:  # not read now: the registry is trusted, as without one
             held = None
+    # The run's personal-credential consent (build entry 7, migration 0034): a run dispatched
+    # under a standing authorization that withholds personal credentials resolves to none of
+    # them, and a personal pin stops the stage. Null (every pre-0034 row) and a person's own run
+    # carry consent, so no legacy run loses its personal credential.
+    consent = conn.execute(
+        "SELECT coalesce(allow_personal, true) FROM sortyard.run_binding WHERE id = %s", [run_id]
+    ).fetchone()
+    allow_personal = True if consent is None else bool(consent[0])
     resolution = resolve(
         stage=run.stage,
         provider=provider,
@@ -1278,6 +1336,7 @@ def resolve_run(
         now=now,
         project_id=None if project is None else project[0],
         stored=held,
+        allow_personal=allow_personal,
     )
     conn.execute(
         "UPDATE sortyard.run_binding SET provider = %s, credential_id = %s,"
@@ -1356,6 +1415,14 @@ def record_stage_run(
     run_id = run_id_of(workspace_id, item_id, stage, dispatch)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"run:{workspace_id}:{item_id}"])
     run = get_run(conn, run_id)
+    if run is not None:
+        # Build entry 7: an enforced run (one dispatched under a standing start authorization, or
+        # inherited from one) is re-checked before this automatic transition; a revoked or
+        # narrowed identity holds it (`standing_start.Held`). A legacy or unenforced run is a
+        # no-op here (the legacy boundary): nothing holds it.
+        from sortyard import standing_start
+
+        standing_start.check_transition(conn, run_id)
     if run is None:
         requester = _principal(conn, workspace_id, requested_by)
         latest = conn.execute(

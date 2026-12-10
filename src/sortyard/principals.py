@@ -73,6 +73,9 @@ REMOVE = "member.remove"
 SHARED_CREDENTIAL_WRITE = "credential.shared.write"
 PERSONAL_CREDENTIAL_WRITE = "credential.personal.write"
 START_STAGE = "stage.start"
+#: Request or revoke a standing start authorization (SY-DEC-028 (4).2; build entry 7). An
+#: owner's or admin's, for their own principal only: the authorization never names another.
+STANDING_MANAGE = "standing.manage"
 VIEW = "view"
 ACTIONS = (
     INVITE,
@@ -81,11 +84,18 @@ ACTIONS = (
     SHARED_CREDENTIAL_WRITE,
     PERSONAL_CREDENTIAL_WRITE,
     START_STAGE,
+    STANDING_MANAGE,
     VIEW,
 )
 
 _MEMBER_RIGHTS = frozenset({PERSONAL_CREDENTIAL_WRITE, START_STAGE, VIEW})
-_MANAGER_RIGHTS = _MEMBER_RIGHTS | {INVITE, CHANGE_ROLE, REMOVE, SHARED_CREDENTIAL_WRITE}
+_MANAGER_RIGHTS = _MEMBER_RIGHTS | {
+    INVITE,
+    CHANGE_ROLE,
+    REMOVE,
+    SHARED_CREDENTIAL_WRITE,
+    STANDING_MANAGE,
+}
 ROLE_RIGHTS: dict[str, frozenset[str]] = {
     OWNER: _MANAGER_RIGHTS,
     ADMIN: _MANAGER_RIGHTS,
@@ -277,6 +287,13 @@ def _rule(principal: Member, action: str, res: Resource) -> Decision:
             return _no("last_owner", "the workspace's last owner cannot be removed")
     elif action == PERSONAL_CREDENTIAL_WRITE and res.owner_id != principal.principal_id:
         return _no("not_owner", "a personal credential is acted on by its owner only")
+    elif action == STANDING_MANAGE and res.owner_id not in (None, principal.principal_id):
+        # A standing start authorization never names another principal than its creator: an
+        # owner or admin requests or revokes only its own (SY-DEC-028 (4).2).
+        return _no(
+            "names_another",
+            "a standing start authorization is requested or revoked for one's own principal only",
+        )
     return ALLOWED
 
 
