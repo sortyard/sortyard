@@ -21,9 +21,13 @@ inside the same transaction, so an item is never stored without one being starte
 
 from __future__ import annotations
 
+import ast
+import functools
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import resources
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -150,37 +154,105 @@ FEASIBILITY_KINDS = ("op", "field", "adds")
 
 @dataclass(frozen=True)
 class Known:
-    """What a `feasibility` reference may name: the API's operation ids (the caller's
-    permissions.OPERATIONS) and every `<SchemaName>.<property>` of the packaged
-    models/schemas.json. The kernel imports neither (SY-DEC-010), so its caller gives them;
-    a caller that gives none resolves no `op:` or `field:` reference."""
+    """What a `feasibility` reference may name: the API's operation ids and every
+    `<SchemaName>.<property>` of a schema bundle. `shipped_known()` is the package's own."""
 
     operations: frozenset[str] = frozenset()
     fields: frozenset[str] = frozenset()
 
 
-def _reference(entry: Any) -> tuple[str, str] | None:
-    """An entry's (kind, ref): a string `<kind>:<ref>` or a mapping {kind, ref}; None when it
-    is neither, or its kind is not one known, or its ref is empty."""
+def _operation_ids(source: str) -> frozenset[str]:
+    """The operation ids sortyard/api/permissions.py declares: the first argument of each of
+    its `Operation(...)` and `_op(...)` calls. Read as data, since the kernel imports no code
+    of sortyard.api (SY-DEC-010); tests/test_admission.py holds it equal to OPERATIONS."""
+    return frozenset(
+        node.args[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"Operation", "_op"}
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    )
+
+
+def _schema_fields(docs: Mapping[str, Any]) -> frozenset[str]:
+    """Every `<SchemaName>.<property>` of a bundle of schemas by URI (models/schemas.json). A
+    schema is named by its title (`Task`) and by its file's stem (`task`); a definition under
+    `$defs` by its key. A schema's properties include those its `allOf` takes in, inline or by
+    `$ref` into the bundle."""
+
+    def target(uri: str, ref: str) -> tuple[str, Any]:
+        doc_part, _, pointer = ref.partition("#")
+        base = uri.rsplit("/", 1)[0] + "/" + doc_part if doc_part else uri
+        node: Any = docs.get(base)
+        for step in (s for s in pointer.split("/") if s):
+            node = node.get(step) if isinstance(node, Mapping) else None
+        return base, node
+
+    def properties(uri: str, node: Any, seen: frozenset[int] = frozenset()) -> set[str]:
+        if not isinstance(node, Mapping) or id(node) in seen:
+            return set()
+        seen = seen | {id(node)}
+        own = node.get("properties")
+        found = set(own) if isinstance(own, Mapping) else set()
+        if isinstance(node.get("$ref"), str):
+            found |= properties(*target(uri, node["$ref"]), seen)
+        for part in node.get("allOf") or ():
+            found |= properties(uri, part, seen)
+        return found
+
+    named: set[str] = set()
+    for uri, doc in docs.items():
+        if not isinstance(doc, Mapping):
+            continue
+        stem = uri.rsplit("/", 1)[-1].removesuffix(".schema.json")
+        own = properties(uri, doc)
+        for name in {stem, doc.get("title")} - {None}:
+            named |= {f"{name}.{prop}" for prop in own}
+        for key, node in (doc.get("$defs") or {}).items():
+            named |= {f"{key}.{prop}" for prop in properties(uri, node)}
+    return frozenset(named)
+
+
+@functools.cache
+def shipped_known() -> Known:
+    """The catalogs this package ships: the operations of sortyard/api/permissions.py
+    (permissions.OPERATIONS) and the properties of the packaged models/schemas.json. Every
+    entry point resolves against these unless its caller gives others."""
+    package = resources.files("sortyard")
+    return Known(
+        _operation_ids(package.joinpath("api", "permissions.py").read_text()),
+        _schema_fields(json.loads(package.joinpath("models", "schemas.json").read_text())),
+    )
+
+
+def _reference(entry: Any) -> tuple[str, str, str] | None:
+    """An entry's (kind, ref, as submitted): a string `<kind>:<ref>` or a mapping {kind, ref}.
+    Nothing is trimmed: the kind must be one known exactly and the ref is matched exactly as
+    declared. None when it is neither, its kind is not one known, or its ref is empty."""
     if isinstance(entry, str):
         kind, colon, ref = entry.partition(":")
         if not colon:
             return None
+        submitted = entry
     elif isinstance(entry, Mapping) and set(entry) == {"kind", "ref"}:
         kind, ref = entry["kind"], entry["ref"]
         if not isinstance(kind, str) or not isinstance(ref, str):
             return None
+        submitted = f"{kind}:{ref}"
     else:
         return None
-    kind, ref = kind.strip(), ref.strip()
-    return (kind, ref) if kind in FEASIBILITY_KINDS and ref else None
+    return (kind, ref, submitted) if kind in FEASIBILITY_KINDS and ref else None
 
 
 def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> list[str]:
     """Every reason a spec's `feasibility` list does not hold: an `op:` reference that is no
     operation in permissions.OPERATIONS, a `field:` reference that is no property in the
     packaged models/schemas.json, or a value that is not a list of references. A spec with no
-    `feasibility` key gives none; an `adds:` reference is never checked."""
+    `feasibility` key gives none; an `adds:` reference is never checked. `known` defaults to
+    the shipped catalogs (`shipped_known`)."""
     if "feasibility" not in spec:
         return []
     listed = spec["feasibility"]
@@ -189,7 +261,7 @@ def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> 
             "bad-feasibility: the spec's feasibility is not a list of references"
             f" ({', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)})"
         ]
-    known = known or Known()
+    known = shipped_known() if known is None else known
     reasons: list[str] = []
     for place, entry in enumerate(listed):
         found = _reference(entry)
@@ -199,12 +271,12 @@ def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> 
                 f" {', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)}"
             )
             continue
-        kind, ref = found
+        kind, ref, submitted = found
         if (kind == "op" and ref not in known.operations) or (
             kind == "field" and ref not in known.fields
         ):
             reasons.append(
-                f"infeasible-ref: {kind}:{ref} is not an operation in permissions.OPERATIONS"
+                f"infeasible-ref: {submitted} is not an operation in permissions.OPERATIONS"
                 " or a field in models/schemas.json"
             )
     return reasons
@@ -301,7 +373,8 @@ def admit(
 
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it. `pinned` is written with the spec: the definitions the item runs under.
-    `known` is what the spec's `feasibility` references are resolved against.
+    `known` is what the spec's `feasibility` references are resolved against: by default
+    the shipped catalogs (`shipped_known`).
     """
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (

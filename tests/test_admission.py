@@ -847,7 +847,18 @@ def test_admission_refuses_a_spec_whose_feasibility_names_what_does_not_exist() 
         async with admitting() as (api, engine):
             before = rows(api)
             # A reference that resolves to nothing is refused, with its exact reason.
-            for ref in (nowhere, no_field, "field:NoSuchSchema.body", "field:Task"):
+            # Nothing is trimmed: a reference is matched exactly as declared, and named in the
+            # reason as it was submitted.
+            for ref in (
+                nowhere,
+                no_field,
+                "field:NoSuchSchema.body",
+                "field:Task",
+                "op: admitItem",
+                "op:admitItem ",
+                "field: Task.body",
+                "field:Task.body ",
+            ):
                 spec = {**SPEC, "feasibility": [*feasible, ref]}
                 reply = api.ws("POST", "/items", "operator", body(spec=spec))
                 assert rules(reply) == ["infeasible-ref"], ref
@@ -856,7 +867,16 @@ def test_admission_refuses_a_spec_whose_feasibility_names_what_does_not_exist() 
                     " or a field in models/schemas.json"
                 ]
             # A feasibility that is not a list of references is refused too.
-            malformed: list[Any] = ["op:admitItem", [{"op": "a"}], ["admitItem"], ["op:"], [3]]
+            malformed: list[Any] = [
+                "op:admitItem",
+                [{"op": "a"}],
+                ["admitItem"],
+                ["op:"],
+                [3],
+                [" op:admitItem"],
+                ["field :Task.body"],
+                [{"kind": " op", "ref": "admitItem"}],
+            ]
             for bad in malformed:
                 spec = {**SPEC, "feasibility": bad}
                 reply = api.ws("POST", "/items", "operator", body(spec=spec))
@@ -898,7 +918,7 @@ def test_the_feasibility_validator_resolves_against_the_operations_and_the_packa
     field: references against the packaged models/schemas.json, rejects a malformed
     feasibility value with bad-feasibility, and returns all reasons together rather than only
     the first"""
-    known = handlers.known()
+    known = admission.shipped_known()
     assert known.operations == frozenset(OPERATIONS)
     # A schema is named by its title or its file's stem; inherited properties count.
     assert {"Task.body", "task.body", "Agent.harness", "Agent.version"} <= known.fields
@@ -926,5 +946,56 @@ def test_the_feasibility_validator_resolves_against_the_operations_and_the_packa
         assert [r.split(":")[0] for r in admission.feasibility_reasons({"feasibility": bad})] == [
             "bad-feasibility"
         ]
-    # A caller that gives nothing known resolves no op: or field: reference.
-    assert len(admission.feasibility_reasons({"feasibility": ["op:admitItem"]})) == 1
+    # A caller that gives nothing known resolves against the shipped catalogs.
+    assert admission.feasibility_reasons({"feasibility": resolving}) == []
+    # Nothing is trimmed: a mapping's ref is matched exactly too, and named as submitted.
+    spaced = [{"kind": "op", "ref": "admitItem "}, {"kind": "field", "ref": " Task.body"}]
+    assert admission.feasibility_reasons({"feasibility": spaced}) == [
+        "infeasible-ref: op:admitItem  is not an operation in permissions.OPERATIONS"
+        " or a field in models/schemas.json",
+        "infeasible-ref: field: Task.body is not an operation in permissions.OPERATIONS"
+        " or a field in models/schemas.json",
+    ]
+
+
+@requires_postgres
+def test_a_direct_caller_of_check_and_admit_resolves_against_the_shipped_catalogs() -> None:
+    """A caller of the kernel's admission.check and admission.admit that gives no catalog has
+    the spec's feasibility resolved against permissions.OPERATIONS and the packaged
+    models/schemas.json, as an HTTP caller does: known references admit, unknown ones and ones
+    padded with whitespace are refused as submitted, and a refused item writes no row."""
+    lanes = {LANE.name: LANE}
+
+    def asked(item: str, feasibility: list[Any]) -> admission.Admission:
+        return admission.Admission(
+            tenant=WS,
+            item=item,
+            project="proj-a",
+            title="Count to ten",
+            lane=LANE.name,
+            repository="walwarden/app",
+            spec={**SPEC, "feasibility": feasibility},
+        )
+
+    known = ["op:admitItem", "field:Task.body", "adds:op:getThroughputBars"]
+    for api in running_api(kernel=handlers.Kernel(lanes, lambda *_: None)):
+        before = rows(api)
+        with psycopg.connect(api.conninfo) as conn:
+            assert admission.check(conn, lanes, asked("DIRECT-1", known)) == []
+            for ref in ("op:getThroughputBars", " op:admitItem", "field:Task.body "):
+                reasons = admission.check(conn, lanes, asked("DIRECT-2", [*known, ref]))
+                assert [r.split(":")[0] for r in reasons] == [
+                    "bad-feasibility" if ref.startswith(" ") else "infeasible-ref"
+                ], ref
+                assert repr(ref) in reasons[0] or f" {ref} is not" in reasons[0], reasons
+                try:
+                    admission.admit(conn, lanes, asked("DIRECT-2", [*known, ref]))
+                except admission.Refused as refused:
+                    assert refused.reasons == reasons
+                else:
+                    raise AssertionError(f"{ref!r} was admitted")
+        assert rows(api) == before
+        with psycopg.connect(api.conninfo) as conn:
+            assert admission.admit(conn, lanes, asked("DIRECT-1", known)) is True
+        stored = Items(functools.partial(psycopg.connect, api.conninfo)).spec(WS, "DIRECT-1")
+        assert stored.spec["feasibility"] == known
