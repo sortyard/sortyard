@@ -36,7 +36,10 @@ an item from spinning between rounds with no timer, or churning between rounds f
   (and, for a fix, with a finding) it went there with since its last decision, or to a fix on
   a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
   and the reason. That is always escalated, whatever answers it: a person is asked. Nothing is
-  counted; the same work on the same head is not done twice.
+  counted; the same work on the same head is not done twice. A recheck request is not new work
+  (sy-recheck-needs-new-input): it keeps that memory, and takes back what the decisions since a
+  person's last other answer cleared of it, so a recheck with no new head since the last failed
+  check comes to the same decision (its reason names no new head), and one on a new head goes on.
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
   record step does), so an answer that sends the item back to work goes to the queue first and
   on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
@@ -382,6 +385,7 @@ SETTLING = ("proceed", "re-scope")
 # are open, and on no other gap item (a probe's or a build's, of the same need too).
 ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+RECHECK = "recheck"  # a request for the checks again: new work only on a new head
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
 ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
@@ -644,6 +648,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # head, finding), and the heads a fix left unchanged (no-change).
     worked: set[tuple[str, str, str | None]] = set()
     unchanged: set[tuple[str, str]] = set()  # (the state it may not come back to, the head)
+    # What the decisions since a person's last other answer cleared of that memory. A recheck
+    # request takes it back (sy-recheck-needs-new-input): a recheck is not new work, so a red
+    # on a head no newer than the last failed check is no progress, not a fix round again.
+    cleared: set[tuple[str, str, str | None]] = set()
+    cleared_unchanged: set[tuple[str, str]] = set()
+    rechecked = False  # a recheck request is the latest decision: no progress names no new head
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -813,8 +823,22 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = list(handed)
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
-            worked.clear()  # any decision, a person's too, is a new start for the same work
-            unchanged.clear()
+            if requested and answer == RECHECK:
+                # A recheck asks for the checks again, not for new work: what was done on a
+                # head, and what a fix left unchanged, still holds for it, so the same red on
+                # the same head goes to a person (no new head) and only a new head goes on.
+                worked |= cleared
+                unchanged |= cleared_unchanged
+                rechecked = True
+            else:
+                cleared |= worked
+                cleared_unchanged |= unchanged
+                if requested:  # a person's other answer is a new start: nothing is held
+                    cleared.clear()
+                    cleared_unchanged.clear()
+                worked.clear()  # any decision, a person's too, is a new start for the same work
+                unchanged.clear()
+                rechecked = False
             if not requested:
                 last_decision = [*asked, answer]
                 table_answered += [key] if source == "table" else []
@@ -1108,9 +1132,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if done in worked or (after, head) in unchanged:
                     said = "" if finding is None else f" with the finding {done[2]}"
                     why = f"no progress: {after} again on head {head}{said}, nothing changed"
+                    if rechecked:
+                        why = (
+                            f"no new head: a recheck was asked, but head {head} is the one the"
+                            f" last failed check was on; {after} again{said} would repeat it"
+                        )
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
                     after = deciders[0].name
                 worked.add(done)
+                rechecked = False
             state = table.state(after)
             if not state.decision:
                 last_decision = None
