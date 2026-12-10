@@ -240,7 +240,7 @@ def test_case_4_another_projects_items_and_tokens_stay_out(api: Api) -> None:
     rb["scope"] = {"kind": "project", "ref": "proj-b"}
     api.insert("role_binding", rb)
     with api.db() as conn:
-        token = auth.issue_operator_token(conn, rb["id"]).token
+        token = auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
     path = f"/v1/workspaces/{WS}/item-throughput?days=1&project_id="
     own = api.call("GET", path + "proj-b", token=token)
     assert own.status == 200 and own.body["daily"][0]["merged"] == 1

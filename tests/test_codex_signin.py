@@ -98,11 +98,15 @@ def api() -> Iterator[Api]:
         confined["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", confined)
         with handle.db() as conn:
-            handle.tokens["project-admin"] = auth.issue_operator_token(conn, rb["id"]).token
-            handle.tokens["project-operator"] = auth.issue_operator_token(
-                conn, confined["id"]
+            handle.tokens["project-admin"] = auth.issue_operator_token(
+                conn, rb["id"], on_behalf_of="test-operator"
             ).token
-            handle.tokens["other-admin"] = auth.issue_operator_token(conn, other["id"]).token
+            handle.tokens["project-operator"] = auth.issue_operator_token(
+                conn, confined["id"], on_behalf_of="test-operator"
+            ).token
+            handle.tokens["other-admin"] = auth.issue_operator_token(
+                conn, other["id"], on_behalf_of="test-operator"
+            ).token
         yield handle
 
 

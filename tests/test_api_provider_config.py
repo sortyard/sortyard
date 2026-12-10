@@ -46,7 +46,9 @@ def api() -> Iterator[Api]:
         rb["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", rb)
         with handle.db() as conn:
-            handle.tokens["project-admin"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["project-admin"] = auth.issue_operator_token(
+                conn, rb["id"], on_behalf_of="test-operator"
+            ).token
         yield handle
 
 

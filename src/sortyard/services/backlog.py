@@ -65,13 +65,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Client:
     def __init__(self, base: str, workspace: str, token: str) -> None:
-        self.prefix = f"{base.rstrip('/')}/v1/workspaces/{quote(workspace)}"
+        self.base = base.rstrip("/")
+        self.prefix = f"{self.base}/v1/workspaces/{quote(workspace)}"
         self.token = token
         self.opener = urllib.request.build_opener(_NoRedirect)
 
     def call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        return self._request(self.prefix + path, method, body)
+
+    def call_raw(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        """A call to a base-relative path, outside the workspace prefix (`getSession`, which
+        takes its workspace from the token)."""
+        return self._request(self.base + path, method, body)
+
+    def _request(self, url: str, method: str, body: Any = None) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.prefix + path, data=data, method=method)
+        req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Authorization", f"Bearer {self.token}")
         if data is not None:
             req.add_header("Content-Type", "application/json")

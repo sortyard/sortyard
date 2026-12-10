@@ -73,7 +73,9 @@ def api() -> Iterator[Api]:
         rb["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", rb)
         with handle.db() as conn:
-            handle.tokens["a-operator"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["a-operator"] = auth.issue_operator_token(
+                conn, rb["id"], on_behalf_of="test-operator"
+            ).token
         yield handle
 
 
@@ -367,7 +369,9 @@ def test_drop_needs_a_reason_and_keeps_it(api: Api) -> None:
         ).fetchone()
     assert row is not None and row[0] == "duplicate of dr-0"
     assert event is not None and event[0] == {"name": "drop", "from": "open", "to": "dropped"}
-    assert event[1] == {"reason": "duplicate of dr-0"}
+    # The admin token is a break-glass operator token (SY-DEC-028 (4).3): its Event carries the
+    # flag beside the drop's own facts.
+    assert event[1] == {"reason": "duplicate of dr-0", "break_glass": True}
 
 
 @requires_postgres
@@ -448,7 +452,13 @@ def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
             " WHERE doc -> 'object' ->> 'kind' = 'backlog_entry'"
             "   AND doc -> 'object' ->> 'id' = 'ad-1' AND doc ->> 'action' = 'update'"
         ).fetchone()
-    assert facts is not None and facts[0] == {"item_id": "ad-1", "item": r.body["item"]}
+    # The admitting token is a break-glass operator token (SY-DEC-028 (4).3): the Event carries
+    # the flag beside the admission's own facts.
+    assert facts is not None and facts[0] == {
+        "item_id": "ad-1",
+        "item": r.body["item"],
+        "break_glass": True,
+    }
     assert entry_audit == ("open", "admitted")
     with api.db() as conn:
         audited = conn.execute(

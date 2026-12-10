@@ -62,6 +62,11 @@ class Principal:
     stage_run_id: str | None = None
     token_id: str = ""
     expires_at: datetime | None = None
+    #: An operator token is a bootstrap/break-glass credential (SY-DEC-028 (1).6, (4).3): it is
+    #: flagged ``break_glass`` and names the accountable human it acts for (``on_behalf_of``).
+    #: Both are absent on a service-account token and a signed-in session.
+    break_glass: bool = False
+    on_behalf_of: Doc | None = None
 
     @property
     def is_agent(self) -> bool:
@@ -120,14 +125,17 @@ def _store_token(
     project_id: str | None = None,
     stage_run_id: str | None = None,
     issued_by: Doc | None = None,
+    on_behalf_of: Doc | None = None,
+    break_glass: bool = False,
 ) -> Issued:
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     token_id = store.new_id("tok")
     expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
     conn.execute(
         "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id, role_binding_id,"
-        " principal, role, capabilities, project_id, stage_run_id, issued_by, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " principal, role, capabilities, project_id, stage_run_id, issued_by, expires_at,"
+        " on_behalf_of, break_glass)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [
             token_id,
             hash_token(token),
@@ -140,6 +148,8 @@ def _store_token(
             stage_run_id,
             Jsonb(issued_by) if issued_by else None,
             expires_at,
+            Jsonb(on_behalf_of) if on_behalf_of else None,
+            break_glass,
         ],
     )
     return Issued(token, token_id, role, expires_at, project_id, stage_run_id)
@@ -167,10 +177,34 @@ def operator_disabled(conn: Conn, workspace_id: str, principal: Doc) -> bool:
     return operator is not None and operator.get("state") != "active"
 
 
+def on_behalf_of_party(on_behalf_of: str) -> Doc:
+    """The ``on_behalf_of`` party a ``--on-behalf-of`` names: the accountable human, by the name
+    the operator passes. It is not a session principal (an operator token is not a session), so
+    it is recorded as a named human the operator vouches for, keyed by that name."""
+    return {"kind": "human", "id": on_behalf_of}
+
+
 def issue_operator_token(
-    conn: Conn, role_binding_id: str, ttl_seconds: int = DEFAULT_TTL_SECONDS
+    conn: Conn,
+    role_binding_id: str,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    *,
+    on_behalf_of: str,
 ) -> Issued:
-    """An operator credential for an admin/operator/viewer RoleBinding (interim, until OIDC)."""
+    """An operator credential for an admin/operator/viewer/filer RoleBinding: the interim
+    bootstrap and break-glass credential until the session cutover (SY-DEC-028 (1).6, build
+    entry 6). Every operator token names the accountable human it is issued for
+    (``on_behalf_of``, from ``--on-behalf-of``), required: one issued without it is refused here,
+    before any row is written. The token is flagged ``break_glass``, so every AuditLog entry and
+    ledger Event of an action it takes carries both (SY-DEC-028 (4).3). Service-account tokens
+    (conductor, worker, sensor, grooming) are not operator tokens and carry no ``--on-behalf-of``;
+    they take their attribution from the run's binding or the system principal, and are issued
+    by `issue_service_account_token`."""
+    if not on_behalf_of or not on_behalf_of.strip():
+        raise ValueError(
+            f"role binding {role_binding_id!r}: an operator token is a bootstrap or break-glass "
+            "credential and is refused without --on-behalf-of naming the accountable human"
+        )
     binding = _binding(conn, role_binding_id)
     if binding is None:
         raise ValueError(f"no role binding {role_binding_id!r}")
@@ -188,7 +222,14 @@ def issue_operator_token(
             f"role binding {role_binding_id!r} is for operator "
             f"{binding['principal'].get('id')!r}, which is disabled"
         )
-    return _store_token(conn, binding, binding["role"], ttl_seconds)
+    return _store_token(
+        conn,
+        binding,
+        binding["role"],
+        ttl_seconds,
+        on_behalf_of=on_behalf_of_party(on_behalf_of.strip()),
+        break_glass=True,
+    )
 
 
 def renew_filer_token(
@@ -211,11 +252,13 @@ def renew_filer_token(
     # Lock order is binding, then token: deleting a binding locks it first and cascades to its
     # tokens, so the opposite order here could deadlock with it.
     row = conn.execute(
-        "SELECT workspace_id, role_binding_id FROM sortyard.api_token WHERE id = %s",
+        "SELECT workspace_id, role_binding_id, on_behalf_of"
+        " FROM sortyard.api_token WHERE id = %s",
         [principal.token_id],
     ).fetchone()
     if row is None:
         raise refused
+    behalf = row[2]
     # Locked, so a concurrent role change commits before this read or waits for our commit.
     binding = _binding(conn, row[1], row[0], lock=True)
     if (
@@ -254,7 +297,21 @@ def renew_filer_token(
     # SY-DEC-035: no revocation here. The presented token keeps working until its own
     # expires_at; a token revoked outright, an expired one, a disabled operator or a deleted
     # binding is still refused at once, by authenticate() on every request.
-    issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
+    # The fresh filer token carries the renewed one's attribution: the operator token it
+    # replaces is break-glass and names the same accountable human (SY-DEC-028 (4).3). A token
+    # issued before build entry 6 (no on_behalf_of, not break-glass) is renewed as a break-glass
+    # token for the reserved `store.LEGACY_OPERATOR` — exactly the party its actions already
+    # record (`on_behalf_of`) — so the fresh row holds the operator-token constraint and the
+    # attribution does not change across the renewal.
+    renewed_behalf = dict(behalf) if behalf else dict(store.LEGACY_OPERATOR)
+    issued = _store_token(
+        conn,
+        binding,
+        "filer",
+        min(OPERATOR_TTL_SECONDS, ttl_seconds),
+        on_behalf_of=renewed_behalf,
+        break_glass=True,
+    )
     summary = {k: v for k, v in issued.body().items() if k != "token"}
     store.record(
         conn,
@@ -463,8 +520,10 @@ def _ranks(kernel_role: str) -> int:
 def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
     """The accountable party of an authenticated caller, from how it authenticated: a signed-in
     person's session is on behalf of that person, an acting identity of its principal, a
-    human operator token of the workspace's `store.LEGACY_OPERATOR`, and a service account of
-    the workspace's `store.SYSTEM_PRINCIPAL`."""
+    break-glass operator token of the named human it was issued for (``--on-behalf-of``,
+    SY-DEC-028 (4).3), a human operator token with no such name of the workspace's
+    `store.LEGACY_OPERATOR` (a token from before build entry 6), and a service account of the
+    workspace's `store.SYSTEM_PRINCIPAL`."""
     kind, oid = principal.actor.get("kind"), str(principal.actor.get("id") or "")
     if kind == "identity":
         identity = principals.get_identity(conn, principal.workspace_id, oid)
@@ -472,7 +531,9 @@ def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
     if kind == "operator" and principal.token_id.startswith("session-"):
         return {"kind": "principal", "id": oid}
     if kind == "operator":
-        return dict(store.LEGACY_OPERATOR)
+        return (
+            dict(principal.on_behalf_of) if principal.on_behalf_of else dict(store.LEGACY_OPERATOR)
+        )
     return dict(store.SYSTEM_PRINCIPAL)
 
 
@@ -525,14 +586,15 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
         return authenticate_session(conn, token)
     row: Any = conn.execute(
         "SELECT t.id, t.workspace_id, t.principal, t.role, t.project_id, t.stage_run_id,"
-        " rb.doc, t.expires_at FROM sortyard.api_token AS t"
+        " rb.doc, t.expires_at, t.break_glass, t.on_behalf_of FROM sortyard.api_token AS t"
         " JOIN sortyard.role_binding AS rb ON rb.id = t.role_binding_id"
         " WHERE t.token_sha256 = %s AND t.revoked_at IS NULL AND t.expires_at > now()",
         [hash_token(token)],
     ).fetchone()
     if row is None:
         return None
-    token_id, workspace_id, principal, role, project_id, stage_run_id, binding, expires_at = row
+    (token_id, workspace_id, principal, role, project_id, stage_run_id, binding, expires_at,
+     break_glass, behalf) = row  # fmt: skip
     if binding.get("principal") != principal or unnamed_project(binding):
         return None
     if role in permissions.AGENT_ROLES:
@@ -555,4 +617,6 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
         stage_run_id=stage_run_id,
         token_id=token_id,
         expires_at=expires_at,
+        break_glass=bool(break_glass),
+        on_behalf_of=dict(behalf) if behalf else None,
     )

@@ -1,10 +1,11 @@
 """Admit one item through the API, from inside the replica's API pod (replica/replica.sh lane).
 
     kubectl exec -i deployment/sortyard-api -- \\
-        python - ITEM REPOSITORY LANE WORKSPACE PROJECT ROLE_BINDING < replica/admit.py
+        python - ITEM REPOSITORY LANE WORKSPACE PROJECT ROLE_BINDING ON_BEHALF_OF < replica/admit.py
 
 It does what an operator does and nothing else: it gets an operator token for ROLE_BINDING from
-the interim credential (`sortyard-api --issue-operator-token`'s function) and sends
+the interim credential (`sortyard-api --issue-operator-token`'s function), naming the accountable
+human ON_BEHALF_OF (SY-DEC-028 (4).3; an operator token is a break-glass credential), and sends
 `POST /v1/workspaces/WORKSPACE/items` to the API's own port. The workspace, the project, the
 operator and its role binding are there already: `sortyard-api --bootstrap` made them from
 replica/bootstrap.toml. The item, its checks at admission and its workflow are the API's doing,
@@ -24,13 +25,13 @@ from sortyard.api import auth
 from sortyard.services.api import Config
 
 
-def operator_token(config: Config, role_binding: str) -> str:
+def operator_token(config: Config, role_binding: str, on_behalf_of: str) -> str:
     with psycopg.connect(config.conninfo(), autocommit=True) as conn:
-        return auth.issue_operator_token(conn, role_binding, 600).token
+        return auth.issue_operator_token(conn, role_binding, 600, on_behalf_of=on_behalf_of).token
 
 
 def main(argv: list[str]) -> int:
-    item, repository, lane, workspace, project, role_binding = argv[1:7]
+    item, repository, lane, workspace, project, role_binding, on_behalf_of = argv[1:8]
     config = Config.from_env()
     body = {
         "id": item,
@@ -49,7 +50,7 @@ def main(argv: list[str]) -> int:
         data=json.dumps(body).encode(),
         method="POST",
         headers={
-            "Authorization": f"Bearer {operator_token(config, role_binding)}",
+            "Authorization": f"Bearer {operator_token(config, role_binding, on_behalf_of)}",
             "Content-Type": "application/json",
         },
     )

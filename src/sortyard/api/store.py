@@ -324,20 +324,30 @@ def parties(
     return Parties(dict(actor), dict(on_behalf_of), acting_identity_id, run_id)
 
 
-#: The authenticated caller of the request being answered: its actor and the principal it is on
-#: behalf of, read from how it authenticated (its token type), never inferred from its id.
-_CALLER: ContextVar[tuple[Doc, Doc] | None] = ContextVar("sortyard_caller", default=None)
+#: The authenticated caller of the request being answered: its actor, the principal it is on
+#: behalf of, and whether it authenticated with a break-glass operator token (SY-DEC-028 (4).3),
+#: read from how it authenticated (its token type), never inferred from its id.
+_CALLER: ContextVar[tuple[Doc, Doc, bool] | None] = ContextVar("sortyard_caller", default=None)
 
 
 @contextmanager
-def caller(actor: Doc, on_behalf_of: Doc) -> Iterator[None]:
+def caller(actor: Doc, on_behalf_of: Doc, break_glass: bool = False) -> Iterator[None]:
     """Within this block, a write by ``actor`` (the request's authenticated caller) is on
-    behalf of ``on_behalf_of``, as the caller's credential established it."""
-    token = _CALLER.set((dict(actor), dict(on_behalf_of)))
+    behalf of ``on_behalf_of``, as the caller's credential established it; ``break_glass`` flags
+    every AuditLog entry and ledger Event of the action when the caller is a break-glass operator
+    token (SY-DEC-028 (4).3)."""
+    token = _CALLER.set((dict(actor), dict(on_behalf_of), break_glass))
     try:
         yield
     finally:
         _CALLER.reset(token)
+
+
+def _break_glass(actor: Doc) -> bool:
+    """Whether the action ``actor`` is taking is through a break-glass operator token: true only
+    when the request's authenticated caller is that actor and authenticated break-glass."""
+    known = _CALLER.get()
+    return known is not None and known[0] == actor and known[2]
 
 
 def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
@@ -384,6 +394,9 @@ def append_event(
     """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
     (`parties`), and is refused, unwritten, without them."""
     both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
+    all_facts = dict(facts or {})
+    if _break_glass(actor):
+        all_facts["break_glass"] = True
     event: Doc = {
         "id": new_id("evt"),
         "workspace_id": workspace_id,
@@ -391,7 +404,7 @@ def append_event(
         **both.fields(),
         "object": {"kind": kind, "id": oid},
         "transition": {"name": transition, "from": before, "to": after},
-        "facts": facts or {},
+        "facts": all_facts,
         "refs": list(refs),
     }
     row = conn.execute("SELECT sortyard.append_event(%s)", [Jsonb(event)]).fetchone()
@@ -430,6 +443,8 @@ def audit(
         "before": before,
         "after": after,
     }
+    if _break_glass(actor):
+        entry["break_glass"] = True
     if reason:
         entry["reason"] = reason
     insert(conn, "audit_log", entry)
