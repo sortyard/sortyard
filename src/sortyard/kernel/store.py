@@ -750,6 +750,26 @@ class JobLogs:
                 (incomplete, tenant, item, dispatch),
             )
 
+    def collected(self, tenant: str, item: str, dispatch: int, job: str) -> bool:
+        """Whether the kept log is positive evidence that the Job `job` was collected whole
+        already: the dispatch's log ended complete (`complete_at` set, not `incomplete`: its
+        source was never gone before it was read to its end) and this Job is among the ones read
+        to their end after they ended (`drained`). Read from the log row, which only the kernel's
+        collector writes (never a worker's agent): what a sweep asks of a Job a current kernel's
+        collection logic reads as never-final (made before its pods were held until collected, its
+        pod garbage-collected since), so such a Job is deleted only on the earlier kernel's own
+        proof that nothing of it is lost (R4), never on its absence. False before 0026 (no log is
+        kept) and whenever the proof is not there: the Job is kept, never deleted."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return False
+            row = conn.execute(
+                "SELECT complete_at IS NOT NULL AND NOT incomplete AND %s = ANY(drained)"
+                f" FROM sortyard.job_log WHERE {_KEY}",
+                (job, tenant, item, dispatch),
+            ).fetchone()
+        return bool(row and row[0])
+
 
 def log_dispatch(conn: Conn, tenant: str, item: str) -> int | None:
     """The dispatch whose log a read of the item names by default: its open worker stay's (a
