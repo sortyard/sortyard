@@ -128,8 +128,10 @@ class Deployment:
         code, out, err = self.run("--bootstrap", str(self.file))
         return code, out.splitlines(), err
 
-    def token(self, role_binding: str) -> str:
-        code, out, err = self.run("--issue-operator-token", role_binding)
+    def token(self, role_binding: str, on_behalf_of: str = "test-operator") -> str:
+        code, out, err = self.run(
+            "--issue-operator-token", role_binding, "--on-behalf-of", on_behalf_of
+        )
         assert code == 0, err
         return out.strip()
 

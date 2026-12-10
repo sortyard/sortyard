@@ -353,11 +353,14 @@ redMain:
   intervalSeconds: 60
   # The watched lanes. Each names a lane of kernel.lanes (every repository it declares is
   # watched), the project its triage items go to, a role binding with the role operator
-  # (the observer issues itself short-lived tokens for it from the database), and `since`: when
-  # the lane took its repositories (RFC 3339, quoted); an older red run files nothing.
+  # (the observer issues itself short-lived break-glass tokens for it from the database),
+  # `onBehalfOf` (the accountable human those tokens name, SY-DEC-028 (4).3; required), and
+  # `since`: when the lane took its repositories (RFC 3339, quoted); an older red run files
+  # nothing.
   #   - lane: canary
   #     project: canary
   #     roleBinding: rb-red-main-canary
+  #     onBehalfOf: red-main-operator
   #     since: "2026-11-24T22:00:00Z"
   #     riskTier: medium   # optional
   lanes: []

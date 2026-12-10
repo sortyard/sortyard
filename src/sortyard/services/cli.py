@@ -1,6 +1,7 @@
 """`sortyard`: the operator's command line for an item's work (owner intent I123).
 
     sortyard logs ITEM [--dispatch N] [--follow] [--every SECONDS]
+    sortyard auth whoami
 
 `logs` prints the log of one dispatch of the item's worker Job (a build, a fix or a review), as
 the kernel kept it, masked: by default the dispatch the API names (the item's open build, fix or
@@ -10,8 +11,15 @@ each line as it is kept, and exits once the Job has ended and its last line is p
 the Job or its pod was gone before its last lines could be read, says so and exits 3. Each line
 is printed as `<time> <container>: <text>`.
 
-It is a client of the public API (`getItemLog`) and of nothing else, configured as
-`sortyard-backlog` is: `SORTYARD_URL` is the API base, `SORTYARD_WORKSPACE` the workspace and
+`auth whoami` prints the identity the caller authenticated as (`getSession`): its workspace,
+role and actor, and, for a signed-in person, the sign-in values first-owner redemption compares
+(SY-DEC-028 (4).3) — the issuer and subject their principal is keyed by and their email — so a
+declarer can name the right `--issuer` and `--email` or `--subject`. An operator or
+service-account token names no sign-in principal, and says so. Read-only; nothing secret, never
+the token.
+
+Both are clients of the public API (`getItemLog`, `getSession`) and of nothing else, configured
+as `sortyard-backlog` is: `SORTYARD_URL` is the API base, `SORTYARD_WORKSPACE` the workspace and
 `SORTYARD_TOKEN` the bearer token, which is sent only to that base and never printed.
 
 Exit codes: 0 ok, 1 when the API refused (or could not be reached), 2 for usage, 3 when a
@@ -73,6 +81,30 @@ def follow_log(
             sleep(every)
 
 
+def whoami(client: Client, emit: Callable[[str], None]) -> int:
+    """`auth whoami`: the identity the caller authenticated as (`getSession`), read-only. Prints
+    the workspace, role and actor, and, for a signed-in person, the sign-in values first-owner
+    redemption compares (issuer, subject, email). Nothing secret, never the token."""
+    # getSession lives outside /v1/workspaces/{workspace_id}: it takes the workspace from the
+    # token. The request goes to the bare base, not the client's workspace-scoped prefix.
+    answer = client.call_raw("GET", "/v1/session")[1]
+    emit(f"workspace: {answer['workspace_id']}")
+    emit(f"role: {answer['role']}")
+    actor = answer.get("actor") or {}
+    emit(f"actor: {actor.get('kind', '?')} {actor.get('id', '?')}")
+    identity = answer.get("identity")
+    if identity is None:
+        emit(
+            "identity: none — this token names no sign-in principal (an operator or "
+            "service-account token); first-owner redemption compares a signed-in person's identity"
+        )
+    else:
+        emit(f"issuer: {identity['issuer']}")
+        emit(f"subject: {identity['subject']}")
+        emit(f"email: {identity.get('email') or '(none)'}")
+    return OK
+
+
 class _Parser(argparse.ArgumentParser):
     """Usage errors echo arguments: a token passed by mistake is masked there too."""
 
@@ -91,6 +123,9 @@ def _parser() -> argparse.ArgumentParser:
     logs.add_argument(
         "--every", type=float, default=EVERY, metavar="SECONDS", help=argparse.SUPPRESS
     )
+    auth = commands.add_parser("auth", help="identity commands")
+    auth_commands = auth.add_subparsers(dest="auth_command", required=True)
+    auth_commands.add_parser("whoami", help="print the identity the caller authenticated as")
     return parser
 
 
@@ -109,11 +144,13 @@ def main(
     if missing:
         emit(f"sortyard: set {', '.join(missing)}", err_stream)
         return USAGE
-    if args.dispatch is not None and args.dispatch < 1:
-        emit("sortyard: --dispatch is a dispatch number, from 1", err_stream)
-        return USAGE
     client = Client(env["URL"], env["WORKSPACE"], token)
     try:
+        if args.command == "auth":
+            return whoami(client, emit)
+        if args.dispatch is not None and args.dispatch < 1:
+            emit("sortyard: --dispatch is a dispatch number, from 1", err_stream)
+            return USAGE
         return follow_log(
             client,
             args.item,

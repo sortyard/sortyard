@@ -27,7 +27,7 @@ from psycopg import IsolationLevel, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import definitions, models, redaction
+from sortyard import definitions, models, principals, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
@@ -2500,20 +2500,49 @@ _ITEM = (
 
 @handles("getSession")
 def get_session(req: Request) -> Reply:
-    """What the bearer token is: its workspace, role, actor and scope. Never the token."""
+    """What the bearer token is: its workspace, role, actor and scope. Never the token.
+
+    For a signed-in person the answer also carries ``identity``, the sign-in values first-owner
+    redemption compares (SY-DEC-028 (4).3): the ``issuer`` and ``subject`` their principal is
+    keyed by, and their ``email``/``email_verified`` hints. ``sortyard auth whoami`` prints them,
+    so a declarer can name the right ``--issuer`` and ``--email`` or ``--subject``. An operator or
+    service-account token names no sign-in principal, so it carries no ``identity``."""
     principal = req.principal
     expires = principal.expires_at
     assert expires is not None
-    return Reply(
-        200,
-        {
-            "workspace_id": principal.workspace_id,
-            "role": principal.role,
-            "actor": dict(principal.actor),
-            "project_id": principal.project_id,
-            "expires_at": expires.astimezone(UTC).isoformat().replace("+00:00", "Z"),
-        },
-    )
+    body: dict[str, Any] = {
+        "workspace_id": principal.workspace_id,
+        "role": principal.role,
+        "actor": dict(principal.actor),
+        "project_id": principal.project_id,
+        "expires_at": expires.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    identity = session_identity(req.conn, principal)
+    if identity is not None:
+        body["identity"] = identity
+    return Reply(200, body)
+
+
+def session_identity(conn: Conn, principal: auth.Principal) -> dict[str, Any] | None:
+    """The sign-in identity of a session caller — the ``issuer`` and ``subject`` their principal
+    is keyed by (SY-DEC-028 (1).2) and the ``email`` hint — or None for a token with no sign-in
+    principal (an operator or service-account token). These are the values first-owner redemption
+    compares (`principals._matches`: the declared issuer, and the declared subject if one was
+    declared, else the declared email asserted verified). Read from how the caller authenticated:
+    a session's token id is prefixed `session-`, and its actor is the human principal. Whether an
+    email was asserted verified is a per-sign-in hint the principal does not keep, so it is not
+    reported here; the declarer uses `--subject` for an issuer that verifies no email."""
+    if principal.actor.get("kind") != "operator" or not principal.token_id.startswith(
+        principals.SESSION_ID_PREFIX
+    ):
+        return None
+    row = conn.execute(
+        "SELECT issuer, subject, email FROM sortyard.principal WHERE id = %s",
+        [str(principal.actor.get("id") or "")],
+    ).fetchone()
+    if row is None:
+        return None
+    return {"issuer": row[0], "subject": row[1], "email": row[2]}
 
 
 @handles("renewSession")

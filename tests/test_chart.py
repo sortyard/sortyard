@@ -1089,6 +1089,7 @@ WATCHED: dict[str, Any] = {
     "lane": "walwarden",
     "project": "proj-app",
     "roleBinding": "rb-red-main",
+    "onBehalfOf": "red-main-operator",
     "since": "2026-11-24T22:00:00Z",
 }
 RED_MAIN: dict[str, Any] = {
@@ -1145,10 +1146,11 @@ def test_red_main_enabled_renders_the_observer_and_nothing_else_new(tmp_path: pa
     observer, interval = red_main.build(started)  # the App key loads, the watch file parses
     assert interval == 60
     (watch,) = observer.watches
-    assert (watch.lane, watch.project, watch.role_binding) == (
+    assert (watch.lane, watch.project, watch.role_binding, watch.on_behalf_of) == (
         "walwarden",
         "proj-app",
         "rb-red-main",
+        "red-main-operator",
     )
     assert watch.repositories == tuple(
         sorted(load_lanes(started["SORTYARD_LANES_DIR"])["walwarden"].repositories)
@@ -1176,6 +1178,7 @@ def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_decl
             "lanes": [{**WATCHED, "since": "2026-11-24 22:00"}]
         },
         "redMain.lanes[].roleBinding is required": {"lanes": [{**WATCHED, "roleBinding": ""}]},
+        "redMain.lanes[].onBehalfOf is required": {"lanes": [{**WATCHED, "onBehalfOf": ""}]},
     }
     for message, over in refused.items():
         assert message in render_fails(*red_main_values(tmp_path, **over)), message

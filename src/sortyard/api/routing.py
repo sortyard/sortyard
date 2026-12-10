@@ -222,7 +222,12 @@ def _authorized(
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
-        with conn.transaction(), store.caller(principal.actor, auth.on_behalf_of(conn, principal)):
+        with (
+            conn.transaction(),
+            store.caller(
+                principal.actor, auth.on_behalf_of(conn, principal), principal.break_glass
+            ),
+        ):
             reply = handlers.HANDLERS[op.operation_id](request)
             read = PROTECTED_READS.get(op.operation_id)
             if read is not None and 200 <= reply.status < 300:

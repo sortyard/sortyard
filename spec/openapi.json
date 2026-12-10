@@ -283,6 +283,30 @@
                     "expires_at": {
                       "type": "string",
                       "format": "date-time"
+                    },
+                    "identity": {
+                      "description": "The sign-in identity of a signed-in person: the issuer and subject their principal is keyed by (SY-DEC-028 (1).2) and the email hint. These are the values first-owner redemption compares (SY-DEC-028 (4).3), printed by `sortyard auth whoami`. Absent for an operator or service-account token, which names no sign-in principal.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "issuer",
+                        "subject",
+                        "email"
+                      ],
+                      "properties": {
+                        "issuer": {
+                          "type": "string"
+                        },
+                        "subject": {
+                          "type": "string"
+                        },
+                        "email": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
                     }
                   }
                 }

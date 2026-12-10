@@ -209,15 +209,71 @@ def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) 
     assert event is not None and parties(event) == expected
 
 
-def test_case_4_a_human_operator_token_records_legacy_operator(api: Api) -> None:
-    # A person whose principal id is the operator account's id: the token's type decides.
+def test_case_4_a_break_glass_operator_token_records_its_named_human_and_the_flag(api: Api) -> None:
+    # A person whose principal id is the operator account's id: the token's type decides. The
+    # harness's operator token is a break-glass credential issued --on-behalf-of "test-operator"
+    # (SY-DEC-028 (4).3, build entry 6): its actions are on behalf of that named human, not the
+    # principal whose id happens to collide, and are flagged break_glass.
     with api.db() as conn:
         conn.execute(
-            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
             ["op-operator", "https://idp.test/", "collides"],
         )
-        p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
-    file_entry(api, "bl-legacy", api.tokens["operator"])
+        if p.member(conn, WS, "op-operator") is None:
+            p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
+    file_entry(api, "bl-breakglass", api.tokens["operator"])
+    entry, event = trail(api, "backlog_entry", "bl-breakglass")
+    expected = (
+        {"kind": "operator", "id": "op-operator"},
+        {"kind": "human", "id": "test-operator"},
+        None,
+    )
+    assert parties(entry) == expected
+    assert entry.get("break_glass") is True
+    assert event is not None and parties(event) == expected
+    assert event["facts"].get("break_glass") is True
+
+
+def test_case_4b_an_operator_token_with_no_named_human_still_records_legacy_operator(
+    api: Api,
+) -> None:
+    """An operator token from before build entry 6 (a row written before this migration, so with
+    no on_behalf_of and not break-glass; the NOT VALID constraint lets such a row stand until it
+    expires) is still attributed to the reserved legacy_operator, so no party is ever empty, and
+    its actions carry no break_glass flag. The row is inserted with the constraint deferred, as
+    only the migration's past can produce it."""
+    from sortyard.api import auth, store
+
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
+            ["op-operator", "https://idp.test/", "collides"],
+        )
+        if p.member(conn, WS, "op-operator") is None:
+            p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
+        # An operator token row as it read before the column existed: no on_behalf_of, not
+        # break-glass. The constraint added NOT VALID is dropped for this one insert and restored,
+        # so the row stands exactly as a pre-migration row would.
+        token = auth.issue_operator_token(conn, "rb-operator", on_behalf_of="test-operator").token
+        conn.execute("ALTER TABLE sortyard.api_token DROP CONSTRAINT operator_token_names_a_human")
+        conn.execute(
+            "UPDATE sortyard.api_token SET on_behalf_of = NULL, break_glass = false"
+            " WHERE token_sha256 = %s",
+            [auth.hash_token(token)],
+        )
+        conn.execute(
+            "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human CHECK ("
+            " (role IN ('admin', 'operator', 'viewer', 'filer'))"
+            " = (on_behalf_of IS NOT NULL AND break_glass)) NOT VALID"
+        )
+        # The token's authenticated caller names the legacy operator, not an empty party.
+        principal = auth.authenticate(conn, token)
+        assert principal is not None
+        assert principal.break_glass is False and principal.on_behalf_of is None
+        assert auth.on_behalf_of(conn, principal) == dict(store.LEGACY_OPERATOR)
+    file_entry(api, "bl-legacy", token)
     entry, event = trail(api, "backlog_entry", "bl-legacy")
     expected = (
         {"kind": "operator", "id": "op-operator"},
@@ -225,7 +281,9 @@ def test_case_4_a_human_operator_token_records_legacy_operator(api: Api) -> None
         None,
     )
     assert parties(entry) == expected
+    assert "break_glass" not in entry
     assert event is not None and parties(event) == expected
+    assert "break_glass" not in event["facts"]
 
 
 def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_content(
@@ -244,14 +302,17 @@ def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_co
     assert entry["before"] is None and entry["after"] is None
     assert "An item" not in json.dumps(entry)  # the item's title: no content of the resource
 
+    # The admin token is a break-glass operator token (--on-behalf-of "test-operator"): its
+    # protected read is on behalf of that named human and carries the break_glass flag.
     status, listed = call(api, "GET", "/credentials", api.tokens["admin"])
     assert status == 200, listed
     entry, _ = trail(api, "credentials", WS, "read")
     assert parties(entry) == (
         {"kind": "operator", "id": "op-admin"},
-        {"kind": "legacy_operator", "id": "legacy_operator"},
+        {"kind": "human", "id": "test-operator"},
         None,
     )
+    assert entry.get("break_glass") is True
     assert entry["before"] is None and entry["after"] is None
 
 
