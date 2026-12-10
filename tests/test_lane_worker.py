@@ -56,6 +56,7 @@ from sortyard.lane.worker import (
     LIMIT_ENV,
     MIN_RUN,
     PUSH_MARGIN,
+    STAGE_LABEL,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -126,6 +127,11 @@ class World:
     pool: CredentialPool | None = None
     reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
     verdicts: dict[str, str] = field(default_factory=dict)  # last verdict's commit (T2)
+    #: The kept-log proof a sweep reads of a pre-gate Job (tenant, item, dispatch, job) -> True
+    #: when the earlier kernel collected it whole; None: no collector, so no such proof.
+    collected: dict[tuple[str, str, int, str], bool] = field(default_factory=dict)
+    collecting: bool = False  # whether a collector is wired at all (the `collected` callback)
+    acted: list[tuple[Any, ...]] = field(default_factory=list)  # the deletion/result audit entries
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -147,6 +153,16 @@ class World:
             credentials=self.pool,
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
+            acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
+            collected=(
+                (
+                    lambda tenant, item, dispatch, job: self.collected.get(
+                        (tenant, item, dispatch, job), False
+                    )
+                )
+                if self.collecting
+                else None
+            ),
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -1459,6 +1475,80 @@ def test_a_stage_with_no_command_still_deletes_the_earlier_jobs() -> None:
         w.stored["build"] = ("codex", "m", None)
         assert w.launcher().launch(call("ITEM-1", "building", 2)) is not None
         assert w.cluster.names("job") == []
+
+
+# --- R4: a pre-gate Job an earlier kernel already collected (SORTYARD-282) ----------------------
+
+
+def _pre_gate_job(w: World, item: str, dispatch: int, stage: str = "build") -> str:
+    """A Job as an earlier kernel (before pods were held until collected) made it: its template
+    carries no `COLLECT_FINALIZER`. Launched, finished, then its pod garbage-collected, as the
+    cluster removed a pre-gate pod with nothing holding it: a Job a current kernel reads as
+    never-final (no pod listed, not held), the exact case 19 Jobs hit by hand on 2026-12-09."""
+    from sortyard.lane.jobs import COLLECT_FINALIZER, SUCCEEDED
+
+    name = job_name(TENANT, item, dispatch)
+    made = manifest(
+        name,
+        LANE,
+        w.config,
+        1800,
+        {ITEM_LABEL: item_label(TENANT, item), DISPATCH_LABEL: str(dispatch), STAGE_LABEL: stage},
+    )
+    finalizers = made["spec"]["template"]["metadata"].get("finalizers") or []
+    assert COLLECT_FINALIZER in finalizers  # a current manifest holds it
+    made["spec"]["template"]["metadata"].pop("finalizers")  # the earlier kernel's did not
+    jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+    jobs.launch(made, brief="{}", token=lambda: TOKEN, stamp="100")
+    w.cluster.finish(name, result("built"))
+    pod = w.cluster._pod_of(name)
+    w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # the cluster garbage-collected it
+    # A current kernel reads it as never-final: no pod, and not held until collected.
+    status = jobs.results(name)
+    assert status is not None and status.phase == SUCCEEDED
+    assert not status.final and not status.unstarted and status.pods == ()
+    return name
+
+
+def test_a_pre_gate_job_proven_collected_by_its_kept_log_is_released_and_the_item_ends() -> None:
+    """R4, collect before delete: a Job made before pods were held until collected, whose pod the
+    cluster removed, is deleted on the earlier kernel's own proof that it collected it whole (its
+    kept log ended complete, this Job drained), so the item can end. Its deletion is audited."""
+    with world() as w:
+        w.collecting = True  # a collector is wired: its kept log is the proof
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        w.collected[(TENANT, "ITEM-1", 1, name)] = True  # the earlier kernel collected it whole
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == []  # none kept
+        assert w.cluster.names("job") == [] and name not in w.job_secrets()
+        # The deletion is recorded, as the pod that never started is: nothing of its own to
+        # collect (the earlier kernel recorded its result), marked collected.
+        assert [entry[-1] for entry in w.acted] == [
+            {"report": None, "pushed": None, "collected": True}
+        ]
+
+
+def test_a_pre_gate_job_not_proven_collected_is_kept_not_deleted() -> None:
+    """R4 still holds: a pre-gate Job whose kept log does not prove it was collected whole (its
+    log never ended complete, or it is not drained, or no collector kept one) is kept, never
+    deleted. No result and no evidence are lost to a delete; the item does not end on it."""
+    with world() as w:
+        w.collecting = True
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        # Its kept log does not prove collection (incomplete, or a container's log unread).
+        w.collected[(TENANT, "ITEM-1", 1, name)] = False
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]  # kept
+        assert w.cluster.names("job") == [name] and w.acted == []
+
+
+def test_a_pre_gate_job_is_kept_when_no_collector_keeps_a_log() -> None:
+    """With no collector there is no kept log to prove collection: a pre-gate Job is kept, never
+    deleted on the absence of a pod alone. (On such an install no collector removes a pre-gate
+    pod silently either, but the rule holds the line all the same.)"""
+    with world() as w:
+        w.collecting = False  # no collector: the `collected` callback is None
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]
+        assert w.cluster.names("job") == [name]
 
 
 def test_the_stays_record_and_its_launch_see_one_choice_even_when_the_dashboard_changes() -> None:

@@ -209,6 +209,12 @@ START_KEY_ENV, START_KEY = "SORTYARD_START_KEY", "start_key"
 # The container that alone writes the sealed start record (sortyard.services.worker.witness).
 WITNESS = "witness"
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
+# Whether a dispatch's kept log is positive evidence that an earlier kernel collected the Job
+# named whole already (its log read to its end into a log that ended complete, not incomplete):
+# what R4's rule asks of a Job a current kernel reads as never-final because it was made before
+# its pods were held until collected (no `COLLECT_FINALIZER`) and its pod was garbage-collected.
+# Given (tenant, item, dispatch, job); None (or False) means no such proof, and the Job is kept.
+Collected = Callable[[str, str, int, str], bool]
 
 
 def _unpacked(line: str) -> str | None:
@@ -1655,6 +1661,7 @@ class Launcher:
         acted: WorkerActs | None = None,
         full_log: FullLog | None = None,
         drained: Callable[..., bool] | None = None,
+        collected: Collected | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
@@ -1676,6 +1683,11 @@ class Launcher:
         # label; None for a Job with none): asked by a sweep before it deletes a Job whose
         # results are final (R4), which keeps the Job otherwise. None: no log is kept.
         self._drained = drained
+        # Whether a dispatch's kept log proves an earlier kernel collected the Job named whole
+        # already (ended complete, this Job drained): the one evidence on which a pre-gate Job a
+        # current kernel reads as never-final (no `COLLECT_FINALIZER`, its pod gone) is deleted
+        # (R4). None: no such proof is read, so such a Job is kept, never deleted.
+        self._collected_log = collected
         self._traced = traced  # each Job attempt, kept for its item's trace (I123, traces)
         # Revokes an installation token at GitHub; one already expired or revoked is done, any
         # other failure raises. None: tokens are not revoked (no GitHub behind the launcher).
@@ -2232,6 +2244,40 @@ class Launcher:
         unstarted = {"report": None, "pushed": None, "unstarted": True}
         self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
 
+    def _pre_gate_collected(
+        self, tenant: str, item: str, number: int | None, job: str, status: JobStatus
+    ) -> bool:
+        """Whether the non-final Job `job` may be deleted all the same because an earlier kernel
+        collected it whole already (R4). Only a Job made before its pods were held until
+        collected qualifies, and only one no pod is listed for (its pod was garbage-collected):
+        a current Job still active, or one with a pod to collect, is left to the ordinary rule.
+        The proof is the kept log the earlier kernel closed complete with this Job drained
+        (`_collected_log`): read now, from the log row the collector alone writes. Without a
+        collector (or before 0026) there is no such proof: the Job is kept, never deleted."""
+        if status.phase == RUNNING or status.unstarted or status.pods:
+            return False  # still active, never started, or a pod to collect: the ordinary rule
+        if self._collected_log is None or number is None:
+            return False  # no proof can be read: kept, never deleted with its lines unread
+        try:
+            return self._collected_log(tenant, item, number, job)
+        except JobsError:  # the proof could not be read: kept
+            return False
+
+    def _deleted_collected(
+        self, tenant: str, item: str, name: str, number: int | None, held: Mapping[str, Any] | None
+    ) -> None:
+        """A pre-gate Job the earlier kernel had collected whole, recorded once it was deleted
+        (`release`, from its Job `held` as read before), as `_deleted_unstarted` records the pod
+        that never started: the deletion is audited, with nothing of its own to collect (the
+        earlier kernel recorded its result when it read it to its end)."""
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage = labels.get(STAGE_LABEL)
+        if self._acted is None or number is None or stage not in set(MODES.values()):
+            return
+        attempt = attempt_of(name, job_name(tenant, item, number))
+        collected = {"report": None, "pushed": None, "collected": True}
+        self._acted(tenant, item, str(stage), number, attempt, name, collected)
+
     def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
         observation, the item's end): each one's tokens are revoked, then its secret deleted
@@ -2279,7 +2325,25 @@ class Launcher:
         if status is None:
             return True  # gone already: nothing is left to read
         if not final:
-            return False
+            # A Job a current kernel reads as never-final (its pods not held until collected, so
+            # a pod removed with its results unread leaves none listed: `JobStatus.final` false
+            # forever) is deleted only on positive evidence that an earlier kernel collected it
+            # whole already (its kept log ended complete, this Job drained: `_collected_log`,
+            # read from the log row a worker's agent cannot write), never on the absence of a
+            # pod. Without that proof it is kept, to be collected again or escalated (R4: no
+            # result, no evidence, lost to a delete).
+            if not self._pre_gate_collected(tenant, item, number, job, status):
+                return False
+            try:
+                held = self._jobs.get(job)  # its labels, read before it is deleted
+            except JobsError:
+                return False
+            try:
+                self._jobs.delete_collected(job, status)
+            except Uncollected:  # a pod appeared or changed since the proof: kept
+                return False
+            self._deleted_collected(tenant, item, job, number, held)
+            return True
         if not status.unstarted and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
