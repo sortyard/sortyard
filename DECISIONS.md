@@ -1874,7 +1874,7 @@ this record does not settle it.
   - estate-gitops `.github/workflows/worker-image.yml` builds `sortyard-worker/` on a given
     sortyard image by digest (`workflow_dispatch` inputs `base`, `sortyard_commit`; a push to main
     under `sortyard-worker/**` builds on the pinned image) and pushes
-    `ghcr.io/sortyard/walwarden-worker:<sortyard commit>-<estate commit, 12>` with the run's own
+    `ghcr.io/noncelogic/walwarden-worker:<sortyard commit>-<estate commit, 12>` with the run's own
     `GITHUB_TOKEN`. The image is labelled with its base's digest and the estate commit it built,
     and stays public (pulled with no credential, no pull secret).
   - When the worker entry point changed, the follower finds the run for that commit **on that
@@ -1886,9 +1886,16 @@ this record does not settle it.
   - A build that failed, has not finished or does not check out keeps the hold, with the run's
     link and reason. The pull request's title and body are written again on every run from that
     run's facts, so nothing pins a stale worker and a cleared hold is never left standing.
-- **Credential:** the workflow pushes with its own `GITHUB_TOKEN`. That needs estate-gitops
-  granted **Write** on the package `sortyard/walwarden-worker` ("Manage Actions access"), which
-  has no REST API and is set by a package admin. No personal token is stored. Until the grant is
-  in place the change is not merged, and the image is rebuilt by hand as before.
+- **Credential:** the workflow pushes with its own `GITHUB_TOKEN`. The image is
+  `ghcr.io/noncelogic/walwarden-worker` — the **same organisation** as the pushing repository
+  (`noncelogic/estate-gitops`), so the run's `GITHUB_TOKEN` creates and pushes the package and is
+  granted admin on it with no further step. No personal token is stored. The earlier target
+  `sortyard/walwarden-worker` needed estate-gitops granted Write across organisations ("Manage
+  Actions access"), which **GitHub does not offer** — the picker lists only sortyard-org
+  repositories, so no owner click can grant it (verified 2026-12-10). Moving the image into
+  `noncelogic` removes that cross-organisation grant entirely. The one-time step that remains is
+  the same for any new GHCR package: an admin of the **noncelogic** organisation sets the package
+  public once (GHCR makes new packages private; container-package visibility has no REST API) so
+  the cluster pulls it with no credential.
 - **To reverse:** remove the dispatch from the follower; it holds worker-touching pins again,
   and the workflow can stay for builds by hand.
