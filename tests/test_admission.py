@@ -999,3 +999,94 @@ def test_a_direct_caller_of_check_and_admit_resolves_against_the_shipped_catalog
             assert admission.admit(conn, lanes, asked("DIRECT-1", known)) is True
         stored = Items(functools.partial(psycopg.connect, api.conninfo)).spec(WS, "DIRECT-1")
         assert stored.spec["feasibility"] == known
+
+
+NO_NAMED_CASES = (
+    "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard with no"
+    " finite list of cases, like D2) is refused"
+)
+NO_OUT_OF_SCOPE = (
+    "no-out-of-scope: a platform spec must state what it will not do (an OUT OF SCOPE entry)"
+)
+BOUNDED = [
+    "CASE 1. The widget counts to ten.",
+    "OUT OF SCOPE (not findings of this item): counting past ten.",
+]
+
+
+@requires_postgres
+def test_admission_refuses_a_platform_spec_without_named_cases_or_an_out_of_scope_entry() -> None:
+    """admission refuses a runner:platform spec that names no cases (no-named-cases) and one
+    that names cases but no out-of-scope entry (no-out-of-scope), writing no row, and admits a
+    platform spec that has both
+
+    A caller files items over POST /items."""
+
+    async def scenario() -> None:
+        async with admitting() as (api, engine):
+            before = rows(api)
+            # No named case: cases missing, not a list, empty, or with no CASE-marked entry.
+            for cases in (None, "CASE 1. one", [], ["the widget counts", BOUNDED[1]], [7]):
+                spec: dict[str, Any] = {**SPEC, "runner": "platform"}
+                if cases is not None:
+                    spec["cases"] = cases
+                reply = api.ws("POST", "/items", "operator", body(spec=spec))
+                assert reply.status == 422, cases
+                assert NO_NAMED_CASES in reply.body["reasons"], cases
+                assert rules(reply)[0] == "no-named-cases", cases
+            # Named cases, but nothing out of scope.
+            spec = {**SPEC, "runner": "platform", "cases": BOUNDED[:1]}
+            reply = api.ws("POST", "/items", "operator", body(spec=spec))
+            assert reply.body["reasons"] == [NO_OUT_OF_SCOPE]
+            # Refused: no item, item_spec or item_link row, and no workflow.
+            assert rows(api) == before and await unknown(engine, "ITEM-1")
+            # Both: admitted, its spec stored unchanged.
+            spec = {**SPEC, "runner": "platform", "cases": BOUNDED}
+            reply = api.ws("POST", "/items", "operator", body("PLAT-1", spec=spec))
+            assert reply.status == 201, reply.body
+            stored = Items(functools.partial(psycopg.connect, api.conninfo)).spec(WS, "PLAT-1")
+            assert stored.spec == spec
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_together() -> None:
+    """a spec that is not runner:platform admits unchanged and every existing admission test
+    passes, and consistency reasons are returned together with all other reasons rather than
+    only the first"""
+
+    async def scenario() -> None:
+        async with admitting() as (api, _engine):
+            # Another runner, or none: no cases asked of it.
+            for item, extra in (("LOCAL-1", {"runner": "local"}), ("NONE-1", {})):
+                spec = {**SPEC, **extra}
+                reply = api.ws("POST", "/items", "operator", body(item, spec=spec))
+                assert reply.status == 201, reply.body
+            plain = api.ws(
+                "POST",
+                "/items",
+                "operator",
+                body("PLAIN-2", spec={**SPEC, "runner": "local"}, blocked_by=["NOPE"]),
+            )
+            assert plain.body["reasons"] == [
+                "unresolved-link: blocked_by 'NOPE' is not an item it can wait on"
+            ]
+            # Every reason at once: consistency alongside the spec's other failures.
+            spec = {"runner": "platform", "feasibility": ["op:noSuchOp"]}
+            reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
+            assert rules(reply) == [
+                "infeasible-ref",
+                "no-acceptance-test",
+                "no-named-cases",
+                "no-out-of-scope",
+                "no-outcome",
+                "unresolved-link",
+            ]
+            assert NO_NAMED_CASES in reply.body["reasons"]
+            assert NO_OUT_OF_SCOPE in reply.body["reasons"]
+            # Direct callers get the same reasons from the kernel.
+            assert admission.consistency_reasons({"runner": "local"}) == []
+            assert admission.consistency_reasons({"runner": "platform", "cases": BOUNDED}) == []
+
+    asyncio.run(scenario())
