@@ -260,9 +260,11 @@ metadata:
     helm.sh/resource-policy: keep
 {{- end }}
 ---
-# The credential store in the worker namespace: get, update and patch on exactly the four
-# credential Secrets above, and nothing else: no create, no delete, no other Secret. The API
-# never reads a value back (it asks for metadata only).
+# The credential store in the worker namespace. The four shared credential Secrets the earlier
+# release wrote in place are only read now (kernel-side, `legacy`/`revision.adopt`; R3 — a value
+# is never modified, each write brings a new Secret), so the account gets them and no more: no
+# update, no patch, no create, no delete, no other Secret. The API never reads a value back (it
+# asks for metadata only).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -278,10 +280,17 @@ rules:
       {{- range $kind := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
       - sortyard-credential-{{ $kind }}
       {{- end }}
-      {{- if $signIn }}
-      - sortyard-sign-in-claude
-      {{- end }}
-    verbs: ["get", "update", "patch"]
+    verbs: ["get"]
+  {{- if $signIn }}
+  # The sign-in channel Secret only: the API reads its state (metadata) and writes the person's
+  # code into its data with a conditional merge patch (`ApiChannel`, send_code/cancel). get and
+  # patch, never update, and no right on any credential Secret. The sign-in Job's own account
+  # (separate Role below) stages its token apart from every credential Secret.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sortyard-sign-in-claude"]
+    verbs: ["get", "patch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
