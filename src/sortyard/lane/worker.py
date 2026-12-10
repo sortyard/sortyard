@@ -259,6 +259,15 @@ FIX_STEPS = (
     "when it is missing or falls short, add or change it: " + ACCEPTANCE + " 4. " + PUSH
 )
 
+# When a build or a fix is done (sy-brief-stop-when-done): a build spent its last 92 of 114
+# minutes producing nothing after its work was done, because no line said when to stop.
+STOP_WHEN_DONE = {
+    BUILD: "Done means the spec's acceptance tests pass. Once they pass, commit your work and "
+    "stop: do not keep working past that point.",
+    FIX: "Done means the findings are addressed and the spec's acceptance tests pass. Once they "
+    "pass, commit your work and stop: do not keep working past that point.",
+}
+
 
 # The runner doctrine (the lead, 12-08 3:05 PM ET): standing rules, numbered R1..Rn, lifted
 # out of one-off answers to held reviews. Every build, fix and review is given them; the spec's
@@ -890,6 +899,7 @@ def brief(
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
         steps = BUILD_STEPS if mode == BUILD else FIX_STEPS
         lines.append(_named_steps(mode, own) if own else steps)
+        lines.append(STOP_WHEN_DONE[mode])
     if mode in (BUILD, FIX) and MISSING in takes:  # G3: a need found only during the work
         made["missing"] = True
         lines.append(MISSING_RULE)
