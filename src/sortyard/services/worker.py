@@ -249,7 +249,8 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
 # In the workspace too: the socket `push` listens on for the entry point's word that the agent's
-# program was executed on the Job's credential (`_hand_over`, `_launched`): the entry point
+# program is about to be executed on the Job's credential (`_hand_over`, `_launched`, in the
+# instant before `exec`), and its retraction if that `exec` fails (`_aborted`): the entry point
 # connects before that program exists, so the agent can neither take that connection nor write
 # into it; and the most seconds the entry point waits for push to listen.
 USE_SOCKET = "use-socket"
@@ -850,6 +851,26 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
+def _write_durably(path: pathlib.Path, text: str) -> None:
+    """Write `text` to `path` and flush it to the storage, so it survives a kill the instant after
+    (SORTYARD-285): the witness's own termination message, once written, is on disk whatever then
+    happens to the pod. `/dev/termination-log` is a real file the kubelet reads; an `fsync` of its
+    parent directory is best effort (a device-backed file may refuse it) and never fails the
+    write."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
 def _digest(key: str, status: str, answer: str, stats: Any = None) -> str:
     sealed = json.dumps([status, answer, *([stats] if stats else [])], sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
@@ -921,11 +942,19 @@ def _start(
     cwd: pathlib.Path,
     stdout: int,
     env: dict[str, str],
+    about_to_exec: Callable[[], None] | None = None,
     started: Callable[[], None] | None = None,
 ) -> Any:
-    """Start the agent command with `text` on its standard input, fed from a thread. `started`
-    is called the moment its program was executed (`Popen` returned), before anything else here
-    can fail: a command that ran is never taken for one that could not be launched (R2)."""
+    """Start the agent command with `text` on its standard input, fed from a thread.
+    `about_to_exec` is called the instant before the program is executed, while nothing can yet
+    have run on the credential-bearing env, so the credential-use record is sealed and durable
+    before the agent could possibly use it (R2): the record can never be lost to a kill in the
+    gap between a live credential and a durable record. `Popen` returning is the program
+    executed; `Popen` raising `OSError` is a program that never ran, and `started` is then not
+    called, so the caller (which holds the start key) retracts the pre-exec seal. `started` is
+    called the moment the program was executed, after which no launch can fail unseen."""
+    if about_to_exec is not None:
+        about_to_exec()  # seal the use-record BEFORE exec: durable before the credential is live
     child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
     if started is not None:
         started()  # its program was executed: a command that could not be is OSError
@@ -1047,6 +1076,7 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    about_to_exec: Callable[[], None] | None = None,
     started: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
@@ -1054,10 +1084,12 @@ def _run(
     to our output; only the command's own pieces are its answer. A command still running after
     `limit` seconds (whether or not its output is still open) is stopped: SIGTERM, then after
     `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
-    exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
+    exited 124 itself (its work kept, its checks passed); else its own, marked as stopped.
+    `about_to_exec` seals the credential-use record just before the program runs (R2); `started`
+    confirms it ran (`_start`)."""
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
-        child = _start(argv, text, cwd, output.child_fd, env, started)
+        child = _start(argv, text, cwd, output.child_fd, env, about_to_exec, started)
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
@@ -1130,8 +1162,9 @@ def use_seal(key: str, record: Mapping[str, Any]) -> str:
 
 
 def _mark(key: str, what: str, seal: str) -> str:
-    """The keyed mark of `what` (`launched`) for the record sealed `seal`: what only a holder of
-    the attempt's start key (the entry point, `push`) can write."""
+    """The keyed mark of `what` (`launched`, `aborted`) for the record sealed `seal`: what only a
+    holder of the attempt's start key (the entry point, `push`) can write. The agent process has
+    neither the key nor the socket, so it can forge neither mark."""
     return hmac.new(key.encode(), f"{what}:{seal}".encode(), hashlib.sha256).hexdigest()
 
 
@@ -1155,10 +1188,13 @@ def _hand_over(
 ) -> Handed | None:
     """Before the agent process starts with the Job's credential (seal checked): connect to
     the `witness` container, which alone writes the credential-use record (SY-DEC-028 (4).1),
-    and only once told on this connection that the agent's program was executed (`_launched`).
-    The connection is made before any agent code exists and is not inherited by it, so nothing
-    the agent runs can take it, write into it or take its word back. The witness not listening
-    within `wait` seconds: `WorkerError`, and the agent does not start.
+    and only once told on this connection, keyed, that the agent's program is about to be
+    executed (`_launched`, sent in the instant before `exec`, so the record is durable before
+    the credential can be used). If that `exec` then fails, the same connection carries a keyed
+    retraction (`_aborted`) that overwrites the record with no use, so a program that never ran
+    records nothing. The connection is made before any agent code exists and is not inherited by
+    it, so nothing the agent runs can take it, write into it, or take its word back. The witness
+    not listening within `wait` seconds: `WorkerError`, and the agent does not start.
     None for a Job on no stored credential."""
     record = _use_record(brief)
     if record is None:
@@ -1181,17 +1217,89 @@ def _hand_over(
 
 
 def _launched(handed: Handed | None, key: str) -> None:
-    """The agent's program was executed (its `exec` succeeded): the one point a credential use
-    is recorded. Push is told so, keyed, on the connection made before; it writes the record."""
-    if handed is None:
-        return
-    with handed.conn:
+    """The agent's program is about to be executed with the Job's credential: the one point a
+    credential use is sealed, told in the instant before `exec`, keyed, on the connection made
+    before. The witness writes the record on reading this word; the entry point then waits for
+    the witness's keyed acknowledgement (`_await_sealed`) before it lets `exec` run, so the record
+    is durable before the credential is live (R2, SORTYARD-285). The send alone does not block (a
+    half-open connection is caught by the wait), and the connection is left open so a failed
+    `exec` can retract the seal (`_aborted`); it is closed when the entry point ends."""
+    if handed is not None:
         handed.conn.sendall((_mark(key, "launched", handed.seal) + "\n").encode())
 
 
+def _await_sealed(handed: Handed | None, key: str, wait: float) -> None:
+    """Wait, before `exec` runs, for the witness's keyed acknowledgement that it durably wrote the
+    use-record (`_carry` sends `_mark(..., "sealed", ...)` once it has). Only then is the record
+    certain to outlive a kill that lands the instant the credential goes live, which is the whole
+    point of sealing before `exec` (SORTYARD-285). The acknowledgement is keyed, so only the
+    witness (which also holds the start key) can give it; the agent cannot forge it to make the
+    entry point believe a record stands. The witness not acknowledging within `wait` seconds (or
+    the connection breaking): `WorkerError`, and the agent does not start, so a use is never
+    assumed un-recorded. None for a Job on no stored credential."""
+    if handed is None:
+        return
+    want = _mark(key, "sealed", handed.seal).encode()
+    buffer = b""
+    until = time.monotonic() + wait
+    handed.conn.settimeout(POLL_SECONDS)
+    while time.monotonic() < until:
+        try:
+            part = handed.conn.recv(256)
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        if not part:
+            break  # the witness closed without acknowledging
+        buffer += part
+        for line in buffer.split(b"\n")[:-1]:
+            if hmac.compare_digest(line, want):
+                handed.conn.settimeout(None)
+                return
+        buffer = buffer[-256:]
+    handed.conn.settimeout(None)
+    raise WorkerError("the witness did not seal the credential-use record: the agent never ran")
+
+
+def _aborted(handed: Handed | None, key: str, wait: float = CARRY_SECONDS) -> None:
+    """The agent's program was NOT executed after all (its `exec` raised): retract the seal sent
+    just before. Push is told so, keyed, on the same connection; the witness overwrites its
+    termination message with no use, so a command that could not be launched records nothing (R2).
+
+    Sent synchronously, right after the `exec` failed, and then waited on, keyed, until the witness
+    acknowledges the retraction is durable (`_mark(..., "retracted", ...)`), so a false use is gone
+    before `agent` returns, not merely en route. The witness closing or `wait` seconds passing ends
+    the wait: the connection is closed either way, and the witness finalises no use on that close.
+    When no seal was ever sent (the `exec` was never reached), there is nothing to retract and the
+    witness acknowledges none; the close alone then records no use."""
+    if handed is None:
+        return
+    with handed.conn:
+        with contextlib.suppress(OSError):
+            handed.conn.sendall((_mark(key, "aborted", handed.seal) + "\n").encode())
+        want = _mark(key, "retracted", handed.seal).encode()
+        buffer = b""
+        until = time.monotonic() + wait
+        handed.conn.settimeout(POLL_SECONDS)
+        while time.monotonic() < until:
+            try:
+                part = handed.conn.recv(256)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if not part:
+                break  # the witness closed (it finalises no use on the close)
+            buffer += part
+            if any(hmac.compare_digest(line, want) for line in buffer.split(b"\n")[:-1]):
+                break
+            buffer = buffer[-512:]  # keep enough for a whole `sealed` then `retracted`
+
+
 def _unlaunched(handed: Handed | None) -> None:
-    """The agent's program was not executed: the connection closes with no word, so push
-    records no use."""
+    """The agent's program was never reached (the entry point stopped before it could seal, or a
+    Job on no stored credential): the connection closes with no word, so push records no use."""
     if handed is not None:
         handed.conn.close()
 
@@ -1204,15 +1312,23 @@ _CARRY: dict[str, dict[str, Any]] = {}
 
 def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
     """The witness, without blocking: listen on the workspace's socket, take the first connection
-    (the entry point's), and on its keyed word that the agent's program was executed write the
-    sealed credential-use record (the Job attempt, the credential id and the scope captured at
-    selection, the run), once, at once, as the whole of its own termination message, which
-    neither the agent nor push can write at any time (push's report is its own message, and
-    a kill of push never touches it). A connection closed with no word (the program was not
-    executed, or the entry point stopped before) records nothing."""
+    (the entry point's), and on its keyed word that the agent's program is about to be executed
+    (`launched`, sent in the instant before `exec`) write the sealed credential-use record (the
+    Job attempt, the credential id and the scope captured at selection, the run), once, at once,
+    as the whole of its own termination message, which neither the agent nor push can write at
+    any time (push's report is its own message, and a kill of push never touches it). The record
+    is thus durable before the agent could use the credential (R2, SORTYARD-285): a kill in the
+    gap between a live credential and a durable record can no longer lose it.
+
+    If that `exec` then fails, the same connection carries a keyed retraction (`aborted`), on
+    which the termination message is overwritten with no use: a command that could not be
+    launched records nothing. The connection is kept open after the record is written, to read
+    that retraction; it is done only when the connection closes (the entry point ended normally
+    after a live exec — the record stands) or the retraction arrives. A connection closed with
+    no word at all (the entry point stopped before it could seal) records nothing."""
     record = _use_record(brief)
     held = _CARRY.setdefault(str(work), {})
-    if record is None or _USED or held.get("done"):
+    if record is None or held.get("done"):
         return
     if held.get("listener") is None:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1237,17 +1353,40 @@ def _carry(brief: Mapping[str, Any], work: pathlib.Path, key: str) -> None:
     try:
         while (part := held["conn"].recv(256)) and len(held["said"]) < 256:
             held["said"] += part
-        ended = True  # closed
+        closed = True  # the entry point closed the connection
     except (BlockingIOError, InterruptedError):
-        ended = False
+        closed = False
     except OSError:
-        ended = True
-    said, seal = held["said"].split(b"\n")[0], use_seal(key, record)
-    if b"\n" in held["said"] and hmac.compare_digest(said, _mark(key, "launched", seal).encode()):
+        closed = True
+    seal = use_seal(key, record)
+    # Only whole, newline-terminated words count; a half-read word is left for the next look. The
+    # last split piece is after the final newline, so it is never a complete word.
+    words = held["said"].split(b"\n")[:-1]
+    launched = _mark(key, "launched", seal).encode()
+    aborted = _mark(key, "aborted", seal).encode()
+    sealing = bool(words) and hmac.compare_digest(words[0], launched)
+    # The retraction is carried only on the same connection, after the `launched` word, so a
+    # forged `aborted` on its own (no genuine seal before it) drops nothing it did not seal.
+    retracting = sealing and any(hmac.compare_digest(w, aborted) for w in words[1:])
+    # The seal is written on the pre-exec `launched` word; the retraction (the post-exec-failure
+    # `aborted` word) overwrites it. Both are applied, in that order, so a launch that then failed
+    # to `exec` leaves no use whatever order the words are read in.
+    if sealing and not _USED:
         _USED.update({**record, "seal": seal})
-        _termination().write_text(json.dumps({"outcome": "agent-started", "used": dict(_USED)}))
-        ended = True
-    if ended:
+        started = json.dumps({"outcome": "agent-started", "used": dict(_USED)})
+        _write_durably(_termination(), started)
+        # The record is now durable; acknowledge it, keyed, so the entry point lets `exec` run only
+        # once the record would outlive a kill (SORTYARD-285). The ack goes after the write.
+        with contextlib.suppress(OSError):
+            held["conn"].sendall((_mark(key, "sealed", seal) + "\n").encode())
+    if retracting:
+        _USED.clear()
+        _write_durably(_termination(), json.dumps({"outcome": "no-use"}))
+        # The retraction is durable; acknowledge it, keyed, before the connection closes, so the
+        # entry point knows the false use is gone before it returns (SORTYARD-285).
+        with contextlib.suppress(OSError):
+            held["conn"].sendall((_mark(key, "retracted", seal) + "\n").encode())
+    if closed or retracting:
         held["done"] = True
         held["conn"].close()
         held["listener"].close()
@@ -1259,16 +1398,23 @@ def witness(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any] | No
     """The `witness` container (R2): it alone writes the Job attempt's sealed start record, to
     its own termination message, which neither the agent's user (another container) nor `push`
     (whose report is its own message) can write. It listens before the agent's entry point
-    connects, writes the record once that entry point says, keyed, that the agent's program was
-    executed, and then ends; a connection closed with no word, or an agent container that ended
-    (its sentinel) without ever connecting, ends it with no use. None once the record is
-    written (the message holds it alone); else the no-use result."""
+    connects, writes the record once that entry point says, keyed, that the agent's program is
+    about to be executed (in the instant before `exec`, so the record is durable before the
+    credential is live), and then reads on to the end of that connection, so a failed `exec`'s
+    keyed retraction overwrites the record with no use (SORTYARD-285). It ends when the
+    connection closes (a live `exec`: the record stands) or the retraction arrives; a connection
+    closed with no word, or an agent container that ended (its sentinel) without ever connecting,
+    ends it with no use. None once a record stands (the message holds it alone); else the no-use
+    result."""
     key = os.environ.get(START_KEY_ENV) or ""
     if not key or _use_record(brief) is None:
         return {"outcome": "no-use"}
     held = _CARRY.setdefault(str(work), {})
-    while not _USED and not held.get("done"):
+    while not held.get("done"):
         _carry(brief, work, key)
+        # No connection and the agent container has ended (its sentinel): nothing will connect, so
+        # a `launched`/`aborted` word can no longer arrive. A record already sealed stands; else no
+        # use. (Once a connection is held, it is read to its end, which carries any retraction.)
         if held.get("conn") is None and os.path.lexists(work / SENTINEL):
             _carry(brief, work, key)  # a connection made just before the sentinel
             if held.get("conn") is None:
@@ -1317,9 +1463,11 @@ def _deadline_said(deadline: str | None, mode: object = None) -> str:
 
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
-    its exit status and its answer in the sentinel. Once the command's program is executed,
-    push is told so on the connection made before it (`_hand_over`, `_launched`), and the step's
-    credential-use record, which the witness alone writes then, stands."""
+    its exit status and its answer in the sentinel. In the instant before the command's program
+    is executed, push is told so on the connection made before it (`_hand_over`, `_launched`), so
+    the step's credential-use record the witness then writes is durable before the credential can
+    be used (R2, SORTYARD-285); if that `exec` fails, the record is retracted at once on the same
+    connection (`_aborted`), so a command that could not be launched records no use."""
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
@@ -1355,16 +1503,38 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
 
+        def seal_before_exec() -> None:
+            # In the instant before `exec`: tell the witness, then wait for its keyed ack that the
+            # use-record is durably written, so the record is on disk before the credential can be
+            # used. `ran` is set only once `exec` returned (below), so an `exec` that raises leaves
+            # `ran` empty and the finally retracts this seal. The wait is bounded by the Job's
+            # deadline, as `_hand_over` was.
+            _launched(handed, key)
+            _await_sealed(handed, key, CARRY_SECONDS)
+
         def began_on_credential() -> None:
-            ran.append(True)
-            _launched(handed, key)  # its program was executed: the witness records the use
+            ran.append(True)  # its program was executed (`Popen` returned): a real use
 
         try:
             status, answer = _run(
-                argv, text, work / CLONE_DIR, env, limit, grace, began_on_credential
+                argv,
+                text,
+                work / CLONE_DIR,
+                env,
+                limit,
+                grace,
+                seal_before_exec,
+                began_on_credential,
             )
         finally:
-            if not ran:  # no agent code ever ran: push is told nothing, so records no use
+            if not ran:
+                # The program was not executed: either it was sealed just before `exec` and that
+                # `exec` then failed (retract the seal, synchronously, so no false use survives),
+                # or `exec` was never reached (no seal was sent; `_aborted` then drops nothing).
+                _aborted(handed, key)
+            else:
+                # It ran, and the record stands: close the connection so the witness, which read on
+                # to catch a retraction, ends on this closed connection with the use kept.
                 _unlaunched(handed)
     except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)

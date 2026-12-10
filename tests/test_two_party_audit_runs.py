@@ -1164,6 +1164,163 @@ def test_case_5_a_use_is_recorded_only_once_the_agents_program_was_executed(
 
 
 @requires_postgres
+def test_case_5_a_use_sealed_before_exec_survives_a_kill_in_the_launch_gap(
+    tmp_path: Any,
+) -> None:
+    """SORTYARD-285 (R2, R10): the credential-use record is sealed, and durably written by the
+    witness, in the instant BEFORE the agent's program is executed, so a kill of the pod the
+    instant the credential goes live (the program is running and can call the model) can no longer
+    lose it to the witness's own poll latency.
+
+    The real `_start` drives the real `agent` wiring: `about_to_exec` seals the use and waits for
+    the witness's keyed acknowledgement that the record is durably written (`_launched`,
+    `_await_sealed`), only then does `_start` run `Popen`; `started` marks the program executed,
+    which is also the instant the pod is SIGKILLed (the witness stops polling and the pod's sockets
+    close). Because the record was written before `exec`, the use IS recorded despite the kill
+    landing the moment the credential is live, and despite the witness never polling again.
+
+    On origin/main `_start` runs `Popen` (credential live) BEFORE it tells the witness and never
+    waits for the record to be written, so a kill the instant the credential is live loses the
+    record (the witness had not polled yet), and this fails there.
+
+    The companion `exec`-failure case (the executable is missing) is asserted to record NO use, so
+    the fix is not a licence for a false positive: a program that never ran records nothing (the
+    guard is also held by
+    `test_case_6_a_command_that_could_not_be_launched_records_no_credential_use` and
+    `test_case_5_a_use_is_recorded_only_once_the_agents_program_was_executed`)."""
+    import contextlib
+    import inspect
+    import os
+    import subprocess
+    import threading
+    import time
+
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
+    from sortyard.services import worker as entry
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    def run_in_gap(brief: Any, work: pathlib.Path, key: str, argv: list[str]) -> bool:
+        """Start `argv` through the real `_start` with the real `agent` wiring; model a SIGKILL of
+        the pod the instant the credential goes live (the witness stops, the pod's sockets close);
+        answer whether the witness durably recorded the use. The witness polls on its own thread
+        (a separate container), as in a live pod, until the kill."""
+        before = os.environ.get(entry.RESULT_ENV)
+        os.environ[entry.RESULT_ENV] = str(work / "witness.json")
+        stop = threading.Event()
+        entry._USED.clear()
+        entry._CARRY.pop(str(work), None)
+
+        def poll_witness() -> None:
+            # The witness container polls on its own, as in a live pod; the SIGKILL (the credential
+            # went live) stops it where it is, mid poll-loop, with no further look.
+            while not stop.is_set() and not entry._CARRY.get(str(work), {}).get("done"):
+                entry._carry(brief, work, key)
+                time.sleep(0.01)
+
+        watcher = threading.Thread(target=poll_witness)
+        watcher.start()
+        handed = None
+        try:
+            until = time.monotonic() + 10
+            while entry._CARRY.get(str(work), {}).get("listener") is None:
+                if time.monotonic() > until:
+                    raise AssertionError("the witness never listened")
+                time.sleep(0.005)
+            handed = entry._hand_over(brief, work, key, 10)
+            assert handed is not None  # the Job has a stored credential
+
+            def about_to_exec() -> None:
+                entry._launched(handed, key)  # tell the witness, keyed, in the instant before exec
+                if hasattr(entry, "_await_sealed"):
+                    entry._await_sealed(handed, key, 10)  # wait for it to be durably written
+
+            def started() -> None:
+                # The program was executed: the credential is live. The pod is SIGKILLed here: the
+                # witness stops and the pod's sockets close, with no further poll of its own.
+                stop.set()
+                watcher.join(timeout=10)
+                with contextlib.suppress(OSError):
+                    handed.conn.close()
+
+            # The real `_start`, called with whatever sealing seam it has: the branch seals and
+            # waits before `exec` (`about_to_exec`), the base only after `Popen` returned
+            # (`started`). A real program runs on the credential-bearing env; the kill lands the
+            # instant it is live.
+            params = inspect.signature(entry._start).parameters
+            if "about_to_exec" in params:
+                kwargs: dict[str, Any] = {"about_to_exec": about_to_exec, "started": started}
+            else:
+                # Base: there is no pre-exec seal; the word is sent after `Popen` returned
+                # (`began_on_credential`). The SIGKILL lands the instant the credential is live, in
+                # the gap between `Popen` returning and that word being sent: the witness is stopped
+                # first (`started`), then the doomed word-send finds a dead pod (its socket closed),
+                # so the word never arrives. This is the window the fix closes.
+                def base_started() -> None:
+                    started()  # the kill: stop the witness, close the pod's socket
+                    with contextlib.suppress(OSError):
+                        about_to_exec()  # the doomed post-exec word-send, lost to the kill
+
+                kwargs = {"started": base_started}
+            try:
+                child = entry._start(
+                    argv, "", work, subprocess.DEVNULL, os.environ.copy(), **kwargs
+                )
+            except OSError:
+                # `exec` failed: the program never ran. Retract the seal (if any) exactly as `agent`
+                # does, synchronously; the witness is still polling (no kill), so it overwrites the
+                # record with no use. On the base there is no retraction word (and no seal was sent
+                # either), so the connection closes with none.
+                if hasattr(entry, "_aborted"):
+                    entry._aborted(handed, key)
+                else:
+                    entry._unlaunched(handed)
+                until = time.monotonic() + 10
+                while not entry._CARRY.get(str(work), {}).get("done") and time.monotonic() < until:
+                    time.sleep(0.01)
+            else:
+                child.wait(timeout=10)
+            return bool(entry._USED)
+        finally:
+            stop.set()
+            if handed is not None:
+                with contextlib.suppress(OSError):
+                    handed.conn.close()
+            watcher.join(timeout=10)
+            entry._USED.clear()
+            entry._CARRY.pop(str(work), None)
+            if before is None:
+                os.environ.pop(entry.RESULT_ENV, None)
+            else:
+                os.environ[entry.RESULT_ENV] = before
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            # Dispatch 1: the program execs (credential live), then the pod is killed the instant it
+            # is live. The use is recorded because it was durably sealed before exec.
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+            key = _start_key(w, name)
+            work = tmp_path / "1"
+            work.mkdir()
+            recorded = run_in_gap(brief, work, key, ["true"])
+            assert recorded, "a credential live before the kill must be recorded (SORTYARD-285)"
+
+            # Dispatch 2: the program's executable is missing: `exec` fails, the pod is not killed,
+            # the seal (if any) is retracted. No use is recorded (no false positive).
+            assert launcher.launch(stay(2)) is None
+            name2 = job_name(TENANT, "ITEM-1", 2)
+            brief2 = json.loads(w.cluster.get("configmap", name2)["data"][BRIEF_KEY])
+            key2 = _start_key(w, name2)
+            work2 = tmp_path / "2"
+            work2.mkdir()
+            not_recorded = run_in_gap(brief2, work2, key2, ["/nonexistent/sortyard-agent"])
+            assert not not_recorded, "a program that never ran records no use (R2)"
+
+
+@requires_postgres
 def test_case_8_a_job_its_deadline_ended_after_push_wrote_is_collected_before_it_is_deleted() -> (
     None
 ):
