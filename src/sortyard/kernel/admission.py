@@ -6,7 +6,9 @@ acceptance test, every `op:` or `field:` reference of its `feasibility` list (if
 names an operation of the API or a property of a packaged schema, the lane is known, names the
 item's project and base branch if it names any (`projects`, `bases`), and declares the item's
 repository and every need, every blocked_by link resolves to an item of the same tenant, and
-the risk tier is one the state table has limits for.
+the risk tier is one the state table has limits for. A spec carrying `runner: "platform"` also
+names its cases (a `cases` entry beginning `CASE`) and states what it will not do (a `cases`
+entry containing `OUT OF SCOPE`); a spec with any other runner, or none, is not asked to.
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
@@ -282,6 +284,34 @@ def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> 
     return reasons
 
 
+#: The runner whose specs must name their cases and their out-of-scope boundary.
+PLATFORM_RUNNER = "platform"
+
+
+def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
+    entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
+    states nothing out of scope (no `cases` entry containing `OUT OF SCOPE`). A spec with any
+    other runner, or none, gives none. Whether a case contradicts the out-of-scope list is a
+    planner judgment (sy-spec-stage), not checked here."""
+    if spec.get("runner") != PLATFORM_RUNNER:
+        return []
+    cases = spec.get("cases")
+    entries = [c for c in cases if isinstance(c, str)] if isinstance(cases, list) else []
+    reasons: list[str] = []
+    if not any(entry.startswith("CASE") for entry in entries):
+        reasons.append(
+            "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
+            " with no finite list of cases, like D2) is refused"
+        )
+    if not any("OUT OF SCOPE" in entry for entry in entries):
+        reasons.append(
+            "no-out-of-scope: a platform spec must state what it will not do"
+            " (an OUT OF SCOPE entry)"
+        )
+    return reasons
+
+
 def check(
     conn: Conn,
     lanes: Mapping[str, Lane],
@@ -306,6 +336,7 @@ def check(
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
     reasons.extend(spec_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
+    reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
