@@ -2407,6 +2407,183 @@ def test_a_policy_cannot_answer_no_progress_back_into_the_loop() -> None:
     assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
 
 
+def recheck_trace(*after: Reply, answers: Reply | None = None) -> tuple[Fakes, list[str]]:
+    """sy-recheck-needs-new-input: a red on head D, a fix that leaves D unchanged, the same red
+    on D, so no progress escalates; then an operator asks a recheck, and checking answers
+    `after`. The shipped policy decides, or one that always gives `answers`. Returns the fakes
+    and the item's states, run until it is escalated again or merged."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
+    script: dict[str, list[Reply]] = {
+        "checking": [on(D, red), on(D, red), *after],
+        "fixing": [{"outcome": "no-change", "detail": {"head": D}}],
+    }
+    fakes = Ruled(script=script) if answers is None else Fakes(script, [answers] * 8)
+
+    async def scenario() -> list[str]:
+        async with kernel(fakes) as k:
+            item = await k.start()
+            await k.idle_in(item, "escalated")
+            await send_request(
+                k.engine, item, request_id="r1", answer="recheck", reason="", by=OPERATOR
+            )
+            return await until(
+                lambda: asyncio.sleep(0, fakes.states()),
+                lambda states: states.count("escalated") == 2 or states[-1:] == ["merged"],
+                "escalated again or merged",
+            )
+
+    return fakes, asyncio.run(scenario())
+
+
+def test_a_recheck_with_no_new_head_goes_to_a_person_and_one_on_a_new_head_rechecks() -> None:
+    """A recheck asked when the head has not moved since the last failed check (still D, which
+    a fix already left unchanged) is not a fix round on the old failure: the checks are looked
+    at again, and their red on D takes the item to its decision, escalated to a person with the
+    reason no new head. A recheck after a new head (a rebase, say) re-checks it and the fix goes
+    on, as before."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
+    stale, states = recheck_trace(on(D, red))
+    assert states[-1] == "escalated"
+    assert len(stale.calls_for("fixing")) == 1  # no fix round on the old failure
+    asked = [(q["cause"], q["detail"].get("reason", "")) for q in stale.questions]
+    assert [cause for cause, _ in asked] == ["no-progress", "request", "no-progress"]
+    assert "no new head" not in asked[0][1]
+    assert asked[2][1].startswith("no new head") and D in asked[2][1]
+    assert [(a, s) for _, _, a, s in decided(stale)] == [
+        ("escalate", "escalation"),
+        ("recheck", "policy"),
+        ("escalate", "escalation"),
+    ]
+
+    moved, states = recheck_trace(on(NEW, red))
+    assert states[-1] == "merged"
+    fixes = moved.calls_for("fixing")
+    assert [c["detail"].get("head") for c in fixes] == [D, NEW]
+    assert [q["cause"] for q in moved.questions] == ["no-progress", "request"]
+
+
+def test_a_policy_cannot_answer_a_recheck_with_no_new_head_back_into_the_loop() -> None:
+    """The decision a recheck with no new head reaches is the version-8 no-progress one: a
+    policy that answers recheck to everything still has it go to a person, and no fix is
+    dispatched on the old head again."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
+    fakes, states = recheck_trace(on(D, red), answers={"answer": "recheck", "reverse": "r"})
+    assert states[-1] == "escalated"
+    assert len(fakes.calls_for("fixing")) == 1
+    stops = [d for d in decided(fakes) if d[1] == "no-progress"]
+    assert stops == [("checking", "no-progress", "escalate", "escalation")] * 2
+
+
+def shipped_recheck(
+    first: Reply, fixer: Reply, after: Reply, *, marked: bool = True, item: str = "ITEM-1"
+) -> tuple[Fakes, list[str]]:
+    """sy-recheck-needs-new-input on the shipped one-pass table, whose rules stop no round for
+    no progress: checking answers `first` (a red), fixing-checks answers `fixer` (it goes to a
+    decision a person answers), an operator asks a recheck, and checking answers `after`. A
+    request sent as before the change (`marked` False) is one a history recorded then. Returns
+    the fakes and the item's states, run until it is escalated again or merged."""
+    fakes = Ruled(script={"checking": [first, after], "fixing-checks": [fixer]})
+    table = shipped()
+
+    async def scenario() -> list[str]:
+        async with kernel(fakes, table) as k:
+            identifier = await k.start(item, table=table)
+            await k.idle_in(identifier, "escalated")
+            if marked:
+                await send_request(
+                    k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+                )
+            else:  # the request as requestItemChange sent it before the change
+                request = {"id": "r1", "answer": "recheck", "reason": "", "by": OPERATOR}
+                await k.engine.signal(
+                    identifier, INPUT_SIGNAL, {"kind": "request", "request": request}
+                )
+            return await until(
+                lambda: asyncio.sleep(0, fakes.states()),
+                lambda states: states.count("escalated") == 2 or states[-1:] == ["merged"],
+                "escalated again or merged",
+            )
+
+    return fakes, asyncio.run(scenario())
+
+
+UNIT = {"outcome": "red", "detail": {"finding": "checks failed: unit"}}
+INTEGRATION = {"outcome": "red", "detail": {"finding": "checks failed: integration"}}
+UNRELATED_FAILURE = {"outcome": "unrelated-failure", "detail": {"reason": "red on main too"}}
+STUCK_FIX = {"outcome": "stuck", "detail": {"head": D, "reason": "cannot reproduce"}}
+
+
+@pytest.mark.parametrize(
+    ("fixer", "after"),
+    [(UNRELATED_FAILURE, UNIT), (STUCK_FIX, UNIT), (STUCK_FIX, INTEGRATION)],
+    ids=["unrelated-same-check", "stuck-same-check", "stuck-other-check"],
+)
+def test_on_the_shipped_table_a_recheck_with_no_new_head_goes_to_a_person(
+    fixer: Reply, after: dict[str, Any]
+) -> None:
+    """On the shipped one-pass table (no progress rules on any state): a red on D, a fixer that
+    answers unrelated-failure or stuck (a person's decision), an operator's recheck, and the
+    checks red on D again, the same check or another: no second fix of D. The item goes to the
+    no-progress decision, escalated, with a reason naming no new head."""
+    fakes, states = shipped_recheck(on(D, UNIT), fixer, on(D, after))
+    assert states[-1] == "escalated"
+    assert len(fakes.calls_for("fixing-checks")) == 1
+    asked = fakes.questions[-1]
+    assert (asked["state"], asked["cause"], asked["outcome"]) == ("checking", "no-progress", "red")
+    assert asked["detail"]["reason"].startswith(f"no new head: a recheck was asked, but head {D}")
+    assert [d[1:] for d in decided(fakes)[-2:]] == [
+        ("request", "recheck", "policy"),
+        ("no-progress", "escalate", "escalation"),
+    ]
+    assert decided(fakes)[-1][0] == "checking"
+
+
+def test_on_the_shipped_table_a_recheck_on_a_new_head_fixes_it_as_before() -> None:
+    """A recheck after the head moved (a rebase, or a pipeline fix merged): the red on the new
+    head is fixed, as before."""
+    fakes, states = shipped_recheck(on(D, UNIT), UNRELATED_FAILURE, on(NEW, UNIT))
+    assert states[-1] == "merged"
+    assert [c["detail"].get("head") for c in fakes.calls_for("fixing-checks")] == [D, NEW]
+    assert "no-progress" not in [q["cause"] for q in fakes.questions]
+
+
+def test_a_recheck_recorded_before_the_change_replays_as_it_ran() -> None:
+    """A recheck request without the mark (one an item's history recorded before this change)
+    takes the path it took then: the red on the same head is fixed again, so a workflow whose
+    history holds that fix replays under the new code (the same activity at the same place)."""
+    fakes, states = shipped_recheck(on(D, UNIT), UNRELATED_FAILURE, on(D, UNIT), marked=False)
+    assert states[-1] == "merged"
+    assert [c["detail"].get("head") for c in fakes.calls_for("fixing-checks")] == [D, D]
+    assert "no-progress" not in [q["cause"] for q in fakes.questions]
+
+
+def test_a_recheck_whose_checks_pass_on_the_same_head_goes_on_to_review_and_merges() -> None:
+    """A recheck holds only a failed check to a new head: one asked while a review runs, whose
+    checks come back green on the same head (after an earlier red on it), goes on to the review
+    and merges; no decision is escalated and no reason cites a failed check."""
+    red = on(D, UNIT)
+    fakes = Ruled(
+        script={
+            "checking": [red, green(D), green(D)],
+            "fixing": [{"outcome": "no-change", "detail": {"head": D}}],
+            "reviewing": [SILENT, {"outcome": "approved", "detail": {"head": D}}],
+        }
+    )
+
+    async def scenario() -> str:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "reviewing")
+            await send_request(
+                k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+            )
+            return str((await k.result(identifier))["state"])
+
+    assert asyncio.run(scenario()) == "merged"
+    assert [q["cause"] for q in fakes.questions] == ["request"]
+    assert len(fakes.calls_for("checking")) == 3 and len(fakes.calls_for("fixing")) == 1
+
+
 def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() -> None:
     """Progress is not stopped: a review that moved, then a new head from checking, is reviewed;
     and an item started on version 7 runs the traces as before (no decision)."""

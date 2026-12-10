@@ -180,14 +180,13 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     runtime = kernel.assemble(settings)
     assert sorted(runtime.owners) == TABLE_OWNERS
     runtime.register(Registry())  # nothing missing
-    # Three owners have no look: the capability-checker and the dependency-planner answer in
-    # their own step, every time, and a person's answer comes as a decision request, which is
-    # not observed (SY-V3-CHURN-BOUNDED).
+    # The capability checker and dependency planner answer in their own steps.
+    # The person observer only watches for an externally merged pull request.
     assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == [
         "capability-checker",
         "dependency-planner",
-        "person",
     ]
+    assert runtime.owners["person"]({"state": "merging"}) is None
     for owner in SHIPPED_OWNERS:
         without = {name: fn for name, fn in runtime.owners.items() if name != owner}
         with pytest.raises(ValueError) as refused:

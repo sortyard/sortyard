@@ -55,7 +55,9 @@ Three things happen here that no single adapter owns:
   names a pushed head, a failed result's too, and its report, as the worker's service account.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
-  owner dispatches nothing: a person answers with a decision request. On a table of version 3
+  owner dispatches nothing. Only a person-owned merging stay is polled for an external GitHub
+  merge of its checked head; it never makes the merge. Other person stays take decision requests.
+  On a table of version 3
   (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
   queued item can be dispatched; an answer takes it back through the scheduler.
 """
@@ -123,6 +125,7 @@ from sortyard.lane.github import (
     Target,
     base_green,
     branch_of,
+    observe_external_merge,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
@@ -426,6 +429,15 @@ def build(
 
         return looked
 
+    def manual_merge(stay: Payload) -> Payload | None:
+        if stay["state"] != "merging":
+            return None
+        tenant, item = str(stay["tenant"]), str(stay["item"])
+        head = (stay.get("detail") or {}).get("head")
+        if not isinstance(head, str) or (checked := items.last_green_check(tenant, item)) is None:
+            return None
+        return observe_external_merge(github, target(tenant, item), branch_of(item), head, checked)
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
@@ -437,6 +449,7 @@ def build(
             lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),
         MERGE_OWNER: collecting(lambda stay: reopened(merge, stay)),
+        PERSON_OWNER: manual_merge,
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,

@@ -2,9 +2,13 @@
 
 A machine check before anything is created: the id can be part of a branch name, the project
 (and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test, the lane is known, names the item's project and base branch if it names any
-(`projects`, `bases`), and declares the item's repository and every need, every blocked_by link
-resolves to an item of the same tenant, and the risk tier is one the state table has limits for.
+acceptance test, every `op:` or `field:` reference of its `feasibility` list (if it has one)
+names an operation of the API or a property of a packaged schema, the lane is known, names the
+item's project and base branch if it names any (`projects`, `bases`), and declares the item's
+repository and every need, every blocked_by link resolves to an item of the same tenant, and
+the risk tier is one the state table has limits for. A spec carrying `runner: "platform"` also
+names its cases (a `cases` entry beginning `CASE`) and states what it will not do (a `cases`
+entry containing `OUT OF SCOPE`); a spec with any other runner, or none, is not asked to.
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
@@ -19,9 +23,13 @@ inside the same transaction, so an item is never stored without one being starte
 
 from __future__ import annotations
 
+import ast
+import functools
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import resources
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -141,8 +149,175 @@ def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+#: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a
+#: packaged schema, or something the item adds itself (never checked).
+FEASIBILITY_KINDS = ("op", "field", "adds")
+
+
+@dataclass(frozen=True)
+class Known:
+    """What a `feasibility` reference may name: the API's operation ids and every
+    `<SchemaName>.<property>` of a schema bundle. `shipped_known()` is the package's own."""
+
+    operations: frozenset[str] = frozenset()
+    fields: frozenset[str] = frozenset()
+
+
+def _operation_ids(source: str) -> frozenset[str]:
+    """The operation ids sortyard/api/permissions.py declares: the first argument of each of
+    its `Operation(...)` and `_op(...)` calls. Read as data, since the kernel imports no code
+    of sortyard.api (SY-DEC-010); tests/test_admission.py holds it equal to OPERATIONS."""
+    return frozenset(
+        node.args[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"Operation", "_op"}
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    )
+
+
+def _schema_fields(docs: Mapping[str, Any]) -> frozenset[str]:
+    """Every `<SchemaName>.<property>` of a bundle of schemas by URI (models/schemas.json). A
+    schema is named by its title (`Task`) and by its file's stem (`task`); a definition under
+    `$defs` by its key. A schema's properties include those its `allOf` takes in, inline or by
+    `$ref` into the bundle."""
+
+    def target(uri: str, ref: str) -> tuple[str, Any]:
+        doc_part, _, pointer = ref.partition("#")
+        base = uri.rsplit("/", 1)[0] + "/" + doc_part if doc_part else uri
+        node: Any = docs.get(base)
+        for step in (s for s in pointer.split("/") if s):
+            node = node.get(step) if isinstance(node, Mapping) else None
+        return base, node
+
+    def properties(uri: str, node: Any, seen: frozenset[int] = frozenset()) -> set[str]:
+        if not isinstance(node, Mapping) or id(node) in seen:
+            return set()
+        seen = seen | {id(node)}
+        own = node.get("properties")
+        found = set(own) if isinstance(own, Mapping) else set()
+        if isinstance(node.get("$ref"), str):
+            found |= properties(*target(uri, node["$ref"]), seen)
+        for part in node.get("allOf") or ():
+            found |= properties(uri, part, seen)
+        return found
+
+    named: set[str] = set()
+    for uri, doc in docs.items():
+        if not isinstance(doc, Mapping):
+            continue
+        stem = uri.rsplit("/", 1)[-1].removesuffix(".schema.json")
+        own = properties(uri, doc)
+        for name in {stem, doc.get("title")} - {None}:
+            named |= {f"{name}.{prop}" for prop in own}
+        for key, node in (doc.get("$defs") or {}).items():
+            named |= {f"{key}.{prop}" for prop in properties(uri, node)}
+    return frozenset(named)
+
+
+@functools.cache
+def shipped_known() -> Known:
+    """The catalogs this package ships: the operations of sortyard/api/permissions.py
+    (permissions.OPERATIONS) and the properties of the packaged models/schemas.json. Every
+    entry point resolves against these unless its caller gives others."""
+    package = resources.files("sortyard")
+    return Known(
+        _operation_ids(package.joinpath("api", "permissions.py").read_text()),
+        _schema_fields(json.loads(package.joinpath("models", "schemas.json").read_text())),
+    )
+
+
+def _reference(entry: Any) -> tuple[str, str, str] | None:
+    """An entry's (kind, ref, as submitted): a string `<kind>:<ref>` or a mapping {kind, ref}.
+    Nothing is trimmed: the kind must be one known exactly and the ref is matched exactly as
+    declared. None when it is neither, its kind is not one known, or its ref is empty."""
+    if isinstance(entry, str):
+        kind, colon, ref = entry.partition(":")
+        if not colon:
+            return None
+        submitted = entry
+    elif isinstance(entry, Mapping) and set(entry) == {"kind", "ref"}:
+        kind, ref = entry["kind"], entry["ref"]
+        if not isinstance(kind, str) or not isinstance(ref, str):
+            return None
+        submitted = f"{kind}:{ref}"
+    else:
+        return None
+    return (kind, ref, submitted) if kind in FEASIBILITY_KINDS and ref else None
+
+
+def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> list[str]:
+    """Every reason a spec's `feasibility` list does not hold: an `op:` reference that is no
+    operation in permissions.OPERATIONS, a `field:` reference that is no property in the
+    packaged models/schemas.json, or a value that is not a list of references. A spec with no
+    `feasibility` key gives none; an `adds:` reference is never checked. `known` defaults to
+    the shipped catalogs (`shipped_known`)."""
+    if "feasibility" not in spec:
+        return []
+    listed = spec["feasibility"]
+    if not isinstance(listed, list):
+        return [
+            "bad-feasibility: the spec's feasibility is not a list of references"
+            f" ({', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)})"
+        ]
+    known = shipped_known() if known is None else known
+    reasons: list[str] = []
+    for place, entry in enumerate(listed):
+        found = _reference(entry)
+        if found is None:
+            reasons.append(
+                f"bad-feasibility: entry {place} ({entry!r}) is not a reference of kind"
+                f" {', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)}"
+            )
+            continue
+        kind, ref, submitted = found
+        if (kind == "op" and ref not in known.operations) or (
+            kind == "field" and ref not in known.fields
+        ):
+            reasons.append(
+                f"infeasible-ref: {submitted} is not an operation in permissions.OPERATIONS"
+                " or a field in models/schemas.json"
+            )
+    return reasons
+
+
+#: The runner whose specs must name their cases and their out-of-scope boundary.
+PLATFORM_RUNNER = "platform"
+
+
+def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
+    entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
+    states nothing out of scope (no `cases` entry containing `OUT OF SCOPE`). A spec with any
+    other runner, or none, gives none. Whether a case contradicts the out-of-scope list is a
+    planner judgment (sy-spec-stage), not checked here."""
+    if spec.get("runner") != PLATFORM_RUNNER:
+        return []
+    cases = spec.get("cases")
+    entries = [c for c in cases if isinstance(c, str)] if isinstance(cases, list) else []
+    reasons: list[str] = []
+    if not any(entry.startswith("CASE") for entry in entries):
+        reasons.append(
+            "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
+            " with no finite list of cases, like D2) is refused"
+        )
+    if not any("OUT OF SCOPE" in entry for entry in entries):
+        reasons.append(
+            "no-out-of-scope: a platform spec must state what it will not do"
+            " (an OUT OF SCOPE entry)"
+        )
+    return reasons
+
+
 def check(
-    conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
+    conn: Conn,
+    lanes: Mapping[str, Lane],
+    asked: Admission,
+    table: StateTable | None = None,
+    known: Known | None = None,
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can."""
     reasons: list[str] = []
@@ -160,6 +335,8 @@ def check(
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
     reasons.extend(spec_reasons(asked.spec))
+    reasons.extend(feasibility_reasons(asked.spec, known))
+    reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
@@ -190,11 +367,11 @@ def check(
             except CapabilityError as error:
                 if not (asks and place and error.rule == "undeclared-need"):
                     reasons.append(str(error))
-    known = conn.execute(
+    items = conn.execute(
         "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
         (asked.tenant, list(asked.blocked_by)),
     ).fetchall()
-    found = {row[0] for row in known} - {asked.item}
+    found = {row[0] for row in items} - {asked.item}
     reasons += [
         f"unresolved-link: blocked_by {link!r} is not an item it can wait on"
         for link in asked.blocked_by
@@ -219,6 +396,7 @@ def admit(
     asked: Admission,
     table: StateTable | None = None,
     pinned: Pinned | None = None,
+    known: Known | None = None,
 ) -> bool:
     """Create the item, its links and its spec; true when created, false when the same item
     was admitted before. `Refused` when it fails the check, `Different` when it differs from
@@ -226,6 +404,8 @@ def admit(
 
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it. `pinned` is written with the spec: the definitions the item runs under.
+    `known` is what the spec's `feasibility` references are resolved against: by default
+    the shipped catalogs (`shipped_known`).
     """
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
@@ -273,7 +453,7 @@ def admit(
             )
         return False
     # A new item is checked against what it is admitted with now: the table it will run on.
-    reasons = check(conn, lanes, asked, table)
+    reasons = check(conn, lanes, asked, table, known)
     if reasons:
         raise Refused(reasons)
     if asked.scope is not None and not scoped:  # a scope it cannot record is not dropped
