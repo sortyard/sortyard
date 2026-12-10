@@ -7177,3 +7177,41 @@ a build entry settles is listed as its open points; this record does not settle 
   - The merge adapter reads the commit the item's last review gave its verdict on from the item's record (`Items.reviewed_commit`: the head of the stay a reviewing stay left for with the outcome approved or findings, as the ledger recorded it), not from the stay. It merges only that commit, or that commit with merges of the base alone on top, and the merge records it (`reviewed` on the merged stay).
   - Anything else is `unreviewed` (the shipped table: merging → reviewing), naming the reviewed commit as `since`. That review is told to review only the diff since, and gives a full verdict, never a verify round: its findings are the record from there. One review per new diff.
   - A table whose merging does not take `unreviewed` keeps reading the stay's head, as before (an adopted older table: the estate's scopes follow the shipped default).
+
+## SY-DEC-044 — The estate worker image (ghcr.io/noncelogic/walwarden-worker) is built for every worker-touching pin, by a workflow the follower dispatches (2026-12-10; the original SY-DEC-032 number collided with the product-errors record on main)
+
+- **Context:** the on-prem install follows sortyard main through estate-gitops' follower
+  (`sortyard-onprem/follower.py`, README "Following main"). A pin whose range changed
+  `src/sortyard/services/worker.py` was held: someone rebuilt `ghcr.io/sortyard/walwarden-worker`
+  with `sortyard-worker/build.sh` on the new sortyard image, edited the digest in by hand and
+  merged, so every worker-touching merge waited on a person. The coordinator asked for this to be
+  removed with no new gate (origin: harness, 2026-12-03).
+- **Choice:**
+  - estate-gitops `.github/workflows/worker-image.yml` builds `sortyard-worker/` on a given
+    sortyard image by digest (`workflow_dispatch` inputs `base`, `sortyard_commit`; a push to main
+    under `sortyard-worker/**` builds on the pinned image) and pushes
+    `ghcr.io/noncelogic/walwarden-worker:<sortyard commit>-<estate commit, 12>` with the run's own
+    `GITHUB_TOKEN`. The image is labelled with its base's digest and the estate commit it built,
+    and stays public (pulled with no credential, no pull secret).
+  - When the worker entry point changed, the follower finds the run for that commit **on that
+    base** (its run name carries both, so a republish on a new image builds again), or dispatches
+    it with an installation token of `actions: write` alone. It waits up to 10 minutes and reads
+    the image by the run's tag. It checks the manifest's sha256, both labels and an anonymous
+    pull, then pins the worker with the rest (`source.yaml` `worker`, the lane files,
+    `follower.yaml`) with no hold.
+  - A build that failed, has not finished or does not check out keeps the hold, with the run's
+    link and reason. The pull request's title and body are written again on every run from that
+    run's facts, so nothing pins a stale worker and a cleared hold is never left standing.
+- **Credential:** the workflow pushes with its own `GITHUB_TOKEN`. The image is
+  `ghcr.io/noncelogic/walwarden-worker` — the **same organisation** as the pushing repository
+  (`noncelogic/estate-gitops`), so the run's `GITHUB_TOKEN` creates and pushes the package and is
+  granted admin on it with no further step. No personal token is stored. The earlier target
+  `sortyard/walwarden-worker` needed estate-gitops granted Write across organisations ("Manage
+  Actions access"), which **GitHub does not offer** — the picker lists only sortyard-org
+  repositories, so no owner click can grant it (verified 2026-12-10). Moving the image into
+  `noncelogic` removes that cross-organisation grant entirely. The one-time step that remains is
+  the same for any new GHCR package: an admin of the **noncelogic** organisation sets the package
+  public once (GHCR makes new packages private; container-package visibility has no REST API) so
+  the cluster pulls it with no credential.
+- **To reverse:** remove the dispatch from the follower; it holds worker-touching pins again,
+  and the workflow can stay for builds by hand.
