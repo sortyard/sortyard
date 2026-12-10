@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from typing import Any
 
 import psycopg
 import psycopg.conninfo
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, handlers
@@ -28,6 +30,7 @@ from sortyard.engine import WorkflowNotFound
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
@@ -35,7 +38,7 @@ from sortyard.services.claude_signin import CHANNEL, ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster, add_credential_secrets
-from tests.pg import fresh_database
+from tests.pg import migrated_database
 
 WS = "ws-a"
 OTHER_WS = "ws-b"
@@ -330,11 +333,14 @@ class FakeStarts:
 
     def __init__(self) -> None:
         self.started: list[tuple[str, str, str]] = []
+        #: The state table each item was started on, by item id.
+        self.tables: dict[str, StateTable] = {}
 
-    def __call__(self, tenant: str, item: str, risk_tier: str) -> None:
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
         if (tenant, item) in {started[:2] for started in self.started}:
             raise ValueError(f"workflow id {workflow_id(tenant, item)!r} is already used")
         self.started.append((tenant, item, risk_tier))
+        self.tables[item] = table
 
 
 def example_kernel() -> handlers.Kernel:
@@ -352,6 +358,8 @@ class Api:
     cluster: FakeCluster | None = None
     #: The Codex issuer's fake the service's sign-in calls.
     codex: FakeCodex | None = None
+    #: The workflow engine's signal fake, when the service runs on the default one.
+    signals: FakeSignals | None = None
 
     def call(
         self,
@@ -380,7 +388,7 @@ class Api:
             status, headers = err.code, dict(err.headers)
         answer = Response(status, json.loads(raw) if raw else None, headers)
         if role and token is None and path == "/v1/session/renew" and status == 201:
-            self.tokens[role] = answer.body["token"]  # the renewed token replaces the revoked one
+            self.tokens[role] = answer.body["token"]  # track the fresh token (SY-DEC-035)
         return answer
 
     def ws(self, method: str, rest: str, role: str | None = None, body: Any = None) -> Response:
@@ -408,12 +416,64 @@ class Api:
         )
 
 
+class _Kept(psycopg.Connection[Any]):
+    """A connection that, leaving its `with` block, ends its transaction as psycopg's does
+    (commit, or roll back on an error) and goes back to its pool instead of closing."""
+
+    pool: queue.SimpleQueue[_Kept]
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self.closed:
+            return
+        try:
+            if exc_type:
+                self.rollback()
+            else:
+                self.commit()
+        except psycopg.Error:
+            self.close()
+            raise
+        if self.info.transaction_status == TransactionStatus.IDLE:
+            self.pool.put(self)
+        else:
+            self.close()
+
+
+class _Pool:
+    """The service's connections in these tests: kept open between requests, so a request
+    does not pay for a new Postgres session (the service as deployed opens one per request;
+    no handler keeps session state: its locks are transaction-scoped)."""
+
+    def __init__(self, conninfo: str) -> None:
+        self.conninfo = conninfo
+        self.idle: queue.SimpleQueue[_Kept] = queue.SimpleQueue()
+        self.made: list[_Kept] = []
+
+    def __call__(self) -> psycopg.Connection[Any]:
+        while True:
+            try:
+                conn = self.idle.get_nowait()
+            except queue.Empty:
+                break
+            if not conn.closed:
+                return conn
+        conn = _Kept.connect(self.conninfo)
+        conn.pool = self.idle
+        self.made.append(conn)
+        return conn
+
+    def close(self) -> None:
+        for conn in self.made:
+            conn.close()
+
+
 def running_api(
     signal_item: Any = None,
     kernel: handlers.Kernel | bool | None = True,
     credentials: bool = True,
     credential_workspace: str | None = WS,
     claude: bool = True,
+    sign_in: Any = None,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -425,17 +485,18 @@ def running_api(
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
     The Codex issuer is its strict fake (`Api.codex`). `claude`: the Claude sign-in channel
     Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
-    sign-in image is configured.
+    sign-in image is configured. `sign_in`: browser sign-in (a `sortyard.api.signin.SignIn`);
+    None leaves it off.
     """
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
         with psycopg.connect(conninfo, autocommit=True) as conn:
             for table, doc in seed_rows():
                 conn.execute(f"INSERT INTO sortyard.{table} (doc) VALUES (%s)", [Jsonb(doc)])
             tokens = {
-                role: auth.issue_operator_token(conn, rb["id"]).token
+                # An operator token is a break-glass credential and names the accountable human
+                # it is issued for (SY-DEC-028 (4).3): the harness names the test operator.
+                role: auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
                 for role, rb in OPERATOR_BINDINGS.items()
             }
         connect = functools.partial(psycopg.connect, conninfo)
@@ -459,18 +520,28 @@ def running_api(
         codex = FakeCodex().__enter__()
         if claude:
             cluster.add_secret(CHANNEL, {})
+        pool = _Pool(conninfo)
         server = api.make_server(
             config,
-            connect=connect,
+            connect=pool,
             signal_item=signals,
             kernel=door,
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
             claude=ApiChannel(client) if claude else None,
+            sign_in=sign_in,
         )
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A short poll: shutdown waits for the loop's next look, half a second by default.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         handle = Api(
-            f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
+            f"http://127.0.0.1:{server.server_address[1]}",
+            conninfo,
+            tokens,
+            cluster,
+            codex,
+            signals if isinstance(signals, FakeSignals) else None,
         )
         try:
             for role, scope in AGENT_SCOPE.items():
@@ -481,5 +552,6 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
+            pool.close()
             codex.__exit__(None, None, None)
             cluster.__exit__(None, None, None)

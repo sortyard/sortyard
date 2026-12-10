@@ -259,7 +259,7 @@ describe("hostile values the console does not link", () => {
     ok.unmount();
     const cases: Json[] = [
       { label: "go", route: "/nowhere" },
-      { label: "go", route: "/overview/{id}", params: [{ name: "id", value: "x" }] },
+      { label: "go", route: "/items/{id}", params: [{ name: "other", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }, { name: "id", value: "y" }] },
       { label: "go", route: "/overview", params: [{ name: "bad-name", value: "x" }] },
@@ -283,6 +283,18 @@ describe("hostile values the console does not link", () => {
       expect(r.container.textContent).toContain("go");
       r.unmount();
     }
+  });
+  test("a param bound to a number or boolean is no link, as a literal one is not; a bound string links", () => {
+    const props = { label: "go", route: "/items/{id}", params: [{ name: "id", value: { "@path": "/v" } }] };
+    for (const v of [123, true, null]) {
+      const r = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v })} />);
+      expect(r.container.querySelector("a, [href]"), JSON.stringify(v)).toBeNull();
+      expect(r.container.textContent).toContain("go");
+      r.unmount();
+    }
+    const ok = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v: "123" })} />);
+    expect(ok.container.querySelector("a")!.getAttribute("href")).toBe("#/items/123");
+    ok.unmount();
   });
 });
 
@@ -534,11 +546,11 @@ test("a binding to /constructor renders nothing from it and keeps every sibling,
   }
 });
 
-// Table cells: hostile row values in every column kind (text, link, state, count, age) are text,
+// Table cells: hostile row values in every column kind (text, link, state, count, age, list) are text,
 // checked per kind, and each cell's DOM structure equals that of a benign value's.
 describe("Table cells", () => {
   const entry = REGISTRY.find((e) => e.name === "Table")!;
-  const KINDS = ["text", "link", "state", "count", "age"];
+  const KINDS = ["text", "link", "state", "count", "age", "list"];
   // Tags and attribute names of an element tree, with every text node dropped.
   const skeleton = (el: Element): string =>
     `<${el.tagName.toLowerCase()} ${el.getAttributeNames().sort().join(",")}>${Array.from(el.children).map(skeleton).join("")}</>`;

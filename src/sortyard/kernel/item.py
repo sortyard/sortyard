@@ -27,11 +27,32 @@ an item from spinning between rounds with no timer, or churning between rounds f
   named need: "a different answer". That is a stop on evidence of repetition, not on a count.
 - The table's own answer is given to a question (state, cause, outcome, action) once in the
   item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
-  counted since a person last decided) or one from the wait on a different answer: those get
-  the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
+  counted since a person last decided, up to table version 6), to a fixer's `stuck` (from
+  version 7, where nothing counts rounds: SY-DEC-034) or to one from the wait on a different
+  answer: those get the `on-repeat` answer too, which in the shipped table is a person's
+  (SY-V3-CHURN-BOUNDED).
+- From version 8 a round that changed nothing is evidence of no progress (I102, SY-DEC-034,
+  amended 2026-12-05): an outcome that would send the item to fixing or reviewing on a head
+  (and, for a fix, with a finding) it went there with since its last decision, or to a fix on
+  a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
+  and the reason. That is always escalated, whatever answers it: a person is asked. Nothing is
+  counted; the same work on the same head is not done twice. A recheck request is not new work
+  either (sy-recheck-needs-new-input): when the check it asks for fails on the head the last
+  failed check was on, whatever check fails, the item goes to that same decision (cause
+  `no-progress`, always a person's) with a reason naming no new head, never to a fix of the old
+  failure; a recheck on a new head, or one whose check passes, goes on as before. Only a request
+  marked `needs_new_head` (sent so from this change on) is held to it, so an item whose recheck
+  was recorded before replays as it ran.
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
   record step does), so an answer that sends the item back to work goes to the queue first and
   on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
+
+From rules level 9 (SY-DEC-040, amended 2026-12-06) each rule below that the code held by table
+version is a key of the table, read through `Rules` (`rules_of`): which state is the review and
+which finding kinds block its verify round, which owner is probed at its limit, which call
+carries the rounds, which states a round of no progress stops, which stays give the slot back,
+and which questions the table never answers itself. Up to level 8 `rules_of` returns the rules as
+the code held them, so an item replays on exactly what it ran on.
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -43,19 +64,27 @@ kept. A request is applied once, however many times it is delivered.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
+from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
+    ASKED,
+    FIX,
     ORIGIN,
+    PLANNER_OWNER,
+    RULES_IN_TABLE,
     Default,
     State,
     StateTable,
     from_record,
     parse_duration,
+    planned_queue,
     shipped,
     to_record,
 )
@@ -185,8 +214,10 @@ async def send_outcome(
     outcome: str,
     detail: Payload | None = None,
     dispatch: int | None = None,
+    job_ended: bool = False,
 ) -> None:
-    """Report an owner's outcome for the state the item is in.
+    """Report an owner's outcome for the state the item is in. `job_ended`: it was read from a
+    worker Job that has ended, so one the state does not take ends the stay (JOB_ENDED).
 
     An outcome for another state is ignored, and so is one that arrived before the item
     entered the state. Pass the `dispatch` number the owner was called with to have a late
@@ -201,6 +232,7 @@ async def send_outcome(
             "dispatch": dispatch,
             "outcome": outcome,
             "detail": dict(detail or {}),
+            **({JOB_ENDED: True} if job_ended else {}),
         },
     )
 
@@ -218,7 +250,14 @@ async def send_request(
         INPUT_SIGNAL,
         {
             "kind": "request",
-            "request": {"id": request_id, "answer": answer, "reason": reason, "by": dict(by)},
+            "request": {
+                "id": request_id,
+                "answer": answer,
+                "reason": reason,
+                "by": dict(by),
+                # A recheck is held to a new head (sy-recheck-needs-new-input).
+                **({NEW_HEAD: True} if answer == RECHECK else {}),
+            },
         },
     )
 
@@ -265,12 +304,21 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
     return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
 
 
-def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], Any]:
+def _verified(
+    recorded: list[Any], detail: Payload, kinds: tuple[str, ...] = ("security", "data-loss")
+) -> tuple[tuple[str, Any], Any]:
     """A verify round's outcome, judged here (SY-DEC-024): approved only when `fixed` has a "1"
     for each recorded finding, in their order, and no `new` finding is security or data loss;
     such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
     fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
-    blocking = [found for found in new if found.get("kind") in BLOCKING]
+    # The worker's overflow slot (findings that block, left out for room) blocks whatever kind
+    # it is marked: a worker that packs by other kinds than the table's still marks one.
+    over = int(detail.get("dropped") or 0) > 0
+    blocking = [
+        found
+        for found in new
+        if found.get("kind") in kinds or (over and found.get("key") == OVERFLOW_KEY)
+    ]
     keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
     fresh = [found for found in blocking if found["key"] not in keys]
     unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
@@ -283,11 +331,227 @@ def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], An
 
 
 CHECKING, REVIEWING = "checking", "reviewing"
+EXECUTOR = "executor"
+OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
+OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
+RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
+# The head to merge is not the commit the item's last review saw, nor that commit with only merges
+# of the base on top (trust T2): the commits since go to a review of their own diff.
+UNREVIEWED = "unreviewed"
+# A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
+# fix-diff-review): a person decides; never a second fix round.
+UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail carries
+# A review whose whole result (every finding) could not be read back from the Job's kept log
+# (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
+RESULT_UNREADABLE = "result-unreadable"
+UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
+# The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
+# the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
+# and the base's output a red-on-base wait records. Each is stored nested under an `output` key
+# (`{"check_log": {"output": ...}}`), which every release's listItemRuns filter withholds at any
+# depth, so a rollback to an earlier release (to fee0fc9, the floor) serves none of it. Records
+# 358f800 wrote hold them flat under the older keys, which `log_of` reads as well.
+CHECK_LOG, FIXER_LOG, BASE_LOG = "check_log", "fixer_log", "base_log"
+FLAT_LOGS = {CHECK_LOG: "check_output", FIXER_LOG: "fixer_output", BASE_LOG: "base_output"}
+
+
+def logged(output: Any) -> dict[str, Any]:
+    """A raw log as a detail stores it: under an `output` key (sy-ci-logs-withheld)."""
+    return {"output": output}
+
+
+def log_of(detail: Any, key: str) -> Any:
+    """The raw log `detail` holds under `key` (`CHECK_LOG`, `FIXER_LOG`, `BASE_LOG`), nested as
+    `logged` writes it or flat under the key 358f800 wrote; None when it holds none."""
+    if not isinstance(detail, Mapping):
+        return None
+    held = detail.get(key)
+    if isinstance(held, Mapping) and "output" in held:
+        return held["output"]
+    return detail.get(FLAT_LOGS[key])
+
+
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
+RUNNING = "running"  # its answer when a run is in progress: not late (a `running` table)
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
+# An owner's report that its work ended with no outcome the state can use (a worker Job that
+# ended, failed or with a result that could not be read): the stay ends now, and the table's
+# default (a retry, then the decision) applies at once instead of after the whole limit. Only
+# an observer that knows the work has ended sends it; a history without one
+# replays unchanged.
+ENDED = "@ended"
+# Set on an outcome input read from a Job that has ended: one the state does not take
+# then ends the stay as ENDED (route failure) instead of being passed over until the limit.
+JOB_ENDED = "job_ended"
+FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `then`
+# A need the lane file does not declare (G3): the planning stage's outcome that asks a person.
+UNKNOWN_NEED = "unknown-need"
+# The answers to it by which the item goes on without the need: the planning stage is told so.
+SETTLING = ("proceed", "re-scope")
+# The answer to it by which a person asks for a lane-file change: the planning stage is told
+# the ids of the gap items that answer's wait opened or joined, so it waits on those while they
+# are open, and on no other gap item (a probe's or a build's, of the same need too).
+ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+RECHECK = "recheck"  # a request for the checks again: new work only on a new head
+NEW_HEAD = "needs_new_head"  # marks a recheck request held to that (an older one is not)
+CI_OWNER, NEED_OWNER = "ci-adapter", "need"  # the owners of a check stay and of a wait
+# The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
+# round, how many rounds are kept, and the characters kept of the finding and output after one.
+ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
+# A round's head is a commit id the worker read back (40 hex digits, or 64 in a sha256
+# repository) and no longer: what an owner or a signal puts in a detail is not taken at
+# the length it arrives with, because the rounds ride in every later fix's brief.
+HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
+# The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
+PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+
+
+@dataclass(frozen=True)
+class Rules:
+    """The rules the workflow applies to a table, by state name.
+
+    Up to rules level 8 they are the ones this module held in code, each from the table version
+    that brought it, so an item replays on exactly the rules it ran on. From level 9 (SY-DEC-040,
+    amended 2026-12-06) every one is read from the table (`State.review`, `probe`, `history`,
+    `progress`, `release`, `not_by_table`, `always_person`; the table's `[history]`)."""
+
+    bounded: bool  # the table's own answer is given once, then a person is asked
+    via_queue: bool  # work after a slot was given back goes through the queue first
+    releases: frozenset[str]  # states whose stay gives the lane slot back
+    review: Mapping[str, tuple[str, ...]]  # review states, and the finding kinds that block
+    probe: frozenset[str]  # states whose owner is asked once at the limit
+    history_to: frozenset[str]  # states whose owner call carries the item's rounds
+    rounds: tuple[str, ...]  # outcomes that end a round
+    keep: int  # rounds kept
+    said: int  # characters kept of what a round said
+    progress: frozenset[str]  # states a round of no progress stops
+    # By the state a head may not come back to: the outcomes that leave the head unchanged.
+    unchanged_by: Mapping[str, frozenset[str]]
+    # By decision state: the causes and outcomes its table answer is never given to, and the
+    # causes a person answers whatever answers first.
+    never_causes: Mapping[str, frozenset[str]]
+    never_outcomes: Mapping[str, frozenset[str]]
+    always_person: Mapping[str, frozenset[str]]
+
+
+def rules_of(table: StateTable) -> Rules:
+    states, v = table.states.values(), table.version
+    deciders = [s.name for s in states if s.decision]
+    if v < RULES_IN_TABLE:
+        return Rules(
+            bounded=v > 1,
+            via_queue=v > 2,
+            releases=frozenset(s.name for s in states if s.owner == PERSON_OWNER),
+            review={REVIEWING: BLOCKING} if v > 3 else {},
+            probe=frozenset({CHECKING}) if v > 4 else frozenset(),
+            history_to=frozenset({"fixing"}) if v > 6 else frozenset(),
+            rounds=ROUNDS,
+            keep=KEPT,
+            said=SAID,
+            progress=frozenset(PROGRESS) if v > 7 else frozenset(),
+            unchanged_by={"fixing": frozenset({"no-change"})} if v > 7 else {},
+            never_causes={d: frozenset({"rounds", NO_PROGRESS}) for d in deciders},
+            never_outcomes={d: frozenset({"stuck"}) for d in deciders},
+            always_person={d: frozenset({NO_PROGRESS}) for d in deciders},
+        )
+    history = table.history or {}
+    deciding = [s for s in states if s.decision]
+    return Rules(
+        bounded=True,
+        via_queue=True,
+        releases=frozenset(s.name for s in states if s.release),
+        review={s.name: s.review for s in states if s.review is not None},
+        probe=frozenset(s.name for s in states if s.probe),
+        history_to=frozenset(s.name for s in states if s.history),
+        rounds=tuple(history.get("rounds", ())),
+        keep=int(history.get("keep", 1)),
+        said=int(history.get("said", 1)),
+        progress=frozenset(s.name for s in states if s.progress),
+        unchanged_by={s.name: frozenset(s.unchanged_by) for s in states if s.unchanged_by},
+        never_causes={s.name: frozenset(s.not_by_table.get("causes", ())) for s in deciding},
+        never_outcomes={s.name: frozenset(s.not_by_table.get("outcomes", ())) for s in deciding},
+        always_person={s.name: frozenset(s.always_person) for s in deciding},
+    )
+
+
+def _extended(state: State, began: datetime, deadline: datetime, now: datetime) -> datetime | None:
+    """The new deadline of a stay whose run is still in progress at `deadline`: one limit more
+    (its declared duration, else what it was), never past `began` plus the state's `running`
+    ceiling. None when the ceiling is reached: the limit then does what it does."""
+    assert state.running is not None
+    step = state.limit.duration if state.limit and state.limit.duration else deadline - began
+    later = min(max(deadline, now) + step, began + state.running)
+    return later if later > deadline and later > now else None
+
+
+def asked_state(table: StateTable, question: Payload) -> str:
+    """The state a person's answer to `question` goes back to: the state of the question an
+    escalation recorded in the detail (`{"need": .., "question": {"state": ..}}`), when that is
+    a work state of the table; else `@origin`, the stay the decision came from."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    named = asked.get("state") if isinstance(asked, Mapping) else None
+    found = table.states.get(named) if isinstance(named, str) else None
+    if found is not None and not (found.decision or found.terminal or found.queue):
+        return found.name
+    return ORIGIN
+
+
+def _asked_outcome(question: Payload) -> Any:
+    """The outcome of the question a decision answers: the one an escalation recorded in the
+    detail (`{"need": .., "question": {"outcome": ..}}`), else the decision's own."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    return (asked if isinstance(asked, Mapping) else question).get("outcome")
+
+
+def _asked_detail(question: Payload) -> Mapping[str, Any]:
+    """The detail of the question a decision answers: the one an escalation recorded
+    (`{"need": .., "question": {"detail": ..}}`), else the decision's own; {} when none."""
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    held = (asked if isinstance(asked, Mapping) else question).get("detail")
+    return held if isinstance(held, Mapping) else {}
+
+
+def _held_review_findings(question: Payload) -> list[Any] | None:
+    """The findings a review of a fix's diff held for a person (rule fix-diff-review), whole as
+    the review wrote them, when that is the question a decision answers; else None."""
+    held = _asked_detail(question)
+    if held.get("rule") != FIX_DIFF_RULE or not isinstance(held.get("findings"), list):
+        return None
+    return [f for f in held["findings"] if isinstance(f, Mapping)]
+
+
+def _asked_needs(question: Payload) -> list[str]:
+    """The needs the question a decision answers named (an unknown-need question's `needs`)."""
+    held = _asked_detail(question)
+    if not held:
+        return []
+    listed = held.get("needs")
+    needs = listed if isinstance(listed, list) else [held.get("need")]
+    return [need for need in needs if isinstance(need, str)]
+
+
+def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool) -> str:
+    """The state a person's words for the work (`@fix`, D3) send the item to: once the item had
+    its review, the fix the review's findings go to; before it, the build, which continues the
+    item's branch and goes on to the checks and the review (a fix before the review would lead
+    from its checks straight to the merge). Else the state of the question asked."""
+    if reviewed:
+        for name in rules.review:
+            fix = table.state(name).next.get("findings")
+            if fix is not None and fix in table.states:
+                return fix
+    build = next(
+        (s.name for s in table.states.values() if s.owner == EXECUTOR and "built" in s.next),
+        None,
+    )
+    return build if build is not None else asked_state(table, question)
 
 
 class _Inputs:
@@ -303,12 +567,19 @@ class _Inputs:
         self._kept: list[Any] = []
         self._seen: set[str] = set()
         self.requests: list[dict[str, Any]] = []
+        #: The item's current stay (its sequence). A request bound to a stay (`stay`, D3: the
+        #: one whose question it answers, as requestItemChange read it) is taken only in that
+        #: stay: once the item has moved on, the question it was checked against is gone.
+        self.stay = 0
 
     def _new_request(self, received: Any) -> dict[str, Any] | None:
         request = _request(received) if self._take_requests else None
         if request is None or str(request.get("id")) in self._seen:
             return None
         self._seen.add(str(request.get("id")))
+        bound = request.get("stay")
+        if isinstance(bound, int) and bound != self.stay:
+            return None
         return request
 
     def enter(self, resuming: bool) -> None:
@@ -350,15 +621,29 @@ class _Inputs:
                 and received.get("dispatch") in (None, dispatch)
             ):
                 outcome = _outcome(received)
-                if outcome is not None and outcome[0] in state.next:
+                if outcome is not None and (outcome[0] in state.next or outcome[0] == ENDED):
                     return outcome
+                if outcome is not None and received.get(JOB_ENDED) is True:
+                    why = f"the Job ended with {outcome[0]}, which {state.name} does not take"
+                    return ENDED, {"reason": why, "route": "failure"}
             request = self._new_request(received)
             if request is not None:
                 return REQUESTED, request
 
 
+def _unknown_options(table: StateTable, state: State) -> tuple[str, ...]:
+    """The answers the decision a planner's unknown-need leads to lists for that cause, as
+    getItem and requestItemChange read them from the pinned table (a cause it does not name is
+    a limit's); empty when the table lists none for its decision."""
+    target = table.states.get(state.next.get(UNKNOWN_NEED, ""))
+    if target is None or not target.answers:
+        return ()
+    return tuple(target.answers.get(UNKNOWN_NEED, target.answers.get("limit", ())))
+
+
 async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
+    rules = rules_of(table)
     item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
     who = {"item": item, "tenant": tenant}
     item_default: Any = arg.get("decision_default")
@@ -368,8 +653,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds = 0  # stays entered with a finding since a person last decided
+    rounds = 0  # stays entered with a finding since a person last decided (to version 6)
+    history: list[dict[str, Any]] = []  # each build and fix round, and the finding after it
     recorded: list[Any] | None = None  # the full review's findings, once it gave a verdict (v4)
+    # Since the last decision (version 8): the work an outcome sent the item to, as (state,
+    # head, finding), and the heads a fix left unchanged (no-change).
+    worked: set[tuple[str, str, str | None]] = set()
+    unchanged: set[tuple[str, str]] = set()  # (the state it may not come back to, the head)
+    # The head the last check failed on (its outcome sent the item to a fix), else None; and,
+    # after a marked recheck request was answered recheck, that head, until the next check's
+    # outcome (sy-recheck-needs-new-input): a check failing on it again is not a fix round.
+    failed_on: str | None = None
+    recheck_of: str | None = None
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -385,7 +680,19 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     resume: tuple[str, int, datetime | None] | None = None
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
+    reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
+    # The findings the last stay was handed (a fix's): what a person's answer to its question
+    # carries on (D3, `carry` in the decision's detail), so they are never dropped.
+    handed: list[Any] = []
+    # The needs the lane file does not declare that a person answered proceed or re-scope for
+    # (G3): the planning stage is told them, so planning again (after a later wait) does not ask
+    # again. Only a table with a planning stage asks, so an older item's calls are unchanged.
+    settled: list[str] = []
+    # The gap items an add-to-set answer's wait waits on (G3), by id: the ledger of the
+    # lane-file changes a person asked for, which the planning stage is told, as `settled`.
+    added: list[str] = []
 
+    began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
         entered = ctx.now()
         sequence += 1
@@ -399,11 +706,37 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
+        if not resumed and not state.decision and move.get("from_state") != state.name:
+            # When the stay began: a resumed one keeps its own, and so does one its default
+            # retried (the retry does not restart CI, so the ceiling counts from the first).
+            began = entered
+        inputs.stay = sequence
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
-        if table.version > 3 and state.name == REVIEWING:  # its review's record, on the stay
+            if isinstance(detail.get("findings"), list):
+                handed = list(detail["findings"])
+        if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
+        # What the record and the owner are sent. From level 9 a review stay's also names the
+        # kinds that block, which the worker packs a report by; they stay out of `detail`, which
+        # decisions read, so a workflow replays alike on a release that does not send them.
+        sent = detail
+        if state.name in rules.review and table.version > 8:
+            sent = {**detail, "blocking": list(rules.review[state.name])}
+        # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
+        offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
+        offers = offers or UNREVIEWED in state.next  # the merge adapter checks the review (T2)
+        # A review whose table names unanswered-after-fix is told so (rule fix-diff-review): only
+        # a table that names it sends it, so an item on an older table replays unchanged.
+        offers = offers or UNANSWERED_AFTER_FIX in state.next
+        if table.version > 8 and (state.owner == EXECUTOR or offers):
+            # The outcomes the state takes: a build asked for proof, a fix asked for an answer
+            # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
+            # credential is asked the same. A CI stay whose table takes output-unavailable is
+            # told so too, so the CI adapter offers it only to a stay that takes it: an item on
+            # a table without it is sent the same as before and replays unchanged.
+            sent = {**sent, "outcomes": sorted(state.next)}
         await ctx.step(
             RECORD_STEP,
             {
@@ -420,9 +753,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "dispatch": dispatch,
                 "attempt": attempt[state.name],
                 "resumed": resumed,
-                "detail": detail,
+                "detail": sent,
                 "entered_at": entered.isoformat(),
                 "table_version": table.version,
+                # From level 9 the table says which stays give the slot back (the record step
+                # gives it back); before, a person's stay did.
+                **({"releases": state.name in rules.releases} if table.version > 8 else {}),
                 # What the move into the state was: `move` gives those it has.
                 **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
                 **move,
@@ -432,7 +768,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             return {**who, "state": state.name, "transitions": sequence}
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
-        here = {"from_state": state.name, "from_kind": state.kind}
+        here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
 
         if state.decision:
             question = {
@@ -457,10 +793,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
-            bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
+            bounded = rules.bounded  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
-            again = again or question["cause"] == "rounds"
+            again = again or question["cause"] in rules.never_causes[state.name]
+            again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -472,6 +810,37 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
+                carry = detail.pop("carry", None)
+                carry_held = detail.pop("carry_held", None) is True
+                if isinstance(carry, list):  # the findings a person's answer goes on with
+                    detail["findings"] = [
+                        handed[n] for n in carry if isinstance(n, int) and 0 <= n < len(handed)
+                    ]
+                elif carry_held and (held_found := _held_review_findings(question)):
+                    # A person's direct on a review the fix-diff rule held (the request marks
+                    # it, so an answer from before this replays unchanged) goes on with that
+                    # review's held findings, whole as the reviewer wrote them (key, kind,
+                    # text, anchor): the fix answers each by key, and one of kind security or
+                    # data-loss not settled comes back to a person. Without them the fix had
+                    # only the person's summary of one instance (12-08, two items each needed
+                    # a second person round for a narrower re-raise).
+                    detail["findings"] = held_found
+                elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
+                    # A need the lane file does not declare stopped the work (G3), perhaps a fix
+                    # of a review's findings: a person's words go on with every finding the last
+                    # fix was handed, never dropped, so the fix answers each again and a security
+                    # or data-loss one not settled comes back to a person. Only a table with a
+                    # planning stage asks this, so an item on an older table replays unchanged.
+                    detail["findings"] = list(handed)
+            if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
+                settled += [n for n in _asked_needs(question) if n not in settled]
+            worked.clear()  # any decision, a person's too, is a new start for the same work
+            unchanged.clear()
+            # A recheck asks for the checks again, not for new work: held to a new head when its
+            # request is marked so (a request recorded before the mark replays as it ran).
+            marked = requested and isinstance(question["request"], Mapping)
+            marked = marked and question["request"].get(NEW_HEAD) is True
+            recheck_of = failed_on if marked and answer == RECHECK else None
             if not requested:
                 last_decision = [*asked, answer]
                 table_answered += [key] if source == "table" else []
@@ -491,17 +860,27 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 },
             }
             back = origin if origin is not None else table.state(table.initial)
+            if target == ASKED:
+                # Back to the state of the question a person answers (D3): the one the
+                # escalation recorded, else the stay the decision came from. Only a table that
+                # names @asked has it, so an item on an older table replays as it ran.
+                target = asked_state(table, question)
+            elif target == FIX:  # a person's words for the work (D3): never a fix before review
+                target = fix_state(table, rules, question, reviewed)
             if target == ORIGIN and requested and interrupted is not None:
                 # The request changed nothing: the stay it interrupted carries on.
                 resume = interrupted
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
-            slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)
-            work = not state.queue and state.owner not in (None, PERSON_OWNER)
-            if table.version > 2 and slotless and work:
+            slotless = origin and (origin.queue or origin.name in rules.releases)
+            work = not state.queue and state.owner is not None and state.name not in rules.releases
+            if rules.via_queue and slotless and work:
                 # It holds no slot (a person's stay gave it back, or none was granted yet): the
                 # work waits in the queue for the scheduler's grant.
-                then, state = (state.name, detail), table.state(table.initial)
+                # The queue is the initial state, or (G3) the one the planning stage leads to:
+                # a table without a planning stage goes to its initial state, as it always did.
+                queue = planned_queue(table) or table.state(table.initial)
+                then, state = (state.name, detail), queue
             continue
 
         if inputs.requests and deciders:
@@ -513,8 +892,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = deciders[0]
             continue
 
-        # Evidence of repetition: the item enters with a finding it entered with before; or
-        # it enters with a finding once more than its round budget allows.
+        # Evidence of repetition (a repeat-finding limit, to table version 6): the item enters
+        # with a finding it entered with before, or once more than its round budget allows.
         repeated, cause, unknown = False, "limit", None
         if (
             not resumed
@@ -537,14 +916,32 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "attempt": attempt[state.name],
             "cause": move["cause"],
             "action": move.get("action"),
-            "detail": detail,
+            "detail": sent,
+            # The planning stage is told the needs a person settled (G3); none: no key.
+            **({"settled": list(settled)} if settled and state.owner == PLANNER_OWNER else {}),
+            # And the needs a person asked a lane-file change for (add-to-set); none: no key.
+            **({"added": list(added)} if added and state.owner == PLANNER_OWNER else {}),
+            # And the answers its pinned table's decision takes on unknown-need, which the
+            # planner publishes as the question's options; a table that lists none: no key.
+            **(
+                {"options": list(options)}
+                if state.owner == PLANNER_OWNER and (options := _unknown_options(table, state))
+                else {}
+            ),
+            # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
+            **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
         }
-        if resumed:
+        probing = False
+        if resumed and state.running is None:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
+        elif resumed:
+            # A stay with a `running` ceiling is probed on resuming too, so a run in progress
+            # still extends it (an item on a table without the key resumes as before).
+            probing = True
         elif not repeated:
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
@@ -552,34 +949,91 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:
                 outcome = _outcome(reply)
+                answered = detail.get("answered")
+                if (
+                    outcome is None
+                    and isinstance(reply, Mapping)
+                    and isinstance(reply.get("gaps"), list)
+                    and isinstance(answered, Mapping)
+                    and answered.get("answer") == ADDING
+                ):
+                    # An add-to-set's wait names the gap items it waits on (G3): kept with the
+                    # decision, by id. Only the planning stage's wait names them, so an item on
+                    # an older table replays unchanged.
+                    added += [g for g in reply["gaps"] if isinstance(g, str) and g not in added]
                 if outcome is not None and outcome[0] not in state.next:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
-                if (
-                    outcome is None
-                    and table.version > 4
-                    and state.name == CHECKING
-                    and deadline
-                    and left
-                ):
-                    # The end of a checking stay: the owner is asked once, as a limit, for what
-                    # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
-                    # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
-                    # where it was; no answer, or one this state has no outcome for, leaves the
-                    # limit to the default.
-                    outcome = await inputs.next(
-                        state, dispatch, deadline - min(STEP_TIMEOUT / 2, left)
-                    )
-                    if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
-                        with suppress(LimitPassed, StepFailed):
-                            ask = {**call, "cause": LIMIT_STATUS, "action": None}
-                            ask["limit_seconds"] = rest.total_seconds()
-                            outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
-                        if outcome is not None and outcome[0] not in state.next:
-                            outcome = None
-                if outcome is None:
-                    outcome = await inputs.next(state, dispatch, deadline)
+                probing = True
+        # The start window (a limit worked out from history, sy-checking-limit-from-history):
+        # the head is first probed at the table's own limit, so one no run started for is found
+        # out then, as before; one whose run is in progress, or pending, waits for the limit.
+        early = None
+        if state.start is not None and deadline is not None and began + state.start < deadline:
+            early = began + state.start if began + state.start > ctx.now() else None
+        while (
+            probing
+            and outcome is None
+            and state.name in rules.probe
+            and deadline
+            and left
+            and left > timedelta(0)
+        ):
+            # The end of a checking stay: the owner is asked once, as a limit, for what the CI
+            # provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within the last half
+            # STEP_TIMEOUT of the stay, so an unread status leaves the limit where it was; no
+            # answer, or one this state has no outcome for, leaves the limit to the default.
+            at = early or deadline
+            outcome = await inputs.next(
+                state,
+                dispatch,
+                at - min(STEP_TIMEOUT / 2, left if early is None else at - ctx.now()),
+            )
+            if outcome is None and (rest := at - ctx.now()) > timedelta(0):
+                with suppress(LimitPassed, StepFailed):
+                    ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                    ask["deadline"] = deadline.isoformat()
+                    ask["limit_seconds"] = rest.total_seconds()
+                    if state.running is not None:
+                        # Only a stay with a ceiling is told it may be answered `running`: an
+                        # adopted table that has an outcome of that name is asked as before.
+                        ask["running"] = True
+                    outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                if early is not None:
+                    # At the start window only a head's verdict (no run started for it, say)
+                    # ends the stay; a run in progress or a pending head waits for the limit.
+                    early = None
+                    if outcome is not None and outcome[0] not in state.next:
+                        outcome = None
+                    if outcome is None:
+                        left = deadline - ctx.now()
+                        continue
+                if outcome is not None and outcome[0] == RUNNING and state.running:
+                    # A run the provider reports in progress is not late (a table with
+                    # `running`, sy-checking-limit-from-history): the stay goes on, a limit at a
+                    # time, until it has lasted the ceiling. An item on a table without the key
+                    # is answered as before.
+                    later = _extended(state, began, deadline, ctx.now())
+                    outcome = None
+                    if later is not None:
+                        deadline, left = later, later - ctx.now()
+                        continue
+                if outcome is not None and outcome[0] not in state.next:
+                    outcome = None
+            break
+        if outcome is None and probing:
+            outcome = await inputs.next(state, dispatch, deadline)
+        ended = None
+        if outcome is not None and outcome[0] == ENDED:
+            # The work ended with nothing this state can use: the stay ends now, by the table's
+            # default, as at its limit when only its report was lost (route "retry"), else as an
+            # owner that failed.
+            route = outcome[1].get("route")
+            ended, outcome = str(outcome[1].get("reason") or "ended")[:500], None
+            cause = "limit" if route == "retry" else "owner-failed"
+            if route != "retry":  # the table's failure destination: no retry is spent on it
+                retries_used[state.name] = FAILED_ROUTE
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
@@ -597,22 +1051,110 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "outcome": unknown,
                 "default": default.text,
                 "action": default.action,
+                **({"ended": ended} if ended is not None else {}),
             }
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
-            if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
+            if state.name in rules.review and outcome[0] in VERDICTS:
+                reviewed = True
                 if recorded is None:  # the item's one full review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
                 else:  # what else it noticed is kept on the reviewing stay's run as it closes
-                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                    blocks = rules.review[state.name]
+                    outcome, here["left_detail"] = _verified(recorded, outcome[1], blocks)
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == UNREVIEWED:
+                # Commits the last review did not see (T2): the next review is one of their diff
+                # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
+                # verify round of the earlier findings; its findings are the record from here.
+                recorded = None
+            if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
+                # A red head whose output was not read (sy-red-carries-failure): the decision's
+                # cause is output-unavailable, which the table puts to a person whatever a
+                # policy or the item's default would say, and the CI stay's own run closes
+                # saying the fault is the pipeline's, not the change's. Only a table that takes
+                # the outcome brings it, so an item on an older table replays unchanged.
+                fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
+                here["left_detail"] = {**fault, "waiting": fault.get("reason")}
+                move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
+            if outcome[0] == RESULT_UNREADABLE:
+                # A review whose whole result could not be read from the kept log: the review
+                # stay's run closes naming the cause, a fault of the pipeline; the table puts it
+                # to a person. Only a table that takes the outcome brings it.
+                unread = str(outcome[1].get("reason") or "the whole result could not be read")
+                here["left_detail"] = {"reason": unread, "fault": "pipeline", "waiting": unread}
+                move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == UNRELATED and state.owner == EXECUTOR:
+                # A fixer answered the failing check unrelated-failure (sy-red-on-base): no fix
+                # is tried; one decision carries both outputs, the failed checks' (this stay's
+                # detail) and the fixer's (its answer and reason). Only a table that takes the
+                # outcome brings it, so an item on an older table replays unchanged.
+                carried: dict[str, Any] = {
+                    k: detail[k] for k in ("finding", "failed", "output") if k in detail
+                }
+                outcome = (
+                    UNRELATED,
+                    {
+                        **carried,
+                        **outcome[1],
+                        CHECK_LOG: logged(detail.get("output")),
+                        FIXER_LOG: logged(dict(outcome[1])),
+                    },
+                )
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+            if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
+                kept = {
+                    key: str(detail[key])[:bound]
+                    for key, bound in (("head", 64), ("reason", rules.said))
+                    if key in detail and (key != "head" or HEAD.fullmatch(str(detail[key])))
+                }
+                entry = {"state": state.name, "outcome": outcome[0], **kept}
+                if history and "head" in history[-1]:
+                    entry["start"] = history[-1]["head"]  # the head this round began from
+                history = [*history, entry][-rules.keep :]
+            elif history and "finding" in detail and "finding" not in history[-1]:
+                # What failed after the round: a check's output, or a review's findings.
+                said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
+                history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
+            head, finding = detail.get("head"), detail.get("finding")
+            if isinstance(head, str):  # an outcome that left this head as it was, for a state
+                unchanged |= {
+                    (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by
+                }
+            if state.owner == CI_OWNER or state.name in rules.probe:  # a check's outcome
+                # It failed when it sends the item to a fix (a red head: red on the base,
+                # unread output and the rest are not a failure a fix is for).
+                fails = isinstance(head, str) and table.state(after).owner == EXECUTOR
+                if fails and head == recheck_of:
+                    # A recheck with no new head since the last failed check: the same head
+                    # fails again, whatever check fails. Not a fix round of the old failure:
+                    # version 8's no-progress decision, which a person answers.
+                    why = (
+                        f"no new head: a recheck was asked, but head {head} is the one the last"
+                        f" check failed on; {after} again would fix that head again"
+                    )
+                    detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
+                    after = deciders[0].name
+                if fails or (isinstance(head, str) and head != failed_on):
+                    failed_on = head if fails else None  # a new head is not the failed one
+                if table.state(after).owner not in (CI_OWNER, NEED_OWNER):
+                    recheck_of = None  # on to other work: the hold ends (a wait keeps it)
+            done = (after, str(head), None if finding is None else str(finding))
+            if after in rules.progress and isinstance(head, str):
+                # No progress (version 8): this work was done on this head since the last
+                # decision, or a fix already left this head unchanged. Not dispatched again.
+                if done in worked or (after, head) in unchanged:
+                    said = "" if finding is None else f" with the finding {done[2]}"
+                    why = f"no progress: {after} again on head {head}{said}, nothing changed"
+                    detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
+                    after = deciders[0].name
+                worked.add(done)
             state = table.state(after)
             if not state.decision:
                 last_decision = None

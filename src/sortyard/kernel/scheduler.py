@@ -1,8 +1,18 @@
 """The scheduler: the owner of `admitted`, the queue (HARNESS-V3 section 3.1).
 
 An item is dispatched when every item it is blocked by is merged and its lane has a free slot.
-Among a lane's queued items whose blockers are merged, the one admitted first goes first; that
-is link order, since an item cannot be dispatched before what it is blocked by.
+A blocker is merged when it is in a merged state of its own pinned table (SY-DEC-040), else, for
+an item admitted before items pinned their tables, of the image's.
+Among a lane's queued items whose blockers are merged, the one most others wait on goes first
+(SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
+ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
+Between equal counts the one admitted first goes first; that is link order, since an item
+cannot be dispatched before what it is blocked by. Only the first of them is dispatched: one
+that asks while others rank before it is not, whatever slots are free, and is dispatched when
+it asks again with nothing ready ranked before it. Nothing is granted ahead of its ask: an item
+holding a grant is dispatched whenever it asks, so a grant taken ahead of another ranked
+before it would be dispatched first. The scheduler is outside
+the item workflow, so the order changes nothing a running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
@@ -14,7 +24,8 @@ same moment (SORTYARD-190).
 
 A lane's slot count is `slots` in its capability file. A slot is held from the grant until the
 item ends (merged or withdrawn), a wait on a need and a decision included; only a merge clears
-a link, so what a withdrawn item blocks stays queued.
+a link, so what a withdrawn item blocks stays queued, and asks a person to relink or withdraw it
+(`sortyard.kernel.asks`, cause `blocker-withdrawn`).
 So a lane never has more than `slots` items out of the queue: a need that fails for the whole
 lane parks at most that many and the rest stay queued, and no build starts beside them. The
 cost is that an item waiting on a need of its own keeps one slot until its wait ends.
@@ -27,12 +38,13 @@ yet gets no reply; whoever observes open stays asks again (`sortyard.kernel.obse
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
+from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
-from sortyard.kernel.store import Connect
+from sortyard.kernel.store import Conn, Connect, pins_ready
 
 SCHEDULER_OWNER = "scheduler"
 DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
@@ -42,27 +54,99 @@ DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
 # two tries cover one that timed out. Past that the item is taken as stuck (no workflow, or a
 # dead one), so it cannot hold its lane: it no longer counts until it records.
 FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
-# The lane's queued items that hold no grant and whose blockers are all merged, oldest first;
-# an admitted item that has not recorded its first state within the window counts as queued.
-_READY = (
-    "SELECT i.workspace_id, i.id FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
-    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
-    "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
-    "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
-    "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
-    "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
-    "                     AND NOT COALESCE(b.state = ANY(%(merged)s), false))"
-    " ORDER BY i.position LIMIT %(free)s"
-)
+
+
+# The lane's queued items that hold no grant and whose blockers are all merged, the one most
+# others wait on first, then oldest first; an admitted item that has not recorded its first
+# state within the window counts as queued.
+def _ready(pinned: bool) -> str:
+    merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
+    return (
+        "SELECT i.workspace_id, i.id, i.state_kind, i.position FROM sortyard.item AS i"
+        " JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
+        "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
+        "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
+        "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+        "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
+        "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+        "                   LEFT JOIN sortyard.item_spec AS bs"
+        "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+        "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
+        f"                     AND NOT COALESCE(b.state = ANY({merged}), false))"
+        f" ORDER BY (SELECT count(*) FROM ({HELD}) AS held) DESC, i.position LIMIT %(free)s"
+    )
+
+
 # Grants whose item has not ended: a merged item and a withdrawn one both free their slot.
 _HELD = (
     "SELECT count(*) FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
     " WHERE g.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
 )
+
+
+def free_slots(conn: Conn, lane: Lane) -> int:
+    """How many of the lane's slots no item that has not ended holds."""
+    held = conn.execute(_HELD, {"lane": lane.name}).fetchone()
+    assert held is not None
+    return max(0, lane.slots - int(held[0]))
+
+
+Key = tuple[str, str]  # (workspace, item)
+
+
+def ranking(conn: Conn, lane: Lane, merged: list[str]) -> list[tuple[str, str, str | None, int]]:
+    """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind,
+    admission position) that its free slots take, in the order they are granted (held-first,
+    then admission order). A ready item past the free slots is not in it. It writes nothing;
+    the scheduler grants the first of it to an item that asks, under the lane's lock, and the
+    pickup preview (getPickupPreview) shows it."""
+    values = {
+        "lane": lane.name,
+        "merged": merged,
+        "window": FIRST_RECORD_WINDOW,
+        "free": free_slots(conn, lane),
+    }
+    rows = conn.execute(_ready(pins_ready(conn)), values)
+    return [(row[0], row[1], row[2], int(row[3])) for row in rows]
+
+
+def takes(ranked: Sequence[Key], key: Key) -> bool:
+    """Whether the scheduler grants `key` a slot when it asks, its lane ranked `ranked`: only
+    the first of the ranking is granted (held-first holds whichever asks first)."""
+    return bool(ranked) and (ranked[0][0], ranked[0][1]) == key
+
+
+def grant_order(ranked: Mapping[str, Sequence[Key]], asks: Sequence[Key]) -> list[Key]:
+    """The order in which passes of the observer get slots granted, as a read: each pass asks
+    for every item in `asks` order (the observer's: admission position, every lane together),
+    and the scheduler grants one that it `takes` from its lane's ranking. A grant takes the
+    item out of its lane's ranking and one of the lane's free slots, which the ranking was cut
+    to, and changes no held count, so the rest keep their order. Passes go on until one grants
+    nothing. It writes nothing; the pickup preview (getPickupPreview) shows it."""
+    left = {lane: [(key[0], key[1]) for key in keys] for lane, keys in ranked.items()}
+    lane_of = {key: lane for lane, keys in left.items() for key in keys}
+    order: list[Key] = []
+    granted = True
+    while granted:
+        granted = False
+        for asker in asks:
+            key = (asker[0], asker[1])
+            lane = lane_of.get(key)
+            if lane is not None and takes(left[lane], key):
+                order.append(left[lane].pop(0))
+                granted = True
+    return order
+
+
+def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
+    conn.execute(
+        "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"
+        " ON CONFLICT DO NOTHING",
+        (tenant, item, lane),
+    )
 
 
 class Scheduler:
@@ -89,15 +173,12 @@ class Scheduler:
             ).fetchone()
             if granted is not None:
                 return DISPATCHED
-            values = {"lane": lane.name, "merged": self._merged, "window": FIRST_RECORD_WINDOW}
-            held = conn.execute(_HELD, values).fetchone()
-            assert held is not None
-            free = max(0, lane.slots - int(held[0]))
-            if (tenant, item) not in conn.execute(_READY, {**values, "free": free}).fetchall():
+            ranked = ranking(conn, lane, self._merged)
+            keys = [(row[0], row[1]) for row in ranked]
+            # Held-first holds whichever asks first: an item ranked after another ready one is
+            # not dispatched, however many slots are free, and nothing is granted ahead of its
+            # ask (a grant is a dispatch: one taken ahead would be dispatched out of order).
+            if not takes(keys, (tenant, item)):
                 return None
-            conn.execute(
-                "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"
-                " ON CONFLICT DO NOTHING",
-                (tenant, item, lane.name),
-            )
+            grant(conn, tenant, item, lane.name)
         return DISPATCHED

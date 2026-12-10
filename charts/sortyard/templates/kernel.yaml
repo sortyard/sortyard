@@ -72,8 +72,9 @@ automountServiceAccountToken: false
 ---
 # What the jobs port calls in the worker namespace, and nothing else (tests/test_chart.py holds
 # this list to the requests the port really makes): a Job per dispatch with its brief
-# (ConfigMap) and its per-job token (Secret), the result read from the Job's pod, and the
-# metadata of the Secrets a lane declares. No access outside the namespace, no pod logs, no exec.
+# (ConfigMap) and its per-job token (Secret), the result read from the Job's pod, the logs of
+# that pod's containers (kept, masked, as the dispatch's log: owner intent I123), and the
+# metadata of the Secrets a lane declares. No access outside the namespace, no exec.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -85,10 +86,13 @@ metadata:
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "delete"]
+    verbs: ["create", "get", "list", "patch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["list"]
+    verbs: ["list", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete"]
@@ -212,6 +216,14 @@ spec:
             {{- end }}
             - name: SORTYARD_OBSERVER_INTERVAL_SECONDS
               value: {{ $k.observerIntervalSeconds | quote }}
+            {{- with .Values.observability.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.observability.otlpProxy }}
+            - name: SORTYARD_OTLP_PROXY
+              value: {{ . | quote }}
+            {{- end }}
             - name: SORTYARD_GITHUB_APP_ID
               value: {{ $appId | quote }}
             - name: SORTYARD_GITHUB_APP_KEY_FILE
@@ -226,9 +238,17 @@ spec:
             {{- end }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
+            # Where each credential value is kept, a Secret of its own (R3).
+            - name: SORTYARD_CREDENTIALS_NAMESPACE
+              value: {{ include "sortyard.credentials.namespace" . | quote }}
             {{- with $k.credentialStore }}
             # The API's credential store, so a kernel-side read opens the store the API writes.
             - name: SORTYARD_CREDENTIAL_STORE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $k.credentialWorkspace }}
+            # Whose the store's credentials are: Jobs never run on another workspace's.
+            - name: SORTYARD_CREDENTIAL_WORKSPACE
               value: {{ . | quote }}
             {{- end }}
             {{- if and $k.signIn.image $k.workers.sameCluster (eq ($k.credentialStore | default "kubernetes") "kubernetes") }}

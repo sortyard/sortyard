@@ -1,6 +1,8 @@
 """From an HTTP request to an operation's answer: route, authenticate, authorize, run.
 
-The order is the contract's: an unknown route is 404; a missing or unknown token is 401; a
+The order is the contract's: an unknown route is 404; a missing or unknown token is 401 (a
+bearer token, or a person's session: a ``sys_`` bearer or the console's session cookie,
+`sortyard.api.signin`; a non-GET by the cookie without the console's header is 403); a
 role outside the operation's ``x-sortyard-roles`` (permissions.OPERATIONS), or a token of
 another workspace, is 403 — all before any object is read or the body is looked at. Then the
 body is parsed (400 if malformed) and the handler runs inside one transaction; its refusals
@@ -18,13 +20,19 @@ from urllib.parse import parse_qsl, unquote
 
 import psycopg
 
-from sortyard.api import auth, credentials, handlers, permissions
+from sortyard.api import auth, credentials, handlers, permissions, signin, store
+from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
+from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
+from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
 
 log = logging.getLogger("sortyard.api")
 
 PROBLEM = "application/problem+json"
+#: Operations whose handlers see a query parameter given with an empty value (`?since=`) as
+#: given, so they refuse it as malformed (400) instead of reading it as absent.
+KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput"})
 JSON = "application/json"
 BODY_TYPES = {"application/json", "application/merge-patch+json"}
 
@@ -48,6 +56,12 @@ def match(method: str, path: str) -> tuple[permissions.Operation, dict[str, str]
 
 def problem(error: ApiError) -> Answer:
     return Answer(error.status, error.problem(), PROBLEM)
+
+
+def header(headers: Mapping[str, str], name: str) -> str | None:
+    """A request header by name, in any casing (HTTP header names are case-insensitive)."""
+    wanted = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == wanted), None)
 
 
 def bearer(headers: Mapping[str, str]) -> str | None:
@@ -88,6 +102,23 @@ def dispatch(
         return None
     op, params = routed
     token = bearer(headers)
+    # A person signed in through the console holds the session as a cookie (signin.py); the
+    # console names, in its header, whose session it believes it holds.
+    console: str | None = None
+    if token is None:
+        token = signin.session_token(headers)
+        if token is not None:
+            console = signin.console_header(headers)
+            if method != "GET" and not console:
+                return problem(
+                    ApiError(
+                        403,
+                        "Forbidden",
+                        f"a request authenticated by the session cookie needs the "
+                        f"{signin.CSRF_HEADER} header",
+                        "csrf",
+                    )
+                )
     if token is None:
         return problem(
             ApiError(401, "Unauthorized", "a bearer token is required", "unauthenticated")
@@ -111,6 +142,8 @@ def dispatch(
                 signal_item,
                 kernel,
                 credential_store,
+                console,
+                connect,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -129,10 +162,32 @@ def _authorized(
     signal_item: handlers.SignalItem | None,
     kernel: handlers.Kernel | None,
     credential_store: credentials.Credentials | None = None,
+    console: str | None = None,
+    connect: Callable[[], Conn] | None = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
         return problem(ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated"))
+    if console is not None:
+        # By the cookie: a write must name the session's own principal, and no request may
+        # name another one (the tab checked one person's session; the cookie now holds
+        # another's). `1` is the console before it knows whose session it holds: reads only.
+        named = console == principal.actor.get("id")
+        if not named and (op.method != "GET" or console != "1"):
+            return problem(
+                ApiError(
+                    401,
+                    "Unauthorized",
+                    "the session cookie is not the session this console checked",
+                    "session_changed",
+                )
+            )
+    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
+    if identity_id:
+        try:
+            principal = auth.act_as(conn, principal, identity_id)
+        except ApiError as error:
+            return problem(error)
     if principal.role not in op.roles:
         return problem(
             ApiError(
@@ -156,20 +211,47 @@ def _authorized(
             principal=principal,
             workspace_id=workspace_id,
             params=params,
-            query=dict(parse_qsl(query_string)),
+            query=dict(parse_qsl(query_string, keep_blank_values=op.operation_id in KEEPS_BLANK)),
+            blank=frozenset(k for k, v in parse_qsl(query_string, keep_blank_values=True) if not v),
             body=body,
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,
             kernel=kernel,
             credentials=credential_store,
+            connect=connect,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
-        with conn.transaction():
+        with (
+            conn.transaction(),
+            store.caller(
+                principal.actor, auth.on_behalf_of(conn, principal), principal.break_glass
+            ),
+        ):
             reply = handlers.HANDLERS[op.operation_id](request)
+            read = PROTECTED_READS.get(op.operation_id)
+            if read is not None and 200 <= reply.status < 300:
+                kind, param = read
+                oid = params.get(param) if param else workspace_id
+                store.audit_read(conn, workspace_id, principal.actor, kind, oid or workspace_id)
+        if request.after_commit:
+            conn.commit()  # what the handler wrote is seen before what waited for it is done
+            for then in request.after_commit:
+                then()
     except ApiError as error:
         return problem(error)
     return Answer(reply.status, reply.body, JSON)
+
+
+#: The reads of protected resources (SY-DEC-028 (4)): each answered one writes an AuditLog
+#: entry, action ``read``, naming the resource kind and id (the path parameter named here, or
+#: the workspace for a workspace-wide resource) and both parties, never the content.
+PROTECTED_READS: dict[str, tuple[str, str | None]] = {
+    "getItem": ("item", "item_id"),
+    "getItemLog": ("item_log", "item_id"),
+    "getView": ("view", "view_id"),
+    "listCredentials": ("credentials", None),
+}
 
 
 # The largest body an operation reads, where it is capped: the service refuses a longer one
@@ -192,7 +274,8 @@ _BODY_REQUIRED = {
     "unblockTask", "cancelTask", "requeueTask", "createLane", "updateLane", "createPolicy",
     "proposePolicyVersion", "createDecision", "answerDecision", "submitStageRunResult",
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
-    "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
+    "requestItemChange", "amendItem", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
-    "submitClaudeSignIn",
+    "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
+    "updateStageCredentialSetting", "updateItemCredentialSetting",
 }  # fmt: skip

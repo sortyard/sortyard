@@ -27,7 +27,7 @@
 #   answer = "wait"
 #   reverse = "Send the item a decision request with the answer rebuild."
 #
-# The shipped policy has three rules. An operator's request to withdraw an item is honoured, so a
+# The shipped policy's first three rules are these. An operator's request to withdraw an item is honoured, so a
 # lane can be moved back to another system (HARNESS-V3 section 6). An operator's request to
 # recheck an item is honoured: its checks are looked at again, on a branch brought up to date
 # with its base when it is behind (SY-V3-RED-FIXED-ON-BASE). An escalated item nobody answered
@@ -59,3 +59,241 @@ cause = "limit"
 action = "unanswered"
 answer = "withdraw"
 reverse = "A withdrawn item is not resumed. Admit the work again under a new id, with replaces naming this one, and the items it blocks follow the new id."
+
+# A person's answers (D3, SY-DEC-040's I117 amendment, P5): the answers a question lists (the
+# state table's `answers`, by the question's cause) and who may give which. requestItemChange
+# asks this policy before it accepts a request and refuses one no rule here grants, naming the
+# role that would be granted it. An operator may give every answer but those that close a
+# security or data-loss finding (waive, defer, accept-out-of-scope: audit of 2026-12-07, S4),
+# which take an admin (`kind` is the gravest kind of the findings the answer would close); an
+# admin may give every answer. Each matches only a request
+# requestItemChange checked against the item's question (`via = "answers"`): an item whose table
+# lists no answers, such as one admitted before them, is decided by the three rules above alone,
+# as it was.
+
+[[rules]]
+cause = "request"
+request = "continue"
+role = "operator"
+via = "answers"
+answer = "continue"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "choose"
+role = "operator"
+via = "answers"
+answer = "choose"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "direct"
+role = "operator"
+via = "answers"
+answer = "direct"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "defer"
+role = "operator"
+via = "answers"
+kind = "other"
+answer = "defer"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "accept-out-of-scope"
+role = "operator"
+via = "answers"
+kind = "other"
+answer = "accept-out-of-scope"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "change-spec"
+role = "operator"
+via = "answers"
+answer = "change-spec"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "re-scope"
+role = "operator"
+via = "answers"
+answer = "re-scope"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "add-to-set"
+role = "operator"
+via = "answers"
+answer = "add-to-set"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "proceed"
+role = "operator"
+via = "answers"
+answer = "proceed"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "relink"
+role = "operator"
+via = "answers"
+answer = "relink"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "restart"
+role = "operator"
+via = "answers"
+answer = "restart"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "wait"
+role = "operator"
+via = "answers"
+answer = "wait"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "waive"
+role = "operator"
+via = "answers"
+kind = "other"
+answer = "waive"
+reverse = "Send the item a decision request with a different answer; a waived finding is on the item's record."
+
+[[rules]]
+cause = "request"
+request = "withdraw"
+role = "admin"
+via = "answers"
+answer = "withdraw"
+reverse = "A withdrawn item is not resumed. Admit the work again under a new item id."
+
+[[rules]]
+cause = "request"
+request = "recheck"
+role = "admin"
+via = "answers"
+answer = "recheck"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "continue"
+role = "admin"
+via = "answers"
+answer = "continue"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "choose"
+role = "admin"
+via = "answers"
+answer = "choose"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "direct"
+role = "admin"
+via = "answers"
+answer = "direct"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "defer"
+role = "admin"
+via = "answers"
+answer = "defer"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "accept-out-of-scope"
+role = "admin"
+via = "answers"
+answer = "accept-out-of-scope"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "change-spec"
+role = "admin"
+via = "answers"
+answer = "change-spec"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "re-scope"
+role = "admin"
+via = "answers"
+answer = "re-scope"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "add-to-set"
+role = "admin"
+via = "answers"
+answer = "add-to-set"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "proceed"
+role = "admin"
+via = "answers"
+answer = "proceed"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "relink"
+role = "admin"
+via = "answers"
+answer = "relink"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "restart"
+role = "admin"
+via = "answers"
+answer = "restart"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "wait"
+role = "admin"
+via = "answers"
+answer = "wait"
+reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+cause = "request"
+request = "waive"
+role = "admin"
+via = "answers"
+answer = "waive"
+reverse = "Send the item a decision request with a different answer; a waived finding is on the item's record."

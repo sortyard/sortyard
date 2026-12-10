@@ -14,13 +14,17 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
-from dataclasses import astuple, dataclass
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import astuple, dataclass, field
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 
+from sortyard.kernel import scope as scopes
+from sortyard.kernel import trace_ids
+from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]
@@ -28,10 +32,172 @@ Connect = Callable[[], Conn]
 # The kinds of state an owner moves an item out of (a decision is a pass, not a stay).
 OPEN_KINDS = ("queue", "work", "need")
 
+_PINS_READY = False
+
+# An open stay, oldest item first (admission position, every workspace together): the stays
+# one pass of the observer reads and asks each stay's owner about, in this order.
+_OPEN_STAY_FROM = (
+    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL"
+)
+_OPEN_STAYS = (
+    "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
+    "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
+    + _OPEN_STAY_FROM
+    + " ORDER BY i.position"
+)
+# The same stays, of one owner, as keys alone (workspace, item): nothing a stay's run carries
+# (its detail holds reviewer-written text) is read.
+_OPEN_STAY_KEYS = (
+    "SELECT i.workspace_id, i.id" + _OPEN_STAY_FROM + " AND i.owner = %s ORDER BY i.position"
+)
+
+
+def open_stay_keys(conn: Conn, owner: str) -> list[tuple[str, str]]:
+    """The (workspace, item) of every open stay `owner` owns, in the order the observer asks
+    about them (`Items.open_stays`), as a read inside the caller's transaction: the pickup
+    preview reads the scheduler's asks from its own snapshot. It reads ids only."""
+    rows = conn.execute(_OPEN_STAY_KEYS, (list(OPEN_KINDS), owner)).fetchall()
+    return [(str(row[0]), str(row[1])) for row in rows]
+
+
+def pins_ready(conn: Conn) -> bool:
+    """Whether the database holds what items pin (migration 0021: `sortyard.item_pin` and
+    item_spec's `definitions`, `merged_states` and `decision_policy`, made in one transaction).
+
+    An upgrade starts the new pods before its migration Job runs (a post-upgrade hook), so for
+    that while the code reads and writes as the release before did. Once seen, it is kept: a
+    migration is never undone."""
+    global _PINS_READY
+    if not _PINS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.item_pin') IS NOT NULL").fetchone()
+        _PINS_READY = bool(row and row[0])
+    return _PINS_READY
+
+
+_INPUTS_READY = False
+_DURATIONS_READY = False
+_SCOPE_READY = False
+
+#: How many of a check's latest runs, and of how many days back, its checking limit is from; and
+#: the base branch's latest heads whose checks are the ones that count.
+RUNS_KEPT, RUNS_DAYS, HEADS_KEPT = 10, 30, 3
+
+
+def durations_ready(conn: Conn) -> bool:
+    """Whether the database keeps check run durations (migration 0024); once seen, kept."""
+    global _DURATIONS_READY
+    if not _DURATIONS_READY:
+        row = conn.execute(
+            "SELECT to_regclass('sortyard.check_run_duration') IS NOT NULL"
+        ).fetchone()
+        _DURATIONS_READY = bool(row and row[0])
+    return _DURATIONS_READY
+
+
+def record_durations(
+    conn: Conn, repository: str, base: str, head: str, runs: Sequence[tuple[int, str, float, str]]
+) -> None:
+    """Keep what completed check runs (id, name, seconds, when it finished) of `repository`'s
+    `head` on `base` took, each run once."""
+    if not durations_ready(conn):
+        return
+    for run_id, name, seconds, finished in runs:
+        if run_id <= 0 or not finished:  # a run not known by id and end cannot be kept once
+            continue
+        conn.execute(
+            "INSERT INTO sortyard.check_run_duration"
+            " (repository, run_id, base, head, name, seconds, finished_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (repository, run_id, base, head, name, seconds, finished),
+        )
+
+
+def longest_check(
+    conn: Conn, repository: str, base: str, names: Collection[str] | None = None
+) -> float | None:
+    """The longest any check of `repository`'s `base` took in its latest `RUNS_KEPT` runs (by
+    when they finished) of the last `RUNS_DAYS` days, in seconds. Only the checks the base's
+    latest `HEADS_KEPT` heads ran count (a check no longer wanted drops out), and of those only
+    `names` when given (the lane's configured checks). None when none is kept (or before 0024)."""
+    if not durations_ready(conn):
+        return None
+    row = conn.execute(
+        "WITH kept AS (SELECT * FROM sortyard.check_run_duration"
+        "   WHERE repository = %s AND base = %s"
+        "     AND finished_at > now() - make_interval(days => %s)),"
+        " heads AS (SELECT head FROM kept GROUP BY head ORDER BY max(finished_at) DESC LIMIT %s),"
+        " ranked AS (SELECT seconds, row_number() OVER"
+        "   (PARTITION BY name ORDER BY finished_at DESC, run_id DESC) AS n FROM kept"
+        "   WHERE name IN (SELECT name FROM kept WHERE head IN (SELECT head FROM heads))"
+        "     AND (%s::text[] IS NULL OR name = ANY(%s::text[])))"
+        " SELECT max(seconds) FROM ranked WHERE n <= %s",
+        (repository, base, RUNS_DAYS, HEADS_KEPT, wanted := _names(names), wanted, RUNS_KEPT),
+    ).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
+
+
+def _names(names: Collection[str] | None) -> list[str] | None:
+    return None if names is None else sorted(names)
+
+
+def scope_ready(conn: Conn) -> bool:
+    """Whether admission records an item's scope (migration 0025, item_spec's `scope`); once
+    seen, kept."""
+    global _SCOPE_READY
+    if not _SCOPE_READY:
+        row = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema ="
+            " 'sortyard' AND table_name = 'item_spec' AND column_name = 'scope')"
+        ).fetchone()
+        _SCOPE_READY = bool(row and row[0])
+    return _SCOPE_READY
+
+
+def scope_of(alias: str, ready: bool) -> str:
+    """The SQL of an item's scope of now, `alias` its item_spec and `v` its latest input
+    version (`latest_input`): that version's (null: cleared), else what it was admitted with.
+    Null means its own repository (sortyard.scope.of)."""
+    admitted = f"{alias}.scope" if ready else "NULL::jsonb"
+    return f"CASE WHEN v.version IS NULL THEN {admitted} ELSE v.scope END"
+
+
+def inputs_ready(conn: Conn) -> bool:
+    """Whether the database holds amended input versions (migration 0022, `sortyard.item_input`).
+    Until then an item's inputs are what it was admitted with, as in the release before; once
+    seen, it is kept."""
+    global _INPUTS_READY
+    if not _INPUTS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.item_input') IS NOT NULL").fetchone()
+        _INPUTS_READY = bool(row and row[0])
+    return _INPUTS_READY
+
+
+def latest_input(alias: str, ready: bool) -> str:
+    """The SQL of a LEFT JOIN, as `v`, of the item's latest amended input version (migration
+    0022; `alias` its item_spec), or of no row before that migration."""
+    if not ready:
+        return (
+            " LEFT JOIN (SELECT NULL::jsonb AS spec, NULL::jsonb AS scope,"
+            " NULL::integer AS priority, NULL::integer AS version) AS v ON false"
+        )
+    return (
+        " LEFT JOIN LATERAL (SELECT spec, scope, priority, version FROM sortyard.item_input AS n"
+        f"   WHERE (n.workspace_id, n.item_id) = ({alias}.workspace_id, {alias}.item_id)"
+        "   ORDER BY version DESC LIMIT 1) AS v ON true"
+    )
+
+
+def merged_of(alias: str, ready: bool) -> str:
+    """The SQL for an item's merged states, `alias` its item_spec: its pinned table's, else the
+    image's (the one parameter it takes)."""
+    return f"COALESCE({alias}.merged_states, %s)" if ready else "%s"
+
 
 @dataclass(frozen=True)
 class ItemSpec:
-    """What an item was admitted with."""
+    """What an item runs with: what it was admitted with, its spec the latest amended one."""
 
     tenant: str
     item: str
@@ -41,6 +207,36 @@ class ItemSpec:
     base: str
     needs: tuple[str, ...]
     spec: Mapping[str, Any]
+    #: The repositories and paths it may change of now (plan item X1), never None.
+    scope: Mapping[str, Any] = field(default_factory=dict)
+
+
+class Hold:
+    """A stay held open by `Items.holding_open`: true when it was open as the hold began."""
+
+    _QUERY = (
+        "SELECT i.state_kind = ANY(%s) AND r.dispatch IS NOT DISTINCT FROM %s"
+        " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s FOR SHARE OF i"
+    )
+
+    def __init__(self, conn: Conn, args: tuple[Any, ...]) -> None:
+        self._conn, self._args = conn, args
+        self._open = self._asked()
+
+    def __bool__(self) -> bool:
+        return self._open
+
+    def still(self) -> bool:
+        """Whether the stay is open and held open now, asked on the hold's own connection and
+        transaction: an error when the connection, and with it the row's lock, was lost (a
+        PostgreSQL restart or failover), so the workflow may have closed the stay since."""
+        return self._open and self._asked()
+
+    def _asked(self) -> bool:
+        row = self._conn.execute(self._QUERY, self._args).fetchone()
+        return bool(row and row[0])
 
 
 class Items:
@@ -51,28 +247,170 @@ class Items:
         """The item's spec, or `LookupError` for an item that was not admitted with one."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT i.title, s.lane, s.repository, s.base, s.needs, s.spec"
+                "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
+                f" {scope_of('s', scope_ready(conn))}"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
+                f"{latest_input('s', inputs_ready(conn))}"
                 " WHERE s.workspace_id = %s AND s.item_id = %s",
                 (tenant, item),
             ).fetchone()
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
-        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5])
+        scope = scopes.of(row[6], row[2])
+        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope)
 
     def open_stays(self) -> list[dict[str, Any]]:
         """Every open stay, oldest item first, shaped as the owner's call was: tenant, item,
         state, owner, dispatch, attempt, action, detail; and `entered_at`, `deadline`."""
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
-            return cursor.execute(
-                "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
-                "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
-                " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+            return cursor.execute(_OPEN_STAYS, (list(OPEN_KINDS),)).fetchall()
+
+    def stay_open(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Whether the item's current stay is open and is the one of `dispatch`: a worker Job of
+        any other dispatch belongs to a closed stay (SY-DEC-040 P11, plan item X2)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sortyard.item AS i JOIN sortyard.item_run AS r"
                 "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
-                " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
-                (list(OPEN_KINDS),),
-            ).fetchall()
+                " WHERE i.workspace_id = %s AND i.id = %s AND i.state_kind = ANY(%s)"
+                "   AND r.dispatch = %s",
+                (tenant, item, list(OPEN_KINDS), dispatch),
+            ).fetchone()
+        return row is not None
+
+    @contextmanager
+    def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[Hold]:
+        """Whether the stay of `dispatch` is the item's open one (as `stay_open`: the `Hold` is
+        true), with the item's row share-locked while the block runs: the workflow moves the
+        item (an UPDATE of its row) only once the block is done, so the stay cannot close inside
+        it. A token the block mints and hands to the stay's Job is handed while the stay is
+        open, never across its closing (SY-DEC-040 P11, plan item X2). The lock goes with its
+        connection (a restart or failover of PostgreSQL): `Hold.still` says whether it held."""
+        with self._connect() as conn, conn.transaction():
+            hold = Hold(conn, (list(OPEN_KINDS), dispatch, tenant, item))
+            yield hold
+
+    @contextmanager
+    def serial(self, tenant: str, item: str) -> Iterator[None]:
+        """Hold the item's lock (a session advisory lock) while the block runs: the lane's
+        launches and observations of one item's worker Jobs run one at a time, in every process
+        (SY-DEC-040 P11, plan item X2). Released when the block ends, or with its connection."""
+        key = f"sortyard.worker:{tenant}/{item}"
+        with self._connect() as conn:
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
+            try:
+                yield
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+
+    def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
+        """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,
+        when it finished) of `repository`'s `head` on `base` took (migration 0024)."""
+        kept = [(r.id, r.name, r.seconds, r.at) for r in runs if r.seconds is not None]
+        if kept:
+            with self._connect() as conn:
+                record_durations(conn, repository, base, head, kept)
+
+    def count_in_stay(
+        self, stay: Mapping[str, Any], key: str, head: str, said: str | None
+    ) -> int | None:
+        """Add one to the count of `head` under `key` in the detail of the open stay `stay`
+        names (tenant, item, dispatch), or reset it to zero when `said` is None; the count
+        saved, which the next `open_stays` reads back (migration 0015). One statement, so two
+        observations at once each count. None when the item has left that stay."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sortyard.count_in_stay(%s, %s, %s, %s, %s, %s)",
+                (str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), key, head, said),
+            ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+    def last_green_check(self, tenant: str, item: str) -> dict[str, Any] | None:
+        """The most recent green CI outcome, including its exact head and pull request."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE (r.workspace_id, r.item_id) = (%s, %s)"
+                " AND r.from_state IN ('checking', 'checking-after-fix')"
+                " AND r.cause = 'outcome' AND e.doc->'facts'->>'outcome' = 'green'"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        return None if row is None else row[0]
+
+    def reviewed_head(self, tenant: str, item: str, head: str) -> str | None:
+        """The head the item's last review gave a verdict on: what a verify round of `head`
+        judges new findings against (SY-DEC-041); `head` itself when nothing was added since.
+        That review is the last closed reviewing run that is a full review (`recorded` null: a
+        verify round follows only a full review that gave a verdict) or a verify round with its
+        report (`fixed`, kept on the run as it closed); a verify stay that ended with no report
+        is passed over. `head` is unused: the caller compares."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT detail->>'head' FROM sortyard.item_run"
+                " WHERE workspace_id = %s AND item_id = %s AND state = 'reviewing'"
+                "   AND left_at IS NOT NULL"
+                "   AND (detail ? 'fixed' OR detail->'recorded' = 'null'::jsonb)"
+                " ORDER BY sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
+    def reviewed_commit(self, tenant: str, item: str) -> str | None:
+        """The commit the item's last review gave its verdict on (trust T2): the head of the
+        stay a reviewing stay left for with the outcome approved or findings, as the ledger
+        recorded that transition. A review of a fix's diff the rule fix-diff-review held for a
+        person counts once a person's closing answer (waive) that names that hold (its stay, as
+        `closed.held`) ended it: the person accepted that head, so the merge does not
+        send it back to a review that would hold it again. None when no review gave a verdict."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT head FROM ("
+                "  SELECT r.sequence, r.detail->>'head' AS head FROM sortyard.item_run AS r"
+                "  JOIN sortyard.event AS e ON e.id = r.event_id"
+                "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
+                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings')"
+                "  UNION ALL"
+                "  SELECT a.sequence, h.detail->>'head' FROM sortyard.item_run AS h"
+                "  JOIN sortyard.item_run AS a"
+                "    ON a.workspace_id = h.workspace_id AND a.item_id = h.item_id"
+                "   AND a.sequence > h.sequence"
+                "   AND a.detail->'closed'->'held' = to_jsonb(h.sequence)"
+                "  WHERE h.workspace_id = %(w)s AND h.item_id = %(i)s"
+                "    AND h.from_state = 'reviewing' AND h.detail->>'rule' = %(rule)s"
+                "    AND a.detail->'closed'->>'answer' = ANY(%(closing)s)"
+                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                {"w": tenant, "i": item, "rule": FIX_DIFF_RULE, "closing": list(CLOSING)},
+            ).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
+    def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The findings the item's last review sent to a fix (key, kind, text), as the ledger
+        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        fix-diff-review). A review that rule held counts: a person's direct sends its held
+        findings to the fix, so the review after that fix checks those. Empty when no review
+        sent findings to a fix, or when the last verdict was an approval (commits after it are
+        no fix: their review is an ordinary one)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->'findings' FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
+                "   AND r.cause = 'outcome'"
+                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
+                " 'unanswered-after-fix')"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        found = row[0] if row else None  # an approval's stay lists none: no fix round since
+        return [
+            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+            for f in (found if isinstance(found, list) else [])
+            if isinstance(f, dict) and f.get("key")
+        ]
 
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
@@ -148,6 +486,16 @@ class PgGapRegistry:
                 raise KeyError(gap_id)
             return self._gap(conn, row)
 
+    def note(self, gap_id: str, text: str) -> GapItem:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.capability_gap SET output = CASE WHEN output = '' THEN %s"
+                " ELSE output || E'\\n' || %s END"
+                " WHERE id = %s AND open AND strpos(output, %s) = 0",
+                (text, text, gap_id, text),
+            )
+        return self.get(gap_id)
+
     def close(self, gap_id: str) -> GapItem:
         with self._connect() as conn:
             conn.execute(
@@ -187,3 +535,312 @@ class PgGapRegistry:
     def all(self) -> tuple[GapItem, ...]:
         """Every gap item, open and closed, in the order they were opened."""
         return self._many(" ORDER BY g.opened_at, length(g.id), g.id")
+
+
+# A worker Job's log (migration 0026; owner intent I123, the job-log addendum): what each
+# container of a dispatch's Jobs printed, masked once as it is written (sortyard.redaction).
+
+#: The most a dispatch's log keeps, in bytes of text; past it one marker line ends the log.
+LOG_CAP = 2 * 1024 * 1024
+LOG_TRUNCATED = f"[log truncated: the dispatch printed more than {LOG_CAP // 1024 // 1024} MiB]"
+#: The container a line Sortyard itself wrote is filed under (the truncation marker).
+LOG_SELF = "sortyard"
+#: The most lines one read of a log (getItemLog) answers.
+LOG_PAGE = 1000
+#: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer).
+WORKER_OWNERS = ("executor", "reviewer")
+
+_LOGS_READY = False
+_TRACES_READY = False
+
+#: Where a Job's container log was kept to: the time of its last kept printed line, and how
+#: many kept printed lines have that time.
+Cursor = tuple[Any, int]
+
+
+def logs_ready(conn: Conn) -> bool:
+    """Whether the database keeps Job logs (migration 0026); once seen, kept."""
+    global _LOGS_READY
+    if not _LOGS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.job_log_line') IS NOT NULL").fetchone()
+        _LOGS_READY = bool(row and row[0])
+    return _LOGS_READY
+
+
+def traces_ready(conn: Conn) -> bool:
+    """Whether the database keeps what traces are built from (migration 0027); once seen, kept."""
+    global _TRACES_READY
+    if not _TRACES_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.trace_job') IS NOT NULL").fetchone()
+        _TRACES_READY = bool(row and row[0])
+    return _TRACES_READY
+
+
+_PARTS_READY = False
+
+
+def parts_ready(conn: Conn) -> bool:
+    """Whether the database keeps which spans of a running item were sent (migration 0031);
+    once seen, kept."""
+    global _PARTS_READY
+    if not _PARTS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.trace_part_sent') IS NOT NULL").fetchone()
+        _PARTS_READY = bool(row and row[0])
+    return _PARTS_READY
+
+
+def _open_log(conn: Conn, tenant: str, item: str, dispatch: int) -> None:
+    """The dispatch's log row, with the item's trace id from 0027 on (I123, traces)."""
+    if traces_ready(conn):
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch, trace_id)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, dispatch, trace_ids.trace_id(tenant, item)),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+            " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, dispatch),
+        )
+
+
+@dataclass(frozen=True)
+class LogState:
+    """Where a dispatch's log stands: `done` once nothing more is kept (ended, or cut at the
+    cap), the Jobs read to the end after they ended (`drained`), and whether it was cut."""
+
+    done: bool
+    drained: tuple[str, ...] = ()
+    #: Cut at the cap (`LOG_CAP`, with its marker line): what came after is not kept by design.
+    truncated: bool = False
+    #: Whether logs are kept at all (migration 0026 applied): before it none is, and none lost.
+    kept: bool = True
+
+
+_KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
+
+
+class JobLogs:
+    """The kernel's writer of Job logs. Every call opens its own connection, and before
+    migration 0026 does nothing: no log is kept and none is unfinished."""
+
+    def __init__(self, connect: Connect, cap: int = LOG_CAP) -> None:
+        self._connect, self._cap = connect, cap
+
+    def open(self, tenant: str, item: str, dispatch: int) -> None:
+        """The dispatch runs worker Jobs: its log exists, empty until a line is kept."""
+        with self._connect() as conn:
+            if logs_ready(conn):
+                _open_log(conn, tenant, item, dispatch)
+
+    def unfinished(self) -> list[tuple[str, str, int]]:
+        """Every dispatch whose log has not ended, oldest item first."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return []
+            rows = conn.execute(
+                "SELECT workspace_id, item_id, dispatch FROM sortyard.job_log"
+                " WHERE complete_at IS NULL ORDER BY workspace_id, item_id, dispatch"
+            ).fetchall()
+        return [(str(t), str(i), int(d)) for t, i, d in rows]
+
+    def state(self, tenant: str, item: str, dispatch: int) -> LogState:
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return LogState(True, kept=False)
+            row = conn.execute(
+                "SELECT truncated OR complete_at IS NOT NULL, drained, truncated"
+                f" FROM sortyard.job_log WHERE {_KEY}",
+                (tenant, item, dispatch),
+            ).fetchone()
+        if row is None:
+            return LogState(True)
+        return LogState(bool(row[0]), tuple(row[1]), bool(row[2]))
+
+    def cursors(self, tenant: str, item: str, dispatch: int, job: str) -> dict[str, Cursor]:
+        """By container of the Job: where its log was kept to."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT container, at, seen FROM sortyard.job_log_cursor"
+                f" WHERE {_KEY} AND job = %s",
+                (tenant, item, dispatch, job),
+            ).fetchall()
+        return {str(name): (at, int(seen)) for name, at, seen in rows}
+
+    def keep(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        container: str,
+        was: Cursor | None,
+        lines: Sequence[tuple[Any, str]],
+        now: Cursor,
+    ) -> int:
+        """Keep `lines` (time, text already masked) the container of the Job printed after
+        `was`, and move its cursor to `now`, in one transaction; nothing when the cursor is no
+        longer `was` (another collector kept them) or the log is done. Past the cap one marker
+        line is kept and the log is done. How many lines were kept."""
+        key = (tenant, item, dispatch)
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return 0
+            _open_log(conn, *key)
+            row = conn.execute(
+                "SELECT lines, bytes, truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
+                f" WHERE {_KEY} FOR UPDATE",
+                key,
+            ).fetchone()
+            assert row is not None
+            count, size, done = row
+            held = conn.execute(
+                f"SELECT at, seen FROM sortyard.job_log_cursor WHERE {_KEY} AND job = %s"
+                " AND container = %s",
+                (*key, job, container),
+            ).fetchone()
+            if done or (None if held is None else (held[0], int(held[1]))) != was:
+                return 0
+            kept: list[tuple[int, str, Any, str]] = []
+            truncated = False
+            for at, text in lines:
+                if size + len(text.encode()) > self._cap:
+                    kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED))
+                    truncated = True
+                    break
+                size += len(text.encode())
+                kept.append((count + len(kept) + 1, container, at, text))
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO sortyard.job_log_line"
+                    " (workspace_id, item_id, dispatch, seq, container, at, text)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    [(*key, *line) for line in kept],
+                )
+            conn.execute(
+                "INSERT INTO sortyard.job_log_cursor"
+                " (workspace_id, item_id, dispatch, job, container, at, seen)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
+                " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
+                (*key, job, container, *now),
+            )
+            conn.execute(
+                f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
+                (count + len(kept), size, truncated, *key),
+            )
+            return len(kept)
+
+    def drained(self, tenant: str, item: str, dispatch: int, job: str) -> None:
+        """The Job had ended and its log was read to its end."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.job_log SET drained = array_append(drained, %s)"
+                f" WHERE {_KEY} AND NOT %s = ANY(drained)",
+                (job, tenant, item, dispatch, job),
+            )
+
+    def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
+        """The dispatch's log ends: whole, or `incomplete` when its source was gone first."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.job_log SET complete_at = now(), incomplete = %s"
+                f" WHERE {_KEY} AND complete_at IS NULL",
+                (incomplete, tenant, item, dispatch),
+            )
+
+    def collected(self, tenant: str, item: str, dispatch: int, job: str) -> bool:
+        """Whether the kept log is positive evidence that the Job `job` was collected whole
+        already: the dispatch's log ended complete (`complete_at` set, not `incomplete`: its
+        source was never gone before it was read to its end) and this Job is among the ones read
+        to their end after they ended (`drained`). Read from the log row, which only the kernel's
+        collector writes (never a worker's agent): what a sweep asks of a Job a current kernel's
+        collection logic reads as never-final (made before its pods were held until collected, its
+        pod garbage-collected since), so such a Job is deleted only on the earlier kernel's own
+        proof that nothing of it is lost (R4), never on its absence. False before 0026 (no log is
+        kept) and whenever the proof is not there: the Job is kept, never deleted."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return False
+            row = conn.execute(
+                "SELECT complete_at IS NOT NULL AND NOT incomplete AND %s = ANY(drained)"
+                f" FROM sortyard.job_log WHERE {_KEY}",
+                (job, tenant, item, dispatch),
+            ).fetchone()
+        return bool(row and row[0])
+
+
+def log_dispatch(conn: Conn, tenant: str, item: str) -> int | None:
+    """The dispatch whose log a read of the item names by default: its open worker stay's (a
+    Job's log from before its first line), else its latest dispatch that has a log; None when
+    there is neither (or before 0026)."""
+    if not logs_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT CASE WHEN r.owner = ANY(%s) AND r.left_at IS NULL THEN r.dispatch END,"
+        "       (SELECT max(dispatch) FROM sortyard.job_log AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id))"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s",
+        (list(WORKER_OWNERS), tenant, item),
+    ).fetchone()
+    if row is None:
+        return None
+    found = row[0] if row[0] is not None else row[1]
+    return None if found is None else int(found)
+
+
+def stay_log(conn: Conn, tenant: str, item: str, state: str) -> int | None:
+    """The dispatch of the item's latest stay in `state` before its current one, when that
+    dispatch has a log; else None: what a stop that came from `state` links to."""
+    if not logs_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT r.dispatch FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id) = (i.workspace_id, i.id) AND r.sequence < i.sequence"
+        " JOIN sortyard.job_log AS l"
+        "   ON (l.workspace_id, l.item_id, l.dispatch) = (r.workspace_id, r.item_id, r.dispatch)"
+        " WHERE i.workspace_id = %s AND i.id = %s AND r.state = %s"
+        " ORDER BY r.sequence DESC LIMIT 1",
+        (tenant, item, state),
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+@dataclass(frozen=True)
+class LogRead:
+    """One read of a dispatch's log: its lines after a line, and whether that reaches its end
+    once it ended (`complete`), or once it ended with its source gone first (`incomplete`)."""
+
+    lines: list[dict[str, Any]]
+    complete: bool
+    incomplete: bool
+    #: The item's trace (I123, traces), as the log row keeps it; None before 0027 or no row.
+    trace_id: str | None = None
+
+
+def read_log(
+    conn: Conn, tenant: str, item: str, dispatch: int, after: int = 0, limit: int = LOG_PAGE
+) -> LogRead:
+    """The dispatch's lines after the line `after`, at most `limit`, each `{seq, container, at,
+    text}`. Nothing before 0026."""
+    if not logs_ready(conn):
+        return LogRead([], False, False)
+    with conn.cursor(row_factory=dict_row) as cursor:
+        lines = cursor.execute(
+            "SELECT seq, container, at, text FROM sortyard.job_log_line"
+            f" WHERE {_KEY} AND seq > %s ORDER BY seq LIMIT %s",
+            (tenant, item, dispatch, after, limit),
+        ).fetchall()
+    trace = "trace_id" if traces_ready(conn) else "NULL"
+    row = conn.execute(
+        f"SELECT lines, complete_at IS NOT NULL, incomplete, {trace} FROM sortyard.job_log"
+        f" WHERE {_KEY}",
+        (tenant, item, dispatch),
+    ).fetchone()
+    if row is None:
+        return LogRead(lines, False, False)
+    reached = row[1] and (lines[-1]["seq"] if lines else after) >= row[0]
+    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]), row[3])

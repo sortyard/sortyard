@@ -9,8 +9,9 @@ fakes, each over real HTTP and held to its provider's published schema: GitHub
 `World.turn` plays what the outside does between two looks of the observer, and nothing else:
 
 - the cluster runs the pod of every Job that can start, with the real `sortyard-worker` entry
-  point against a git remote on disk and a scripted agent (`tests/worker_harness.py`), and
-  keeps the termination message;
+  point against a git remote on disk and a scripted agent (`tests/worker_harness.py`),
+  keeps what each container prints, as it prints it (its log), and keeps the termination
+  message;
 - GitHub's hosting side shows what was pushed (the branch head on disk becomes the branch head
   the fake's API serves);
 - CI reports the check `test` on the head of every open pull request.
@@ -22,10 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import pathlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,12 +40,15 @@ from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item
-from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY
+from sortyard.kernel.states import StateTable
+from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
+from sortyard.lane.worker import START_KEY_ENV
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 from tests.fake_jobs import FakeCluster
+from tests.verify_table import verify_table_text
 from tests.worker_harness import DIGEST, agent_command, make_remote, remote_head, run_worker
 
 REPO = "walwarden/app"
@@ -84,6 +89,9 @@ def spec(outcome: str = "the widget counts to ten") -> dict[str, Any]:
     }
 
 
+VERIFY_TABLE = verify_table_text()
+
+
 @dataclass
 class World:
     api: Api
@@ -106,6 +114,15 @@ class World:
     red_once: set[str] = field(default_factory=set)
     red_always: set[str] = field(default_factory=set)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
+    # The API's credential store is on the Jobs' cluster (`world(stored=True)`): its credential
+    # Secrets are read there, by the API writing them and by the kernel's credential pool,
+    # which reads a stored credential to tell a retired format and drops the value at once
+    # (sortyard.services.credential_pool, SY-DEC-031; tests/test_lane_worker.py).
+    stored: bool = False
+    # What a Job's pod leaves of its run, as the test has it (the agent's code rewrote its
+    # termination log, push was killed before it wrote, say): given the brief, push's message,
+    # its exit status and the other containers' messages, the ones the pod ends with.
+    ends: Any = None
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -144,6 +161,11 @@ class World:
         """The states the item entered, in order."""
         return [event["transition"]["to"] for event in self.timeline(item)]
 
+    def _printed(self, job: str, step: str, line: str) -> None:
+        """A container of the Job's pod printed `line`: the kubelet keeps it."""
+        with contextlib.suppress(KeyError, StopIteration):  # deleted while its pod ran
+            self.cluster.write(job, step, line)
+
     def _job_ended(self, name: str) -> bool:
         return bool(self.cluster.get("job", name)["status"].get("conditions"))
 
@@ -155,35 +177,67 @@ class World:
                     continue  # ended, or its brief or its token is not there yet
                 brief = json.loads(self.cluster.get("configmap", name)["data"][BRIEF_KEY])
                 token = self.cluster.secret_value(name, TOKEN_KEY)
+                start_key = next(
+                    (
+                        str(variable.get("value"))
+                        for variable in self.cluster.get("job", name)["spec"]["template"]["spec"][
+                            "initContainers"
+                        ][0].get("env")
+                        or ()
+                        if variable["name"] == START_KEY_ENV
+                    ),
+                    None,
+                )
             except (KeyError, StopIteration):
                 continue  # deleted meanwhile: a later dispatch of the item replaced it
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
                 continue
             status, text = await asyncio.to_thread(
-                run_worker, self.root / "jobs" / name, brief, token
+                run_worker,
+                self.root / "jobs" / name,
+                brief,
+                token,
+                forward=functools.partial(self._printed, name),
+                stats=True,
+                start_key=start_key,
             )
             self.ran.append(brief)
-            if brief["mode"] == "fix" and status == 0 and json.loads(text)["outcome"] == "fixed":
+            if (
+                brief["mode"] == "fix"
+                and status == 0
+                and json.loads(result_line(text))["outcome"] == "fixed"
+            ):
                 self.red_once.discard(brief["item"])  # only a pushed repair clears the red
             head = remote_head(self.bare, brief["branch"])
             if head is not None and self.repo.refs.get(f"refs/heads/{brief['branch']}") != head:
                 self.fake.push(self.repo, brief["branch"], sha=head)
             with contextlib.suppress(KeyError):  # deleted while its pod ran
-                self.cluster.finish(name, text, status)
+                said = self.root / "jobs" / name / "agent-result.json"
+                agent = {"agent": said.read_text()} if said.exists() else {}
+                seen = self.root / "jobs" / name / "witness-result.json"
+                if seen.exists():  # the witness's message: the sealed start record, or none
+                    agent["witness"] = seen.read_text()
+                if self.ends is not None:
+                    text, status, agent = self.ends(brief, text, status, agent)
+                self.cluster.finish(name, text, status, messages=agent)
         if self.ci_held:
             return
         for pull in self.repo.pulls:
-            if pull.open and not self.repo.runs.get(pull.head):
+            # GitHub starts no pull_request workflow for a pull request in conflict with its base.
+            if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
                 item = pull.branch.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 
     def verify(self) -> None:
-        """Both fakes stayed inside their published contracts, no Secret's data was read, and
-        no token GitHub minted is in the ledger."""
+        """Both fakes stayed inside their published contracts, no Secret's data was read but a
+        Job's own per-job secret (its tokens, to revoke them), and no token GitHub minted is in
+        the ledger."""
         self.fake.verify()
         assert self.cluster.violations == []
-        assert self.cluster.secret_data_reads == 0
+        if not self.stored:
+            assert self.cluster.foreign_secret_reads == 0
+            assert self.cluster.secret_data_answers == 0
         with self.connect() as conn:
             row = conn.execute("SELECT coalesce(json_agg(doc), '[]')::text FROM sortyard.event")
             ledger = str(row.fetchone())
@@ -200,9 +254,24 @@ class Service:
     """
 
     def __init__(self, world: World) -> None:
-        self._passes = 0
-        self._go = asyncio.Event()
-        self._task = asyncio.create_task(kernel.serve(world.settings(), sleep=self._sleep))
+        self._passes = self._collected = 0
+        self._go, self._collect = asyncio.Event(), asyncio.Event()
+        self._task = asyncio.create_task(
+            kernel.serve(world.settings(), sleep=self._sleep, collect_sleep=self._collect_sleep)
+        )
+
+    async def _collect_sleep(self, interval: float) -> None:
+        self._collected += 1
+        self._collect.clear()
+        await self._collect.wait()
+
+    async def collect_pass(self) -> None:
+        """Let the log collector's loop pass once more (I123), and wait for that pass to end."""
+        wanted = self._collected + 1
+        self._collect.set()
+        while self._collected < wanted:
+            assert not self._task.done(), self._task
+            await asyncio.sleep(0.01)
 
     async def _sleep(self, interval: float) -> None:
         self._passes += 1
@@ -232,40 +301,71 @@ async def drive(
         assert loop.time() < until, f"timed out waiting for {what}; states: {world.states()}"
         await service.run_pass()
         await world.turn()
-        await asyncio.sleep(0.02)
 
 
 @asynccontextmanager
-async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
+async def world(
+    tmp_path: pathlib.Path,
+    adopted: str | None = VERIFY_TABLE,
+    actions: Mapping[str, str] | None = None,
+    stored: bool = False,
+    doctrine: str = "",
+    more_lanes: Mapping[str, str] | None = None,
+) -> AsyncIterator[World]:
+    """A running world. Its workspace adopts `adopted` as its state table through the
+    registry, as a deployment would: the verify-round table these tests were written for
+    (tests/verify_table.py) unless a test asks for the shipped default (None). With `stored`,
+    Jobs run in the cluster the API's credential store writes to (as the chart has it: the
+    credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
+    credentials the API was given (SY-DEC-031); without it the two are separate fakes."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
     lanes.mkdir()
     (lanes / "walwarden.toml").write_text(LANE)
+    for name, text in (more_lanes or {}).items():  # more lane files, by file name
+        (lanes / f"{name}.toml").write_text(text)
     (tmp_path / "app.pem").write_bytes(PEM)
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
-        def start(tenant: str, item: str, risk_tier: str) -> None:
-            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+        def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+            blocking.call(
+                lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
+            )
 
-        door = handlers.Kernel(load_lanes(str(lanes)), start)
+        # As the API service builds it (sortyard.services.api): with a connection of its own,
+        # so a new item's pin is kept before its start.
+        conninfo: list[str] = []
+        door = handlers.Kernel(load_lanes(str(lanes)), start, lambda: psycopg.connect(conninfo[0]))
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
+        conninfo.append(api.conninfo)
         try:
-            with serving(fake) as github_url, FakeCluster() as cluster:
+            if adopted is not None:
+                body = {"text": adopted, "reason": "the table these tests run on"}
+                reply = api.ws("POST", "/definitions/state-table/versions", "operator", body)
+                assert reply.status == 201, reply.body
+            assert api.cluster is not None
+            jobs_cluster: contextlib.AbstractContextManager[FakeCluster] = (
+                contextlib.nullcontext(api.cluster) if stored else FakeCluster()
+            )
+            with serving(fake) as github_url, jobs_cluster as cluster:
                 repo = fake.repo(REPO)
                 fake.protect(repo, "main", [CHECK])
                 cluster.add_secret("model-api-key", {"MODEL_API_KEY": "the-lane-secret-value"})
                 (tmp_path / "kube-token").write_text(cluster.token + "\n")
-                agents = {
-                    "build": agent_command(tmp_path, "commit:fix.txt", "build"),
-                    "fix": agent_command(tmp_path, "commit:repair.txt", "fix"),
-                    "review": agent_command(tmp_path, "review", "review"),
+                acts = {
+                    "build": "commit:fix.txt",
+                    "fix": "fix-or-stuck:repair.txt",
+                    "review": "review",
+                    **(actions or {}),
                 }
+                agents = {mode: agent_command(tmp_path, act, mode) for mode, act in acts.items()}
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
-                    f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
+                    + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
+                    + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"
                     + "".join(f"{mode} = {json.dumps(argv)}\n" for mode, argv in agents.items())
                 )
@@ -290,6 +390,7 @@ async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
                 made = World(
                     api, local.engine, local.target, fake, repo, cluster, tmp_path, bare, env
                 )
+                made.stored = stored
                 yield made
                 made.verify()
         finally:

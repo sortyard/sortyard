@@ -12,6 +12,15 @@
     "seq": {"description": "Monotonic ledger position (append-only).", "type": "integer", "minimum": 0},
     "ts": {"$ref": "common.schema.json#/$defs/timestamp"},
     "actor": {"$ref": "common.schema.json#/$defs/actor"},
+    "on_behalf_of": {"$ref": "common.schema.json#/$defs/on_behalf_of"},
+    "acting_identity_id": {
+      "description": "The acting identity the actor is, when it acts through one; null when the principal acts directly. Absent on entries written before two-party audit.",
+      "type": ["string", "null"]
+    },
+    "run_id": {
+      "description": "The stage run a service account's action was taken on (SY-DEC-028 (4).1): the Event is on behalf of the principal that run is bound to. Absent on an Event no run applies to.",
+      "type": ["string", "null"]
+    },
     "object": {
       "type": "object",
       "required": ["kind", "id"],

@@ -32,7 +32,15 @@ from sortyard.lane.jobs import (
     KubeJobs,
 )
 from sortyard.lane.worker import WorkerConfig, job_name, manifest
-from tests.fake_jobs import CONTRACT, PARTIAL, STATUS, Contract, FakeCluster
+from tests.fake_jobs import (
+    CONTRACT,
+    PARTIAL,
+    STATUS,
+    Contract,
+    FakeCluster,
+    collect_delete,
+    collect_delete_earlier,
+)
 from tests.worker_harness import LANE, TOKEN
 
 CONFIG = WorkerConfig(agents={"build": ["agent"], "fix": ["agent"], "review": ["agent"]})
@@ -77,25 +85,62 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.refresh_secret("sy-one-1", f"{TOKEN}-new", "200")
         jobs.refresh_secret("sy-none", f"{TOKEN}-new", "200")
         assert jobs.launch(job("sy-one-2"), brief="{}", token=mint, stamp="100") is True
-        jobs.delete_earlier("one", 2)
+        collect_delete_earlier(jobs, "one", 2)
         assert jobs.status("sy-one-1") is None
-        cluster.finish("sy-one-2", '{"outcome":"built"}')
-        assert jobs.status("sy-one-2") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
-        jobs.delete("sy-one-2")
+        # Its containers' logs: only those that printed (started), each line stamped.
+        assert jobs.logs("sy-one-2", {}, 4096) == {}
+        cluster.write("sy-one-2", "clone", "cloned\n")
+        cluster.write("sy-one-2", "agent", "first\nsecond, not ended")
+        read = jobs.logs("sy-one-2", {"agent": 60}, 4096)
+        assert read is not None
+        assert set(read) == {"clone", "agent"}
+        stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z "
+        assert re.fullmatch(f"{stamp}first\n{stamp}second, not ended", read["agent"])
+        assert (jobs.logs("sy-one-2", {}, 10) or {})["clone"] == read["clone"][:10]
+        assert jobs.logs("sy-none", {}, 4096) is None
+        cluster.finish("sy-one-2", '{"outcome":"built"}', exits={"agent": 3})
+        # Each container's exit status is read with the result's message (fail-fast).
+        exits = {"agent": 3, "push": 0}
+        # And why the Job failed, as its Failed condition says (shown on its trace: I123).
+        # And each container's own termination message (the agent's: its credential-use record).
+        said = {"agent": "", "push": '{"outcome":"built"}'}
+        # And whether every container's result is final: its pod has ended.
+        failed = JobStatus(
+            FAILED, '{"outcome":"built"}', exits, "BackoffLimitExceeded", said, final=True
+        )
+        assert jobs.status("sy-one-2") == failed
+        collect_delete(jobs, "sy-one-2")
         assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
         cluster.finish("sy-one-1", '{"outcome":"built"}')
-        assert jobs.status("sy-one-1") == JobStatus(SUCCEEDED, '{"outcome":"built"}')
+        done = JobStatus(
+            SUCCEEDED, '{"outcome":"built"}', {"agent": 0, "push": 0}, "", said, final=True
+        )
+        assert jobs.status("sy-one-1") == done
         jobs.delete_secret("sy-one-1")
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED)
-        jobs.delete("sy-two-1")
+        # A Job whose deadline ended it before its pod was bound: the pod is held until
+        # collected (marked for deletion), never bound, so known never to start: final.
+        gone = JobStatus(FAILED, reason="DeadlineExceeded", final=True, unstarted=True)
+        assert jobs.status("sy-two-1") == gone
+        collect_delete(jobs, "sy-two-1")
         assert jobs.status("sy-two-1") is None
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-1-")]
+        # A pod that started and whose push wrote, then the Job's deadline: the pod is held
+        # with what push wrote, until `delete` lets it go.
+        assert jobs.launch(job("sy-two-2"), brief="{}", token=mint, stamp="100") is True
+        cluster.finish("sy-two-2", '{"outcome":"built"}', running=("agent",))
+        cluster.fail("sy-two-2")
+        held = jobs.status("sy-two-2")
+        assert held is not None and held.final and held.message == '{"outcome":"built"}'
+        collect_delete(jobs, "sy-two-2")
+        assert not [n for n in cluster.names("pod") if n.startswith("sy-two-2-")]
         exchanges = list(cluster.exchanges)
-        # The fake itself found nothing out of contract, and no Secret's data was read.
+        # The fake itself found nothing out of contract, and no Secret's data was read but a
+        # Job's own per-job secret (its tokens).
         assert cluster.violations == []
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0
 
     # Checked again from outside the fake, against the vendored document read afresh.
     document = json.loads(CONTRACT.read_text())
@@ -117,6 +162,12 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         body = next((p["schema"]["$ref"] for p in operation["parameters"] if p["in"] == "body"), "")
         if exchange.request is not None:
             assert body and contract.errors(body, exchange.request) == []
+        if exchange.status < 300 and isinstance(exchange.response, str):
+            # A pod's log: the string the operation's schema says, as text/plain.
+            assert operation["responses"]["200"]["schema"] == {"type": "string"}
+            assert "text/plain" in operation["produces"] and exchange.schema == "string"
+            kinds.add("log")
+            continue
         if exchange.status < 300:
             expected = operation["responses"][str(exchange.status)]["schema"]["$ref"]
             if exchange.response["kind"] == PARTIAL:
@@ -125,19 +176,30 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
                 assert expected.endswith(exchange.schema)
                 assert expected.rsplit(".", 1)[1] == exchange.response["kind"]
         else:
-            assert exchange.status in (404, 409) and exchange.schema == STATUS
+            assert exchange.status in (400, 404, 409) and exchange.schema == STATUS
         if exchange.request is not None:
             consumes = operation["consumes"]
             sent = "application/merge-patch+json" if method == "PATCH" else "application/json"
             assert consumes == ["*/*"] or sent in consumes
         assert contract.errors(exchange.schema, exchange.response) == []
         kinds.add(exchange.response["kind"])
-    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL}
+    assert kinds == {
+        "Job",
+        "JobList",
+        "ConfigMap",
+        "Secret",
+        "PodList",
+        "Pod",
+        "Status",
+        PARTIAL,
+        "log",
+    }
     # The answers that carry the port's meaning were all seen: created, found, not found,
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
     assert {("POST", 201), ("POST", 409), ("GET", 200), ("GET", 404)} <= seen
-    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200), ("PATCH", 404)} <= seen
+    # A refresh of a secret that is gone reads it first (404) and patches nothing.
+    assert {("DELETE", 200), ("DELETE", 404), ("PATCH", 200)} <= seen
 
 
 def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> None:
@@ -223,7 +285,7 @@ def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothi
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100") is False
         assert "sy-one-1" not in cluster.names("secret") and len(minted) == 2
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0
 
 
 def test_a_running_jobs_token_is_replaced_in_place_and_an_absent_secret_is_not_made() -> None:
@@ -239,12 +301,14 @@ def test_a_running_jobs_token_is_replaced_in_place_and_an_absent_secret_is_not_m
         after = cluster.get("secret", "sy-one-1")
         assert cluster.secret_value("sy-one-1", TOKEN_KEY) == f"{TOKEN}-new"
         assert jobs.secret_minted("sy-one-1") == "1900"
+        # The token it replaced is kept: it lives on at GitHub until a later stay revokes it.
+        assert jobs.secret_tokens("sy-one-1") == [f"{TOKEN}-new", TOKEN]
         for kept in ("uid", "ownerReferences", "labels", "name"):
             assert after["metadata"][kept] == before["metadata"][kept]
         jobs.delete_secret("sy-one-1")
         jobs.refresh_secret("sy-one-1", f"{TOKEN}-late", "2000")
         assert "sy-one-1" not in cluster.names("secret")
-        assert cluster.violations == [] and cluster.secret_data_reads == 0
+        assert cluster.violations == [] and cluster.foreign_secret_reads == 0
 
 
 def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_created() -> None:
@@ -255,12 +319,12 @@ def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_c
         for name in ("sy-one-1", "sy-one-2", "sy-one-10", "sy-one-11", "sy-two-1"):
             jobs.launch(job(name), brief="{}", token=mint, stamp="100")
         cluster.finish("sy-one-1", "{}")  # ended or still running: both go
-        jobs.delete_earlier("one", 10)
+        collect_delete_earlier(jobs, "one", 10)
         left = ["sy-one-10", "sy-one-11", "sy-two-1"]
         assert cluster.names("job") == left and cluster.names("configmap") == left
         assert cluster.names("secret") == ["deploy-token", "model-api-key", *left]
         assert sorted(name.rsplit("-", 1)[0] for name in cluster.names("pod")) == left
-        jobs.delete_earlier("three", 10)  # an item with no Jobs: nothing to do
+        collect_delete_earlier(jobs, "three", 10)  # an item with no Jobs: nothing to do
         assert cluster.names("job") == left and cluster.violations == []
 
 
@@ -291,12 +355,12 @@ def test_deleting_a_job_deletes_what_it_created_and_nothing_else() -> None:
         jobs = client(cluster)
         jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
         jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100")
-        jobs.delete("sy-one-1")
+        collect_delete(jobs, "sy-one-1")
         assert cluster.names("job") == ["sy-two-1"]
         assert cluster.names("configmap") == ["sy-two-1"]
         assert cluster.names("secret") == ["deploy-token", "model-api-key", "sy-two-1"]
         assert [name.rsplit("-", 1)[0] for name in cluster.names("pod")] == ["sy-two-1"]
-        jobs.delete("sy-one-1")  # gone already: not an error
+        collect_delete(jobs, "sy-one-1")  # gone already: not an error
         assert cluster.violations == []
 
 
@@ -338,3 +402,28 @@ def test_the_vendored_fragment_names_its_source_and_version() -> None:
         "io.k8s.api.core.v1.Secret",
     } <= set(document["definitions"])
     assert "io.k8s.api.core.v1.ConfigMap" in document["definitions"]
+
+
+def test_a_pods_log_is_asked_for_as_the_api_server_answers_it() -> None:
+    """The API server answers a pod's log to `Accept: */*` and refuses `text/plain` with 406,
+    though the document lists `text/plain` (tests/contracts/kubernetes/README.md). On pegasus
+    every read of the job-log collector failed so (12-08): the port's log read is accepted, and
+    a read asking for `text/plain` is refused here as it is there."""
+    import urllib.error
+    import urllib.request
+
+    with cluster_with_lane_secrets() as cluster:
+        jobs: Jobs = client(cluster)
+        assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is True
+        cluster.write("sy-one-1", "agent", "working\n")
+        read = jobs.logs("sy-one-1", {}, 4096)
+        assert read is not None and read["agent"].endswith(" working\n"), read
+        pod = cluster.names("pod")[0]
+        asked = urllib.request.Request(
+            f"{cluster.url}/api/v1/namespaces/{cluster.namespace}/pods/{pod}/log",
+            headers={"Accept": "text/plain", "Authorization": f"Bearer {cluster.token}"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(asked, timeout=10)
+        assert refused.value.code == 406
+        cluster.violations.clear()  # the refused read above was this test's own

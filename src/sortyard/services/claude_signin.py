@@ -12,16 +12,24 @@ time):
   as metadata only;
 - the API writes the person's code into the Secret's data (`code`, state `verifying`); the Job
   reads it, clears it, and types it into the CLI;
-- the token the CLI prints, read only as a whole line, goes straight to the credential store
-  (`byos/claude/<name>`, a merge patch of `sortyard-credential-byos-claude`, its revision the
-  flow): never into an annotation, a log line, the termination message or anything the API
+- the token the CLI prints, read only as a whole line, is staged in the staging Secret
+  (`KubernetesCredentialStore.stage`, `sortyard-sign-in-claude-staged`, under the flow's own
+  key, with its slot and the revision it holds; the Job's account may write no credential
+  Secret): never into an annotation, a log line, the termination message or anything the API
   reads.
 
 Every write to the channel, by the API, the kernel service or the Job, is conditional (`swap`):
 on what the channel says (its flow and state) and on the version read, so writes never cross.
 A Job whose flow was cancelled, or that outlived it, writes nothing more; it claims `storing`
-before it writes the token, and after that the API no longer cancels. A new flow takes the
-channel only once the last one is `complete`, `failed` or `stopped` (its Job deleted).
+before it stages the token, and after that the API no longer cancels.
+
+The write fence (R3) is the slot's one revision in the database (`sortyard.secrets.revision`).
+The kernel service gives the Job its revision once, when it launches it (the Job's
+SORTYARD_SIGN_IN_REVISION, `sign_in_flow.revision`); the Job never reads or asks for it again.
+The Job does not write the slot: the kernel service stores its staged token as a compare-and-set
+against that revision, in the transaction that bumps it, and refuses it when anything wrote or
+removed the slot since (a removal leaves a tombstone, so no earlier revision is ever current
+again), or when another workspace holds the slot, however late the token was staged.
 
 The Job's service account may get and patch the channel Secret and patch the credential Secret
 of its kind, nothing else. Legacy reference: k3s-harness control-plane/auth.py claude_start,
@@ -39,6 +47,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets import CredentialStoreError
@@ -53,6 +62,7 @@ KIND = "byos/claude"
 # A token counts only as a whole line the CLI finished printing (the newline after it).
 TOKEN = re.compile(r"(sk-ant-oat01-[A-Za-z0-9_-]+)[ \t]*\n")
 URL = re.compile(r"https://[^\s\"']*oauth/authorize[^\s\"']*")
+# The parameters the authorize URL carried up to Claude Code 2.1.x.
 URL_PARAMS = ("code=", "client_id=", "redirect_uri=", "code_challenge=", "state=")
 REFUSED = re.compile(r"OAuth error|Invalid code")
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]")
@@ -68,10 +78,36 @@ class SignInError(Exception):
 
 
 #: A Job serves the flow in these states; `cancelled` waits for the kernel service to stop it.
-ACTIVE = ("requested", "starting", "awaiting_code", "verifying", "storing", "cancelled")
+ACTIVE = (
+    "requested",
+    "admitting",
+    "starting",
+    "awaiting_code",
+    "verifying",
+    "storing",
+    "cancelled",
+)
+#: The kernel service claimed the flow to admit it and start its Job (sign_in_launcher): once.
+ADMITTING = "admitting"
+#: The kernel service's reason for a flow it claimed and saw no Job of.
+NOT_STARTED = "the sign-in Job could not be started; start the sign-in again"
 #: The channel is free for a new flow in these (or with no flow at all).
 IDLE = ("complete", "failed", "stopped")
 _TRIES = 5
+#: The Job's one reason for a failure after it claimed `storing` (its write was sent and its
+#: outcome is not known to it): every earlier image reports it so too.
+STORE_REFUSED = "the credential store refused the token"
+#: The kernel service's reason for a Job that ended without reporting how.
+JOB_ENDED = "the sign-in Job ended without finishing"
+
+
+def may_write(notes: Mapping[str, str]) -> bool:
+    """Whether the Job of the flow the channel serves (``notes``, as `notes_of`) is still
+    running its sign-in: the channel is not free for the next one until it is over. (Whether
+    its token is ever stored is not decided here: the slot's revision decides, at the write.)"""
+    if not notes.get("flow"):
+        return False
+    return notes.get("state") not in ("complete", "cancelled", "stopped", "failed")
 
 
 def notes_of(found: dict[str, Any] | None) -> dict[str, str]:
@@ -122,8 +158,10 @@ class Channel:
     conditional: on the channel still serving this flow, not cancelled, and unchanged since it
     was read, so a Job that was cancelled, or outlived its flow, writes nothing."""
 
-    def __init__(self, client: KubeJobs, flow: str) -> None:
-        self._client, self.flow = client, flow
+    def __init__(self, client: KubeJobs, flow: str, revision: int = 0) -> None:
+        # The slot's revision the kernel service gave this flow at launch (0: none given,
+        # never current): the Job holds it, and never reads or asks for it again.
+        self._client, self.flow, self.revision = client, flow, revision
 
     def _mine(self, states: tuple[str, ...]) -> Callable[[dict[str, str]], bool]:
         return lambda n: n.get("flow") == self.flow and n.get("state") in states
@@ -182,8 +220,14 @@ class ApiChannel:
             "state": "requested",
             "authorize-url": None,
             "reason": None,
+            "fenced": None,
+            "from": None,
+            "landed": None,
+            "job-ended": None,
+            "ended": None,
         }
-        free = lambda n: not n.get("flow") or n.get("state") in IDLE  # noqa: E731
+        # Free once the last flow is over and its Job no longer runs it (`may_write`).
+        free = lambda n: not n.get("flow") or (n.get("state") in IDLE and not may_write(n))  # noqa: E731
         return self._swap(free, notes, {CODE_KEY: None})
 
     def notes(self) -> dict[str, str]:
@@ -202,8 +246,10 @@ class ApiChannel:
 
     def cancel(self, flow: str) -> bool:
         """Ask the kernel service to stop the Job of `flow`; False once the Job is storing the
-        credential (too late to cancel). A flow the channel no longer serves is already over."""
-        live = ("requested", "starting", "awaiting_code", "verifying")
+        credential (too late to cancel), and False for a flow the channel does not serve (it
+        is missing, or was recreated without it): nothing then says that flow's Job will not
+        write, so it is not taken for stopped."""
+        live = ("requested", ADMITTING, "starting", "awaiting_code", "verifying")
         if self._swap(
             lambda n: n.get("flow") == flow and n.get("state") in live,
             {"state": "cancelled"},
@@ -211,12 +257,34 @@ class ApiChannel:
         ):
             return True
         notes = self.notes()
-        return notes.get("flow") != flow or notes.get("state") not in ("storing", "complete")
+        return notes.get("flow") == flow and notes.get("state") not in ("storing", "complete")
 
 
 def clean(raw: bytes) -> str:
-    text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-    return ANSI.sub("", text)
+    # The CLI's frame ends its lines \r\r\n: one line break, not a blank line.
+    text = raw.decode("utf-8", "replace").replace("\r\r\n", "\n")
+    return ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _legacy(url: str) -> bool:
+    """The pre-2.1.331 shape, whole: every named parameter present with a
+    value (`state=` alone, or `not_state=`, does not count)."""
+    try:
+        pairs = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+    except ValueError:
+        return False
+    return all(pairs.get(param.removesuffix("=")) for param in URL_PARAMS)
+
+
+def _complete(url: str) -> bool:
+    """The whole authorize URL, not a prefix of it. The CLI printed the OAuth
+    parameters (URL_PARAMS) up to 2.1.x; 2.1.331 prints one opaque query token
+    instead — no parameters, no `&`, no `=` — so either shape counts, whole,
+    and a prefix of either does not."""
+    if _legacy(url):
+        return True
+    query = url.partition("?")[2]
+    return bool(query) and "&" not in query and "=" not in query
 
 
 def authorize_url(text: str) -> str | None:
@@ -229,9 +297,14 @@ def authorize_url(text: str) -> str | None:
     ended = "\n\n" in text[found.start() :] or (
         found.end() < len(text) and text[found.end()] in " \t\"'"
     )
-    if not ended:
-        return None
-    if all(p in found.group(0) for p in URL_PARAMS):
+    # A match the terminal wrapped continues on the next line; only an
+    # unwrapped match can be taken as it stands.
+    wrapped = (
+        found.end() < len(text)
+        and text[found.end()] == "\n"
+        and text[found.end() + 1 : found.end() + 2] not in ("", "\n")
+    )
+    if ended and not wrapped and _complete(found.group(0)):
         return found.group(0)
     joined, i = [], found.start()
     while i < len(text) and text[i] not in " \t\"'":
@@ -242,7 +315,10 @@ def authorize_url(text: str) -> str | None:
             joined.append(text[i])
         i += 1
     url = "".join(joined)
-    return url if all(p in url for p in URL_PARAMS) else None
+    # The end counts where the rejoined URL ends: a space or a quote after
+    # its last line ends it as surely as one after its first.
+    ended = ended or (i < len(text) and text[i] in " \t\"'")
+    return url if ended and _complete(url) else None
 
 
 class Terminal:
@@ -315,7 +391,10 @@ def sign_in(
         if url is None:
             raise SignInError("could not read the authorize URL from claude setup-token")
         channel.report(
-            "awaiting_code", after=("requested", "starting"), authorize_url=url, reason=""
+            "awaiting_code",
+            after=("requested", ADMITTING, "starting"),
+            authorize_url=url,
+            reason="",
         )
         end = time.monotonic() + code_seconds
         code = None
@@ -345,10 +424,17 @@ def sign_in(
         channel.report("storing", after=("verifying",), reason="")
         (key,) = keys_of(KIND)
         try:
-            # The write names the flow, so the status the API records is bound to it.
-            store.put(f"{KIND}/{name}", {key: token.group(1).encode()}, revision=channel.flow)
+            # Staged with the flow and the revision the Job was given at launch: the kernel
+            # service stores it only while that revision is the slot's (R3). A patch only (the
+            # account may not read the Secret).
+            store.stage(
+                f"{KIND}/{name}",
+                {key: token.group(1).encode()},
+                channel.flow,
+                channel.revision,
+            )
         except (CredentialStoreError, ValueError):
-            raise SignInError("the credential store refused the token") from None
+            raise SignInError(STORE_REFUSED) from None
         return "signed in: the token is stored"
     finally:
         terminal.close()
@@ -378,12 +464,16 @@ def main(argv: list[str], environ: Mapping[str, str] = os.environ) -> int:
         print("usage: sortyard-worker sign-in claude", flush=True)
         return 2
     flow, name = environ["SORTYARD_SIGN_IN_FLOW"], environ["SORTYARD_SIGN_IN_NAME"]
+    try:
+        held = int(environ.get("SORTYARD_SIGN_IN_REVISION") or 0)
+    except ValueError:
+        held = 0
     client = KubeJobs.in_cluster(namespace_of(environ), environ=environ)
     command = environ.get("SORTYARD_CLAUDE_COMMAND") or "claude"
     home = environ.get("SORTYARD_SIGN_IN_HOME") or "/tmp/claude-sign-in"
     os.makedirs(home, mode=0o700, exist_ok=True)
     return run(
-        Channel(client, flow),
+        Channel(client, flow, held),
         KubernetesCredentialStore(client, environ=environ),
         name,
         [command, "setup-token"],

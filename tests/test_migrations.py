@@ -16,10 +16,12 @@ import shutil
 from collections.abc import Iterator
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard import models
-from tests.pg import MIGRATIONS, Database, fresh_database, requires_postgres
+from tests.pg import MIGRATIONS, Database, fresh_database, migrated_database, requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec"
@@ -32,24 +34,58 @@ FIRST = ["installation", "workspace"]
 # Tables that hold no §3 object: the API's tokens, the workflow kernel's projection (items,
 # runs and links, typed columns written by the item workflow; migration 0003), and what the
 # lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004),
-# the backlog of entries not yet admitted (migration 0006), the provider configuration per
+# the backlog of entries not yet admitted (migration 0006), saved console views and their
+# version history (migration 0007), the provider configuration per
 # stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
-# and which stored credentials are out of capacity (migration 0014).
+# which stored credentials are out of capacity (migration 0014), each failed check run's
+# read (migration 0016), and principals, their memberships, acting identities, invites and
+# sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018),
+# and a queued item's amended input
+# versions (migration 0022), what each item's trace is built from (migration 0027), and the
+# pull request a withdrawn item left open, closed with the reason (migration 0028), and model
+# credentials, their settings per stage and item, and run bindings (migration 0029), and each
+# credential slot's write revision and value pointer, and the values written (migration
+# 0032).
 INFRASTRUCTURE = {
     "api_token",
     "item",
     "item_run",
     "item_link",
     "item_spec",
+    "item_pin",
+    "item_input",
     "item_slot",
     "capability_gap",
     "capability_gap_item",
     "probe_result",
     "backlog_entry",
+    "console_view",
+    "console_view_version",
     "provider_config",
     "sign_in_flow",
+    "credential_slot",
+    "credential_value",
     "credential_status",
     "credential_capacity",
+    "check_run_read",
+    "check_run_duration",
+    "principal",
+    "workspace_member",
+    "acting_identity",
+    "workspace_invite",
+    "principal_session",
+    "browser_sign_in",
+    "owner_claim",
+    "job_log",
+    "job_log_line",
+    "job_log_cursor",
+    "trace_job",
+    "trace_sent",
+    "trace_part_sent",
+    "withdrawn_pull",
+    "model_credential",
+    "credential_setting",
+    "run_binding",
 }
 
 
@@ -123,10 +159,7 @@ def empty_db() -> Iterator[Database]:
 @pytest.fixture
 def migrated_db() -> Iterator[Database]:
     """A fresh database of its own, migrated and holding no rows."""
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
-        yield database
+    yield from migrated_database()
 
 
 @pytest.fixture
@@ -174,43 +207,45 @@ def test_clean_install_on_an_empty_database(empty_db: Database) -> None:
     assert set(tables.split(",")) == created_tables() | {"schema_migration"}
 
 
+# The next three start from a copy of a database the script already migrated (tests/pg.py):
+# the state the second run of the migration Job meets.
+
+
 @requires_postgres
-def test_migrating_twice_is_a_no_op(empty_db: Database) -> None:
-    assert empty_db.migrate().returncode == 0
-    again = empty_db.migrate()
+def test_migrating_twice_is_a_no_op(migrated_db: Database) -> None:
+    again = migrated_db.migrate()
     assert again.returncode == 0, again.stderr
     assert "already applied" in again.stdout
-    assert empty_db.value("SELECT count(*) FROM sortyard.schema_migration") == str(
+    assert migrated_db.value("SELECT count(*) FROM sortyard.schema_migration") == str(
         len(migration_files())
     )
 
 
 @requires_postgres
 def test_an_applied_migration_that_changed_is_refused(
-    empty_db: Database, tmp_path: pathlib.Path
+    migrated_db: Database, tmp_path: pathlib.Path
 ) -> None:
-    assert empty_db.migrate().returncode == 0
     edited = tmp_path / "migrations"
     shutil.copytree(MIGRATIONS, edited)
     first = sorted(edited.glob("*.sql"))[0]
     first.write_text(first.read_text() + "\n-- edited after release\n")
-    proc = empty_db.migrate(edited)
+    proc = migrated_db.migrate(edited)
     assert proc.returncode != 0
     assert "changed after it was applied" in proc.stderr
 
 
 @requires_postgres
-def test_a_failing_migration_leaves_no_trace(empty_db: Database, tmp_path: pathlib.Path) -> None:
+def test_a_failing_migration_leaves_no_trace(migrated_db: Database, tmp_path: pathlib.Path) -> None:
     broken = tmp_path / "migrations"
     shutil.copytree(MIGRATIONS, broken)
     (broken / "9999_broken.sql").write_text(
         "CREATE TABLE sortyard.half_done (x int);\nSELECT 1/0;\n"
     )
-    proc = empty_db.migrate(broken)
+    proc = migrated_db.migrate(broken)
     assert proc.returncode != 0
-    assert empty_db.value("SELECT to_regclass('sortyard.half_done') IS NULL") == "t"
+    assert migrated_db.value("SELECT to_regclass('sortyard.half_done') IS NULL") == "t"
     assert (
-        empty_db.value(
+        migrated_db.value(
             "SELECT count(*) FROM sortyard.schema_migration WHERE version = '9999_broken'"
         )
         == "0"
@@ -219,19 +254,30 @@ def test_a_failing_migration_leaves_no_trace(empty_db: Database, tmp_path: pathl
 
 @requires_postgres
 def test_every_section_3_example_round_trips_through_postgres(migrated_db: Database) -> None:
-    db = migrated_db
-    # Unseeded: this test inserts the prerequisites itself, in dependency order.
-    assert db.value("SELECT count(*) FROM sortyard.workspace") == "0"
-    for kind, example in ordered_examples():
-        model = models.MODELS[kind]
-        expected = insert(db, kind, model.from_dict(copy.deepcopy(example)).to_dict())
-        stored = db.json(
-            f"SELECT doc FROM sortyard.{table(kind)} WHERE id = :'id'", {"id": example["id"]}
-        )
-        assert model.from_dict(stored).to_dict() == expected, kind
-        assert {k: v for k, v in expected.items() if k != "seq"} == {
-            k: v for k, v in example.items() if k != "seq"
-        }, kind
+    # One session for every example (a psql process per statement was most of the time).
+    with psycopg.connect(dbname=migrated_db.name, autocommit=True) as conn:
+        # Unseeded: this test inserts the prerequisites itself, in dependency order.
+        assert conn.execute("SELECT count(*) FROM sortyard.workspace").fetchone() == (0,)
+        for kind, example in ordered_examples():
+            model = models.MODELS[kind]
+            expected = model.from_dict(copy.deepcopy(example)).to_dict()
+            if kind == "event":  # the ledger, not the writer, assigns an event's position
+                expected = {k: v for k, v in expected.items() if k != "seq"}
+                (seq,) = conn.execute(
+                    "SELECT sortyard.append_event(%s)", [Jsonb(expected)]
+                ).fetchone() or (None,)
+                expected = {**expected, "seq": int(seq)}
+            else:
+                conn.execute(
+                    f"INSERT INTO sortyard.{table(kind)} (doc) VALUES (%s)", [Jsonb(expected)]
+                )
+            (stored,) = conn.execute(
+                f"SELECT doc FROM sortyard.{table(kind)} WHERE id = %s", [example["id"]]
+            ).fetchone() or (None,)
+            assert model.from_dict(stored).to_dict() == expected, kind
+            assert {k: v for k, v in expected.items() if k != "seq"} == {
+                k: v for k, v in example.items() if k != "seq"
+            }, kind
 
 
 @requires_postgres
@@ -340,6 +386,57 @@ def test_streams_are_append_only(db: Database, name: str) -> None:
         f"TRUNCATE sortyard.{name}",
     ):
         assert "append-only" in db.error(statement), statement
+
+
+@requires_postgres
+def test_0007_applies_on_top_of_0006_and_view_history_only_grows(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0007":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    assert empty_db.value("SELECT to_regclass('sortyard.console_view') IS NULL") == "t"
+    shutil.copy(MIGRATIONS / "0007_console_views.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0007_console_views" in second.stdout
+    seed(empty_db)
+    spec = json.dumps({"route": "/board", "a2ui": [], "bindings": []})
+    empty_db.run(
+        "INSERT INTO sortyard.console_view (workspace_id, id, title, route, spec, version,"
+        " created_by) VALUES ('ws-noncelogic', 'board', 'Board', '/board', :'spec'::jsonb, 1,"
+        " '{}');"
+        "INSERT INTO sortyard.console_view_version (workspace_id, view_id, version, title, route,"
+        " spec, written_by) VALUES ('ws-noncelogic', 'board', 1, 'Board', '/board',"
+        " :'spec'::jsonb, '{}')",
+        {"spec": spec},
+    )
+    for statement in (
+        "DELETE FROM sortyard.console_view_version",
+        "UPDATE sortyard.console_view_version SET title = 'x'",
+        "TRUNCATE sortyard.console_view_version",
+    ):
+        assert "append-only" in empty_db.error(statement), statement
+    assert empty_db.value("SELECT count(*) FROM sortyard.console_view_version") == "1"
+    # A view's route column is its spec's route.
+    assert (
+        "check" in empty_db.error("UPDATE sortyard.console_view SET route = '/elsewhere'").lower()
+    )
+    # A spec with no route, or a JSON null one, is refused too (not let through as NULL).
+    for missing in ("spec - 'route'", "jsonb_set(spec, '{route}', 'null')"):
+        refused = empty_db.error(f"UPDATE sortyard.console_view SET spec = {missing}")
+        assert "check" in refused.lower(), missing
+        refused = empty_db.error(
+            "INSERT INTO sortyard.console_view_version (workspace_id, view_id, version, title,"
+            f" route, spec, written_by) SELECT workspace_id, id, 2, title, route, {missing}, '{{}}'"
+            " FROM sortyard.console_view"
+        )
+        assert "check" in refused.lower(), missing
 
 
 @requires_postgres

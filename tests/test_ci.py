@@ -176,3 +176,18 @@ def test_the_image_smoke_runs_the_kernel_and_worker_entry_points_and_git() -> No
     assert "sortyard-worker | grep -q usage" in runs
     # The removed entry points stay out (SY-DEC-027).
     assert "sortyard-conductor" not in runs and "sortyard-release" not in runs
+
+
+def test_the_required_check_holds_new_tests_to_fail_on_the_base() -> None:
+    """Owner intent I123: in the one job, on a pull request, the base commit's copy of the
+    guard runs the change's new or changed test files against the base, which they must fail."""
+    job = gate()
+    (step,) = [s for s in job["steps"] if s.get("name") == "New tests fail on the base (I123)"]
+    assert step["if"] == "github.event_name == 'pull_request'"
+    assert step["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
+    assert (
+        'git show "$BASE:$guard"' in step["run"] and 'git cat-file -e "$BASE:$guard"' in step["run"]
+    )
+    assert 'guard.py" "$BASE" HEAD' in step["run"]
+    checkout = job["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@") and checkout["with"]["fetch-depth"] == 0

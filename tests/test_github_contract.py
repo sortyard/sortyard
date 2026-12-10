@@ -107,6 +107,17 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     assert refused(lambda: port.create_ref(token, REPO, "refs/heads/scratch/one", main.sha)) == 422
     port.delete_ref(token, REPO, "refs/heads/scratch/one")
     assert refused(lambda: port.delete_ref(token, REPO, "refs/heads/scratch/one")) == 422
+    # A withdrawn item's pull request: a comment with why, then closed (its branch is kept).
+    fake.push(repo, "sortyard/ITEM-2")
+    second = port.open_pull(token, REPO, branch="sortyard/ITEM-2", base="main", title="ITEM-2")
+    port.comment(token, REPO, second.number, "withdrawn: the reason")
+    port.close_pull(token, REPO, second.number)
+    closed = port.find_pull(token, REPO, "sortyard/ITEM-2")
+    assert closed is not None and not closed.open and not closed.merged
+    assert repo.pull_of("sortyard/ITEM-2").comments == ["withdrawn: the reason"]
+    assert repo.refs.get("refs/heads/sortyard/ITEM-2")
+    assert refused(lambda: port.close_pull(token, REPO, opened.number)) == 422  # merged
+    assert refused(lambda: port.comment(token, REPO, 999, "x")) == 404
     return repo, token
 
 
@@ -135,6 +146,10 @@ def test_every_fake_response_matches_the_published_github_schema_for_its_endpoin
         assert run is not None and run.red and run.workflow == live
         assert port.workflow_files(reads, REPO, "no-such-branch") == frozenset()  # a 404
         assert refused(lambda: port.live_workflows(narrow, REPO, "main")) == 404
+        # A revoked token is refused from then on; revoking it again (401) counts as done.
+        port.revoke(narrow.value)
+        assert refused(lambda: port.refs(narrow, "walwarden/other", "heads")) == 401
+        port.revoke(narrow.value)
     fake.verify()
     # Every operation of the vendored fragment was served, and each reply matches its schema
     # (checked here again, apart from the fake's own check).
@@ -204,7 +219,7 @@ def test_the_fake_refuses_what_the_published_description_does_not_document() -> 
 
     cases: list[tuple[str, str, Any, str]] = [
         ("GET", f"/repos/{REPO}/issues", None, "undocumented call"),
-        ("PATCH", f"/repos/{REPO}/pulls/1", {"state": "closed"}, "undocumented call"),
+        ("DELETE", f"/repos/{REPO}/pulls/1", None, "undocumented call"),
         ("GET", f"/repos/{REPO}/pulls?branch=x", None, "undocumented query parameter branch"),
         ("GET", f"/repos/{REPO}/pulls?state=merged", None, "query state"),
         ("POST", f"/repos/{REPO}/git/refs", {"ref": "refs/heads/x"}, "body"),
@@ -295,8 +310,8 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
         assert scheme == "Bearer"
         if seen.operation.startswith("apps/"):
             assert credential.count(".") == 2 and credential != token.value
-        else:
-            assert credential == token.value or "logs" in seen.operation  # the Actions token
+        else:  # the Actions token reads the job and its log
+            assert credential == token.value or seen.operation.startswith("actions/")
 
 
 def test_the_checks_of_a_commit_are_read_across_pages() -> None:
@@ -367,7 +382,10 @@ def test_a_redirect_is_refused_and_the_credential_goes_to_no_other_host() -> Non
             self.end_headers()
 
     servers = [ThreadingHTTPServer(("127.0.0.1", 0), each) for each in (Elsewhere, Redirects)]
-    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
+    threads = [
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        for server in servers
+    ]
     for thread in threads:
         thread.start()
     try:

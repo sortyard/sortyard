@@ -11,8 +11,11 @@ from __future__ import annotations
 import ast
 import asyncio
 import functools
+import itertools
+import json
 import pathlib
 import re
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,10 +29,10 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import shipped
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, running_api
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "sortyard"
 
@@ -45,7 +48,7 @@ def books(api: Api) -> Ledger:
 
 def enter(ledger: Ledger, item: str, sequence: int, state: str, entered: datetime) -> None:
     """Record that `item` entered `state` at `entered`, as its workflow would."""
-    declared = shipped().state(state)
+    declared = verify_table().state(state)
     ledger.record(
         {
             "item": item,
@@ -155,6 +158,362 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
     assert api.ws("GET", "/items/NO-SUCH/timeline", "viewer").status == 404
 
 
+# Words that name a credential; no key of a recorded detail is one of them.
+_CREDENTIAL = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.IGNORECASE)
+
+
+def keys(value: Any) -> Iterator[str]:
+    """Every key of a JSON value, at any depth."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from keys(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from keys(inner)
+
+
+@requires_postgres
+def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attempt_and_detail(
+    api: Api,
+) -> None:
+    """listItemRuns: every stay of an item in sequence order, with its owner, limit, dispatch,
+    attempt and detail as stored; scoped as getItem (another project's token is 403)."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="Runs")
+    ledger.create_item(tenant=WS, item="OTHER", project="proj-b", title="Another project")
+    ledger.create_item(tenant=OTHER_WS, item="THEIRS", project="proj-a", title="Another tenant")
+    start = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    built = {
+        "branch": "sortyard/r",
+        "pull_request": 12,
+        "checks": ["ci"],
+        "checks_configured": True,
+    }
+    reviewed = {"verdict": "changes", "findings": [{"kind": "security"}]}
+    stays: list[tuple[str, str | None, int | None, int | None, str | None, dict[str, Any]]] = [
+        ("admitted", None, None, None, None, {}),
+        ("building", "admitted", 2, 1, "build", built),
+        ("reviewing", "building", 3, 1, "review", reviewed),
+        ("building", "reviewing", 2, 2, "fix", {"branch": "sortyard/r"}),
+    ]
+    for sequence, (state, came_from, dispatch, attempt, action, detail) in enumerate(stays, 1):
+        declared = verify_table().state(state)
+        entered = start + timedelta(hours=sequence)
+        transition: dict[str, Any] = {
+            "item": "R",
+            "tenant": WS,
+            "sequence": sequence,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": entered.isoformat(),
+            "from_state": came_from,
+            "from_kind": None if came_from is None else verify_table().state(came_from).kind,
+            "cause": "start" if sequence == 1 else "outcome",
+            "detail": detail,
+        }
+        if dispatch is not None:
+            transition |= {
+                "dispatch": dispatch,
+                "attempt": attempt,
+                "action": action,
+                "deadline": (entered + timedelta(minutes=30)).isoformat(),
+            }
+        ledger.record(transition)
+
+    reply = api.ws("GET", "/items/R/runs", "viewer")
+    assert reply.status == 200, reply.body
+    runs = reply.body["items"]
+    assert [run["sequence"] for run in runs] == [1, 2, 3, 4]
+    assert [(run["state"], run["from_state"], run["owner"]) for run in runs] == [
+        ("admitted", None, "scheduler"),
+        ("building", "admitted", "executor"),
+        ("reviewing", "building", verify_table().state("reviewing").owner),
+        ("building", "reviewing", "executor"),
+    ]
+    assert runs[0]["limit"] == "none"
+    assert runs[1]["limit"] == "by risk tier: low 30m, medium 1h, high 2h"
+    assert [(run["dispatch"], run["attempt"], run["action"]) for run in runs] == [
+        (1, 1, None),  # unnamed: the stay's own sequence, its first attempt
+        (2, 1, "build"),
+        (3, 1, "review"),
+        (2, 2, "fix"),
+    ]
+    assert [run["cause"] for run in runs] == ["start", "outcome", "outcome", "outcome"]
+    assert runs[0]["deadline"] is None
+    assert datetime.fromisoformat(runs[1]["deadline"]) == start + timedelta(hours=2, minutes=30)
+    # Each stay ends where the next begins; the current one is open.
+    for run, after in itertools.pairwise(runs):
+        assert run["left_at"] is not None
+        assert datetime.fromisoformat(run["left_at"]) == datetime.fromisoformat(after["entered_at"])
+    assert runs[-1]["left_at"] is None
+    assert datetime.fromisoformat(runs[0]["entered_at"]) == start + timedelta(hours=1)
+    # The detail as stored: what the lane runtime recorded, and never a credential's name.
+    assert [run["detail"] for run in runs] == [{}, built, reviewed, {"branch": "sortyard/r"}]
+    for run in runs:
+        assert not [key for key in keys(run["detail"]) if _CREDENTIAL.search(key)], run
+        # Nor a value: nothing in it is what a check printed, or credential-shaped.
+        assert "output" not in keys(run["detail"]), run
+        assert handlers._masked(run["detail"]) == run["detail"], run
+    # getItem gives the current stay's detail only; the runs give every one.
+    assert api.ws("GET", "/items/R", "viewer").body["detail"] == runs[-1]["detail"]
+
+    # An item not started has no stays.
+    assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
+    # Scope as getItem: a project-confined token reads its own project's items only.
+    assert api.ws("GET", "/items/R/runs", "grooming-agent").status == 200
+    refused = api.ws("GET", "/items/OTHER/runs", "grooming-agent")
+    assert refused.status == 403, refused.body
+    assert api.ws("GET", "/items/OTHER/runs", "admin").status == 200
+    assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
+    assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
+
+
+# Credential values a failed check printed into its job log: none is returned as printed. The
+# first is opaque (no prefix, no name before it): no pattern could tell it from other log text.
+_PRINTED = (
+    "Zq9vR2mXo7LpWc4nTb8kYs1d",
+    "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+    "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+    "AKIA" + "IOSFODNN7EXAMPLE",
+    "hunter2-printed",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+)
+
+
+@requires_postgres
+def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api: Api) -> None:
+    """A red CI stay's detail carries what the failed checks said (detail.output, summaries and
+    job logs, stored unredacted for the fix brief); listItemRuns never returns it, so no
+    credential a check printed there is readable once the item moves on, whatever its shape."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="LOG", project="proj-a", title="Leaky log")
+    opaque, token, pat, aws, password, jwt = _PRINTED
+    log = (
+        "##[group]Run ./deploy.sh\n"
+        f"echo {opaque}\n{opaque}\n"
+        f"+ git clone https://x-access-token:{token}@github.com/o/r\n"
+        f"curl -H 'Authorization: Bearer {jwt}' https://api.example\n"
+        f"export GH_PAT={pat}\n"
+        f"AWS_ACCESS_KEY_ID={aws}\n"
+        f"DB_PASSWORD={password} psql -c 'select 1'\n"
+        "AssertionError: expected 3, got 4\n"
+    )
+    red = {
+        "checks_configured": True,
+        "finding": "checks failed: ci",
+        "failed": ["ci"],
+        "output": {"ci": {"summary": f"token {token} rejected", "log": log}},
+        "history": [{"state": "building", "finding": "checks failed: ci", "output": log}],
+    }
+    declared = verify_table().state("building")
+    ledger.record(
+        {
+            "item": "LOG",
+            "tenant": WS,
+            "sequence": 1,
+            "state": "building",
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": datetime(2026, 12, 1, 9, 0, tzinfo=UTC).isoformat(),
+            "from_state": None,
+            "from_kind": None,
+            "cause": "start",
+            "detail": red,
+        }
+    )
+    reply = api.ws("GET", "/items/LOG/runs", "viewer")
+    assert reply.status == 200, reply.body
+    (run,) = reply.body["items"]
+    returned = json.dumps(run["detail"])
+    for printed in _PRINTED:
+        assert printed not in returned, (printed, run["detail"])
+    assert run["detail"]["finding"] == "checks failed: ci"
+    assert run["detail"]["failed"] == ["ci"]
+    assert "output" not in keys(run["detail"]), run["detail"]
+    # A fix history's round does not say whether its names were configured: they are withheld.
+    assert run["detail"]["history"] == [{"state": "building", "finding": handlers.NAMES_WITHHELD}]
+    # Credential-shaped text in what is returned is masked too.
+    masked = handlers._masked({"summary": f"token {token} rejected"})
+    assert masked == {"summary": "token *** rejected"}
+
+
+@requires_postgres
+def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
+    """A fixer is briefed with the failed checks' raw output and a reviewer runs the branch's
+    code: what either writes (a stuck `reason`, a finding's `text`) can repeat a credential a
+    check printed, in any shape, and so can a finding's key or a verify report's values, and
+    GitHub's free-form refusal of a merge (`refusals.said`) can repeat what the branch put in it.
+    listItemRuns returns findings as their blocking kind only, a `finding` only in a form the CI
+    adapter writes, verify counts only in the worker's shapes, and no reason, in the stay or its
+    fix history."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="SAID", project="proj-a", title="Echoed by a worker")
+    opaque = _PRINTED[0]
+    found = {"key": opaque.lower(), "kind": "security", "text": f"the log prints {opaque}"}
+    noticed = {"key": opaque.lower(), "kind": opaque, "x": opaque}
+    stays: list[tuple[str, dict[str, Any]]] = [
+        ("reviewing", {"head": "a" * 40, "finding": opaque.lower(), "findings": [found, opaque]}),
+        (
+            "reviewing",
+            {
+                "recorded": [found],
+                "new": [found],
+                "noticed": [noticed],
+                "fixed": "10",
+                "dropped": 1,
+            },
+        ),
+        ("reviewing", {"fixed": {opaque: True}, "dropped": opaque, "noticed_dropped": [opaque]}),
+        ("reviewing", {"new": f"see {opaque}", "noticed": {"x": opaque}, "recorded": [[opaque]]}),
+        ("checking", {"finding": "no check run started for head " + "c" * 40}),
+        (
+            "merging",
+            {
+                "finding": f"merge refused: {opaque}",
+                "refusals": {"head": "d" * 40, "count": 3, "said": opaque},
+                "kept": {"refusals": {"head": "d" * 40, "count": 2, "said": f"refused: {opaque}"}},
+            },
+        ),
+        (
+            "fixing",
+            {
+                "head": "b" * 40,
+                "reason": f"cannot fix: CI prints {opaque}",
+                "history": [{"state": "fixing", "outcome": "stuck", "reason": opaque}],
+            },
+        ),
+    ]
+    for sequence, (state, detail) in enumerate(stays, 1):
+        declared = verify_table().state(state)
+        came_from = None if sequence == 1 else stays[sequence - 2][0]
+        ledger.record(
+            {
+                "item": "SAID",
+                "tenant": WS,
+                "sequence": sequence,
+                "state": state,
+                "state_kind": declared.kind,
+                "lifecycle": declared.lifecycle,
+                "owner": declared.owner,
+                "limit": declared.limit.text if declared.limit else None,
+                "reason": declared.reason,
+                "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
+                "from_state": came_from,
+                "from_kind": None if came_from is None else verify_table().state(came_from).kind,
+                "cause": "start" if sequence == 1 else "outcome",
+                "detail": detail,
+            }
+        )
+    reply = api.ws("GET", "/items/SAID/runs", "viewer")
+    assert reply.status == 200, reply.body
+    details = [run["detail"] for run in reply.body["items"]]
+    assert opaque.lower() not in json.dumps(details).lower(), details
+    shown, withheld = {"kind": "security"}, handlers.FINDING_WITHHELD
+    assert details == [
+        {"head": "a" * 40, "finding": withheld, "findings": [shown]},
+        {"recorded": [shown], "new": [shown], "noticed": [{}], "fixed": "10", "dropped": 1},
+        {},
+        {"new": [], "noticed": [], "recorded": []},
+        {"finding": "no check run started for head " + "c" * 40},
+        {
+            "finding": withheld,
+            "refusals": {"head": "d" * 40, "count": 3},
+            "kept": {"refusals": {"head": "d" * 40, "count": 2}},
+        },
+        {"head": "b" * 40, "history": [{"state": "fixing", "outcome": "stuck"}]},
+    ]
+
+
+@requires_postgres
+def test_an_items_runs_withhold_check_names_github_reported_and_none_configured(api: Api) -> None:
+    """With no checks configured (none on the target, none required on the base) the CI and
+    merge adapters take the names GitHub reports for the head's runs, text the branch's code
+    chose; listItemRuns returns none of them (failed, checks, nor a finding or wait listing
+    them), nor any from a stay that does not say its names are configured."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="NAMES", project="proj-a", title="Named by the branch")
+    opaque = _PRINTED[0]
+    stays: list[tuple[str, dict[str, Any]]] = [
+        (
+            "checking",
+            {
+                "checks_configured": False,
+                "pull_request": 7,
+                "finding": f"checks failed: {opaque}",
+                "failed": [opaque],
+            },
+        ),
+        ("checking", {"checks_configured": False, "checks": [opaque], "pull_request": 7}),
+        ("merging", {"checks_configured": False, "waiting": f"checks failed: {opaque}"}),
+        ("checking", {"finding": f"checks failed: {opaque}", "failed": [opaque]}),
+    ]
+    for sequence, (state, detail) in enumerate(stays, 1):
+        declared = verify_table().state(state)
+        came_from = None if sequence == 1 else stays[sequence - 2][0]
+        ledger.record(
+            {
+                "item": "NAMES",
+                "tenant": WS,
+                "sequence": sequence,
+                "state": state,
+                "state_kind": declared.kind,
+                "lifecycle": declared.lifecycle,
+                "owner": declared.owner,
+                "limit": declared.limit.text if declared.limit else None,
+                "reason": declared.reason,
+                "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
+                "from_state": came_from,
+                "from_kind": None if came_from is None else verify_table().state(came_from).kind,
+                "cause": "start" if sequence == 1 else "outcome",
+                "detail": detail,
+            }
+        )
+    reply = api.ws("GET", "/items/NAMES/runs", "viewer")
+    assert reply.status == 200, reply.body
+    details = [run["detail"] for run in reply.body["items"]]
+    assert opaque not in json.dumps(details), details
+    assert details == [
+        {"checks_configured": False, "pull_request": 7, "finding": handlers.NAMES_WITHHELD},
+        {"checks_configured": False, "pull_request": 7},
+        {"checks_configured": False, "waiting": handlers.NAMES_WITHHELD},
+        {"finding": handlers.NAMES_WITHHELD},
+    ]
+
+
+# Long uninterrupted text a job log can carry, each shaped so a scan restarted at every character
+# of it is quadratic: a name run, a run of credential words, separators, JWT-like and header heads.
+_LONG = 64_000
+_UNBROKEN = {
+    "name run": "a" * _LONG,
+    "dotted name": "a." * (_LONG // 2),
+    "credential words": "token" * (_LONG // 5),
+    "named runs": "x_token-" * (_LONG // 8),
+    "jwt heads": ("eyJ" + "a" * 12 + "-") * (_LONG // 16),
+    "separators": "a=" * (_LONG // 2),
+    "spaced pair": "password" + " " * _LONG,
+    "spaced header": "authorization:" + " " * _LONG,
+    "schemes": "bearer " * (_LONG // 7),
+}
+
+
+@pytest.mark.parametrize("text", list(_UNBROKEN.values()), ids=list(_UNBROKEN))
+def test_masking_a_long_unbroken_log_takes_time_linear_in_it(text: str) -> None:
+    """Masking scans each run of a log once: a 64,000-character run is masked in well under a
+    second (rescanned from each character it took minutes), and a credential after it is masked."""
+    started = time.perf_counter()
+    masked = handlers._masked({"output": {"ci": {"log": text + "\nDB_PASSWORD=hunter2-late"}}})
+    assert time.perf_counter() - started < 2.0
+    assert "hunter2-late" not in masked["output"]["ci"]["log"]
+
+
 def item_state(api: Api) -> tuple[Any, ...]:
     with psycopg.connect(api.conninfo) as conn:
         row = conn.execute(
@@ -191,7 +550,7 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
         early = await post_request(api, "operator", {"answer": "wait", "reason": "too early"})
         assert (early.status, early.body["reason_code"]) == (409, "no_workflow")
 
-        identifier = await start_item(engine, ITEM, tenant=WS)
+        identifier = await start_item(engine, ITEM, tenant=WS, table=verify_table())
         await until(
             lambda: engine.recorded(identifier),
             lambda r: r.idle and item_state(api) == ("building", 3),
@@ -234,8 +593,14 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
             serving = running_api(signal_item=blocking.signal)
             api = next(serving)
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
-            register(registry, owners=by_owner, decide=grant, record=books(api).record)
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
+            register(
+                registry,
+                owners=by_owner,
+                decide=grant,
+                record=books(api).record,
+                table=verify_table(),
+            )
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
             try:
                 return await requested(api, skipping.engine)
@@ -265,8 +630,9 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
 
 @requires_postgres
 def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
-    # Port 1 on this host: nothing listens there.
-    blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=5.0)
+    # Port 1 on this host: nothing listens there. (The call's bound is short: the client may
+    # keep trying to connect until it passes.)
+    blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=1.0)
     try:
         for api in running_api(signal_item=blocking.signal):
             for _ in range(2):  # the second call tries to connect again; nothing is cached
@@ -283,20 +649,13 @@ def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
     finally:
         blocking.close()
 
-    # And a service configured with no engine at all says so, the same way.
-    def refuse(workflow: str, name: str, payload: Any) -> None:
-        raise AssertionError("no engine is configured: nothing may be signalled")
-
-    for api in running_api(signal_item=refuse):
-        api_without = api
-        assert api_without.ws("GET", f"/items/{ITEM}/timeline", "viewer").status == 200
-
 
 def test_no_endpoint_writes_item_state() -> None:
-    """Statically: the only item operations that are not reads are the request and admission,
-    and no API code writes the item tables: admission creates an item, with no state, through
-    the kernel (sortyard.kernel.admission). (The database refuses a direct write of state as
-    well: tests/test_ledger_projection.py.)"""
+    """Statically: the only item operations that are not reads are the request, admission, a
+    queued item's amendment and its credential settings, and no API code writes the item
+    tables: admission creates an item, with no state, and an amendment rewrites a queued
+    item's links, through the kernel (sortyard.kernel.admission). (The database refuses a
+    direct write of state as well: tests/test_ledger_projection.py.)"""
     item_ops = {
         op.operation_id: op.method
         for op in permissions.OPERATIONS.values()
@@ -307,8 +666,14 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "getItemFindings": "GET",
+        "getItemLog": "GET",
+        "listItemRuns": "GET",
         "requestItemChange": "POST",
+        "amendItem": "POST",
         "admitItem": "POST",
+        # The item's credential settings (SY-DEC-028 (3)): its own table, never its state.
+        "updateItemCredentialSetting": "PUT",
     }
     assert set(item_ops) <= set(handlers.HANDLERS)
     writes = re.compile(

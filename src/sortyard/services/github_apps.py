@@ -111,6 +111,10 @@ class Apps(Generic[C]):
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         return self.of(repository).token(repository, permissions)
 
+    def revoke(self, token: str) -> None:
+        # Authenticated with the token itself, not an App's: any client of the host revokes it.
+        self.default.revoke(token)
+
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
         return self.of(repository).find_pull(token, repository, branch)
 
@@ -135,11 +139,23 @@ class Apps(Generic[C]):
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
 
+    def pull(self, token: Token, repository: str, number: int) -> Pull:
+        return self.of(repository).pull(token, repository, number)
+
+    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
+        self.of(repository).comment(token, repository, number, body)
+
+    def close_pull(self, token: Token, repository: str, number: int) -> None:
+        self.of(repository).close_pull(token, repository, number)
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         return self.of(repository).merge(token, repository, number, head, method)
 
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         return self.of(repository).parents(token, repository, sha)
+
+    def made_by_github(self, token: Token, repository: str, sha: str) -> bool:
+        return self.of(repository).made_by_github(token, repository, sha)
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         return self.of(repository).on_branch(token, repository, branch, sha)

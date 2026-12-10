@@ -1,8 +1,9 @@
 """The lane runtime: every owner of the shipped table, and how each one's work is observed.
 
 `build` puts the pieces of a lane together on one database, one GitHub port and one jobs port
-(HARNESS-V3 section 6, phase 1): the scheduler, the preflight with its probes and its gap
-registry and result sink in Postgres, the worker launcher, the ci-adapter and the
+(HARNESS-V3 section 6, phase 1): the scheduler, the planner (the preflight too, for items on a
+table with it; G3) with its probes and its gap registry and result sink in Postgres, the worker
+launcher, the ci-adapter and the
 merge-adapter, the decision policy and the ledger recorder. Each owner finds an item's lane,
 repository, base branch, needs and spec in what admission stored. The result registers on an
 engine worker (`Runtime.register`, which refuses a table owner it has no function for) and
@@ -17,7 +18,8 @@ Three things happen here that no single adapter owns:
   checking or merging is opened again in that pass, once; closed again or refused, a finding.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
-  stopped between closing the gap item and telling the item) still returns to preflight.
+  stopped between closing the gap item and telling the item) still returns to planning (to
+  preflight, on a table before G3).
 - **A model account out of capacity.** Entering a wait on model-capacity writes one escalation
   Event for the lane's capacity episode (its lane and the reset its worker gave, or the hour the
   wait ends when none was given), naming the reset, whichever of the lane's items records it
@@ -29,10 +31,33 @@ Three things happen here that no single adapter owns:
   `UNREAD_FIRST_AFTER`: then "not read" is recorded first, and the item ends and frees its slot.
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
-  and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+  and the step stops: its Jobs, already collected, are left to whoever answers it
+  (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet, or a sweep that
+  failed before it collected them (its Jobs not listed), is never left: the step is retried
+  until it is (escalated once past the limit too).
+- **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
+  observer, comments on it with why the item was withdrawn and closes it, once
+  (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
+- **Each item's trace** (I123, the traces addendum). With a tracer, the launcher keeps each Job
+  attempt (`sortyard.lane.traces.JobTraces`), and `Runtime.exporter`, a loop beside the
+  observer, sends an item's trace once it has ended. The record step does nothing for it.
+- **The run of a model stage** (SY-DEC-028 (3), build entry 4). A transition into building,
+  fixing or reviewing binds the stay's run (`stage_run`, which the kernel service gives:
+  `credential_precedence.record_stage_run`, outside the counted packages: the
+  person's granted request that sent the item there, else the item's latest run, else whoever
+  admitted it) and resolves the credential it would run on; the binding and the credential's
+  id and scope go on the recorded transition (`detail.stage_run`). Resolved, not enforced.
+  Its Event names the run's parties (SY-DEC-028 (4).1): the item workflow sending the item
+  there (an automatic fix after a review names its own inherited run), or taking it out on an
+  outcome, on behalf of the principal the run is bound to, with its acting identity and the
+  run's id, read from that stay's own run, not from the item's latest activity. What the
+  worker did is recorded from its Job's own result (`worker_acts`): its push when the result
+  names a pushed head, a failed result's too, and its report, as the worker's service account.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
-  owner dispatches nothing: a person answers with a decision request. On a table of version 3
+  owner dispatches nothing. Only a person-owned merging stay is polled for an external GitHub
+  merge of its checked head; it never makes the merge. Other person stays take decision requests.
+  On a table of version 3
   (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
   queued item can be dispatched; an answer takes it back through the scheduler.
 """
@@ -46,10 +71,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import psycopg
+
 from sortyard.engine import Engine, Registry
+from sortyard.kernel import asks
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
+    JOB_ENDED,
     LIMIT_STATUS,
     PERSON_OWNER,
     Decide,
@@ -58,14 +87,31 @@ from sortyard.kernel.item import (
     Record,
     register,
 )
-from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.ledger import ACTOR, Ledger
 from sortyard.kernel.observer import Look, Observer
-from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
+from sortyard.kernel.preflight import (
+    CAPACITY_NEED,
+    CHECKER_OWNER,
+    NEED_OWNER,
+    Planner,
+    Probe,
+    TaskNeeds,
+)
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
-from sortyard.kernel.states import StateTable
-from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
+from sortyard.kernel.states import StateTable, merged_states
+from sortyard.kernel.store import (
+    Connect,
+    Items,
+    ItemSpec,
+    JobLogs,
+    PgGapRegistry,
+    merged_of,
+    pins_ready,
+    read_log,
+)
 from sortyard.lane import worker
 from sortyard.lane.github import (
+    BASE_GREEN,
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
@@ -77,10 +123,24 @@ from sortyard.lane.github import (
     Outage,
     RepositoryProbe,
     Target,
+    base_green,
     branch_of,
+    observe_external_merge,
 )
-from sortyard.lane.jobs import Jobs, JobsError
-from sortyard.lane.worker import EXECUTOR_OWNER, REVIEWER_OWNER, Launcher, Work, WorkerConfig
+from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
+from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
+from sortyard.lane.traces import JobTraces, Spans, TraceExporter
+from sortyard.lane.withdrawn import PullCloser
+from sortyard.lane.worker import (
+    BUILD,
+    EXECUTOR_OWNER,
+    FIX_DIFF_REVERSE,
+    FIX_DIFF_RULE,
+    REVIEWER_OWNER,
+    Launcher,
+    Work,
+    WorkerConfig,
+)
 from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
@@ -89,6 +149,18 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+_STAY_RUN = (
+    "SELECT detail -> 'stage_run' FROM sortyard.item_run"
+    " WHERE (workspace_id, item_id, sequence, state) = (%s, %s, %s, %s)"
+)
+#: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
+#: what the transition records of it, or None (no binding).
+StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
+
+
+def _ended_job(reply: Payload | None) -> Payload | None:
+    """A worker Job's reply, marked as from a Job that has ended (`item.JOB_ENDED`)."""
+    return None if reply is None else {**reply, JOB_ENDED: True}
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -124,6 +196,12 @@ class Runtime:
     items: Items
     gaps: PgGapRegistry
     table: StateTable | None = None
+    #: Keeps each dispatch's Job log (I123), a loop beside the observer; None: none is kept.
+    collector: LogCollector | None = None
+    #: Sends each item's trace once it has ended (I123, traces); None: tracing is off.
+    exporter: TraceExporter | None = None
+    #: Closes the open pull request a withdrawn item left, with the reason (12-08 trial).
+    closer: PullCloser | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -132,6 +210,17 @@ class Runtime:
 
     def observer(self, engine: Engine) -> Observer:
         return Observer(engine, self.items.open_stays, self.looks)
+
+
+#: The items an item is blocked by that have not merged (the planner's prerequisites).
+_UNMERGED = (
+    "SELECT l.blocked_by FROM sortyard.item_link AS l"
+    " LEFT JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+    " LEFT JOIN sortyard.item_spec AS bs"
+    "   ON (bs.workspace_id, bs.item_id) = (l.workspace_id, l.blocked_by)"
+    " WHERE (l.workspace_id, l.item_id) = (%s, %s)"
+    "   AND NOT COALESCE(b.state = ANY({merged}), false) ORDER BY l.blocked_by"
+)
 
 
 def build(
@@ -148,38 +237,61 @@ def build(
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
     credentials: worker.CredentialPool | None = None,
+    mask: Mask | None = None,
+    log_jobs: Jobs | None = None,
+    tracer: Spans | None = None,
+    stage_run: StageRun | None = None,
+    resolved_run: worker.ResolvedRun | None = None,
+    credential_use: worker.CredentialUse | None = None,
+    worker_acts: worker.WorkerActs | None = None,
+    filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
     provider's status read: true when down, false when operational, none when not read.
     `credentials` is the pool of stored credentials Jobs run on (SY-DEC-031); none: lane
-    secrets alone."""
+    secrets alone. `mask` is the one redaction (sortyard.redaction.masked): with it the runtime
+    has a log collector that keeps each dispatch's Job log masked in the same database (I123),
+    reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
+    `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
+    `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
+    `exporter` sends it once the item has ended; without it nothing is kept or sent.
+    `stage_run` binds and resolves the run of a stay in a model stage (tenant,
+    item, stage, dispatch, the granted request's actor or None) and answers what the transition
+    records of it, or None when the run has no binding; none: no run is bound. `filed` reads
+    the review finding an item admitted from a filed backlog entry came from, by (tenant, item),
+    for its brief (sy-review-findings-filed); none: no item is briefed with one.
+    `credential_use` records each worker Job attempt's use of the stored credential it was
+    made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
+    (`worker.CredentialUse`); none: none recorded.
+    `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
+    stay's run (`worker.WorkerActs`); none: none recorded.
+    `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
     items, gaps = Items(connect), PgGapRegistry(connect)
+
+    def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
+        return lanes[spec.lane]  # the lane file: a dependency set's only source (audit S2)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
-        return TaskNeeds(lanes[spec.lane], spec.needs)
+        return TaskNeeds(lane_of(tenant, item, spec), spec.needs)
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
-        return Work(lanes[spec.lane], spec.repository, spec.spec, spec.base)
+        lane = lane_of(tenant, item, spec)
+        found = None if filed is None else filed(tenant, item)
+        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
-        declared = lanes[spec.lane].repositories[spec.repository]
-        return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
-
-    preflight = Preflight(
-        lookup=needs,
-        probes={
-            REPOSITORY: RepositoryProbe(github),
-            **worker_probes(jobs, config, credentials),
-            **probes,
-        },
-        gaps=gaps,
-        sink=items.record_probe,
-    )
+        lane = lane_of(tenant, item, spec)
+        declared = lane.repositories[spec.repository]
+        resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
+        return Target(
+            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
+        )
 
     launcher = Launcher(
         choose=choose,
@@ -189,14 +301,82 @@ def build(
         config=config,
         clock=clock,
         credentials=credentials,
+        reviewed=items.reviewed_head,
+        reviewed_commit=items.reviewed_commit,
+        revoke=github.revoke,
+        current=items.stay_open,
+        holding=items.holding_open,
+        serial=items.serial,
+        last_findings=getattr(items, "last_findings", None),
+        traced=None if tracer is None else JobTraces(connect),
+        resolved=resolved_run,
+        used=credential_use,
+        acted=worker_acts,
+        full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
+        drained=lambda tenant, item, dispatch, job, status=None: log_drained(
+            tenant, item, dispatch, job, status
+        ),
+        collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
     )
+    merged = merged_states(table)
+
+    def prerequisites(tenant: str, item: str) -> tuple[str, ...]:
+        """The items this one is blocked by that have not merged, each in its own pinned
+        table's merged states (as the scheduler reads them)."""
+        with connect() as conn:
+            rows = conn.execute(
+                _UNMERGED.format(merged=merged_of("bs", pins_ready(conn))), (tenant, item, merged)
+            ).fetchall()
+        return tuple(row[0] for row in rows)
+
+    # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
+    preflight = Planner(
+        prerequisites=prerequisites,
+        lookup=needs,
+        probes={
+            REPOSITORY: RepositoryProbe(github),
+            **worker_probes(
+                jobs, config, credentials, choose=lambda tenant: launcher.choice(tenant, BUILD)
+            ),
+            **probes,
+        },
+        gaps=gaps,
+        sink=items.record_probe,
+    )
+
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
+    # The merge adapter's refusal count lives in the merging stay's saved detail, and the CI
+    # adapter's count of looks that could not read a red head's output in the checking stay's.
+    ci, merge = (
+        CiAdapter(
+            github,
+            target,
+            ci_outage,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+            durations=lambda repository, base, head, runs: items.record_durations(
+                repository, base, head, runs
+            ),
+        ),
+        MergeAdapter(
+            github,
+            target,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+            reviewed_of=items.reviewed_commit,
+        ),
+    )
 
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
         if reply is not None and reply["outcome"] in PUSHED:
-            ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
+            spec = items.spec(str(stay["tenant"]), str(stay["item"]))
+            if spec.repository not in lanes[spec.lane].repositories:
+                # Admitted under an adopted dependency set (before audit S2): the lane file is
+                # the only source now, and it does not declare this repository. No token is
+                # asked for and no pull request opened.
+                raise ValueError(
+                    f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
+                )
+            ensure_pull(github, spec)
         return reply
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
@@ -220,25 +400,61 @@ def build(
         detail = stay.get("detail") or {}
         # Every stored credential of the stage was out: one written again since (a rotation, a
         # new one) or back ends the wait now, not at the old time (SY-DEC-031).
-        if credentials is not None and worker.capacity_back(credentials, detail):
+        if credentials is not None and worker.capacity_back(
+            credentials, detail, str(stay["tenant"])
+        ):
             return {"outcome": "closed", "detail": {}}
+        if detail.get("need") == BASE_GREEN:  # red on the base too: green there ends it
+            tenant, item = str(stay["tenant"]), str(stay["item"])
+            green = base_green(github, target(tenant, item), detail)
+            if not green:
+                return None
+            # The next checking stay is told which head waited (sy-red-on-base): a head still
+            # there, not brought up to date, has no fresh check, so no fix is sent on it.
+            waited = {k: detail[k] for k in ("head", "base_head") if k in detail}
+            return {"outcome": "operational", "detail": {BASE_GREEN: waited}}
         if detail.get("need") != DEPENDENCY:
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
+    def collecting(look: Look) -> Look:
+        """After the item's last worker observation (its CI, its merge) collection goes on: each
+        look first audits every Job still there from its containers' own results
+        (`Launcher.collect_only`: an earlier Job kept while its push ran can push or report
+        during CI), deleting none; the item's end deletes them once final."""
+
+        def looked(stay: Payload) -> Payload | None:
+            launcher.collect_only(str(stay["tenant"]), str(stay["item"]))
+            return look(stay)
+
+        return looked
+
+    def manual_merge(stay: Payload) -> Payload | None:
+        if stay["state"] != "merging":
+            return None
+        tenant, item = str(stay["tenant"]), str(stay["item"])
+        head = (stay.get("detail") or {}).get("head")
+        if not isinstance(head, str) or (checked := items.last_green_check(tenant, item)) is None:
+            return None
+        return observe_external_merge(github, target(tenant, item), branch_of(item), head, checked)
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
-        EXECUTOR_OWNER: worked,
-        REVIEWER_OWNER: launcher.observe,
-        CI_OWNER: lambda stay: (
-            ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+        # A worker Job's outcome is given only once the Job has ended (JOB_ENDED): one the
+        # item's table does not take for the state then ends the stay as a failure.
+        EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
+        REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        CI_OWNER: collecting(
+            lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),
-        MERGE_OWNER: lambda stay: reopened(merge, stay),
+        MERGE_OWNER: collecting(lambda stay: reopened(merge, stay)),
+        PERSON_OWNER: manual_merge,
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
         **preflight.owners(),
+        CHECKER_OWNER: preflight.check,
         # The owner's dispatch too, so a linked gap does not end the CI wait; with its action.
         NEED_OWNER: lambda stay: waiting(stay, dispatched=True),
         **launcher.owners(),
@@ -248,8 +464,62 @@ def build(
     }
     ledger = Ledger(connect)
 
+    def bound(tenant: str, item: str, transition: Payload) -> Payload:
+        """The transition with its stage run's binding and resolution (SY-DEC-028 (3))."""
+        decision = transition.get("decision") or {}
+        request = (decision.get("question") or {}).get("request") or {}
+        granted = request and decision.get("answer") == request.get("answer")
+        assert stage_run is not None
+        run = stage_run(
+            tenant,
+            item,
+            worker.MODES[str(transition["state"])],
+            int(transition["dispatch"]),
+            request.get("by") if granted else None,
+        )
+        if run is None:  # no principal of the workspace took the action: no binding
+            return transition
+        return {**transition, "detail": {**transition["detail"], "stage_run": dict(run)}}
+
+    def parties(actor: Payload, run: Any) -> Payload | None:
+        if not isinstance(run, Mapping) or not run.get("principal_id") or not run.get("id"):
+            return None
+        return {
+            "actor": actor,
+            "on_behalf_of": {"kind": "principal", "id": run["principal_id"]},
+            "acting_identity_id": run.get("acting_identity_id"),
+            "run_id": run["id"],
+        }
+
+    def acted_on(tenant: str, item: str, transition: Payload) -> Payload | None:
+        """The stage run a transition of the item workflow acts on (SY-DEC-028 (4).1), and on
+        whose behalf: the run of the bound stay it sends the item into (an automatic fix after
+        a review's findings names the inherited fix run), else the run of the bound stay an
+        outcome takes it out of; each from that run's own stored binding, never the item's
+        latest actor. Its actor is the item workflow: what the worker did (its push and report)
+        is recorded from the Job's own result (`worker_acts`), never read off an outcome the
+        workflow took (a launcher's unrunnable is no Job's)."""
+        if transition["state"] in worker.MODES:
+            entered = parties(ACTOR, (transition.get("detail") or {}).get("stage_run"))
+            if entered is not None:
+                return entered
+        left = transition.get("from_state")
+        if stage_run and left in worker.MODES and transition.get("cause") == "outcome":
+            with connect() as conn:
+                row = conn.execute(
+                    _STAY_RUN, [tenant, item, int(transition["sequence"]) - 1, left]
+                ).fetchone()
+            return parties(ACTOR, None if row is None else row[0])
+        return None
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
+        if (
+            stage_run
+            and transition["state"] in worker.MODES
+            and transition["state_kind"] != "terminal"
+        ):
+            transition = bound(tenant, item, transition)
         if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
             # The provider and model are shown, not relied on: a stage with no command, or a
             # cluster or database that does not answer now, records the stay without them.
@@ -258,13 +528,37 @@ def build(
                 got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
                 named = {k: got[k] for k in ("provider", "model") if k in got}
                 transition = {**transition, "detail": {**transition["detail"], **named}}
+        if transition["state_kind"] == "terminal" and transition.get("lifecycle") == "merged":
+            # Merged: the item's end all the same, so every Job of it is collected and deleted
+            # once final (`Launcher.sweep`) before the end is recorded; one kept (still
+            # running, or not read) retries the step until it is collected.
+            try:
+                kept = launcher.collect_all(tenant, item)
+            except DeleteRefused as error:  # every result collected: only the deletes are left
+                label = worker.item_label(tenant, item)
+                ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+                kept = []
+            if kept:
+                raise JobsError(f"Jobs kept until their containers' results are collected: {kept}")
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
-            ledger.record(transition)
-            if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
-                if transition.get("table_version", 1) > 2:
-                    with connect() as conn:
-                        conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
-                ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
+            ledger.record(transition, acted_on(tenant, item, transition))
+            person = transition["owner"] == PERSON_OWNER
+            # The table says (level 9) whether this stay gives the slot back; up to level 8 a
+            # person's stay did, from version 3.
+            releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
+            if releases and not transition["resumed"]:  # once a stay
+                with connect() as conn:
+                    conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
+            if person and not transition["resumed"]:  # the person owner: asked by an Event
+                to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
+                ledger.escalate(
+                    transition,
+                    {
+                        **transition["detail"],
+                        "person_must_answer": True,
+                        **({"asked": [to], "resolver": to} if to else {}),
+                    },
+                )
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)
                 lane = items.spec(tenant, item).lane
@@ -293,12 +587,31 @@ def build(
         if (read or waited >= UNREAD_FIRST_AFTER) and not done:  # ends while cleanup is retried
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
+        # What each Job's worker did (a running build that pushed, say) is audited from its
+        # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
+        # the one rule every deletion takes): one whose results are not collected yet (still
+        # running, or not read) is kept, its token revoked, and the step is retried until it is
+        # collected, past the limit too (escalated once then), whatever the item's state. Only a
+        # delete the cluster refuses of Jobs all collected already (`DeleteRefused`) is escalated
+        # once and no longer retried: nothing is lost. A sweep that failed otherwise (its Jobs
+        # not listed, a token not revoked) has collected nothing for sure: retried, never left.
+        label = worker.item_label(tenant, item)
+        past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         try:
-            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
-        except JobsError as error:  # past the limit: escalated once, then no longer retried
-            if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+            kept = launcher.collect_all(tenant, item)
+        except DeleteRefused as error:  # past the limit: escalated once, then no longer retried
+            if not past:
                 raise
             return ledger.escalate(transition, {"job_cleanup_refused": str(error), "jobs": label})
+        except JobsError as error:  # not collected: retried until it is, escalated once past it
+            if past:
+                ledger.escalate(transition, {"job_collection_pending": str(error), "jobs": label})
+            raise
+        if kept:
+            pending = f"Jobs kept until their containers' results are collected: {kept}"
+            if past:
+                ledger.escalate(transition, {"job_collection_pending": pending, "jobs": label})
+            raise JobsError(pending)
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
@@ -310,6 +623,109 @@ def build(
 
         return guarded
 
-    decide: Any = (policy or policies.shipped()).decide
+    deployment_policy = policy or policies.shipped()
+
+    def pinned_policy(tenant: str, item: str) -> Any:
+        """The rules the item pinned at admission (SY-DEC-040), or None for an item admitted
+        before items pinned them. The step has one attempt, so a read that fails is tried
+        again here; a database not yet migrated to the pin (an upgrade's kernel can start
+        before its migration) holds no pinned item, so it is read as none."""
+        for attempt in range(3):
+            try:
+                with connect() as conn:
+                    row = conn.execute(
+                        "SELECT decision_policy FROM sortyard.item_spec"
+                        " WHERE workspace_id = %s AND item_id = %s",
+                        (tenant, item),
+                    ).fetchone()
+                return row[0] if row is not None else None
+            except psycopg.errors.UndefinedColumn:
+                return None
+            except psycopg.OperationalError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        return None
+
+    def decide(question: Payload) -> Payload | None:
+        # The policy the item pinned, else (an item admitted before pins) the deployment's.
+        # Read by this step, not the workflow, so the workflow is unchanged.
+        said = question.get("detail")
+        if isinstance(said, Mapping) and said.get("rule") == FIX_DIFF_RULE:
+            # Rule fix-diff-review: what the review of a fix's diff holds goes to a person,
+            # whatever a table's default or a policy says (never resume: another review).
+            return {"answer": "escalate", "reverse": FIX_DIFF_REVERSE}
+        pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
+        chosen = policies.from_record(pinned) if pinned else deployment_policy
+        reply = chosen.decide(question)
+        # A person's answer (D3) carries what the item goes on with: the head, the findings it
+        # closes, a person's words for the fix. Only a table with those answers takes them.
+        if reply is None:
+            return None
+        extra = policies.detail(question, reply["answer"])
+        return reply if extra is None else {**reply, "detail": extra}
+
     looks = {owner: current(look) for owner, look in looks.items()}
-    return Runtime(owners, looks, decide, record, items, gaps, table)
+    collector = (
+        None
+        if mask is None
+        else LogCollector(
+            jobs=log_jobs or jobs,
+            logs=JobLogs(connect),
+            stays=items.open_stays,
+            mask=mask,
+            audit=launcher.audit_ended,
+        )
+    )
+    exporter = None if tracer is None else TraceExporter(tracer, connect)
+
+    def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]] | None:
+        """A dispatch's log lines (container, text), for a review's whole result: the kept log,
+        brought up to the Job's end first; without a collector (no mask), the Job's pod log."""
+        if collector is not None:
+            JobLogs(connect).open(tenant, item, dispatch)  # as a collector pass opens it
+            collector.collect(tenant, item, dispatch, stay_open=True)
+            lines: list[tuple[str, str]] = []
+            after = 0
+            with connect() as conn:
+                while page := read_log(conn, tenant, item, dispatch, after).lines:
+                    lines += [(str(line["container"]), str(line["text"])) for line in page]
+                    after = int(page[-1]["seq"])
+            return lines
+        read = (log_jobs or jobs).logs(job, {}, READ_CAP)
+        if read is None:
+            return None
+        # A pod log line is led by its RFC 3339 time and a space.
+        return [
+            (step, line.split(" ", 1)[1] if " " in line else line)
+            for step, text in read.items()
+            for line in text.splitlines()
+        ]
+
+    def log_drained(
+        tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
+    ) -> bool:
+        """Whether every pod of the Job that `status` read and collected (each final) had its
+        log read to its end into the kept log, read now, whatever a cached marker says (a
+        collector pass may be between passes, or have marked it before a last line): what a
+        sweep asks before letting a Job's pods go (R4). Without a collector no log is kept,
+        and none is lost by a delete."""
+        if collector is None:
+            return True
+        if dispatch is None or status is None:
+            return False  # its log cannot be found: kept, never deleted with its lines
+        return collector.final_read(tenant, item, dispatch, job, status)
+
+    def log_collected(tenant: str, item: str, dispatch: int, job: str) -> bool:
+        """Whether the dispatch's kept log is positive evidence that an earlier kernel collected
+        the Job `job` whole already (ended complete, this Job drained: `JobLogs.collected`): the
+        one proof on which R4's rule deletes a Job a current kernel reads as never-final because
+        it was made before its pods were held until collected (no `COLLECT_FINALIZER`) and its
+        pod was garbage-collected. Without a collector (or before 0026) there is no kept log, so
+        no such Job can arise and none is proven collected: it is kept, never deleted."""
+        if collector is None:
+            return False
+        return JobLogs(connect).collected(tenant, item, dispatch, job)
+
+    closer = PullCloser(github, connect, mask)  # the reason published through the redaction
+    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

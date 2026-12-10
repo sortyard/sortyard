@@ -15,7 +15,8 @@ GitHub's published API description, vendored as `tests/contracts/github/fragment
 `verify()` fails on any violation; the tests call it when they are done. It also refuses what
 GitHub refuses: a JSON web token it cannot verify with the App's public key or that lives longer
 than ten minutes, a token used on a repository it was not minted for or for a permission it
-does not carry (the permission each endpoint needs is the one GitHub's REST reference names,
+does not carry, or that was revoked (`revoked`: refused on every call and on a push,
+`push_with`) (the permission each endpoint needs is the one GitHub's REST reference names,
 and `ALSO_NEEDS` adds what GitHub asks beyond it in practice),
 a merge whose `sha` is not the head, a merge of a merged pull request. More Apps can be
 installed (`install`): an App's web token finds and mints only its own installations, and
@@ -31,7 +32,7 @@ import pathlib
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +62,7 @@ OTHER_PEM = OTHER_KEY.private_bytes(
 )
 FRAGMENT = pathlib.Path(__file__).parent / "contracts" / "github" / "fragment.json"
 DOCS = "https://docs.github.com/rest"
+API = "https://api.github.com"
 WHEN = "2026-01-01T00:00:00Z"
 LEVELS = {"read": 1, "write": 2}
 # Statuses GitHub gives on any endpoint (bad credentials, no access, not found), which the
@@ -81,6 +83,9 @@ NEEDS = {
     "pulls/create": ("pull_requests", "write"),
     "pulls/update-branch": ("pull_requests", "write"),
     "pulls/merge": ("contents", "write"),
+    "pulls/update": ("pull_requests", "write"),
+    # A comment on a pull request takes Issues or Pull requests write; the App asks the latter.
+    "issues/create-comment": ("pull_requests", "write"),
     "repos/get-branch": ("contents", "read"),
     "checks/list-for-ref": ("checks", "read"),
     "git/list-matching-refs": ("contents", "read"),
@@ -94,6 +99,7 @@ NEEDS = {
     "actions/list-repo-workflows": ("actions", "read"),
     "actions/list-workflow-runs": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
+    "actions/get-job-for-workflow-run": ("actions", "read"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
 # refuses to open a pull request for a token that cannot read the repository's contents, with
@@ -105,6 +111,7 @@ ALSO_NEEDS = {
         {"resource": "PullRequest", "code": "custom", "message": "not all refs are readable"},
     ),
 }
+REVOKE = "apps/revoke-installation-access-token"
 APP_OPERATIONS = ("apps/get-repo-installation", "apps/create-installation-access-token")
 
 
@@ -150,6 +157,7 @@ class Contract:
         raw = json.loads(FRAGMENT.read_text())
         self.source = {key: raw[key] for key in ("source", "file", "commit", "version")}
         self._components = _json_schema(raw["components"])
+        self._validators: dict[str, Any] = {}
         self.operations: list[Operation] = []
         for template, methods in raw["paths"].items():
             # A ref, a branch or a file path may hold slashes; no other path parameter does.
@@ -192,10 +200,14 @@ class Contract:
 
     def errors(self, schema: Any, value: Any) -> list[str]:
         """How `value` fails the published `schema`; empty when it matches."""
-        document = {**_json_schema(schema), "components": self._components}
+        key = json.dumps(schema, sort_keys=True)
+        validator = self._validators.get(key)
+        if validator is None:  # one per schema: its references are resolved once
+            document = {**_json_schema(schema), "components": self._components}
+            validator = self._validators[key] = Draft4Validator(document)
         return sorted(
             f"{'/'.join(str(p) for p in error.absolute_path) or '.'}: {error.message}"
-            for error in Draft4Validator(document).iter_errors(value)
+            for error in validator.iter_errors(value)
         )
 
     def request_errors(
@@ -239,6 +251,17 @@ class Contract:
         return self.errors(schema, payload)
 
 
+_SHARED: list[Contract] = []
+
+
+def shared_contract() -> Contract:
+    """The one `Contract` of this process: it is read-only once made, and reading the vendored
+    description and resolving its schemas again for every fake is most of a short test's time."""
+    if not _SHARED:
+        _SHARED.append(Contract())
+    return _SHARED[0]
+
+
 class Refused(Exception):
     def __init__(self, status: int, message: str, errors: tuple[dict[str, Any], ...] = ()) -> None:
         super().__init__(message)
@@ -263,6 +286,7 @@ class FakePull:
     pending: bool = False  # an update of the branch was accepted and has not landed yet
     merges: int = 0  # merge calls GitHub carried out
     updates: int = 0  # update-branch calls GitHub carried out
+    comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
 
 
 @dataclass
@@ -270,6 +294,7 @@ class FakeRepo:
     full_name: str
     refs: dict[str, str]
     commits: dict[str, list[str]] = field(default_factory=dict)  # a commit's parents
+    signed: set[str] = field(default_factory=set)  # the commits GitHub made and signed
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
@@ -301,7 +326,7 @@ class FakeGitHub:
     def __init__(
         self, app_id: str, public_key: rsa.RSAPublicKey, clock: Callable[[], float] = time.time
     ) -> None:
-        self.contract = Contract()
+        self.contract = shared_contract()
         self.app_id, self._clock = app_id, clock
         # The Apps by id, and the one installed on each owner (unnamed: `app_id`'s): an App's
         # web token finds and mints only its own installations, as GitHub's does.
@@ -312,6 +337,11 @@ class FakeGitHub:
         self.repos: dict[str, FakeRepo] = {}
         self.granted: dict[str, dict[str, str]] = {}  # by owner: the installation's grant
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
+        self.revoked: set[str] = set()  # installation tokens revoked (refused from then on)
+        self.revoke_refused: int | None = None  # a status every revocation is answered with
+        # Operations whose next call is refused with a status, once (`refuse_once`).
+        self._refuse_next: dict[str, int] = {}
+        self.pushes: list[tuple[str, str]] = []  # (token, branch) of each push GitHub took
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
@@ -329,10 +359,14 @@ class FakeGitHub:
 
     # What a test arranges.
 
-    def commit(self, repo: FakeRepo, parents: list[str], sha: str | None = None) -> str:
+    def commit(
+        self, repo: FakeRepo, parents: list[str], sha: str | None = None, by_github: bool = False
+    ) -> str:
         self._count += 1
         sha = sha or hashlib.sha1(str(self._count).encode()).hexdigest()
         repo.commits[sha] = parents
+        if by_github:  # made and signed by GitHub itself (a branch update's merge)
+            repo.signed.add(sha)
         return sha
 
     def repo(self, full_name: str, granted: Mapping[str, str] | None = None) -> FakeRepo:
@@ -366,6 +400,19 @@ class FakeGitHub:
                 pull.head = sha
         return sha
 
+    def push_with(self, token: str, repo: FakeRepo, branch: str) -> str:
+        """A push of a new commit to a branch over git, authenticated with an installation
+        token: GitHub refuses it (`Refused`) as it refuses an API call with that token (unknown,
+        expired or revoked: 401; another repository: 404; no contents write: 403)."""
+        with self._lock:
+            repos, permissions = self._live(token)
+            if repo.full_name not in repos:
+                raise Refused(404, "Repository not found")
+            if LEVELS.get(permissions.get("contents", ""), 0) < LEVELS["write"]:
+                raise Refused(403, "Permission to push denied")
+            self.pushes.append((token, branch))
+            return self.push(repo, branch)
+
     def close(self, repo: FakeRepo, pull: FakePull, *, delete_branch: bool = False) -> None:
         """A person closes the pull request without merging it, and may delete its branch (the
         button GitHub offers once it is closed)."""
@@ -385,7 +432,8 @@ class FakeGitHub:
     def land(self, repo: FakeRepo, pull: FakePull) -> str:
         """The branch update lands: a merge of the base into the branch becomes the head."""
         base = repo.refs[f"refs/heads/{pull.base}"]
-        pull.head = repo.refs[f"refs/heads/{pull.branch}"] = self.commit(repo, [pull.head, base])
+        merge = self.commit(repo, [pull.head, base], by_github=True)
+        pull.head = repo.refs[f"refs/heads/{pull.branch}"] = merge
         pull.synced, pull.pending = base, False
         return pull.head
 
@@ -407,10 +455,15 @@ class FakeGitHub:
         listed_first: bool = False,
         output: Mapping[str, str | None] | None = None,
         log: bytes | None = None,
+        steps: Sequence[tuple[str, str | None]] = (),
+        took: int = 0,
+        queued: bool = False,
     ) -> None:
-        """A check run reports on a commit; with no conclusion it is still in progress.
-        `output` is the run's output (title, summary), `log` the log of its job; the run's
-        `id` is the job id the log is read by.
+        """A check run reports on a commit; with no conclusion it is still in progress (or
+        `queued`: not started).
+        `took` is the seconds it ran: it started that long before it completed.
+        `output` is the run's output (title, summary), `log` the log of its job, `steps` its
+        job's steps (name, conclusion); the run's `id` is the job id they are read by.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
@@ -420,10 +473,14 @@ class FakeGitHub:
             "id": 5000 + self._count,
             "output": output,
             "log": log,
+            "steps": list(steps),
             "name": name,
-            "status": "in_progress" if conclusion is None else "completed",
+            "status": "completed" if conclusion else ("queued" if queued else "in_progress"),
             "conclusion": conclusion,
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
+            "started": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count - took)
+            ),
         }
         runs = [each for each in repo.runs.get(sha, []) if again or each["name"] != name]
         repo.runs[sha] = [run, *runs] if listed_first else [*runs, run]
@@ -552,6 +609,14 @@ class FakeGitHub:
         scheme, _, credential = headers.get("authorization", "").partition(" ")
         if scheme not in ("Bearer", "token") or not credential:
             raise Refused(401, "Requires authentication")
+        if operation.id == REVOKE:
+            # Authenticated with the installation token itself; once revoked it is refused on
+            # every call, this one too (401), as GitHub refuses it.
+            if self.revoke_refused is not None:
+                raise Refused(self.revoke_refused, "Revocation refused")
+            self._live(credential)
+            self.revoked.add(credential)
+            return 204, None
         if operation.id in APP_OPERATIONS:
             app = self._app(credential)
             if operation.id == "apps/get-repo-installation":
@@ -561,9 +626,7 @@ class FakeGitHub:
                 return 200, self._installation(params["owner"])
             return self._mint(app, int(params["installation_id"]), body)
         repo = self._repo(params)
-        repos, permissions, expires = self.tokens.get(credential, (set(), {}, 0.0))
-        if expires <= self._clock():
-            raise Refused(401, "Bad credentials")
+        repos, permissions = self._live(credential)
         if repo.full_name not in repos:
             raise Refused(404, "Not Found")
         permission, level = NEEDS[operation.id]
@@ -576,10 +639,26 @@ class FakeGitHub:
             (permission, level), error = ALSO_NEEDS[operation.id]
             if LEVELS.get(permissions.get(permission, ""), 0) < LEVELS[level]:
                 raise Refused(422, "Validation Failed", (error,))
+        if operation.id in self._refuse_next:  # refused once, as a passing GitHub error is
+            raise Refused(self._refuse_next.pop(operation.id), "Refused once by the test")
         handler: Callable[..., tuple[int, Any]] = getattr(
             self, "_" + re.sub(r"\W", "_", operation.id)
         )
         return handler(repo, params, query, body)
+
+    def refuse_once(self, operation: str, status: int) -> Callable[[], bool]:
+        """Refuse the next call of `operation` (its operationId) with `status`; the callable
+        says whether that refusal has been answered."""
+        self._refuse_next[operation] = status
+        return lambda: operation not in self._refuse_next
+
+    def _live(self, token: str) -> tuple[set[str], dict[str, str]]:
+        """The repositories and permissions of a live installation token; 401 for one that is
+        unknown, expired or revoked."""
+        repos, permissions, expires = self.tokens.get(token, (set(), {}, 0.0))
+        if expires <= self._clock() or token in self.revoked:
+            raise Refused(401, "Bad credentials")
+        return repos, permissions
 
     def _app(self, token: str) -> str:
         """The App of a JSON web token; refuse one GitHub would refuse."""
@@ -671,6 +750,43 @@ class FakeGitHub:
         repo.pulls.append(pull)
         return 201, self._pull(repo, pull, full=True)
 
+    def _pulls_update(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
+    ) -> Any:
+        """Only a state change is modelled: closing a merged pull request is refused, as
+        GitHub refuses it; reopening one whose branch is gone is refused too."""
+        pull = self._find(repo, params)
+        if set(body) - {"state"}:
+            raise Refused(422, "only state is modelled by this fake")
+        if body.get("state") == "closed":
+            if pull.merged:
+                raise Refused(422, "Validation Failed")
+            pull.open = False
+        elif body.get("state") == "open" and not pull.merged:
+            pull.open = True
+        return 200, self._pull(repo, pull, full=True)
+
+    def _issues_create_comment(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
+    ) -> Any:
+        """A comment on a pull request (an issue number that is one); 404 for any other."""
+        pull = self._find(repo, {**params, "pull_number": params["issue_number"]})
+        pull.comments.append(str(body["body"]))
+        n = sum(len(p.comments) for p in repo.pulls)
+        url = f"{self.url}/repos/{repo.full_name}/issues"
+        return 201, {
+            "id": n,
+            "node_id": f"IC_{n}",
+            "url": f"{url}/comments/{n}",
+            "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}#issuecomment-{n}",
+            "issue_url": f"{url}/{pull.number}",
+            "body": body["body"],
+            "user": self._user("sortyard[bot]"),
+            "created_at": "2026-12-08T00:00:00Z",
+            "updated_at": "2026-12-08T00:00:00Z",
+            "author_association": "NONE",
+        }
+
     def _pulls_update_branch(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
     ) -> Any:
@@ -752,7 +868,7 @@ class FakeGitHub:
                 "details_url": None,
                 "status": run["status"],
                 "conclusion": run["conclusion"],
-                "started_at": run["at"],
+                "started_at": run.get("started", run["at"]),
                 "completed_at": run["at"] if run["conclusion"] else None,
                 "external_id": None,
                 "check_suite": {"id": 1},
@@ -779,22 +895,24 @@ class FakeGitHub:
         if sha not in repo.commits:
             raise Refused(404, "Not Found")
         who = {"date": WHEN, "email": "bot@example.test", "name": "bot"}
+        signed = sha in repo.signed
+        github = {"date": WHEN, "email": "noreply@github.com", "name": "GitHub"}
         return 200, {
             "sha": sha,
             "node_id": f"C_{sha[:8]}",
             "url": f"{url}/git/commits/{sha}",
             "html_url": f"{url}/commit/{sha}",
             "author": who,
-            "committer": who,
+            "committer": github if signed else who,
             "tree": {"sha": sha, "url": f"{url}/git/trees/{sha}"},
             "message": "a change",
             "parents": self._commit(repo, sha)["parents"],
             "verification": {
-                "verified": False,
-                "reason": "unsigned",
-                "signature": None,
-                "payload": None,
-                "verified_at": None,
+                "verified": signed,
+                "reason": "valid" if signed else "unsigned",
+                "signature": "-----BEGIN PGP SIGNATURE-----" if signed else None,
+                "payload": "tree" if signed else None,
+                "verified_at": WHEN if signed else None,
             },
         }
 
@@ -953,6 +1071,30 @@ class FakeGitHub:
         if not any(run["log"] is not None and str(run["id"]) == params["job_id"] for run in runs):
             raise Refused(404, "Not Found")
         return 302, None
+
+    def _actions_get_job_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """The job a check run's id names, with its steps, as GitHub documents it."""
+        runs = [run for each in repo.runs.values() for run in each]
+        found = [r for r in runs if r["log"] is not None and str(r["id"]) == params["job_id"]]
+        if not found:
+            raise Refused(404, "Not Found")
+        run, url = found[0], f"{API}/repos/{repo.full_name}/actions"
+        steps = [
+            {"name": name, "number": at + 1, "status": "completed", "conclusion": conclusion}
+            for at, (name, conclusion) in enumerate(run["steps"])
+        ]
+        return 200, {
+            **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": 9000, "name": run["name"]},
+            **{"run_url": f"{url}/runs/9000", "url": f"{url}/jobs/{run['id']}", "html_url": None},
+            **{"head_sha": "0" * 40, "workflow_name": "CI", "head_branch": None, "labels": []},
+            **{"status": run["status"], "conclusion": run["conclusion"], "steps": steps},
+            **{"started_at": run["at"], "completed_at": run["at"], "created_at": run["at"]},
+            "check_run_url": f"{API}/repos/{repo.full_name}/check-runs/{run['id']}",
+            **{"runner_id": None, "runner_name": None},
+            **{"runner_group_id": None, "runner_group_name": None},
+        }
 
     def _git_list_matching_refs(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
@@ -1279,7 +1421,7 @@ def serving(fake: FakeGitHub) -> Iterator[str]:
     """Serve the fake over HTTP on a free local port; yields (and sets `fake.url` to) its URL."""
     handler = type("Handler", (_Handler,), {"fake": fake})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     fake.url = f"http://127.0.0.1:{server.server_address[1]}"
     try:

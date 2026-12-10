@@ -1,10 +1,14 @@
-"""CredentialStore: where a workspace's model credentials live (owner intents I96, I98, I106).
+"""CredentialStore: where a workspace's model credentials' values live (owner intents I96, I98,
+I106; R3 of the runner doctrine).
 
 A credential is addressed by its slot, `<kind>/<name>` (`sortyard.secrets.slots`): a kind holds
-any number of named credentials. The API adds (put of a new name), rotates (put of an existing
-name), removes, lists and describes them, and never reads one back: `describe` and `list` answer
-whether a credential is set, which keys it has and when it was last written, never a value.
-`read` is for kernel-side code alone (the Codex keeper); nothing under `sortyard.api` calls it.
+any number of named credentials. A store holds values only, each written once as an object of
+its own (`create`) and never modified: which value a slot holds, its revision and its owner are
+the database's (`sortyard.secrets.revision`, migration 0032), where one compare-and-set moves
+the slot's pointer to a new value. The API adds, rotates, removes, lists and describes
+credentials through that module (`revision.Slots`), never reading a value back; `fetch` is for
+kernel-side code alone (a Job's launch copies the value it runs on; nothing under
+`sortyard.api` calls it).
 
 A store is chosen by the `sortyard.credential_stores` entry point named by
 SORTYARD_CREDENTIAL_STORE (default `kubernetes`). The product assumes no particular vault: an
@@ -17,7 +21,7 @@ import inspect
 import os
 from collections.abc import Callable, Mapping
 from importlib import metadata
-from typing import Any, Protocol
+from typing import Protocol
 
 GROUP = "sortyard.credential_stores"
 DEFAULT = "kubernetes"
@@ -28,30 +32,29 @@ class CredentialStoreError(Exception):
     """A store failed or was misconfigured. Its text never carries a credential value."""
 
 
+class RetiredCredential(CredentialStoreError):
+    """A read of a credential that holds only files of its kind's earlier format
+    (`slots.RETIRED`) and none of the current ones: it must be signed in again."""
+
+
+class StaleFence(CredentialStoreError):
+    """Kept for callers that catch it; no store raises it (a store write makes nothing live)."""
+
+
 class CredentialStore(Protocol):
-    def put(
-        self, slot: str, files: dict[str, bytes], revision: str | None = None
-    ) -> dict[str, Any]:
-        """Set the named credential `<kind>/<name>` to exactly these files: adds a new name,
-        rotates an existing one. The files are the kind's own. Answers the credential as
-        `describe` would after the write, from the write itself. `revision` names this write
-        (a sign-in's flow id): `describe` and `list` report it until the next write."""
+    """Values only, each its own object, never modified. Nothing a store does makes a value a
+    slot's: only the compare-and-set in the database does (`sortyard.secrets.revision.write`)."""
 
-    def remove(self, slot: str) -> None:
-        """Remove one named credential; removing one that is not set is not an error."""
+    def create(self, ref: str, slot: str, files: Mapping[str, bytes]) -> None:
+        """Write a new value object ``ref`` holding exactly the files of ``slot``'s kind. An
+        object of that ref already there is not an error (a write retried under its own ref)."""
 
-    def describe(self, slot: str) -> dict[str, Any]:
-        """`{set, keys, updated_at, status}` of one named credential: never a value. `status` is
-        what a keeper last reported of it (a short word, e.g. `valid` or `expired`), or None.
-        A write that named a revision adds `revision`.
-        Not set: `{set: False, keys: [], updated_at: None, status: None}`."""
+    def discard(self, ref: str) -> None:
+        """Delete the value object ``ref``; one that is gone already is not an error."""
 
-    def list(self, kind: str) -> list[dict[str, Any]]:
-        """Every set credential of `kind`, by name: `[{name, set, keys, updated_at, status}]`."""
-
-    def read(self, slot: str) -> dict[str, bytes]:
-        """A credential's files: `<kind>/<name>`, or a bare kind for its default credential
-        (`slots.default_name`). Kernel-side code only; the API never calls this."""
+    def fetch(self, ref: str) -> dict[str, bytes]:
+        """The files of the value object ``ref`` (kernel-side only). `CredentialStoreError`
+        when there is none."""
 
 
 def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., CredentialStore]:

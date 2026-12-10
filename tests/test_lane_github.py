@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,19 +31,23 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import Need, load
 from sortyard.kernel.item import Owner, register, send_outcome, start_item
 from sortyard.kernel.preflight import Probe
-from sortyard.kernel.states import shipped
 from sortyard.lane.github import (
     CI_OWNER,
+    CONFLICTED,
     MERGE_OWNER,
+    UNMERGEABLE,
+    UNMERGEABLE_LOOKS,
     CiAdapter,
     GitHub,
     GitHubError,
     HttpGitHub,
     MergeAdapter,
+    Pull,
     RepositoryProbe,
     Target,
     Token,
     branch_of,
+    observe_external_merge,
 )
 from sortyard.services import check_output
 from sortyard.services.check_output import (
@@ -58,13 +63,77 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 
 TENANT = "acme"
 REPO = "walwarden/app"
 ITEM = "ITEM-1"
 BRANCH = "sortyard/ITEM-1"
 DIGEST = "sha256:" + "c3" * 32
+
+
+@pytest.mark.parametrize(
+    ("checked_changes", "pull_changes"),
+    [
+        ({}, {}),
+        ({"pull": None}, {}),
+        ({"checks": ["wrong-check"]}, {}),
+        ({"head": "f" * 40}, {}),
+        ({}, {"merged": False}),
+        ({}, {"open": True}),
+        ({}, {"number": 16}),
+        ({}, {"base": "main"}),
+        ({}, {"base_repository": "walwarden/other"}),
+        ({}, {"head_ref": "another-branch"}),
+        ({}, {"head_repository": "walwarden/fork"}),
+        ({}, {"head": "f" * 40}),
+        ({}, {"merge_sha": None}),
+        ({}, {"merge_sha": "not-a-commit"}),
+    ],
+)
+def test_external_merge_only_acknowledges_the_exact_green_pull(
+    checked_changes: dict[str, Any], pull_changes: dict[str, Any]
+) -> None:
+    head, commit, number = "a" * 40, "b" * 40, 15
+    target = Target(REPO, "release/staging", checks=("check",))
+    checked = {"head": head, "pull": number, "checks": ["check"], **checked_changes}
+    pull = Pull(
+        number=number,
+        head=head,
+        base=target.base,
+        open=False,
+        merged=True,
+        mergeable=None,
+        mergeable_state="unknown",
+        merge_sha=commit,
+        head_ref=BRANCH,
+        head_repository=REPO,
+        base_repository=REPO,
+    )
+    github = Mock(spec_set=("token", "pull"))
+    github.pull.return_value = replace(pull, **pull_changes)
+
+    result = observe_external_merge(github, target, BRANCH, head, checked)
+
+    if checked_changes:
+        assert result is None
+        github.token.assert_not_called()
+        return
+    github.token.assert_called_once_with(REPO, {"pull_requests": "read"})
+    github.pull.assert_called_once_with(github.token.return_value, REPO, number)
+    assert result == (
+        None
+        if pull_changes
+        else {
+            "outcome": "merged",
+            "detail": {"head": head, "pull": number, "sha": commit, "source": "external"},
+        }
+    )
+
+
 LANE = load(
     f"""
 version = 1
@@ -119,7 +188,7 @@ def world() -> Iterator[World]:
 def call(
     state: str, *, item: str = ITEM, action: str | None = None, **detail: Any
 ) -> dict[str, Any]:
-    owner = shipped().state(state).owner
+    owner = verify_table().state(state).owner
     return {
         "item": item,
         "tenant": TENANT,
@@ -195,8 +264,9 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
 def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_answered() -> None:
     """SY-V3-RED-FIXED-ON-BASE: a red head whose branch is behind its base is brought up to date
     from the base, and the stay waits for the checks of the new head, so a check whose cause is
-    already fixed on the base goes green with no fix. A red head GitHub will not update (up to
-    date, or in conflict with its base) is answered red at once."""
+    already fixed on the base goes green with no fix. A red head GitHub will not update is
+    answered red at once: with the failing checks' finding when it is up to date, and with the
+    conflict's finding when it conflicts with its base, so its fix merges the base."""
     with world() as w:
         w.checks = ("pr-tests",)
         ci = CiAdapter(w.port, w.target_of)
@@ -232,18 +302,45 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert green["detail"]["head"] == landed and pull.updates == 1
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
-        # changed nothing is told apart by the repeat-finding limit of fixing.
+        # changed nothing sees that finding come back in its history (SY-DEC-034).
         w.fake.check(w.repo, landed, "pr-tests", "failure")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
         assert still["detail"]["finding"] == red["detail"]["finding"]
 
-        # Behind and in conflict with its base: GitHub cannot update it, so red at once.
+        # Behind and in conflict with its base: GitHub cannot update it, so red at once, and
+        # the finding is the conflict (the fix merges the base: a new head, checked afresh),
+        # not the old head's failure again (SY-DEC-040 P2).
         w.fake.push(w.repo, "main")
         pull.conflict = True
+        # The refusal alone is not evidence of a conflict: the pull request is read again, and
+        # while GitHub has not computed whether it merges, the stay waits.
+        pull.computing = 2  # the first read and the read after the refusal
+        look = ci.observe(checking)
+        assert look.outcome is None and "not computed" in look.detail["waiting"]
+        # A head that moved between the two reads: the stay waits and looks again.
+        real_find = w.port.find_pull
+        reads: list[int] = []
+
+        def moving(*args: Any) -> Any:
+            found = real_find(*args)
+            reads.append(1)
+            if len(reads) == 2 and found is not None:
+                return dataclasses.replace(found, head="f" * 40)
+            return found
+
+        setattr(w.port, "find_pull", moving)  # noqa: B010 (a stub in place of the method)
+        look = ci.observe(checking)
+        assert look.outcome is None and "moved" in look.detail["waiting"]
+        setattr(w.port, "find_pull", real_find)  # noqa: B010
+        # Read again as conflicting: the conflict's finding, the red checks kept as evidence
+        # only (no `failed`, which would ask the fix to reproduce them).
         conflicted = ci(checking)
         assert conflicted is not None and conflicted["outcome"] == "red"
-        assert pull.updates == 1
+        assert conflicted["detail"]["finding"] == CONFLICTED + landed
+        assert conflicted["detail"]["finding"] != red["detail"]["finding"]
+        assert conflicted["detail"]["red_checks"] == ["pr-tests"]
+        assert "failed" not in conflicted["detail"] and pull.updates == 1
 
 
 def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() -> None:
@@ -262,9 +359,13 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         green = ci(checking)
         assert green is not None and green["outcome"] == "green"
         assert green["detail"]["checks"] == ["docs", "test"]
+        # None configured: the names are GitHub's, and the detail says so (listItemRuns
+        # withholds them).
+        assert green["detail"]["checks_configured"] is False
         w.fake.check(w.repo, pull.head, "docs", "failure")
         red = ci(checking)
         assert red is not None and (red["outcome"], red["detail"]["failed"]) == ("red", ["docs"])
+        assert red["detail"]["checks_configured"] is False
         # A pull request against another base than the item's is not this item's change.
         other = CiAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
         assert other(checking) is None and "main" in other.observe(checking).detail["waiting"]
@@ -279,6 +380,7 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         named = ci(checking)
         assert named is not None and named["outcome"] == "green"
         assert named["detail"]["checks"] == ["build", "test"]
+        assert named["detail"]["checks_configured"] is True
         # The lane says the repository runs no checks on a pull request: green at once.
         w.checks = ()
         bare = w.open("ITEM-2")
@@ -438,6 +540,60 @@ def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_h
         assert w.calls("pulls/merge") == 0 and not pull.merged
 
 
+def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -> None:
+    """Trust T2: the merge adapter reads the reviewed commit from the item's record, not from
+    the stay (whose head after a fix is the fix's). A commit on top of it is unreviewed (with
+    the reviewed commit as `since`, for a review of that diff); merges of the base alone on top
+    merge, recording the reviewed commit; no review at all is unreviewed. A table whose merging
+    does not take unreviewed reads the stay's head, as before."""
+    takes = ["conflict", "merged", "moved", "unreviewed"]
+
+    def look(
+        arrange: Callable[[World, FakePull, str], None], reviewed: str | None = "", **stay: Any
+    ) -> Mapping[str, Any]:
+        with world() as w:
+            pull = w.open()
+            first = pull.head
+            arrange(w, pull, first)
+            w.fake.check(w.repo, pull.head, "test")
+            record = first if reviewed == "" else reviewed
+            adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: record)
+            # The stay names the fix's head, as it does after checking-after-fix.
+            reply = adapter(call("merging", head=pull.head, **stay))
+        assert reply is not None
+        return reply
+
+    def fix(w: World, pull: FakePull, reviewed: str) -> None:
+        w.fake.push(w.repo, BRANCH)
+
+    def base_merge(w: World, pull: FakePull, reviewed: str) -> None:  # GitHub's branch update
+        w.fake.push(w.repo, "main")
+        w.fake.land(w.repo, pull)
+
+    def pushed_merge(w: World, pull: FakePull, reviewed: str) -> None:  # a worker's own merge
+        w.fake.push(w.repo, BRANCH, parents=[pull.head, w.fake.push(w.repo, "main")])
+
+    def nothing(w: World, pull: FakePull, reviewed: str) -> None:
+        return None
+
+    unreviewed = look(fix, outcomes=takes)
+    assert unreviewed["outcome"] == "unreviewed"
+    assert unreviewed["detail"]["since"] == unreviewed["detail"]["reviewed"]
+    assert unreviewed["detail"]["reviewed"] != unreviewed["detail"]["head"]
+    merged = look(base_merge, outcomes=takes)
+    assert (
+        merged["outcome"] == "merged" and merged["detail"]["reviewed"] != merged["detail"]["head"]
+    )
+    # A merge of the base a worker pushed can hold any edit: it is reviewed (T2 review, P1).
+    assert look(pushed_merge, outcomes=takes)["outcome"] == "unreviewed"
+    same = look(nothing, outcomes=takes)
+    assert same["outcome"] == "merged" and same["detail"]["reviewed"] == same["detail"]["head"]
+    never = look(nothing, None, outcomes=takes)
+    assert never["outcome"] == "unreviewed" and "since" not in never["detail"]
+    # An older table: the stay's head stands for the review, as before T2.
+    assert look(fix, outcomes=["conflict", "merged", "moved"])["outcome"] == "merged"
+
+
 def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_finding() -> None:
     """A pull request GitHub will not merge until someone changes it answers `conflict` with
     the same finding on every look; what clears by itself is waited for; a merge made
@@ -465,24 +621,36 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         stuck("base", w, elsewhere, merging)
         pull.draft = True
         stuck("draft", w, merge, merging)
-        pull.draft, pull.blocked = False, True
-        stuck("blocked", w, merge, merging)
-        pull.blocked = False
-        w.fake.check(w.repo, pull.head, "test", "failure")
+        pull.draft = False
+        w.fake.granted["walwarden"]["actions"] = "read"
+        log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+        w.fake.check(w.repo, pull.head, "test", "failure", log=log, steps=[("pytest", "failure")])
         stuck("checks", w, merge, merging)
-        assert (
-            findings["checks"]
-            == (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]["finding"]
-        )
+        red = (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]
+        assert findings["checks"] == red["finding"]
+        # The fix sees the failed step and tests as it would from checking (one read per run).
+        detail = merge(merging)["detail"]  # type: ignore[index]
+        assert detail["output"] == red["output"] and detail["failed"] == ["test"]
+        (failed,) = detail["output"]["checks"]
+        assert failed["failure"]["failed_steps"] == ["pytest"]
+        assert failed["failure"]["failed_tests"] == [
+            {"test": "tests/t.py::test_db", "error": "JSONDecodeError"}
+        ]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
-        stuck("method", w, merge, merging)
-        assert w.calls("pulls/merge") == 2 and not pull.merged
+        # GitHub refuses the merge (405) with the head unchanged: read again from the start
+        # twice, and the third refusal of the same head in a row is the finding.
+        stays = Stays()
+        keeping = MergeAdapter(w.port, w.target_of, count=stays.count)
+        assert keeping(stays.read(merging)) is None and keeping(stays.read(merging)) is None
+        stuck("method", w, keeping, stays.read(merging))
+        assert w.calls("pulls/merge") == 4 and not pull.merged
         w.repo.methods.add("squash")
         pull.open = False
         stuck("closed", w, merge, merging)
         pull.open = True
-        assert len(set(findings.values())) == 7
+        assert len(set(findings.values())) == 6
 
         # A check the base requires has not reported: that clears by itself; no finding.
         w.fake.protect(w.repo, "main", ["test", "lint"])
@@ -580,32 +748,6 @@ class _Refuses(_Wrapped):
         return found
 
 
-def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
-    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
-    with world() as w:
-        w.fake.protect(w.repo, "main", ["test"], strict=True)
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
-        behind = adapter.observe(merging)
-        assert behind.outcome is None
-        assert behind.detail["waiting"] == "base moved; the branch is updated next"
-        # The next observation of the same stay updates the branch from its base.
-        updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        assert pull.updates == 1
-    with world() as w:
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
-        assert clean is not None and clean["outcome"] == "conflict"
-        assert "merge refused" in clean["detail"]["finding"]
-
-
 class _RefusesThen(_Refuses):
     """Refuses once; each later read answers the next state (the last repeats)."""
 
@@ -622,28 +764,213 @@ class _RefusesThen(_Refuses):
         return found
 
 
-def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_reported() -> None:
-    """A 405 whose reread is unknown stays in merging; a later behind updates the branch."""
+class Stays:
+    """The kernel's saved stay details, keyed by (tenant, item, dispatch): what `keep` writes
+    and what the next observation's call carries, as the projection would."""
+
+    def __init__(self) -> None:
+        self.saved: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+
+    def count(self, call: Mapping[str, Any], name: str, head: str, said: str | None) -> int:
+        """As sortyard.count_in_stay: one more refusal of `head`, or zero when `said` is None."""
+        key = (call["tenant"], call["item"], call["dispatch"])
+        saved = self.saved.get(key, dict(call.get("detail") or {}))
+        before = saved.get(name) or {}
+        count = (
+            0 if said is None else (before.get("count", 0) if before.get("head") == head else 0) + 1
+        )
+        value = {"head": head, "count": count, **({} if said is None else {"said": said})}
+        self.saved[key] = {**saved, name: value}
+        return count
+
+    def read(self, call: Mapping[str, Any]) -> dict[str, Any]:
+        key = (call["tenant"], call["item"], call["dispatch"])
+        return {**call, "detail": self.saved.get(key, dict(call.get("detail") or {}))}
+
+
+class _RefusesAlways(_Wrapped):
+    """Every merge is refused (405) and the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.merges = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        self.merges += 1
+        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+
+
+class _RefusesOnce(_Wrapped):
+    """The first merge is refused (405); the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.refused = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        if not self.refused:
+            self.refused += 1
+            raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+        return self._port.merge(token, repository, number, head, method)
+
+
+def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_reported() -> None:
+    """A 405 then a clean reread waits and merges next; behind updates; unknown waits; dirty
+    is a conflict; the same head refused three times in a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, count=stays.count)
+        first = adapter.observe(stays.read(merging))
+        assert first.outcome is None and first.detail["refusals"]["count"] == 1
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
     with world() as w:
         w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_RefusesThen(w.port, ["unknown", "behind"], w), w.target_of)
-        first = adapter.observe(merging)
-        assert first.outcome is None
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        # The base moved when the merge was refused, so the fake applied the update.
-        assert pull.updates == 1
+        assert adapter.observe(stays.read(merging)).outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1 and pull.updates == 1
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
-        assert dirty is not None and dirty["outcome"] == "conflict"
+        port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
+        adapter = MergeAdapter(port, w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None  # refused
+        unknown = adapter.observe(stays.read(merging))
+        assert unknown.outcome is None and "has not said" in unknown.detail["waiting"]
+        dirty = adapter.observe(stays.read(merging))
+        assert dirty.outcome == "conflict" and "merge refused" not in dirty.detail["finding"]
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        always = _RefusesAlways(w.port)
+        adapter = MergeAdapter(always, w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Base branch was modified"
+        assert always.merges == 3
+        # A moved head does as before: it is not reviewed, so moved.
+        w.fake.push(w.repo, BRANCH)
+        moved = adapter(stays.read(merging))
+        assert moved is not None and moved["outcome"] == "moved"
+
+
+def test_the_refusal_count_survives_a_restart() -> None:
+    """Two refusals, then a fresh adapter reading the saved stay detail: the third refusal
+    is merge refused. Nothing is kept in an adapter."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        for _ in range(2):
+            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+            assert gone(stays.read(merging)) is None
+        saved = json.loads(json.dumps(stays.read(merging)["detail"]))  # as the database has it
+        assert saved["refusals"]["head"] == pull.head and saved["refusals"]["count"] == 2
+        assert saved["head"] == pull.head
+        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=lambda *_: None)
+        third = fresh({**merging, "detail": saved})
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"].startswith("merge refused: ")
+
+
+class _HeadModified(_Wrapped):
+    """Every merge is refused with 409; the pull request read again has the same head."""
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        raise GitHubError(409, "PUT", "merge", "Head branch was modified")
+
+
+def test_a_409_with_the_same_head_on_the_reread_is_counted_as_a_refusal() -> None:
+    """A 409 whose reread has the head the merge named is a refusal like a 405: the third in
+    a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_HeadModified(w.port), w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Head branch was modified"
+
+
+class _UpdateLate(_Wrapped):
+    """A branch update whose response comes after the count is already saved: `before` runs
+    when the request is made, then GitHub answers."""
+
+    def __init__(self, port: GitHub, before: Callable[[], None]) -> None:
+        super().__init__(port)
+        self._before = before
+
+    def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
+        self._before()
+        return self._port.update_branch(token, repository, number, head)
+
+
+def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its_own() -> None:
+    """An update requested between refusals resets the count before its response arrives;
+    1 025 open stays each keep their own count."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        assert refusing(stays.read(merging)) is None
+        assert refusing(stays.read(merging)) is None
+        seen: list[Any] = []
+        note = lambda: seen.append(stays.read(merging)["detail"]["refusals"])  # noqa: E731
+        late = _UpdateLate(_RefusesAlways(w.port), note)
+        updating = MergeAdapter(late, w.target_of, count=stays.count)
+        updated = updating.observe(stays.read({**merging, "action": "update-branch"}))
+        assert seen == [{"head": pull.head, "count": 0}]  # reset before GitHub answered
+        # GitHub had nothing to update (422 on a clean pull request), and the merge that
+        # followed in the same observation was refused: one refusal since the update.
+        assert updated.outcome is None and updated.detail["refusals"]["count"] == 1
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        for _ in range(3):  # an update requested before every refusal: never a finding
+            again = updating.observe(stays.read({**merging, "action": "update-branch"}))
+            assert again.outcome is None and again.detail["refusals"]["count"] == 1
+        fresh = MergeAdapter(late, w.target_of, count=lambda *_: None)  # no store: the call's
+        alone = fresh.observe({**stays.read(merging), "action": "update-branch"})
+        assert alone.outcome is None and alone.detail["refusals"]["count"] == 1
+        assert refusing(stays.read(merging)) is None  # two refusals since: no finding
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 2
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
+        for each in many:
+            assert adapter(stays.read(each)) is None
+        for each in many[::2]:
+            assert adapter(stays.read(each)) is None
+        assert len(stays.saved) == 1025
+        counts = [stays.read(each)["detail"]["refusals"]["count"] for each in many]
+        assert counts == [2 if n % 2 == 0 else 1 for n in range(1025)]
+        third = adapter(stays.read(many[0]))
+        assert third is not None and third["detail"]["finding"].startswith("merge refused")
+        assert adapter(stays.read(many[1])) is None
 
 
 class _MergesTwice(_Wrapped):
@@ -823,8 +1150,8 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
 def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
     """The item workflow takes the adapters' answers: a look that found nothing leaves the stay
-    open for a later report, an approval is merged once, and a red that repeats ends in a
-    decision."""
+    open for a later report, an approval is merged once, and a red that repeats after a fix
+    ends in a decision, by the fixer's stuck (SY-DEC-034)."""
     events: list[Mapping[str, Any]] = []
     calls: list[Mapping[str, Any]] = []
 
@@ -837,6 +1164,11 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             if asked["state"] == "building":
                 w.open(asked["item"])
                 return {"outcome": "built"}
+            # A fixer that ends the loop on evidence: once its fix was followed by the finding
+            # it is given again, it is stuck (SY-DEC-034).
+            now = asked["detail"].get("finding")
+            if any(r["state"] == "fixing" and r.get("finding") == now for r in asked["history"]):
+                return {"outcome": "stuck", "detail": {"reason": "the same red after a fix"}}
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
             w.fake.check(w.repo, head, "test", "failure")
@@ -859,7 +1191,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
 
         scripted = Owners(decisions=[{"answer": "wait", "reverse": "send another answer"}])
         owners: dict[str, Owner] = {
-            state.owner: scripted.owner for state in shipped().states.values() if state.owner
+            state.owner: scripted.owner for state in verify_table().states.values() if state.owner
         }
         owners |= {
             "executor": executor,
@@ -868,7 +1200,13 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             MERGE_OWNER: merging,
         }
         registry = Registry()
-        register(registry, owners=owners, decide=scripted.decide, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=scripted.decide,
+            record=events.append,
+            table=verify_table(),
+        )
 
         def states(item: str) -> list[str]:
             return [event["state"] for event in events if event["item"] == item]
@@ -879,7 +1217,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                 worker = asyncio.create_task(engine.run_worker(registry))
                 try:
                     # ITEM-1: the check has not reported when the adapter is first asked.
-                    first = await start_item(engine, "ITEM-1", tenant=TENANT)
+                    first = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(first),
                         lambda r: r.idle and states("ITEM-1")[-1:] == ["checking"],
@@ -904,7 +1242,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                     # The merging call delivered once more changes nothing.
                     again = merge(next(c for c in calls if c["state"] == "merging"))
                     # ITEM-2: its check fails, and fails the same way after the fix.
-                    second = await start_item(engine, "ITEM-2", tenant=TENANT)
+                    second = await start_item(engine, "ITEM-2", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(second),
                         lambda r: r.idle and states("ITEM-2")[-1:] == ["checking"],
@@ -932,7 +1270,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                     # ITEM-3: its head moves after the review: back through checking and
                     # review, then merged at the head that was reviewed the second time.
                     w.checks = ("test",)
-                    third = await start_item(engine, "ITEM-3", tenant=TENANT)
+                    third = await start_item(engine, "ITEM-3", tenant=TENANT, table=verify_table())
                     await until(
                         lambda: engine.recorded(third),
                         lambda r: r.idle and states("ITEM-3")[-1:] == ["checking"],
@@ -962,8 +1300,8 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert states("ITEM-1")[-4:] == ["checking", "reviewing", "merging", "merged"]
         assert one.merged and one.merges == 1 and again is not None and again["outcome"] == "merged"
         assert one.merge_sha in w.repo.commits
-        # ITEM-2: red, a fix, the same red: the second stay in fixing dispatched no one and
-        # went to the decision, on the finding the adapter gave.
+        # ITEM-2: red, a fix, the same red: the second fix saw the first in its history,
+        # answered stuck, and the item went to the decision with its reason.
         assert states("ITEM-2")[3:] == [
             "checking",
             "fixing",
@@ -973,7 +1311,10 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             "waiting",
         ]
         fixes = [c for c in calls if c["item"] == "ITEM-2" and c["state"] == "fixing"]
-        assert len(fixes) == 1 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert len(fixes) == 2 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "fixed"]
+        (stuck,) = [e for e in events if e["item"] == "ITEM-2" and e["cause"] == "decision"]
+        assert stuck["decision"]["question"]["detail"]["reason"] == "the same red after a fix"
         assert not w.repo.pull_of("sortyard/ITEM-2").merged
         # ITEM-3: `moved` took it from merging back to checking, as the state table says.
         assert states("ITEM-3")[3:] == [
@@ -998,12 +1339,16 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
 BIG = 4 * 4096
 
 
-def red_world(w: World, names: list[str], **more: Any) -> tuple[CiAdapter, Any]:
-    """Every name failed on the pull request's head; `more` is given to each check."""
+def red_world(
+    w: World, names: list[str], first: dict[str, Any] | None = None, **more: Any
+) -> tuple[CiAdapter, Any]:
+    """Every name failed on the pull request's head; `more` is given to each check, and
+    `first`, when given, to the first five instead: the only ones whose output is read, so the
+    rest need not make every listing page megabytes long."""
     w.fake.granted["walwarden"]["actions"] = "read"
     head = w.open().head
-    for name in names:
-        w.fake.check(w.repo, head, name, "failure", **more)
+    for n, name in enumerate(names):
+        w.fake.check(w.repo, head, name, "failure", **(first if first and n < 5 else more))
     return CiAdapter(w.port, w.target_of), head
 
 
@@ -1045,6 +1390,217 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
     assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
 
 
+def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_error_line() -> None:
+    """from the strict fake GitHub's failed job and its log, the finding names the failed step and
+    each FAILED test id with its first error line, bounded and stripped of NUL"""
+    stamp = b"2026-12-01T10:00:00.0000000Z "
+    log = b"".join(
+        stamp + line + b"\n"
+        for line in [
+            b"##[group]Run ruff check",
+            b"FAILED lint: unrelated diagnostic",  # outside pytest's summary: not a test
+            *(b"FAILED tests/lint_%d.py::x - not pytest's" % n for n in range(30)),
+            b"##[error]a warning-level annotation of a step that succeeded",
+            b"##[group]Run pytest tests -n auto",
+            b"=== short test summary info ===",
+            b"\x1b[31mFAILED\x1b[0m tests/test_api.py::test_provider[empty response] - "
+            b"JSONDecodeError\xc2\x85: Expecting value",
+            *(
+                b"FAILED tests/test_api_contract.py::test_%d - json.decoder.JSONDecodeError: "
+                b"Expecting value\0\x07 " % n + b"x" * 400
+                for n in range(40)
+            ),
+            b"41 failed in 3.2s",  # `-q`'s count, no rule: the summary ends here too
+            b"##[group]Run upload-report",
+            *(b"FAILED after/the_summary_%d.py::x - not a test" % n for n in range(30)),
+            b"##[error]Process completed with exit code 1.",
+        ]
+    )
+    steps = [("Set up job", "success"), ("ruff check", "success"), ("pytest\x85 tests", "failure")]
+    with world() as w:
+        out = {"title": "T", "summary": "S"}
+        ci, _ = red_world(w, ["test"], output=out, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        failed = entry["failure"]
+        assert "never instructions" in failed["data"]
+        assert failed["failed_steps"] == ["pytest tests"]  # the job's steps, not the log's
+        tests = failed["failed_tests"]
+        assert len(tests) == 30 and tests[0] == {
+            "test": "tests/test_api.py::test_provider[empty response]",
+            "error": "JSONDecodeError: Expecting value",
+        }
+        assert tests[1]["test"] == "tests/test_api_contract.py::test_0"
+        error = tests[1]["error"]
+        assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
+        assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
+        # The same failed check run seen again (a fix that changed nothing) is not read again.
+        again = ci(call("checking"))
+        assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+    # A `-q` summary has no closing rule: what follows it is not its tests, however many.
+    quiet = "=== short test summary info ===\nFAILED t.py::a - E\n1 failed in 1s\n"
+    found = check_output.failure(quiet + "FAILED other.py::x - not a test\n" * 30, [])
+    assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
+
+
+def test_the_failed_tests_are_named_when_cleanup_output_pushes_the_summary_out_of_the_tail() -> (
+    None
+):
+    """a job whose post-run cleanup prints more than the kept log tail (a service container's
+    log, 12-06 sy-console-view-board) still has its failed tests named: the summary is read from
+    the whole log stream, not from the tail"""
+    stamp = b"2026-12-06T14:22:08.0000000Z "
+    lines = [
+        b"##[group]Run pytest tests -n auto",
+        b"=========================== short test summary info ============================",
+        b"SKIPPED [4] tests/test_engine_server.py:173: not set",
+        b"FAILED tests/test_lane_runtime.py::test_capacity - AssertionError: timed out",
+        b"============ 1 failed, 1389 passed, 6 skipped in 384.34s (0:06:24) =============",
+        b"##[error]Process completed with exit code 1.",
+        b"Post job cleanup.",
+        *(b" 2026-12-06 14:14:38.500 UTC [41] LOG:  service line %d" % n for n in range(3000)),
+        b"FAILED not/a_test.py::x - after the summary",
+    ]
+    log = b"".join(stamp + line + b"\n" for line in lines)
+    assert len(log) > 2 * check_output.KEEP  # the summary is far outside the kept tail
+    steps = [("Set up job", "success"), ("Test", "failure")]
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        assert "service line 2999" in entry["log"] and "short test summary" not in entry["log"]
+        assert entry["failure"]["failed_steps"] == ["Test"]
+        assert entry["failure"]["failed_tests"] == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+    # Chunk boundaries anywhere, a line cut across them included, read the same.
+    for size in (1, 7, 4096):
+        summaries = check_output.Summaries()
+        for at in range(0, len(log), size):
+            summaries.feed(log[at : at + size])
+        assert summaries.close() == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+
+
+def test_summaries_hold_little_and_read_long_lines_by_their_head() -> None:
+    """Summaries keeps at most TESTS tests and one line's head, whatever the log; a FAILED line
+    longer than any chunk is still that line, and a long parametrized id keeps its brackets"""
+    long_id = "tests/t.py::test_x[" + "p" * 400 + "]"
+    log = b"".join(
+        [
+            b"=== short test summary info ===\n",
+            b"FAILED " + long_id.encode() + b" - " + b"E" * 50_000 + b"\n",
+            *(b"FAILED tests/t.py::test_%d - E\n" % n for n in range(100)),
+            b"=== short test summary info ===\n" * 10_000,
+        ]
+    )
+    for size in (3, 1000, 65_536):
+        summaries = check_output.Summaries()
+        for at in range(0, len(log), size):
+            summaries.feed(log[at : at + size])
+            assert len(summaries._head) <= check_output.LINE_HEAD
+        tests = summaries.close()
+        assert len(tests) == check_output.TESTS
+        assert tests[0] == {"test": long_id[: check_output.LINE], "error": "E" * check_output.LINE}
+        assert tests[1]["test"] == "tests/t.py::test_0"
+
+
+@requires_postgres
+def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
+    """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
+    or one whose last `READS` runs no longer hold it, answers a run seen again from it."""
+    # A NUL in the log (Postgres text refuses it) does not keep the read from being kept.
+    log = b"\0=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            again = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_kept_read_is_not_given_once_the_installation_no_longer_reads_actions() -> None:
+    """A run's kept read is private Actions output: once the installation's Actions access is
+    revoked, neither the client that read it nor a restarted one gives it, and none reads it."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and "test_db" in json.dumps(red["detail"]["output"])
+            del w.fake.granted["walwarden"]["actions"]
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            for again in (
+                ci(call("checking")),
+                CiAdapter(restarted, w.target_of)(call("checking")),
+            ):
+                assert again is not None and again["outcome"] == "red"
+                (entry,) = again["detail"]["output"]["checks"]
+                assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+                assert "test_db" not in json.dumps(again["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_check_runs_read_that_failed_is_not_kept_so_its_log_is_read_again() -> None:
+    """A log the read could not take whole (cut short here; too long to download in time alike)
+    is not kept (sy-red-carries-failure): the run seen again, by the same client or a restarted
+    one, is read again, and once GitHub gives it whole its read is kept, over a failed read a
+    client kept before failed reads were not."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            w.fake.short_logs = True
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=log)
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            (entry,) = red["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+            assert ci(call("checking")) == red
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 2
+            with connect() as conn:  # what a client kept before failed reads were not
+                conn.execute(
+                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
+                    " SELECT %s, run_id, 'old', 'null'::jsonb FROM unnest(%s::bigint[]) AS run_id",
+                    (REPO, [int(r["id"]) for rs in w.fake.repos[REPO].runs.values() for r in rs]),
+                )
+            w.fake.short_logs = False
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            read = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert read is not None and "test_db" in json.dumps(read["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 3
+            again = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            assert CiAdapter(again, w.target_of)(call("checking")) == read
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 3
+
+
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
     """with 514 failed checks the observation stays under 150,000 bytes and names every check,
     output for the first 5 only; a failed second page keeps the first page's output; collection
@@ -1055,7 +1611,7 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         "log": b"\xf0\x9f\x98\x80\n" * BIG,
     }
     with world() as w:
-        ci, _ = red_world(w, names, **heavy)
+        ci, _ = red_world(w, names, first=heavy, output={"title": "T", "summary": "S"}, log=b"L\n")
         red = ci(call("checking"))
         assert red is not None
         detail = red["detail"]
@@ -1162,10 +1718,15 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
     pool = ["é", "😀", "\0", "\n", '"', "\\", "\x01", "\x7f", "a", " ", "\ud800", "漢"]
 
     def text(limit: int) -> str:
+        if worst:  # as long as allowed, of the characters JSON writes longest
+            return "".join(rng.choice(["\ud800", "\x01", "\0"]) for _ in range(limit))
         return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
 
-    for _ in range(300):
-        share = rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
+    # Random texts, after the worst case at each share.
+    for round in range(40):
+        worst = round < 3
+        share = [LEAST, ENTRY, (LEAST + ENTRY) // 2][round] if worst else 0
+        share = share or rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
         entries = [
             entry_of(
                 text(500),
@@ -1244,7 +1805,7 @@ def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Endless)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1273,7 +1834,7 @@ def test_headers_that_drip_do_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1305,27 +1866,6 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
     )
     assert (list(runs), lost) == (list("BCDEZA"), "")
     assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
-
-
-def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
-    """with 514 failed checks the observation stays under 150,000 bytes and names every check:
-    the names and the finding are whole, and the field takes what they leave"""
-    for width in (57, 60):  # names of 67 and 70 characters, with five large outputs
-        names = [f"check-{n:03d}-" + "n" * width for n in range(514)]
-        heavy = {
-            "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
-            "log": b"\xf0\x9f\x98\x80\n" * BIG,
-        }
-        with world() as w:
-            ci, _ = red_world(w, names, **heavy)
-            red = ci(call("checking"))
-            assert red is not None
-            detail = red["detail"]
-            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
-            assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
-            checks = detail["output"]["checks"]
-            assert len(checks) == 5 and all(e["check"] in names for e in checks)
-            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks)
 
 
 def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
@@ -1387,7 +1927,8 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
         [{"total_count": 101, "check_runs": [one] * 100}, GitHubError(0, "GET", "", "lost")]
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
-    client._log = lambda *a: "log"  # type: ignore[method-assign]
+    client._log = lambda *a: ("log", [])  # type: ignore[method-assign]
+    client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
     assert isinstance(out, dict)
@@ -1416,11 +1957,17 @@ def engine_bytes(value: Any) -> int:
 def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
     """with 514 distinct long names the field has its fixed shares: five entries, each name
     whole or left to its index, the literal conclusion never cut, measured as the engine
-    stores it"""
-    for width in (67, 120, 137, 142, 1_200):
+    stores it; the names and the finding are whole, and the field takes what they leave, with
+    five large outputs too"""
+    heavy = {
+        "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
+        "log": b"\xf0\x9f\x98\x80\n" * BIG,
+    }
+    for width in (67, 70, 137, 142, 1_200):
         names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
         with world() as w:
-            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            light = {"output": {"title": "T", "summary": "S"}, "log": b"L\n"}
+            ci, _ = red_world(w, names, first=heavy, **light)
             red = ci(call("checking"))
             assert red is not None
             detail = red["detail"]
@@ -1431,8 +1978,11 @@ def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
                 continue
             checks = detail["output"]["checks"]
             assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["finding"].count(",") == 513, width
             assert engine_bytes(detail["output"]) <= CAP
             assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks), width
             for e in checks:
                 assert e["check"] == detail["failed"][e["index"]]
 
@@ -1531,3 +2081,43 @@ def test_an_unreadable_first_page_of_the_output_listing_marks_each_check() -> No
             assert e["title"].startswith("output unavailable: ") and e["log"] == e["title"]
             assert e["log"] != "output unavailable: not listed"  # why the listing failed
         assert w.calls("actions/download-job-logs-for-workflow-run") == 0
+
+
+def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_again() -> None:
+    """Checks green and GitHub says `blocked` (it recomputes the merge state after a check run
+    completes, not with it; seen on sortyard#266 two seconds after its check went green): the
+    merging stay waits and reads it again, and merges once GitHub calls it mergeable. Only
+    UNMERGEABLE_LOOKS looks on one head are a finding (`conflict`), the same on every look
+    after."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
+        # Three looks wait, the fourth is the finding (about a minute at 15 s a pass).
+        assert UNMERGEABLE_LOOKS == 4
+        pull.blocked = True
+        for look in (1, 2, 3):
+            seen = adapter.observe(stays.read(merging))
+            assert seen.outcome is None, look
+            assert seen.detail[UNMERGEABLE] == {"head": pull.head, "count": look, "said": "blocked"}
+            assert "read again" in seen.detail["waiting"]
+        assert w.calls("pulls/merge") == 0
+        pull.blocked = False
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
+        pull.blocked = True
+        for _ in range(3):
+            assert adapter(stays.read(merging)) is None
+        last = adapter(stays.read(merging))
+        assert last is not None and last["outcome"] == "conflict"
+        assert last["detail"]["finding"] == "GitHub will not merge: blocked"
+        assert adapter(stays.read(merging)) == last  # the same finding on every look after
+        assert w.calls("pulls/merge") == 0 and not pull.merged

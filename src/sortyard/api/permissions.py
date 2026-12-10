@@ -56,10 +56,11 @@ _OPERATIONS = [
     # The token's own workspace, role and scope: outside the workspace path, because the
     # token names its workspace.
     Operation("getSession", "GET", "/v1/session", frozenset(ROLES), None),
-    # A filer token exchanges itself for a fresh one of the same binding (the old one is
-    # revoked in the same transaction). No other role renews: operators sign in again.
+    # A filer token exchanges itself for a fresh one of the same binding; the old one is
+    # not revoked and lives until its own expiry (SY-DEC-035). No other role renews:
+    # operators sign in again.
     Operation("renewSession", "POST", "/v1/session/renew", frozenset({"filer"}), None),
-    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
+    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(
         "listItemProjects",
@@ -74,11 +75,27 @@ _OPERATIONS = [
         "admin operator viewer conductor grooming-agent",
     ),
     _op(
+        "listProjectAsks",
+        "GET",
+        "/projects/{project_id}/asks",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    # The pickup preview (I96): what the scheduler grants next in a project, and why each
+    # queued item waits. A read; the project is a query parameter.
+    _op(
+        "getPickupPreview",
+        "GET",
+        "/pickup-preview",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    _op(
         "listItems",
         "GET",
         "/projects/{project_id}/items",
         "admin operator viewer conductor grooming-agent",
     ),
+    # A project's throughput (owner intent I96), computed from its item runs on each call.
+    _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
     _op(
         "getItemTimeline",
         "GET",
@@ -86,9 +103,36 @@ _OPERATIONS = [
         "admin operator viewer filer conductor grooming-agent",
     ),
     _op(
+        "listItemRuns",
+        "GET",
+        "/items/{item_id}/runs",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    # Stays across one project's items, newest first (sy-api-runs): no stay's detail (R7).
+    _op(
+        "listRuns",
+        "GET",
+        "/runs",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
+        "getItemFindings",
+        "GET",
+        "/items/{item_id}/findings",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
+        "getItemLog",
+        "GET",
+        "/items/{item_id}/log",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
+    # A queued item's inputs amended in place (P5, migration 0022).
+    _op("amendItem", "POST", "/items/{item_id}/inputs", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),
     # The backlog (SY-DEC-021): entries written, ranked and read before they are admitted.
@@ -115,21 +159,80 @@ _OPERATIONS = [
     _op("getProviderConfig", "GET", "/provider-config", "admin operator viewer conductor"),
     _op("updateProviderConfig", "PUT", "/provider-config/{stage}", "admin"),
     # The workspace's model credentials (sortyard.secrets), write-only: a list never carries a
-    # value, and a write is admin's alone, like createSecret.
+    # value, and setCredential is admin's alone, like createSecret. removeCredential is admin's,
+    # and an operator's for a subscription (byos) only: the handler refuses an operator any
+    # other source (SY-DEC-033).
+    # Console views (owner intent I96): the workspace's stored views and the built-in ones.
+    _op("listViews", "GET", "/views", "admin operator viewer"),
+    _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
+    # The definition registry (SY-DEC-040): the item state table and the decision policy of
+    # the workspace or a project. Read by viewers; checked and adopted by operators; the
+    # image's default has no write.
+    _op("getEffectiveDefinition", "GET", "/definitions/{kind}", "admin operator viewer"),
+    _op("getDefaultDefinition", "GET", "/definitions/{kind}/default", "admin operator viewer"),
+    _op("listDefinitionVersions", "GET", "/definitions/{kind}/versions", "admin operator viewer"),
+    _op(
+        "getDefinitionVersion",
+        "GET",
+        "/definitions/{kind}/versions/{version}",
+        "admin operator viewer",
+    ),
+    _op("adoptDefinitionVersion", "POST", "/definitions/{kind}/versions", "admin operator"),
+    _op("checkDefinition", "POST", "/definitions/{kind}/check", "admin operator"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
-    _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin"),
+    _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),
+    # A principal's own model credentials (SY-DEC-028 (2).4): its owner's alone, whatever the
+    # role (the handler refuses another principal's, 403 not_owner); never a viewer's.
+    _op(
+        "listPersonalCredentials",
+        "GET",
+        "/principals/{principal_id}/credentials",
+        "admin operator",
+    ),
+    _op(
+        "setPersonalCredential",
+        "PUT",
+        "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
+        "admin operator",
+    ),
+    _op(
+        "removePersonalCredential",
+        "DELETE",
+        "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
+        "admin operator",
+    ),
+    # credential_pin and credential_kind (SY-DEC-028 (3)): a stage's is an admin's, as its
+    # provider configuration is; an item's is whoever changes the item's work.
+    _op("updateStageCredentialSetting", "PUT", "/credential-settings/{stage}", "admin"),
+    _op(
+        "updateItemCredentialSetting",
+        "PUT",
+        "/items/{item_id}/credential-settings",
+        "admin operator",
+    ),
     # Subscriptions (Settings > Subscriptions; owner intents I96, I106): each subscription
-    # credential's state, and the Codex sign-in by device code. A sign-in writes the workspace's
-    # credential, so it is admin's alone, like createSecret.
+    # credential's state, and the Claude Code and Codex sign-ins. A workspace-wide admin or
+    # operator signs a subscription in (SY-DEC-033); a project-confined token is refused. A
+    # sign-in writes a workspace-shared credential: a session of role=member is refused it, as
+    # setCredential (SY-DEC-028 (2).4; the handlers check the workspace role).
     _op("listSubscriptions", "GET", "/subscriptions", "admin operator viewer"),
-    _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin"),
-    _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
-    _op("cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
-    _op("startClaudeSignIn", "POST", "/credentials/byos/claude/sign-in", "admin"),
-    _op("pollClaudeSignIn", "GET", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
-    _op("submitClaudeSignIn", "POST", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
-    _op("cancelClaudeSignIn", "DELETE", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
+    _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin operator"),
+    _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin operator"),
+    _op(
+        "cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin operator"
+    ),
+    _op("startClaudeSignIn", "POST", "/credentials/byos/claude/sign-in", "admin operator"),
+    _op("pollClaudeSignIn", "GET", "/credentials/byos/claude/sign-in/{flow_id}", "admin operator"),
+    _op(
+        "submitClaudeSignIn", "POST", "/credentials/byos/claude/sign-in/{flow_id}", "admin operator"
+    ),
+    _op(
+        "cancelClaudeSignIn",
+        "DELETE",
+        "/credentials/byos/claude/sign-in/{flow_id}",
+        "admin operator",
+    ),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

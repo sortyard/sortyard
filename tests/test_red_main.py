@@ -89,7 +89,7 @@ def world(since: datetime = SINCE, routed: bool = False) -> Iterator[World]:
         # The repository that is in no lane is red; nothing may read it.
         github.workflow_run(other, github.workflow(other, CI, "ci"), "failure")
         token = api.token("operator", PROJECT)
-        watch = Watch(LANE, PROJECT, "rb-red-main", since, (REPO,))
+        watch = Watch(LANE, PROJECT, "rb-red-main", "red-main-operator", since, (REPO,))
         own = ActionsGitHub(OTHER_APP_ID, OTHER_PEM, base_url=github_url)
         observer = Observer(
             Apps(
@@ -284,9 +284,9 @@ def test_a_red_run_of_a_repository_that_is_in_no_lane_files_nothing() -> None:
     lanes = {name: load_lane(f'{head}lane = "{name}"\n{text}') for name in ("canary", "walwarden")}
     two = (
         'version = 1\n[[lanes]]\nlane = "canary"\nproject = "c"\nrole-binding = "rb"\n'
-        "since = 2026-11-24T22:00:00Z\n"
+        'on-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
         '[[lanes]]\nlane = "walwarden"\nproject = "w"\nrole-binding = "rb"\n'
-        "since = 2026-11-24T22:00:00Z\n"
+        'on-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
     )
     with pytest.raises(ValueError, match="is in lanes"):
         red_main.load_watches(two, lanes)
@@ -320,13 +320,15 @@ def test_the_watch_file_is_read_in_full_or_refused() -> None:
     lanes = {"canary": load_lane(text)}
     good = (
         'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-red-main"\nsince = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
+        'role-binding = "rb-red-main"\non-behalf-of = "red-main-operator"\n'
+        'since = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
     )
     (watch,) = red_main.load_watches(good, lanes)
     assert watch == Watch(
         "canary",
         "canary",
         "rb-red-main",
+        "red-main-operator",
         datetime(2026, 11, 24, 22, tzinfo=UTC),
         (OTHER, REPO),
         "low",
@@ -337,6 +339,8 @@ def test_the_watch_file_is_read_in_full_or_refused() -> None:
         good.replace("since = 2026-11-24T22:00:00Z", "since = 2026-11-24T22:00:00"),
         good.replace('risk-tier = "low"', 'colour = "red"'),
         good.replace('role-binding = "rb-red-main"\n', ""),
+        # The accountable human for the break-glass token is required (SY-DEC-028 (4).3).
+        good.replace('on-behalf-of = "red-main-operator"\n', ""),
     ):
         with pytest.raises(ValueError):
             red_main.load_watches(bad, lanes)
@@ -423,14 +427,18 @@ def test_the_observer_gets_its_operator_token_from_the_database_and_the_api_take
 
     code, _, err = deployment.bootstrap(DECLARED)
     assert code == 0, err
-    tokens = red_main.OperatorTokens(lambda: psycopg.connect(deployment.conninfo), "rb-first")
+    tokens = red_main.OperatorTokens(
+        lambda: psycopg.connect(deployment.conninfo), "rb-first", "red-main-operator"
+    )
     token = tokens()
     assert tokens() == token  # one token while it is young
     with deployment.serving() as api:
         reply = api.call("GET", "/v1/workspaces/ws-acme/projects/proj-app/queue", token=token)
         assert reply.status == 200 and reply.body == {"items": []}
     with pytest.raises(ValueError, match="no role binding"):
-        red_main.OperatorTokens(lambda: psycopg.connect(deployment.conninfo), "rb-none")()
+        red_main.OperatorTokens(
+            lambda: psycopg.connect(deployment.conninfo), "rb-none", "red-main-operator"
+        )()
 
 
 def test_a_failing_run_re_run_green_withdraws_its_item_and_two_workflows_have_an_item_each() -> (
@@ -567,7 +575,8 @@ def test_a_password_protected_default_app_key_is_a_settings_error(
     config = tmp_path / "red-main.toml"
     config.write_text(
         'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
-        'role-binding = "rb-red-main"\nsince = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
+        'role-binding = "rb-red-main"\non-behalf-of = "red-main-operator"\n'
+        'since = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
     )
     key = tmp_path / "key.pem"
     key.write_bytes(

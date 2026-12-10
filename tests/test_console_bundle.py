@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -169,10 +170,152 @@ def shipped_gzip_total(static: Path = STATIC) -> int:
     return total
 
 
-def test_shipped_total_is_within_the_gzip_budget() -> None:
+_STATIC_IMPORT = re.compile(r"""(?:\bfrom|\bimport)\s*["'`]\./([^"'`]+\.js)["'`]""")
+_DYNAMIC_IMPORT = re.compile(r"""\bimport\(\s*["'`]\./([^"'`]+\.js)["'`]""")
+_ASSET_REF = re.compile(r'(?:src|href)="/console/([^"]+)"')
+
+
+def initial_files(static: Path = STATIC) -> set[str]:
+    """What the browser loads at startup: index.html, the assets it names, and the chunks those
+    import statically (transitively). A chunk reached only by `import()` is lazy: not here."""
+    found = {"index.html"}
+    todo = _ASSET_REF.findall((static / "index.html").read_text())
+    while todo:
+        name = todo.pop()
+        if name in found:
+            continue
+        found.add(name)
+        if name.endswith(".js"):
+            src = (static / name).read_text()
+            # Strip dynamic imports first: `import("./x.js")` is not a static one.
+            src = _DYNAMIC_IMPORT.sub("", src)
+            todo += [f"assets/{m}" for m in _STATIC_IMPORT.findall(src)]
+    return found
+
+
+def initial_gzip_total(static: Path = STATIC) -> int:
+    """shipped_gzip_total's rule over the initial files only: each counted once, at its .gz
+    sibling's size where it has one, else at its own size."""
+    total = 0
+    for name in initial_files(static):
+        gz = static / f"{name}.gz"
+        total += (gz if gz.is_file() else static / name).stat().st_size
+    return total
+
+
+def test_initial_load_is_within_the_gzip_budget() -> None:
     require_built()
-    total = shipped_gzip_total()
-    assert total <= BUDGET, f"static/ ships {total} bytes gzipped; budget {BUDGET}"
+    total = initial_gzip_total()
+    assert total <= BUDGET, f"the initial load is {total} bytes gzipped; budget {BUDGET}"
+
+
+def _static_closure(static: Path, name: str) -> set[str]:
+    """A chunk and the chunks it imports statically (transitively): what loading it loads."""
+    found: set[str] = set()
+    todo = [name]
+    while todo:
+        n = todo.pop()
+        if n in found or not (static / n).is_file():
+            continue
+        found.add(n)
+        src = _DYNAMIC_IMPORT.sub("", (static / n).read_text())
+        todo += [f"assets/{m}" for m in _STATIC_IMPORT.findall(src)]
+    return found
+
+
+# A string only recharts' own code carries: in the lazy chart chunk, nowhere in the initial load.
+RECHARTS_MARKER = "recharts-wrapper"
+
+
+def chart_chunk_problems(static: Path = STATIC) -> list[str]:
+    """Why the chart library is not its own lazy chunk, or [] when it is: exactly one ChartView
+    chunk, outside the initial load, imported with `import()` by name from a file of the initial
+    load, and recharts' marker in what that import loads and in no initial file."""
+    chunks = sorted(
+        p.relative_to(static).as_posix()
+        for p in (static / "assets").glob("ChartView.*.js")
+        if p.is_file()
+    )
+    if len(chunks) != 1:
+        return [f"want one ChartView chunk, got {chunks}"]
+    chunk = chunks[0]
+    initial = initial_files(static)
+    problems = []
+    if chunk in initial:
+        problems.append(f"{chunk} is in the initial load")
+    initial_js = sorted(n for n in initial if n.endswith(".js"))
+    importers = [
+        n
+        for n in initial_js
+        if chunk.removeprefix("assets/") in _DYNAMIC_IMPORT.findall((static / n).read_text())
+    ]
+    if not importers:
+        problems.append(f"no file of the initial load imports {chunk} with import()")
+    for n in initial_js:
+        if RECHARTS_MARKER in (static / n).read_text():
+            problems.append(f"recharts is in the initial load ({n})")
+    lazy = _static_closure(static, chunk) - initial
+    if not any(RECHARTS_MARKER in (static / n).read_text() for n in lazy):
+        problems.append(f"recharts is not in what {chunk} loads")
+    return problems
+
+
+def test_the_chart_library_is_its_own_lazy_chunk() -> None:
+    require_built()
+    assert chart_chunk_problems() == []
+
+
+def _fake_bundle(static: Path, files: dict[str, str]) -> Path:
+    (static / "assets").mkdir(parents=True)
+    entry = '<script type="module" src="/console/assets/index.a.js"></script>'
+    (static / "index.html").write_text(entry)
+    for name, text in files.items():
+        (static / "assets" / name).write_text(text)
+    return static
+
+
+def test_the_lazy_chunk_check_accepts_a_split_bundle(tmp_path: Path) -> None:
+    static = _fake_bundle(
+        tmp_path / "s",
+        {
+            "index.a.js": 'import "./dep.a.js"; const C = () => import("./ChartView.a.js");',
+            "dep.a.js": "export const x = 1;",
+            "ChartView.a.js": 'import "./recharts.a.js";',
+            "recharts.a.js": 'const w = "recharts-wrapper";',
+        },
+    )
+    assert chart_chunk_problems(static) == []
+
+
+def test_the_lazy_chunk_check_refuses_an_unreachable_chunk(tmp_path: Path) -> None:
+    # The entry imports something else lazily; nothing imports the chart chunk.
+    static = _fake_bundle(
+        tmp_path / "s",
+        {
+            "index.a.js": 'const o = () => import("./other.a.js");',
+            "other.a.js": "export const y = 2;",
+            "ChartView.a.js": 'const w = "recharts-wrapper";',
+        },
+    )
+    assert any("imports" in p for p in chart_chunk_problems(static))
+
+
+def test_the_lazy_chunk_check_refuses_recharts_in_an_eager_dependency(tmp_path: Path) -> None:
+    static = _fake_bundle(
+        tmp_path / "s",
+        {
+            "index.a.js": 'import "./vendor.a.js"; const C = () => import("./ChartView.a.js");',
+            "vendor.a.js": 'const w = "recharts-wrapper";',
+            "ChartView.a.js": 'import "./vendor.a.js";',
+        },
+    )
+    assert any("initial load (assets/vendor.a.js)" in p for p in chart_chunk_problems(static))
+
+
+def test_shipped_total_is_bounded() -> None:
+    """Everything shipped, the lazy chunks included, stays within twice the budget."""
+    require_built()
+    assert shipped_gzip_total() <= 2 * BUDGET
 
 
 def test_adding_any_file_counts_toward_the_budget(tmp_path: Path) -> None:
@@ -207,3 +350,26 @@ def test_a_file_and_its_gz_are_not_both_counted(tmp_path: Path) -> None:
     sources = {n for n in names if not (n.endswith(".gz") and n[:-3] in names)}
     assert all(f"{n}.gz" in names for n in sources)
     assert shipped_gzip_total() == sum((STATIC / f"{n}.gz").stat().st_size for n in sources)
+
+
+def test_no_css_class_comes_only_from_a_test_file() -> None:
+    """Tailwind builds the shipped stylesheet from the console's sources, never from its Vitest
+    files (console/src/index.css `@source not`): a word only a test file holds (a comment saying
+    "shadow root", say) is not a class of the built CSS. So a change of console tests alone
+    changes nothing shipped, which is why the fail-on-base guard does not hold it (#316)."""
+    require_built()
+    src = CONSOLE / "src"
+    tests = [p for p in src.rglob("*") if p.is_file() and re.search(r"\.test\.tsx?$", p.name)]
+    sources = [
+        p
+        for p in [*src.rglob("*"), CONSOLE / "index.html"]
+        if p.is_file() and p not in tests and p.suffix in {".ts", ".tsx", ".css", ".html"}
+    ]
+
+    def words(paths: list[Path]) -> set[str]:
+        return {w for p in paths for w in re.findall(r"[a-z][a-z0-9-]*", p.read_text())}
+
+    only_in_tests = words(tests) - words(sources)
+    css = "".join(p.read_text() for p in (STATIC / "assets").glob("*.css"))
+    emitted = {w for w in only_in_tests if re.search(r"\." + re.escape(w) + r"\s*\{", css)}
+    assert not emitted, f"classes built from test files only: {sorted(emitted)}"

@@ -182,21 +182,33 @@ def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
         yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
+_NODE_LOOP = (
+    "const rl = require('readline').createInterface({input: process.stdin});"
+    "rl.on('line', (line) => { const [p, s] = JSON.parse(line);"
+    " process.stdout.write(String(new RegExp(p, 'u').test(s)) + '\\n'); });"
+)
+
+
+@functools.cache
+def _node() -> subprocess.Popen[str]:
+    """One node process for every match (a process per match cost seconds, I103)."""
+    return subprocess.Popen(
+        ["node", "-e", _NODE_LOOP],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
 @functools.cache
 def _node_matches(pattern: str, instance: str) -> bool:
-    out = subprocess.run(
-        [
-            "node",
-            "-e",
-            "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
-            pattern,
-            instance,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return out.stdout == "true"
+    node = _node()
+    assert node.stdin is not None and node.stdout is not None
+    node.stdin.write(json.dumps([pattern, instance]) + "\n")
+    node.stdin.flush()
+    answer = node.stdout.readline().strip()
+    assert answer in ("true", "false"), answer
+    return answer == "true"
 
 
 _Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})
@@ -245,4 +257,9 @@ def test_link_routes_are_the_routes_the_shell_resolves() -> None:
     nav = (SRC / "shell" / "nav-items.ts").read_text()
     views = re.findall(r'id:\s*"([a-z][a-z0-9-]*)"', nav)
     defs: dict[str, dict[str, list[str]]] = _schema()["$defs"]  # type: ignore[assignment]
-    assert defs["Route"]["enum"] == [f"/{v}" for v in views]
+    # One route per view, plus the item-specific templates a Board card links to.
+    expected = [f"/{v}" for v in views]
+    # `/items/{item_id}` is the same destination, named as a saved view's route names it.
+    at = expected.index("/overview") + 1
+    expected[at:at] = ["/items/{id}", "/items/{item_id}"]
+    assert defs["Route"]["enum"] == expected

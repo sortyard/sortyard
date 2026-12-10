@@ -37,9 +37,16 @@ import jsonschema  # type: ignore[import-untyped]
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
+from sortyard.telemetry import trace_id
+
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
 OPENAPI = json.loads((SPEC / "openapi.json").read_text())
+# The definitions an item admitted with nothing adopted runs under: the image's (SY-DEC-040).
+DEFAULTS = {
+    kind: {"kind": kind, "scope": "default", "project_id": None, "version": None}
+    for kind in ("state-table", "decision-policy", "dependency-set")
+}
 SERVED = ("admitItem", "getProjectQueue", "getItem", "getItemTimeline", "requestItemChange")
 WHEN = "2026-11-24T20:00:00Z"
 PROBLEM = "application/problem+json"
@@ -381,12 +388,15 @@ class FakeKernelApi:
             "reason": None,
             "entered_at": WHEN,
             "detail": {},
+            "definitions": DEFAULTS,
+            "stop": None,  # the fake's items are never stopped (getItem's `stop`)
+            "trace_id": trace_id(self.workspace, item.admitted["id"]),  # getItem's (I123, traces)
         }
 
     def _get_item_timeline(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None
     ) -> tuple[int, Any]:
-        return 200, {"items": list(self._item(params, project).events)}
+        return 200, {"items": list(self._item(params, project).events), "definitions": DEFAULTS}
 
     def _request_item_change(
         self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
@@ -442,7 +452,10 @@ def serving(fake: FakeKernelApi) -> Iterator[str]:
     """Serve the fake over HTTP on a free local port; yields (and sets `fake.url` to) its URL."""
     handler = type("Handler", (_Handler,), {"fake": fake})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # A short poll: shutdown waits for the loop's next look, half a second by default.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     fake.url = f"http://127.0.0.1:{server.server_address[1]}"
     try:

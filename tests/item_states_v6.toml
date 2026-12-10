@@ -1,0 +1,236 @@
+# The work item state table as shipped at version 6 (before SY-DEC-034), for the tests that
+# replay an item started on it. A frozen copy of src/sortyard/kernel/item_states.toml at e28aae7.
+#
+# The work item state table (company/HARNESS-V3.md section 3.1, SY-V3-STATE-TABLE).
+#
+# This file is the item state machine. One generic workflow (sortyard.kernel.item) interprets
+# it; adding or changing a state is a change here and nowhere else. The loader
+# (sortyard.kernel.states) refuses the file unless every state that an item can wait in names:
+#
+#   owner    the service that moves an item out of the state
+#   limit    how long the item may stay; started as a durable timer when the item enters
+#   default  what happens when the limit passes
+#   reason   why an item is in the state, as a key of [reasons]
+#
+# There is no "blocked" state and no state without an exit: the loader refuses both.
+#
+# limit is one of
+#   "30m", "2h", "7d"            a duration
+#   { by = "risk-tier", low = "..", medium = "..", high = ".." }
+#                                a duration by the item's risk tier
+#   { by = "need", otherwise = ".." }
+#                                the named need the item waits on sets it; otherwise applies
+#                                when the need sets none. A need that ends at a known time
+#                                also names the outcome the passing of its limit stands for
+#                                (`at_limit` in its detail): that outcome is taken, not the
+#                                default
+#   { by = "repeat-finding", rounds = N, low = "..", medium = "..", high = ".." }
+#                                by progress: the limit passes when the item enters the state
+#                                with a finding it has entered it with since its last decision;
+#                                by a round budget: when it enters the state with a finding for
+#                                the (N+1)th time since a person last decided (rounds is
+#                                optional; the limit then passes with the cause "rounds");
+#                                and by time, by the item's risk tier, so a fix that is never
+#                                reported is bounded too
+#   "same-pass"                  decision only: the answer is given in the pass that asks
+#   "none"                       queue only: no limit, the item's age is reported instead
+#
+# default is one of
+#   { to = "state" }                     move the item there
+#   { retry = 1, then = "state" }        dispatch the owner again that many times, then move
+#   { redispatch = true }                dispatch the owner again, with a fresh limit: only
+#                                        for a wait on a named need, which an outside event
+#                                        ends; a work state retries a fixed number of times
+#   { answer = "..", reverse = "..", on-repeat = ".." }
+#                                        decision only: the answer when neither policy nor the
+#                                        item gives one, and how to reverse it; and the answer
+#                                        given instead when the decision repeats or the table
+#                                        may not answer it (below), which must lead to a wait
+#                                        on a named need
+#   "none"                               queue only
+# and may carry action = "..", a word handed to the owner that is dispatched next.
+#
+# A state may also name lifecycle = "..": the harness.lifecycle.v1 kind recorded when an item
+# enters it. Only a state that means a merged change says "merged". withdrawn does not: it is
+# the terminal state of an item the kernel stopped driving (so a lane can move back to another
+# system and its open items be filed there), reached only as an answer of the decision state.
+# Its Jobs and per-job secrets are deleted when it is recorded, its pull request is left open
+# (and recorded with its state: open, merged, closed or none), its lane slot is free again,
+# and what it blocks stays queued (and is reported as such).
+#
+# Where the numbers come from. checking 10m, reviewing 30m and merging 30m are the limits of
+# HARNESS-V3 section 3.1. That section gives preflight as "minutes" and building as "by risk
+# tier" without numbers, waiting as "set by the need" and fixing as "by progress" alone: the
+# preflight and building durations, the waiting "otherwise" and the time bound on fixing (the
+# building durations again, since the same executor does the work) are provisional and carry
+# no owner decision.
+#
+# fixing: a fix that finds nothing in the change to fix answers no-change and goes back to
+# checking, where a red head behind its base is first brought up to date from the base; the
+# decision answer recheck goes there too (SY-V3-RED-FIXED-ON-BASE). A check whose cause is
+# already fixed on the base so merges with no hand step; one that is still red comes back to
+# fixing with the same finding, which the repeat-finding limit takes to a decision.
+#
+# The table answers a decision by itself only so far (SY-V3-CHURN-BOUNDED, DECISIONS.md
+# SY-DEC-015). It answers a question (the state the item came from, the cause, the outcome and
+# the action) once in the item's life; it does not answer a decision of the round budget; and
+# it does not answer one that comes from the wait on "a different answer". Each of those, and a
+# decision that comes straight back to the same answer from anywhere, gets the on-repeat answer
+# instead: escalate. That puts the item in escalated, owned by a person: an escalation Event is
+# written and the tracker shows the state; nothing is dispatched and no model is called. A
+# person answers with a decision request (send_request), as for any other change; an operator's
+# withdraw or recheck is honoured by the shipped policy. The round budget of fixing (6) and
+# escalated's 24h are the build team's and provisional.
+#
+# escalated gives the item's lane slot back as it enters (SY-V3-ESCALATION-FREES-SLOT, DECISIONS.md
+# SY-DEC-019): a wait on a person must not hold the lane still. A person's answer that sends the
+# item back to work takes it through admitted first, so the scheduler gives it a slot again before
+# the work is dispatched. Unanswered by its limit, the item goes to the decision with the action
+# unanswered, which the shipped policy answers withdraw: recorded with the escalation's question,
+# for the item's filer to admit the work again (with `replaces`, which moves the links of the items
+# it blocks to the new id). On version 2 the limit re-armed the wait instead, for ever.
+#
+# reviewing: section 3.1 gives its default as "dispatch the reviewer again", which the table
+# shipped as redispatch with no count. A reviewer whose answer is never a valid verdict was then
+# dispatched every 30 minutes for ever, a model call each time (SY-V3-REVIEW-BOUNDED). It is
+# dispatched again twice; a review still not given after three half hours goes to a decision
+# with the action review-failed. The count is the build team's and provisional: DECISIONS.md
+# SY-DEC-016.
+#
+# capacity (building, reviewing, fixing): the worker's model account is out of capacity
+# (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258). The item waits on the need model-capacity until
+# the account's reset and a margin (an hour when no reset was given, never more than 7 days);
+# that wait closes at its limit (`at_limit`), so the item goes back to preflight and is
+# dispatched again with no decision and no retry spent (sortyard.kernel.preflight
+# `capacity_wait`; DECISIONS.md SY-DEC-017).
+#
+# dependency:github-actions (checking): at each checking limit, the final one included, the
+# lane reads the CI provider's status (a port in sortyard.services.ci_status). Not operational:
+# the observation is dependency-unavailable and the item waits on that need; the wait polls the
+# status and returns to checking with a fresh stay when it is operational. Operational and no
+# check run for the head: red with the finding "no check run started for head <sha>", and the
+# fix pushes a new commit. A status that cannot be read is no answer: the limit does what it
+# does without the read. No write to GitHub restarts CI. Version 5 and later.
+#
+# merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
+# passed limit does, three times; a merge that still has not happened after four half hours
+# (checks on the head that never report, say) then goes to a decision instead of re-arming for
+# ever. That departs from the section's wording, and the count is the build team's and
+# provisional: DECISIONS.md SY-DEC-009 records the options and the choice.
+
+# Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
+# (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
+# back and ends at its limit; version 4 (SY-DEC-024) the first whose item has one full review; version 5 the first whose
+# checking limits read the CI provider's status; version 6 (SY-KERNEL-PROVIDER-ARGV) the first
+# whose building, fixing and reviewing stays answer `unrunnable` at once when the stage has no
+# agent command (no provider template and no kernel.worker.agents fallback): a decision, with
+# the reason as its finding. An older item keeps waiting out the stay's limit there instead.
+# The first reviewing stay that gives a verdict (approved or findings: a capacity wait, a limit
+# passed or an unreadable result is none) is the full review, and its findings are recorded.
+# Every later reviewing stay is a verify round of the commit checking found green: its brief
+# lists the recorded findings and asks, for each, whether that commit fixes it, and for anything
+# else noticed, with its kind. The workflow decides: approved only when every recorded finding
+# is reported fixed; a new security or data-loss finding goes to fixing and joins the recorded
+# set; any other new finding is kept, as noticed, on the reviewing stay's run as it closes, and
+# does not block the merge. A review whose findings did not all fit its result leaves the
+# record incomplete: the next reviewing stay is a full review again. A review reads the commit
+# checking found green; when the branch has moved past it by the time the review ends, the
+# outcome is moved, and the item goes back to checking for the new head (no verdict is used).
+# An item keeps the rules of the version it started on.
+version = 6
+
+[reasons]
+queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
+checking-capabilities = "The lane's declared needs are being exercised before any build is dispatched."
+build-in-progress = "An executor is building the change."
+checks-running = "The change's checks are running."
+review-in-progress = "A reviewer that did not write the change is reading it."
+fix-in-progress = "An executor is fixing a finding or a failing check."
+merge-in-progress = "The merge adapter is landing the change."
+waiting-on-need = "The item waits on a named need that has its own owner and limit."
+person-must-answer = "Escalated: a person must answer, with a decision request. Nothing is dispatched meanwhile and the lane slot is given back; unanswered by the limit, the item is withdrawn for its filer to admit again."
+decision-required = "A limit passed or an owner could not proceed; the decision service answers."
+done = "The change is merged. Terminal for the item; the release workflow owns what follows."
+withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is left open."
+
+[states.admitted]
+initial = true
+queue = true
+owner = "scheduler"
+limit = "none"
+default = "none"
+reason = "queued"
+next = { dispatched = "preflight" }
+
+[states.preflight]
+owner = "capability-checker"
+limit = "5m"
+default = { to = "waiting", action = "open-capability-gap" }
+reason = "checking-capabilities"
+next = { ready = "building", gap = "waiting" }
+
+[states.building]
+owner = "executor"
+limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
+default = { retry = 1, then = "decision" }
+reason = "build-in-progress"
+next = { built = "checking", no-change = "decision", capacity = "waiting", unrunnable = "decision" }
+
+[states.checking]
+owner = "ci-adapter"
+limit = "10m"
+default = { retry = 1, then = "decision", action = "rerun-checks" }
+reason = "checks-running"
+next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
+
+[states.reviewing]
+owner = "reviewer"
+limit = "30m"
+default = { retry = 2, then = "decision", action = "review-failed" }
+reason = "review-in-progress"
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision" }
+
+[states.fixing]
+owner = "executor"
+limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
+default = { to = "decision", action = "narrow-or-split" }
+reason = "fix-in-progress"
+next = { fixed = "checking", no-change = "checking", capacity = "waiting", unrunnable = "decision" }
+
+[states.merging]
+owner = "merge-adapter"
+limit = "30m"
+default = { retry = 3, then = "decision", action = "update-branch" }
+reason = "merge-in-progress"
+next = { merged = "merged", conflict = "fixing", moved = "checking" }
+
+[states.waiting]
+owner = "need"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision" }
+reason = "waiting-on-need"
+next = { closed = "preflight", operational = "checking" }
+
+[states.decision]
+decision = true
+owner = "decision-service"
+limit = "same-pass"
+default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
+reason = "decision-required"
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn" }
+
+[states.escalated]
+owner = "person"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision", action = "unanswered" }
+reason = "person-must-answer"
+next = { answered = "decision" }
+
+[states.merged]
+terminal = true
+reason = "done"
+lifecycle = "merged"
+
+[states.withdrawn]
+terminal = true
+reason = "withdrawn"

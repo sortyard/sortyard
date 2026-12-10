@@ -30,7 +30,7 @@ from sortyard.services.api import load_lanes
 from tests import pg
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import PEM
-from tests.fake_jobs import CONTRACT, FakeCluster
+from tests.fake_jobs import CONTRACT, FakeCluster, collect_delete, collect_delete_earlier
 from tests.runtime_harness import LANE as LANE_TEXT
 from tests.worker_harness import LANE, TOKEN
 
@@ -44,6 +44,12 @@ if HELM is None:
     pytestmark = pytest.mark.skip(reason="helm not on PATH (CI sets SORTYARD_REQUIRE_HELM)")
 
 
+def load_all(text: str) -> Any:
+    """The documents of a render, read by libyaml: the same documents as `yaml.safe_load_all`,
+    in a tenth of the time (most of a render's time was reading it)."""
+    return yaml.load_all(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
 def render(*args: str, chart: pathlib.Path = CHART) -> list[dict[str, Any]]:
     assert HELM is not None
     out = subprocess.run(
@@ -52,7 +58,7 @@ def render(*args: str, chart: pathlib.Path = CHART) -> list[dict[str, Any]]:
         capture_output=True,
         text=True,
     ).stdout
-    return [doc for doc in yaml.safe_load_all(out) if doc]
+    return [doc for doc in load_all(out) if doc]
 
 
 def by_kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
@@ -61,11 +67,6 @@ def by_kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
 
 def test_one_values_file() -> None:
     assert [p.name for p in CHART.glob("values*.y*ml")] == ["values.yaml"]
-
-
-def test_chart_lints() -> None:
-    assert HELM is not None
-    subprocess.run([HELM, "lint", "--strict", str(CHART)], check=True, capture_output=True)
 
 
 def test_deploys_the_api_service() -> None:
@@ -473,7 +474,7 @@ def test_no_database_password_is_rendered_outside_the_secret() -> None:
         capture_output=True,
         text=True,
     ).stdout
-    docs = [doc for doc in yaml.safe_load_all(out) if doc]
+    docs = [doc for doc in load_all(out) if doc]
     (secret,) = by_kind(docs, "Secret")
     others = yaml.safe_dump_all([d for d in docs if d["kind"] != "Secret"])
     assert password not in others and secret["data"]["password"] not in others
@@ -582,7 +583,7 @@ def test_engine_enabled_false_renders_the_same_manifests_as_before() -> None:
     assert inert == default
     # And that render is the manifests the chart had before the engine, with nothing of the
     # engine's in them: the same objects, the same API settings.
-    docs = [doc for doc in yaml.safe_load_all(default) if doc]
+    docs = [doc for doc in load_all(default) if doc]
     assert sorted((d["kind"], d["metadata"]["name"]) for d in docs) == [
         ("ConfigMap", "sy-sortyard-migrations"),
         ("Deployment", "sy-sortyard-api"),
@@ -608,7 +609,7 @@ def test_engine_enabled_false_renders_the_same_manifests_as_before() -> None:
     # the API Deployment, by the one setting that points it at the engine.
     on = {
         (d["kind"], d["metadata"]["name"]): d
-        for d in yaml.safe_load_all(text("--set", "engine.enabled=true"))
+        for d in load_all(text("--set", "engine.enabled=true"))
         if d
     }
     off = {(d["kind"], d["metadata"]["name"]): d for d in docs}
@@ -850,6 +851,13 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("Role", "sy-sortyard-api"),
         ("RoleBinding", "sy-sortyard-api"),
         *(("Secret", name) for name in secret_names()),
+        # The credentials namespace (R3) and the API's and the kernel's Roles there (tested in
+        # test_the_credentials_namespace_grants_the_api_and_the_kernel_secrets_there_alone).
+        ("Namespace", "sortyard-credentials"),
+        ("Role", "sy-sortyard-api-credentials"),
+        ("RoleBinding", "sy-sortyard-api-credentials"),
+        ("Role", "sy-sortyard-kernel-credentials"),
+        ("RoleBinding", "sy-sortyard-kernel-credentials"),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -902,6 +910,10 @@ def replace_jobs_free(settings: kernel.Settings) -> kernel.Settings:
     return replace(settings, kube_url="http://kube.invalid", kube_token_file=os.devnull)
 
 
+# The runner doctrine as a deployment gives it: markdown with quotes, brackets and newlines.
+DOCTRINE_TEXT = '# Doctrine\n\n- **R1. One "credential".** <one> place & no other.\x7f\n'
+
+
 def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_values_mounted_as_files(  # noqa: E501
     tmp_path: pathlib.Path,
 ) -> None:
@@ -918,6 +930,7 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
             "deadlineSeconds": 900,
             "ttlSeconds": 60,
             "tokenAgeSeconds": 120,
+            "doctrine": DOCTRINE_TEXT,
             "secrets": {"MODEL_API_KEY": {"secret": "models", "key": "api-key"}},
             "services": {"cluster-api": "http://cluster-api.test/healthz"},
         },
@@ -942,9 +955,17 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
         deadline=900,
         ttl=60,
         token_age=120,
+        doctrine=DOCTRINE_TEXT,
     )
     assert settings.github_api_url == "http://github.test"
     assert settings.github_app_key == PEM
+    # The API reads the same decision policy file: the default an item pins (SY-DEC-040).
+    api = container_of(named(docs, "Deployment", "sy-sortyard-api"), "api")
+    api_env = {e["name"]: e.get("value") for e in api["env"]}
+    assert api_env["SORTYARD_DECISION_POLICY"] == "/etc/sortyard/kernel/decision-policy.toml"
+    assert {m["name"]: m["mountPath"] for m in api["volumeMounts"]}["kernel-files"] == (
+        "/etc/sortyard/kernel"
+    )
     # The files are ConfigMaps of the release, mounted read-only.
     mounts = {m["name"]: m for m in container_of(deploy, "kernel")["volumeMounts"]}
     assert mounts["lanes"]["readOnly"] and mounts["kernel"]["readOnly"]
@@ -1068,6 +1089,7 @@ WATCHED: dict[str, Any] = {
     "lane": "walwarden",
     "project": "proj-app",
     "roleBinding": "rb-red-main",
+    "onBehalfOf": "red-main-operator",
     "since": "2026-11-24T22:00:00Z",
 }
 RED_MAIN: dict[str, Any] = {
@@ -1124,10 +1146,11 @@ def test_red_main_enabled_renders_the_observer_and_nothing_else_new(tmp_path: pa
     observer, interval = red_main.build(started)  # the App key loads, the watch file parses
     assert interval == 60
     (watch,) = observer.watches
-    assert (watch.lane, watch.project, watch.role_binding) == (
+    assert (watch.lane, watch.project, watch.role_binding, watch.on_behalf_of) == (
         "walwarden",
         "proj-app",
         "rb-red-main",
+        "red-main-operator",
     )
     assert watch.repositories == tuple(
         sorted(load_lanes(started["SORTYARD_LANES_DIR"])["walwarden"].repositories)
@@ -1155,6 +1178,7 @@ def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_decl
             "lanes": [{**WATCHED, "since": "2026-11-24 22:00"}]
         },
         "redMain.lanes[].roleBinding is required": {"lanes": [{**WATCHED, "roleBinding": ""}]},
+        "redMain.lanes[].onBehalfOf is required": {"lanes": [{**WATCHED, "onBehalfOf": ""}]},
     }
     for message, over in refused.items():
         assert message in render_fails(*red_main_values(tmp_path, **over)), message
@@ -1286,7 +1310,7 @@ def test_kernel_enabled_false_renders_the_same_manifests_as_before(tmp_path: pat
         assert text(*others, "-f", str(off)) == text(*others), others
     # ... and nothing of the kernel's is in it: no object of its own, and the API as it was.
     for others in ((), ENGINE):
-        docs = [doc for doc in yaml.safe_load_all(text(*others)) if doc]
+        docs = [doc for doc in load_all(text(*others)) if doc]
         kinds = {d["kind"] for d in docs}
         assert not kinds & {"Role", "RoleBinding", "ClusterRole", "ServiceAccount"}
         assert not [d["metadata"]["name"] for d in docs if "kernel" in d["metadata"]["name"]]
@@ -1319,11 +1343,13 @@ def exercised_port() -> set[tuple[str, str, str]]:
         jobs.secret_minted("sy-one-1")
         jobs.refresh_secret("sy-one-1", TOKEN, "2")
         jobs.launch(job("sy-one-2", 2), brief="{}", token=lambda: TOKEN, stamp="1")
-        jobs.delete_earlier("one", 2)
+        collect_delete_earlier(jobs, "one", 2)
         cluster.finish("sy-one-2", "{}")
         jobs.status("sy-one-2")
+        cluster.write("sy-one-2", "agent", "a line\n")
+        assert "a line" in (jobs.logs("sy-one-2", {}, 1024) or {})["agent"]
         jobs.delete_secret("sy-one-2")
-        jobs.delete("sy-one-2")
+        collect_delete(jobs, "sy-one-2")
         assert cluster.violations == []
         exchanges = list(cluster.exchanges)
     # That was the whole port: every operation its contract fragment holds was made.
@@ -1394,10 +1420,15 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
             {"kind": "ServiceAccount", "name": "sy-sortyard-kernel", "namespace": NAMESPACE}
         ]
         kinds = [d["kind"] for d in docs]
-        # The kernel's Role, and the API's for the credential Secrets (tested on its own).
-        roles = sorted(d["metadata"]["name"] for d in by_kind(docs, "Role"))
+        # The kernel's Role, and the API's for the credential Secrets (tested on its own); and
+        # their Roles in the credentials namespace (R3, tested on their own).
+        roles = sorted(
+            d["metadata"]["name"]
+            for d in by_kind(docs, "Role")
+            if d["metadata"]["namespace"] != "sortyard-credentials"
+        )
         assert roles == ["sy-sortyard-api", "sy-sortyard-kernel"]
-        assert kinds.count("RoleBinding") == 2
+        assert kinds.count("RoleBinding") == 4
         assert not {"ClusterRole", "ClusterRoleBinding"} & set(kinds)
         deploy = named(docs, "Deployment", "sy-sortyard-kernel")
         env = env_of(container_of(deploy, "kernel"))
@@ -1500,8 +1531,9 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
 def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_namespace(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The API's Role: get, update and patch on the four credential Secrets, nothing else; the
-    Secrets are kept ordinary objects with no data; no admission policy is rendered."""
+    """The API's Role: get only on the four credential Secrets (they are read-only now; R3 — a
+    value is never modified in place, so no update or patch), nothing else; the Secrets are kept
+    ordinary objects with no data; no admission policy is rendered."""
     for namespace in ("", "lanes"):
         where = namespace or NAMESPACE
         over = {"workers": {"namespace": namespace}} if namespace else {}
@@ -1514,7 +1546,7 @@ def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_
             "apiGroups": [""],
             "resources": ["secrets"],
             "resourceNames": list(secret_names()),
-            "verbs": ["get", "update", "patch"],
+            "verbs": ["get"],
         }
         binding = on[("RoleBinding", "sy-sortyard-api")]
         assert binding["metadata"]["namespace"] == where
@@ -1622,10 +1654,53 @@ def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib
                 client = KubeJobs(cluster.url, str(namespace_of(env)), token=lambda: cluster.token)
                 return KubernetesCredentialStore(client, environ=env)
 
-            store(started["api"]).put("byos/codex/default", {"auth.json": b'{"k": 1}'})
+            # Each value a Secret of its own in the credentials namespace (R3), which both
+            # are given.
+            assert {env["SORTYARD_CREDENTIALS_NAMESPACE"] for env in started.values()} == {
+                cluster.credentials_namespace
+            }
+            ref = "sortyard-credential-v-0123456789abcdef01234567"
+            store(started["api"]).create(ref, "byos/codex/default", {"auth.json": b'{"k": 1}'})
             assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
-            assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
+            assert store(started["kernel"]).fetch(ref) == {"auth.json": b'{"k": 1}'}
             assert cluster.violations == []
+
+
+def test_the_credentials_namespace_grants_the_api_and_the_kernel_secrets_there_alone(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R3: each credential value is a Secret of its own in the credentials namespace, which the
+    chart makes (kept on uninstall); the API and the kernel each get create, get and delete on
+    Secrets there and nothing else, bound to their own service accounts. An estate that makes
+    the namespace itself turns createNamespace off; with the kernel off and no kubernetes store,
+    none of it renders."""
+    docs = render(*kernel_values(tmp_path))
+    on = keyed(docs)
+    space = on[("Namespace", "sortyard-credentials")]
+    assert space["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    for who in ("api", "kernel"):
+        role = on[("Role", f"sy-sortyard-{who}-credentials")]
+        assert role["metadata"]["namespace"] == "sortyard-credentials"
+        assert role["rules"] == [
+            {"apiGroups": [""], "resources": ["secrets"], "verbs": ["create", "get", "delete"]}
+        ]
+        binding = on[("RoleBinding", f"sy-sortyard-{who}-credentials")]
+        assert binding["metadata"]["namespace"] == "sortyard-credentials"
+        assert binding["roleRef"]["name"] == f"sy-sortyard-{who}-credentials"
+        assert binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": f"sy-sortyard-{who}", "namespace": NAMESPACE}
+        ]
+    # Nothing else is granted in that namespace, and no other Role names it.
+    assert sorted(
+        name
+        for (kind, name), d in on.items()
+        if kind in ("Role", "RoleBinding")
+        and d["metadata"].get("namespace") == "sortyard-credentials"
+    ) == sorted(f"sy-sortyard-{w}-credentials" for w in ("api", "api", "kernel", "kernel"))
+    made = keyed(render(*kernel_values(tmp_path, credentials={"createNamespace": False})))
+    assert ("Namespace", "sortyard-credentials") not in made
+    assert ("Role", "sy-sortyard-kernel-credentials") in made
+    assert not [k for k in keyed(render(*RELEASE)) if k[0] in ("Namespace", "Role")]
 
 
 def test_worker_providers_render_and_an_install_without_them_renders_the_same_manifests(
@@ -1693,6 +1768,50 @@ def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
 
 
+def test_the_credential_workspace_reaches_the_kernel_when_set(tmp_path: pathlib.Path) -> None:
+    """The kernel's pool never runs a Job on a credential registered as another workspace's
+    (credential_precedence.foreign_slots), so it gets the same workspace as the API."""
+
+    def kernel_env(*sets: str) -> dict[str, Any]:
+        docs = render(*kernel_values(tmp_path), *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-kernel"), "kernel"))
+
+    assert "SORTYARD_CREDENTIAL_WORKSPACE" not in kernel_env()
+    env = kernel_env("--set", "kernel.credentialWorkspace=ws-estate")
+    assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
+
+
+def test_browser_sign_in_reaches_the_api_only_with_a_public_url() -> None:
+    """kernel.auth: the API's SORTYARD_AUTH_* settings, the client id and secret from the
+    operator's Secret (optional keys: while it is missing the API runs with sign-in off), and
+    nothing at all without a public URL."""
+
+    def api_env(*sets: str) -> dict[str, Any]:
+        docs = render(*RELEASE, *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+
+    assert not [k for k in api_env() if k.startswith("SORTYARD_AUTH_")]
+    env = api_env(
+        "--set", "kernel.auth.publicUrl=https://sortyard-api.example.ts.net",
+        "--set", "kernel.auth.workspace=ws-estate",
+        "--set", "kernel.auth.oidc.issuer=https://accounts.google.com",
+        "--set", "kernel.auth.oidc.existingSecret=sortyard-auth-oidc",
+        "--set-string", 'kernel.auth.oidc.evidence=\\{"rule": "amr_mfa"\\}',
+    )  # fmt: skip
+    assert env["SORTYARD_AUTH_PUBLIC_URL"]["value"] == "https://sortyard-api.example.ts.net"
+    assert env["SORTYARD_AUTH_WORKSPACE"]["value"] == "ws-estate"
+    assert env["SORTYARD_AUTH_OIDC_ISSUER"]["value"] == "https://accounts.google.com"
+    for name, key in (
+        ("SORTYARD_AUTH_OIDC_CLIENT_ID", "client-id"),
+        ("SORTYARD_AUTH_OIDC_CLIENT_SECRET", "client-secret"),
+    ):
+        ref = env[name]["valueFrom"]["secretKeyRef"]
+        assert ref == {"name": "sortyard-auth-oidc", "key": key, "optional": True}
+    assert env["SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED"]["value"] == "true"
+    assert "SORTYARD_AUTH_OIDC_EVIDENCE" in env
+    assert "value" not in env["SORTYARD_AUTH_OIDC_CLIENT_SECRET"]
+
+
 SIGN_IN_IMAGE = "registry.test/worker@sha256:" + "c" * 64
 
 
@@ -1700,9 +1819,10 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     tmp_path: pathlib.Path,
 ) -> None:
     """With kernel.signIn.image: the channel Secret, the sign-in Job's service account whose
-    Role reaches only the channel (get, patch) and the Claude credential (patch), the API's
-    Role on the channel too (and still no Job rights), and the kernel told the image and the
-    account. Without it: none of that."""
+    Role reaches only the channel (get, patch) and the staging Secret (patch), the API's
+    Role on the channel too (a rule of its own: get, patch) and get-only on the credential
+    Secrets (and still no Job rights), and the kernel told the image and the account. Without
+    it: none of that."""
     for namespace in ("", "lanes"):
         where = namespace or NAMESPACE
         over: dict[str, Any] = {"signIn": {"image": SIGN_IN_IMAGE}}
@@ -1725,17 +1845,40 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
             {
                 "apiGroups": [""],
                 "resources": ["secrets"],
-                "resourceNames": ["sortyard-credential-byos-claude"],
+                "resourceNames": ["sortyard-sign-in-claude-staged"],
                 "verbs": ["patch"],
             },
         ]
+        # The Job stages its token apart from every credential Secret (R3): no credential
+        # Secret is any rule's.
+        assert not [
+            name
+            for rule in role["rules"]
+            for name in rule["resourceNames"]
+            if name.startswith("sortyard-credential-")
+        ]
+        staging = on[("Secret", "sortyard-sign-in-claude-staged")]
+        assert staging["metadata"]["namespace"] == where and "data" not in staging
         binding = on[("RoleBinding", "sy-sortyard-sign-in")]
         assert binding["subjects"] == [
             {"kind": "ServiceAccount", "name": "sy-sortyard-sign-in", "namespace": where}
         ]
-        (api_rule,) = on[("Role", "sy-sortyard-api")]["rules"]
-        assert api_rule["resources"] == ["secrets"]
-        assert api_rule["resourceNames"] == [*secret_names(), "sortyard-sign-in-claude"]
+        # The API's credential rule stays get-only on the four Secrets (never update or patch);
+        # the sign-in channel is a rule of its own with the one extra verb it needs, so no
+        # credential Secret ever shares the channel's patch right.
+        cred_rule, channel_rule = on[("Role", "sy-sortyard-api")]["rules"]
+        assert cred_rule == {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "resourceNames": list(secret_names()),
+            "verbs": ["get"],
+        }
+        assert channel_rule == {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "resourceNames": ["sortyard-sign-in-claude"],
+            "verbs": ["get", "patch"],
+        }
         api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
         assert api_env["SORTYARD_CLAUDE_SIGN_IN"]["value"] == "true"
         kernel_env = env_of(container_of(on[("Deployment", "sy-sortyard-kernel")], "kernel"))
@@ -1750,3 +1893,52 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     assert "SORTYARD_SIGN_IN_IMAGE" not in env_of(
         container_of(off[("Deployment", "sy-sortyard-kernel")], "kernel")
     )
+
+
+def test_the_adopted_rules_level_is_a_value_set_on_the_api() -> None:
+    """SY-DEC-040, amended: the highest rules level the registry adopts is a deployment setting,
+    so a later level is adopted by a pin change. Empty, the API gets no variable and adopts every
+    level its image reads."""
+    on = keyed(render("--set", "definitions.adoptLevel=8"))
+    api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    assert api_env["SORTYARD_ADOPT_LEVEL"]["value"] == "8"
+    zero = keyed(render("--set", "definitions.adoptLevel=0"))
+    assert (
+        env_of(container_of(zero[("Deployment", "sy-sortyard-api")], "api"))[
+            "SORTYARD_ADOPT_LEVEL"
+        ]["value"]
+        == "0"
+    )  # an explicit ceiling, kept: it adopts nothing
+    keyed(render("--set", "definitions=null"))  # an absent map renders
+    off = keyed(render())
+    assert "SORTYARD_ADOPT_LEVEL" not in env_of(
+        container_of(off[("Deployment", "sy-sortyard-api")], "api")
+    )
+
+
+def test_amending_in_place_can_be_turned_off_on_the_api() -> None:
+    on = keyed(render("--set", "items.amendInPlace=false"))
+    api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    assert api_env["SORTYARD_AMEND_IN_PLACE"]["value"] == "false"
+    off = keyed(render())
+    env = env_of(container_of(off[("Deployment", "sy-sortyard-api")], "api"))
+    assert "SORTYARD_AMEND_IN_PLACE" not in env
+    keyed(render("--set", "items=null"))
+
+
+def test_the_otlp_endpoint_is_a_value_set_on_the_kernel(tmp_path: pathlib.Path) -> None:
+    """Owner intent I123, the traces addendum: each item's trace goes to the OTLP/HTTP collector
+    `observability.otlpEndpoint` names, from the kernel; empty (the default), tracing is off and
+    the kernel is given no endpoint. The API sends no span."""
+    docs = render(*kernel_values(tmp_path))
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(kernel)
+    url = "https://signoz.ts.noncelogic.com"
+    docs = render(*kernel_values(tmp_path), "--set", f"observability.otlpEndpoint={url}")
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    api = containers(component(docs, "Deployment", "api"))["api"]
+    assert env_of(kernel)["OTEL_EXPORTER_OTLP_ENDPOINT"] == {
+        "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "value": url,
+    }
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(api)

@@ -2,16 +2,20 @@
 
 A machine check before anything is created: the id can be part of a branch name, the project
 (and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test, the lane is known, names the item's project if it names any, and declares the
-item's repository and every need, every blocked_by link resolves to an item of the same tenant,
-and the risk tier is one the state table has limits for. `check` gives every reason an item
-fails, not the first. `admit` writes the item, its links and its spec in the caller's
-transaction, or nothing: a refused item leaves no row. Admitting an id again with the same
-content changes nothing; with other content it is refused, since a spec is written once; so is
-an id that was withdrawn. An item admitted with `replaces` (an item that ended without merging,
-whose work it takes up) is what the items blocked by that one wait on from then on: their links
-move to it, in the same transaction, unless that would make it wait on itself
-(SY-V3-ESCALATION-FREES-SLOT).
+acceptance test, every `op:` or `field:` reference of its `feasibility` list (if it has one)
+names an operation of the API or a property of a packaged schema, the lane is known, names the
+item's project and base branch if it names any (`projects`, `bases`), and declares the item's
+repository and every need, every blocked_by link resolves to an item of the same tenant, and
+the risk tier is one the state table has limits for. A spec carrying `runner: "platform"` also
+names its cases (a `cases` entry beginning `CASE`) and states what it will not do (a `cases`
+entry containing `OUT OF SCOPE`); a spec with any other runner, or none, is not asked to.
+`check` gives every reason an item fails, not the first. `admit` writes the item, its links and
+its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
+again with the same content changes nothing; with other content it is refused, since a spec is
+written once; so is an id that was withdrawn. An item admitted with `replaces` (an item that
+ended without merging, whose work it takes up) is what the items blocked by that one wait on
+from then on: their links move to it, in the same transaction, unless that would make it wait on
+itself (SY-V3-ESCALATION-FREES-SLOT).
 
 Starting the item's workflow is the caller's next step (`sortyard.kernel.item.start_item`),
 inside the same transaction, so an item is never stored without one being started.
@@ -19,16 +23,30 @@ inside the same transaction, so an item is never stored without one being starte
 
 from __future__ import annotations
 
+import ast
+import functools
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import resources
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel import capabilities
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
-from sortyard.kernel.states import StateTable, merged_states, shipped
-from sortyard.kernel.store import Conn
+from sortyard.kernel.states import StateTable, merged_states, plans, shipped
+from sortyard.kernel.store import (
+    Conn,
+    inputs_ready,
+    latest_input,
+    merged_of,
+    pins_ready,
+    scope_of,
+    scope_ready,
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +66,20 @@ class Admission:
     risk_tier: str = "medium"
     milestone: str | None = None
     replaces: str | None = None
+    #: The repositories (and optionally paths) it may change (plan item X1); None: its own
+    #: repository. Every repository named must be one of the lane's.
+    scope: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Pinned:
+    """The definitions an item runs under, written with its spec (migration 0021): which ones
+    (`definitions`, by kind: scope, project and version), the merged states of its table, and
+    the rules of an adopted decision policy (None: the deployment's own)."""
+
+    definitions: Mapping[str, Any]
+    merged_states: tuple[str, ...]
+    decision_policy: Mapping[str, Any] | None = None
 
 
 class Refused(ValueError):
@@ -63,12 +95,20 @@ class Different(Refused):
 
 
 # Whether an item ended without merging, and whether the given links already wait on it.
-_REPLACED = (
-    "SELECT i.state_kind = 'terminal' AND NOT i.state = ANY(%s), EXISTS (WITH RECURSIVE up (id) AS"
-    " (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM sortyard.item_link AS l"
-    "  JOIN up ON l.item_id = up.id WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up"
-    " WHERE up.id = i.id) FROM sortyard.item AS i WHERE (workspace_id, id) = (%s, %s)"
-)
+# An item's merged states are its own pinned table's (item_spec.merged_states, migration 0021),
+# else, for an item admitted before items pinned them, the image table's (the parameter).
+def _replaced(merged: str) -> str:
+    return (
+        f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({merged}), EXISTS (WITH"
+        " RECURSIVE up (id) AS (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM"
+        "  sortyard.item_link AS l JOIN up ON l.item_id = up.id"
+        "  WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up WHERE up.id = i.id)"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE (i.workspace_id, i.id) = (%s, %s)"
+    )
+
+
 _REF_BAD = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
 
@@ -90,11 +130,199 @@ def _named(test: Any) -> bool:
     )
 
 
+def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason a spec is not one an item runs on: an outcome and a named acceptance test
+    (admission, and an amended spec)."""
+    reasons: list[str] = []
+    outcome, acceptance = spec.get("outcome"), spec.get("acceptance")
+    if not isinstance(outcome, str) or not outcome.strip():
+        reasons.append("no-outcome: the spec states no outcome")
+    if not isinstance(acceptance, list) or not acceptance or not all(map(_named, acceptance)):
+        reasons.append(
+            "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
+        )
+    if isinstance(acceptance, list) and any(
+        isinstance(test, Mapping) and "user-flow" in test and test["user-flow"] is not True
+        for test in acceptance
+    ):  # only `true` names a check as the user-flow acceptance test (lead decision 2026-12-08)
+        reasons.append("malformed-acceptance: an acceptance test's user-flow is true or left out")
+    return reasons
+
+
+#: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a
+#: packaged schema, or something the item adds itself (never checked).
+FEASIBILITY_KINDS = ("op", "field", "adds")
+
+
+@dataclass(frozen=True)
+class Known:
+    """What a `feasibility` reference may name: the API's operation ids and every
+    `<SchemaName>.<property>` of a schema bundle. `shipped_known()` is the package's own."""
+
+    operations: frozenset[str] = frozenset()
+    fields: frozenset[str] = frozenset()
+
+
+def _operation_ids(source: str) -> frozenset[str]:
+    """The operation ids sortyard/api/permissions.py declares: the first argument of each of
+    its `Operation(...)` and `_op(...)` calls. Read as data, since the kernel imports no code
+    of sortyard.api (SY-DEC-010); tests/test_admission.py holds it equal to OPERATIONS."""
+    return frozenset(
+        node.args[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"Operation", "_op"}
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    )
+
+
+def _schema_fields(docs: Mapping[str, Any]) -> frozenset[str]:
+    """Every `<SchemaName>.<property>` of a bundle of schemas by URI (models/schemas.json). A
+    schema is named by its title (`Task`) and by its file's stem (`task`); a definition under
+    `$defs` by its key. A schema's properties include those its `allOf` takes in, inline or by
+    `$ref` into the bundle."""
+
+    def target(uri: str, ref: str) -> tuple[str, Any]:
+        doc_part, _, pointer = ref.partition("#")
+        base = uri.rsplit("/", 1)[0] + "/" + doc_part if doc_part else uri
+        node: Any = docs.get(base)
+        for step in (s for s in pointer.split("/") if s):
+            node = node.get(step) if isinstance(node, Mapping) else None
+        return base, node
+
+    def properties(uri: str, node: Any, seen: frozenset[int] = frozenset()) -> set[str]:
+        if not isinstance(node, Mapping) or id(node) in seen:
+            return set()
+        seen = seen | {id(node)}
+        own = node.get("properties")
+        found = set(own) if isinstance(own, Mapping) else set()
+        if isinstance(node.get("$ref"), str):
+            found |= properties(*target(uri, node["$ref"]), seen)
+        for part in node.get("allOf") or ():
+            found |= properties(uri, part, seen)
+        return found
+
+    named: set[str] = set()
+    for uri, doc in docs.items():
+        if not isinstance(doc, Mapping):
+            continue
+        stem = uri.rsplit("/", 1)[-1].removesuffix(".schema.json")
+        own = properties(uri, doc)
+        for name in {stem, doc.get("title")} - {None}:
+            named |= {f"{name}.{prop}" for prop in own}
+        for key, node in (doc.get("$defs") or {}).items():
+            named |= {f"{key}.{prop}" for prop in properties(uri, node)}
+    return frozenset(named)
+
+
+@functools.cache
+def shipped_known() -> Known:
+    """The catalogs this package ships: the operations of sortyard/api/permissions.py
+    (permissions.OPERATIONS) and the properties of the packaged models/schemas.json. Every
+    entry point resolves against these unless its caller gives others."""
+    package = resources.files("sortyard")
+    return Known(
+        _operation_ids(package.joinpath("api", "permissions.py").read_text()),
+        _schema_fields(json.loads(package.joinpath("models", "schemas.json").read_text())),
+    )
+
+
+def _reference(entry: Any) -> tuple[str, str, str] | None:
+    """An entry's (kind, ref, as submitted): a string `<kind>:<ref>` or a mapping {kind, ref}.
+    Nothing is trimmed: the kind must be one known exactly and the ref is matched exactly as
+    declared. None when it is neither, its kind is not one known, or its ref is empty."""
+    if isinstance(entry, str):
+        kind, colon, ref = entry.partition(":")
+        if not colon:
+            return None
+        submitted = entry
+    elif isinstance(entry, Mapping) and set(entry) == {"kind", "ref"}:
+        kind, ref = entry["kind"], entry["ref"]
+        if not isinstance(kind, str) or not isinstance(ref, str):
+            return None
+        submitted = f"{kind}:{ref}"
+    else:
+        return None
+    return (kind, ref, submitted) if kind in FEASIBILITY_KINDS and ref else None
+
+
+def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> list[str]:
+    """Every reason a spec's `feasibility` list does not hold: an `op:` reference that is no
+    operation in permissions.OPERATIONS, a `field:` reference that is no property in the
+    packaged models/schemas.json, or a value that is not a list of references. A spec with no
+    `feasibility` key gives none; an `adds:` reference is never checked. `known` defaults to
+    the shipped catalogs (`shipped_known`)."""
+    if "feasibility" not in spec:
+        return []
+    listed = spec["feasibility"]
+    if not isinstance(listed, list):
+        return [
+            "bad-feasibility: the spec's feasibility is not a list of references"
+            f" ({', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)})"
+        ]
+    known = shipped_known() if known is None else known
+    reasons: list[str] = []
+    for place, entry in enumerate(listed):
+        found = _reference(entry)
+        if found is None:
+            reasons.append(
+                f"bad-feasibility: entry {place} ({entry!r}) is not a reference of kind"
+                f" {', '.join(k + ':<ref>' for k in FEASIBILITY_KINDS)}"
+            )
+            continue
+        kind, ref, submitted = found
+        if (kind == "op" and ref not in known.operations) or (
+            kind == "field" and ref not in known.fields
+        ):
+            reasons.append(
+                f"infeasible-ref: {submitted} is not an operation in permissions.OPERATIONS"
+                " or a field in models/schemas.json"
+            )
+    return reasons
+
+
+#: The runner whose specs must name their cases and their out-of-scope boundary.
+PLATFORM_RUNNER = "platform"
+
+
+def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
+    entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
+    states nothing out of scope (no `cases` entry containing `OUT OF SCOPE`). A spec with any
+    other runner, or none, gives none. Whether a case contradicts the out-of-scope list is a
+    planner judgment (sy-spec-stage), not checked here."""
+    if spec.get("runner") != PLATFORM_RUNNER:
+        return []
+    cases = spec.get("cases")
+    entries = [c for c in cases if isinstance(c, str)] if isinstance(cases, list) else []
+    reasons: list[str] = []
+    if not any(entry.startswith("CASE") for entry in entries):
+        reasons.append(
+            "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
+            " with no finite list of cases, like D2) is refused"
+        )
+    if not any("OUT OF SCOPE" in entry for entry in entries):
+        reasons.append(
+            "no-out-of-scope: a platform spec must state what it will not do"
+            " (an OUT OF SCOPE entry)"
+        )
+    return reasons
+
+
 def check(
-    conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
+    conn: Conn,
+    lanes: Mapping[str, Lane],
+    asked: Admission,
+    table: StateTable | None = None,
+    known: Known | None = None,
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can."""
     reasons: list[str] = []
+    if not capabilities.branch_name(asked.base):  # a NUL, a space, `..`: no branch git takes
+        reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
     if not ref_safe(asked.item):
         reasons.append(f"unsafe-id: sortyard/{asked.item} is not a branch name git accepts")
     for kind, wanted in (("project", asked.project), ("milestone", asked.milestone)):
@@ -106,13 +334,9 @@ def check(
             ).fetchone()
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
-    outcome, acceptance = asked.spec.get("outcome"), asked.spec.get("acceptance")
-    if not isinstance(outcome, str) or not outcome.strip():
-        reasons.append("no-outcome: the spec states no outcome")
-    if not isinstance(acceptance, list) or not acceptance or not all(map(_named, acceptance)):
-        reasons.append(
-            "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
-        )
+    reasons.extend(spec_reasons(asked.spec))
+    reasons.extend(feasibility_reasons(asked.spec, known))
+    reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
@@ -125,17 +349,29 @@ def check(
                 f"unknown-lane-project: lane {asked.lane!r} takes no item of project "
                 f"{asked.project!r} (its projects: {list(lane.projects)})"
             )
+        if lane.bases and asked.base not in lane.bases:
+            reasons.append(
+                f"undeclared-base: lane {asked.lane!r} takes no item on base {asked.base!r}"
+                f" (its bases: {list(lane.bases)})"
+            )
+        if asked.scope is not None:
+            reasons.extend(scopes.reasons(asked.scope, list(lane.repositories)))
         needs: list[Need | str] = [Need(REPOSITORY, asked.repository), *asked.needs]
-        for need in needs:
+        # A table with a planning stage asks a person about a well-formed need the lane file
+        # does not declare (G3: add-to-set, re-scope, proceed or withdraw), so admission leaves
+        # it to that question; the item's own repository is always one the lane declares.
+        asks = plans(table or shipped())
+        for place, need in enumerate(needs):
             try:
                 lane.check(need)
             except CapabilityError as error:
-                reasons.append(str(error))
-    known = conn.execute(
+                if not (asks and place and error.rule == "undeclared-need"):
+                    reasons.append(str(error))
+    items = conn.execute(
         "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
         (asked.tenant, list(asked.blocked_by)),
     ).fetchall()
-    found = {row[0] for row in known} - {asked.item}
+    found = {row[0] for row in items} - {asked.item}
     reasons += [
         f"unresolved-link: blocked_by {link!r} is not an item it can wait on"
         for link in asked.blocked_by
@@ -145,25 +381,32 @@ def check(
         links, old = list(asked.blocked_by), asked.replaces
         # The link writers' lock (Ledger.link): no other rewrite can pass its own check meanwhile.
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{asked.tenant}",))
-        ended = conn.execute(_REPLACED, (merged_states(table), links, asked.tenant, old)).fetchone()
+        merged = merged_of("s", pins_ready(conn))
+        ended = conn.execute(
+            _replaced(merged), (merged_states(), links, asked.tenant, old)
+        ).fetchone()
         if ended is None or not ended[0] or ended[1]:
             reasons.append(f"bad-replaces: {old!r} is not an ended, unmerged item it can replace")
     return reasons
 
 
 def admit(
-    conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
+    conn: Conn,
+    lanes: Mapping[str, Lane],
+    asked: Admission,
+    table: StateTable | None = None,
+    pinned: Pinned | None = None,
+    known: Known | None = None,
 ) -> bool:
     """Create the item, its links and its spec; true when created, false when the same item
     was admitted before. `Refused` when it fails the check, `Different` when it differs from
     what is stored.
 
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
-    exercises it.
+    exercises it. `pinned` is written with the spec: the definitions the item runs under.
+    `known` is what the spec's `feasibility` references are resolved against: by default
+    the shipped catalogs (`shipped_known`).
     """
-    reasons = check(conn, lanes, asked, table)
-    if reasons:
-        raise Refused(reasons)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
         asked.project,
@@ -178,6 +421,10 @@ def admit(
         sorted(set(asked.blocked_by)),
         asked.replaces,
     )
+    ready = pins_ready(conn)
+    # The scope it is recorded with (plan item X1): the one given, else its own repository.
+    scope = scopes.of(asked.scope, asked.repository)
+    scoped = scope_ready(conn)
     # One admission of an id at a time, so two cannot both find it absent.
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
@@ -187,20 +434,30 @@ def admit(
         "       s.base, s.needs, s.spec, COALESCE(s.admitted_links, ARRAY(SELECT l.blocked_by"
         "         FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)),"
-        "       s.replaces, i.state_kind = 'terminal' AND NOT i.state = ANY(%s), i.state"
+        "       s.replaces, i.state_kind = 'terminal'"
+        f"       AND NOT i.state = ANY({merged_of('s', ready)}), i.state,"
+        f"       {'s.scope' if scoped else 'NULL::jsonb'}"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE i.workspace_id = %s AND i.id = %s",
-        (merged_states(table), asked.tenant, asked.item),
+        (merged_states(), asked.tenant, asked.item),
     ).fetchone()
     if stored is not None:  # compared with what it was admitted with, not its links of now
         if stored[11]:
             raise Refused([f"ended-item: {asked.item!r} is {stored[12]}; admit it under a new id"])
-        if tuple(stored[:11]) != wanted:
+        if tuple(stored[:11]) != wanted or (
+            scoped and scopes.of(stored[13], asked.repository) != scope
+        ):
             raise Different(
                 [f"different-item: {asked.item!r} is already admitted with other content"]
             )
         return False
+    # A new item is checked against what it is admitted with now: the table it will run on.
+    reasons = check(conn, lanes, asked, table, known)
+    if reasons:
+        raise Refused(reasons)
+    if asked.scope is not None and not scoped:  # a scope it cannot record is not dropped
+        raise Refused(["no-scope-column: the database does not record a scope yet (0025)"])
     conn.execute(
         "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier, milestone_id)"
         " VALUES (%s, %s, %s, %s, %s, %s)",
@@ -212,13 +469,91 @@ def admit(
             " VALUES (%s, %s, %s)",
             (asked.tenant, asked.item, blocker),
         )
-    conn.execute(  # what waited on the replaced item waits on this one
-        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s",
+    waiting = conn.execute(  # what waited on the replaced item waits on this one
+        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s"
+        " RETURNING item_id",
         (asked.item, asked.tenant, asked.replaces),
-    )
+    ).fetchall()
+    for (other,) in sorted(set(waiting)):  # each a new input version: its links changed
+        relinked(
+            conn,
+            asked.tenant,
+            other,
+            {"admission": asked.item, "replaces": asked.replaces},
+            f"{asked.item} replaces {asked.replaces}",
+        )
+    spec = (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:])
+    if not ready:  # the database before migration 0021: the item pins nothing, as before
+        conn.execute(
+            "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base,"
+            " needs, spec, admitted_links, replaces) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            spec,
+        )
+        return True
     conn.execute(
         "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base, needs,"
-        " spec, admitted_links, replaces) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:]),
+        " spec, admitted_links, replaces, definitions, merged_states, decision_policy"
+        + (", scope) VALUES (%s, " if scoped else ") VALUES (")
+        + "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            *spec,
+            Jsonb(dict(pinned.definitions)) if pinned else None,
+            list(pinned.merged_states) if pinned else None,
+            Jsonb(dict(pinned.decision_policy)) if pinned and pinned.decision_policy else None,
+            *([Jsonb(scope)] if scoped else []),
+        ),
     )
     return True
+
+
+def relink(conn: Conn, tenant: str, item: str, blocked_by: list[str]) -> None:
+    """Make `item`'s blocked_by links exactly `blocked_by` (an amendment of a queued item). The
+    caller holds the tenant's link lock and has refused a cycle."""
+    conn.execute(
+        "DELETE FROM sortyard.item_link"
+        " WHERE workspace_id = %s AND item_id = %s AND NOT blocked_by = ANY(%s)",
+        (tenant, item, blocked_by),
+    )
+    for link in blocked_by:
+        conn.execute(
+            "INSERT INTO sortyard.item_link (workspace_id, item_id, blocked_by)"
+            " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, item, link),
+        )
+
+
+def relinked(conn: Conn, tenant: str, item: str, by: Mapping[str, Any], reason: str) -> None:
+    """Append an input version of `item` holding its links of now (sortyard.item_link) and its
+    latest other inputs, after a link writer other than amendItem changed them, so that no
+    version is read with links it was not written with. Nothing for an item admitted without a
+    spec, or before migration 0022."""
+    if not inputs_ready(conn):
+        return
+    row = conn.execute(
+        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec),"
+        f" {scope_of('s', scope_ready(conn))}, v.priority,"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (s.workspace_id, s.item_id) ORDER BY 1)"
+        " FROM sortyard.item_spec AS s"
+        f"{latest_input('s', True)}"
+        " WHERE s.workspace_id = %s AND s.item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    if row is None:
+        return
+    version, spec, scope, priority, links = row
+    conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item,
+            version + 1,
+            Jsonb(spec),
+            Jsonb(scope) if scope is not None else None,
+            list(links),
+            priority,
+            Jsonb(dict(by)),
+            reason,
+        ),
+    )

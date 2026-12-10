@@ -1,0 +1,255 @@
+"""Acceptance (audit of 2026-12-07, S1): every read of an item serves its stored records through
+one redaction (`sortyard.api.handlers.redacted`), so no read serves a secret another withholds.
+
+The fixtures are the probe secrets the audit planted: a classic GitHub token (`ghp_`), a
+fine-grained one (`github_pat_`), an AWS access key id, and a `DB_PASSWORD=` assignment. Each is
+put wherever an item's records can hold text a check printed, a worker wrote or a reviewer
+reported: a red stay's output, a stuck fixer's reason, a review's findings, a build's proof,
+a fix's answer reasons, GitHub's refusal, a decision's question (the timeline's Event carries
+it), and plain fields of a detail. getItem, getItemTimeline, listItemRuns and getItemFindings
+are then read through the real API, and no reply holds any of them.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard import redaction
+from sortyard.api import handlers
+from sortyard.kernel.ledger import Ledger
+from tests.api_harness import WS, Api, running_api
+from tests.pg import requires_postgres
+from tests.verify_table import verify_table
+
+GHP = "ghp_" + "Z" * 36
+PAT = "github_pat_" + "11ABCDEFG0" * 4 + "_" + "x9Y8z7W6v5" * 5
+AWS = "AKIAIOSFODNN7EXAMPLE"
+DB_SECRET = "hunter2-probe-db-pass"
+DB = f"DB_PASSWORD={DB_SECRET}"
+QUOTED_SECRET = "quoted probe pass"  # a quoted value with spaces: masked whole
+QUOTED = f'DB_PASSWORD="{QUOTED_SECRET}"'
+# Text a check printed that no credential pattern recognises: withheld as printed text.
+OPAQUE = "opaque-7f3c1e9a-printed-by-a-check"
+BASE_CHECK = "base-check-zqx"  # a check name GitHub reported, not configured: withheld
+SECRETS = (GHP, PAT, AWS, DB_SECRET, QUOTED_SECRET, OPAQUE, BASE_CHECK)
+SAID = f"export GITHUB_TOKEN={GHP}\nGH_PAT {PAT}\naws {AWS}\n{DB}\n{QUOTED}\n{OPAQUE}\n"
+H, B = "a" * 40, "b" * 40
+
+FINDINGS = [
+    {"key": f"leak-{GHP}", "text": f"the log prints {SAID}", "kind": "security"},
+    {"key": "naming", "text": f"rename; see {AWS}", "repository": "x/y", "file": f"{PAT}.py"},
+]
+# The stays of one item, in order: each state and the detail it entered with.
+STAYS: list[tuple[str, dict[str, Any]]] = [
+    ("building", {"head": None, "note": f"started with {DB}", f"key-{GHP}": 1}),
+    ("checking", {"head": H, "proof": [{"what": f"ran {GHP}", "command": f"make {QUOTED}"}]}),
+    (
+        "waiting",
+        {"need": "base-green", "base_head": B, "base_failed": [BASE_CHECK], "output": OPAQUE},
+    ),
+    ("reviewing", {"head": H, "finding": "checks failed: test", "output": SAID, "failed": [AWS]}),
+    ("fixing", {"head": H, "finding": FINDINGS[0]["key"], "findings": FINDINGS, "dropped": 0}),
+    (
+        "escalated",
+        {
+            "head": B,
+            "answers": {"codes": "d,-", "reasons": {"0": SAID}},
+            "unresolved": [1],
+            "reason": f"stuck: {SAID}",
+            "refusals": {"said": SAID},
+            "summary": f"{AWS} {GHP}",
+            "question": {
+                "state": "fixing",
+                "cause": "outcome",
+                "outcome": "unresolved",
+                "detail": {"head": B, "output": SAID, "unresolved": [1], "note": PAT},
+            },
+        },
+    ),
+]
+
+
+def record(ledger: Ledger, item: str) -> None:
+    """The item and its stays, as its workflow records them (each stay a transition)."""
+    ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
+    table = verify_table()
+    at = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
+    before: str | None = None
+    for n, (state, detail) in enumerate(STAYS, 1):
+        declared = table.state(state)
+        question = detail.get("question")
+        transition = {
+            "item": item,
+            "tenant": WS,
+            "sequence": n,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": (at + timedelta(minutes=n)).isoformat(),
+            "from_state": before,
+            "from_kind": None,
+            "cause": "start" if before is None else "outcome",
+            "outcome": None if before is None else "findings",
+            "decision": {"answer": "escalate", "question": question} if question else None,
+            "detail": detail,
+        }
+        ledger.record(transition)
+        if declared.owner == "person":  # asked by an Event, as the lane runtime asks
+            ledger.escalate(transition, {**detail, "person_must_answer": True})
+        before = state
+
+
+def leaked(reply: Any) -> list[str]:
+    said = json.dumps(reply, default=str)
+    return [secret for secret in SECRETS if secret in said]
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def test_the_fixtures_are_credential_shaped_and_one_function_withholds_them() -> None:
+    for _, detail in STAYS:
+        assert leaked(detail)  # every stay holds at least one probe secret
+        assert not leaked(handlers.redacted(detail)), detail
+
+
+@requires_postgres
+def test_no_read_of_an_item_serves_a_probe_secret(api: Api) -> None:
+    record(Ledger(functools.partial(psycopg.connect, api.conninfo)), "PROBE-1")
+    reads = {
+        "getItem": "/items/PROBE-1",
+        "getItemTimeline": "/items/PROBE-1/timeline",
+        "listItemRuns": "/items/PROBE-1/runs",
+        "getItemFindings": "/items/PROBE-1/findings",
+    }
+    for operation, path in reads.items():
+        reply = api.ws("GET", path, "viewer")
+        assert reply.status == 200, (operation, reply.body)
+        assert not leaked(reply.body), (operation, reply.body)
+    # What is served still reads: the runs in order with their heads, the timeline with every
+    # stay, the open question, and the review's findings by place and blocking kind.
+    runs = api.ws("GET", reads["listItemRuns"], "viewer").body["items"]
+    assert [r["state"] for r in runs] == [state for state, _ in STAYS]
+    reviewing = runs[[r["state"] for r in runs].index("reviewing")]["detail"]
+    assert reviewing["head"] == H and "output" not in reviewing
+    # The escalation Event carries the escalated stay's detail as its facts: redacted as the
+    # stay is, its typed facts kept.
+    (asked,) = [
+        e
+        for e in api.ws("GET", reads["getItemTimeline"], "viewer").body["items"]
+        if e["transition"]["name"] == "escalation"
+    ]
+    assert asked["facts"]["person_must_answer"] is True and asked["facts"]["unresolved"] == [1]
+    assert "reason" not in asked["facts"] and "output" not in asked["facts"]["question"]["detail"]
+    timeline = api.ws("GET", reads["getItemTimeline"], "viewer").body["items"]
+    assert len(timeline) >= len(STAYS)
+    item = api.ws("GET", reads["getItem"], "viewer").body
+    assert item["state"] == "escalated" and item["detail"]["unresolved"] == [1]
+    assert item["detail"]["answers"] == {"codes": "d,-"}
+    found = api.ws("GET", reads["getItemFindings"], "viewer").body
+    (review,) = [r for r in found["rounds"] if r["kind"] == "review"]
+    assert review["findings"] == [{"index": 0, "kind": "security"}, {"index": 1, "kind": None}]
+
+
+def test_a_persons_inputs_on_the_timeline_are_kept_whole_and_masked() -> None:
+    """An amendment's or an answer's input Event (a spec, a scope, links, previous and new) is
+    a person's words, not workflow evidence: kept as given, `detail` keys and all, with
+    credential-shaped text masked."""
+    spec = {"outcome": "o", "detail": {"reason": "why the spec says so"}, "note": GHP}
+    for name in ("amend", "answer"):
+        entry = {"transition": {"name": name}, "facts": {"previous": {"spec": spec}}}
+        served = handlers._served(entry)
+        shown = served["facts"]["previous"]["spec"]
+        assert shown["detail"] == {"reason": "why the spec says so"} and not leaked(served)
+
+
+def test_a_quoted_or_keyed_credential_is_masked_whole() -> None:
+    masked = handlers._masked({f"k-{GHP}": f"run {QUOTED} then", "x": "TOKEN='a b c'"})
+    assert not leaked(masked) and "a b c" not in json.dumps(masked)
+
+
+@requires_postgres
+def test_get_item_masks_a_credential_in_the_items_spec() -> None:
+    """A spec a person gave with a credential in it: getItem masks it, as the timeline does."""
+    from tests.api_harness import FakeStarts
+    from tests.kernel_db import SPEC
+    from tests.worker_harness import LANE
+
+    kernel = handlers.Kernel({LANE.name: LANE}, FakeStarts())
+    for api in running_api(kernel=kernel):
+        spec = {**SPEC, "outcome": f"rotate {GHP} and {AWS}"}
+        asked = {
+            "id": "SPEC-1",
+            "project_id": "proj-a",
+            "title": "t",
+            "lane": LANE.name,
+            "repository": "walwarden/app",
+            "spec": spec,
+        }
+        assert api.ws("POST", "/items", "operator", asked).status == 201
+        reply = api.ws("GET", "/items/SPEC-1", "viewer")
+        assert reply.status == 200 and not leaked(reply.body), reply.body
+
+
+def test_a_workers_token_count_is_kept_and_every_token_is_masked() -> None:
+    """Lead direction 2026-12-08 9:50 PM ET: the worker's stats (`input_tokens`,
+    `peak_context_tokens`, ...) were masked in the kept log. Only those names, exactly, as a
+    quoted JSON key with a whole decimal number ending at a JSON delimiter, are kept; every other
+    value, name or shape holding `token` is masked as before (review of #299: numeric
+    credentials under plural names, value boundaries, closing braces, negative numbers)."""
+    for kept in (
+        '{"stats":{"input_tokens":12345,"peak_context_tokens":88538,"turns":3}}',
+        '{"stats":{"input_tokens":12345}}',  # the closing braces stay, the JSON stays valid
+        '{"cache_read_tokens": 7, "cache_write_tokens":0, "output_tokens":9}',
+    ):
+        assert redaction.masked(kept) == kept
+        json.loads(kept)
+    for secret in (
+        "ACCESS_TOKENS=123456789",
+        "X-Auth-Tokens: 123456789",
+        '"access_tokens":123',
+        '"ACCESS_TOKENS":123',
+        "max_tokens=4096",
+        "input_tokens=12,5",
+        '"input_tokens":"123"',
+        '"input_tokens":-1',
+        '"input_tokens":123abc',
+        '"xinput_tokens":5',
+        "API_TOKEN=12345678",
+        "token=987654321",
+        "github_token: abcdef123456",
+    ):
+        assert "***" in redaction.masked(secret), secret
+    assert redaction.masked("input_tokens=" + "ghp_" + "a" * 30) == "input_tokens=***"
+    kept = redaction.masked(
+        {
+            "input_tokens": 5,
+            "cache_read_tokens": 0,
+            "access_tokens": 123,
+            "peak_context_tokens": -1,
+            "output_tokens": True,
+            "input_tokens_x": 1,
+            "api_token": "x",
+        }
+    )
+    assert kept == {
+        "input_tokens": 5,
+        "cache_read_tokens": 0,
+        "access_tokens": "***",
+        "peak_context_tokens": "***",
+        "output_tokens": "***",
+        "input_tokens_x": "***",
+        "api_token": "***",
+    }

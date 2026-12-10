@@ -24,3 +24,7 @@ Then update the commit above. The five operations only the release queue's port 
 removed with it (SY-DEC-027) by dropping them and every component schema no other operation
 refers to, which is what `extract.py` now cuts. A port call to a new endpoint needs its operation added to
 `OPERATIONS` first: the fake refuses a call the fragment does not document.
+
+`DELETE /installation/token` (`apps/revoke-installation-access-token`: no parameters, no body,
+204 with no content) was added to the fragment by hand, as the description publishes it, for the
+revocation of an earlier stay's tokens (plan item X2); a refresh cuts it with the others.

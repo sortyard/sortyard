@@ -22,6 +22,16 @@ from importlib import resources
 from typing import Any
 
 ORIGIN = "@origin"
+#: A decision answer that sends the item back to the state of the question a person answers
+#: (the one an escalation recorded), not to the stay the request interrupted (SY-DEC-040 I117, D3).
+ASKED = "@asked"
+#: A decision answer that sends the item to work on its branch with a person's words (D3): the
+#: fix its review's findings go to once the item had its review, else its build, which
+#: continues the branch and leads to the checks and the review. Never to a fix before the
+#: review, whose checks would lead straight to the merge.
+FIX = "@fix"
+#: The decision targets that are not states, resolved by the workflow.
+RESOLVED = (ORIGIN, ASKED, FIX)
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -31,6 +41,23 @@ _PLAIN = ("reason", "owner", "initial", "queue", "decision", "terminal")
 _STATE_KEYS = frozenset({*_PLAIN, "limit", "default", "next", "lifecycle"})
 _DEFAULT_KEYS = frozenset(
     {"to", "retry", "then", "redispatch", "answer", "reverse", "on-repeat", "action"}
+)
+
+
+#: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
+RULES_IN_TABLE = 9
+_RULE_KEYS = frozenset(
+    {
+        "review",
+        "probe",
+        "history",
+        "progress",
+        "slot",
+        "not-by-table",
+        "always-person",
+        "running",
+        "answers",
+    }
 )
 
 
@@ -55,8 +82,9 @@ class Limit:
 
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
     `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
-    budget in `rounds`, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
-    records and the tracker view.
+    budget in `rounds`, 0 for none: only in the record of a table before version 7, which the
+    loader no longer reads, SY-DEC-034), `same-pass` or `none`. `text` is the limit in words,
+    for records and the tracker view.
     """
 
     kind: str
@@ -100,6 +128,33 @@ class State:
     terminal: bool = False
     #: The lifecycle kind recorded when an item enters the state, when the table names one.
     lifecycle: str | None = None
+    #: Rules level 9 (SY-DEC-040, amended 2026-12-06): the rules the workflow held in code up
+    #: to level 8, set by the table. `review`: the finding kinds that block a verify round
+    #: (None: not a review state); `probe`: at the limit the owner is asked once for a status
+    #: before the default; `history`: the owner's call carries the item's rounds; `progress`:
+    #: entering again on work already done since the last decision is no progress, and
+    #: `unchanged_by` names the outcomes whose head may not come back here; `release`: entering
+    #: gives the lane slot back; on a decision state, `not_by_table` (outcomes and causes the
+    #: table never answers itself) and `always_person` (causes a person answers, whatever else
+    #: does). `running` (on a probe state, sy-checking-limit-from-history): a run the owner
+    #: reports in progress at the limit is not late; the stay is extended, a limit at a time,
+    #: until it has lasted this long (the ceiling). None: the limit is final, as before.
+    #: `start` (set by `with_history_limit` when it raises the limit above the table's): the start
+    #: window, the table's own limit, at which a head is first probed, so a head no run started
+    #: for is found out then, not at the longer limit worked out from history.
+    review: tuple[str, ...] | None = None
+    probe: bool = False
+    history: bool = False
+    progress: bool = False
+    unchanged_by: tuple[str, ...] = ()
+    release: bool = False
+    not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    always_person: tuple[str, ...] = ()
+    running: timedelta | None = None
+    start: timedelta | None = None
+    #: On a decision state (D3): by the cause of a question, the answers a person may give it.
+    #: Empty: the table names none, and any of its answers is asked for as before.
+    answers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def kind(self) -> str:
@@ -116,6 +171,9 @@ class StateTable:
     states: Mapping[str, State]
     initial: str
     text: str
+    #: Rules level 9: `[history]`, the outcomes that end a round (`rounds`), how many rounds
+    #: are kept (`keep`) and the characters kept of what a round said (`said`). None: none.
+    history: Mapping[str, Any] | None = None
 
     def state(self, name: str) -> State:
         return self.states[name]
@@ -129,9 +187,10 @@ def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
-        rounds = rest.pop("rounds", 0) if by == "repeat-finding" else 0
-        if type(rounds) is not int or rounds < 0:
-            raise _fail(name, "limit rounds must be a whole number (0: no round budget)")
+        if by not in ("risk-tier", "need"):  # repeat-finding is read no more (SY-DEC-034)
+            raise _fail(
+                name, f"no limit is by {by!r}: by risk-tier or need; no limit counts rounds"
+            )
         try:
             durations = {key: parse_duration(str(value)) for key, value in rest.items()}
         except ValueError as error:
@@ -139,17 +198,12 @@ def _limit(name: str, raw: Any) -> Limit:
         text = ", ".join(f"{key} {value}" for key, value in rest.items())
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
-        if by == "repeat-finding" and durations:
-            budget = f", more than {rounds} findings" if rounds else ""
-            words = f"the same finding twice{budget}, or by risk tier: {text}"
-            return Limit("repeat-finding", words, by_tier=durations, rounds=rounds)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
         raise _fail(
             name,
-            'a limit table is { by = "risk-tier", <tier> = <duration>, ... }, '
-            '{ by = "repeat-finding", <tier> = <duration>, ... } '
-            'or { by = "need", otherwise = <duration> }',
+            'a limit table is { by = "risk-tier", <tier> = <duration>, ... } '
+            'or { by = "need", otherwise = <duration> } (no limit counts rounds: SY-DEC-034)',
         )
     if not isinstance(raw, str) or not raw:
         raise _fail(name, "limit must be a duration, a keyword or a table")
@@ -256,12 +310,11 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
-    if limit.kind == "repeat-finding" and (default.kind != "to" or default.to == name):
-        # The limit passes at once when a finding repeats, so a default that stays in the
-        # state would spin.
-        raise _fail(name, "a repeat-finding limit needs a default that moves the item on (to)")
     if not flags["decision"] and ORIGIN in transitions.values():
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
+    for token in (ASKED, FIX):
+        if not flags["decision"] and token in transitions.values():
+            raise _fail(name, f"only a decision state may send an item to {token}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
     return State(
@@ -276,11 +329,134 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     )
 
 
+def _words(name: str, key: str, raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(w, str) and w for w in raw):
+        raise _fail(name, f"{key} is a list of words")
+    return tuple(raw)
+
+
+def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
+    """The level 9 rule keys of a state, on the state the other keys made."""
+    rules: dict[str, Any] = {}
+    if "review" in raw:
+        review = raw["review"]
+        if not isinstance(review, Mapping) or set(review) != {"blocking"}:
+            raise _fail(name, 'review is { blocking = ["<finding kind>", ...] }')
+        rules["review"] = _words(name, "review.blocking", review["blocking"])
+    for flag in ("probe", "history"):
+        if flag in raw:
+            if not isinstance(raw[flag], bool):
+                raise _fail(name, f"{flag} must be true or false")
+            rules[flag] = raw[flag]
+    if "progress" in raw:
+        progress = raw["progress"]
+        if not isinstance(progress, Mapping) or set(progress) - {"unchanged-by"}:
+            raise _fail(name, 'progress is {} or { unchanged-by = ["<outcome>", ...] }')
+        rules["progress"] = True
+        rules["unchanged_by"] = _words(name, "unchanged-by", progress.get("unchanged-by", []))
+    if "slot" in raw:
+        if raw["slot"] != "release":
+            raise _fail(name, 'slot = "release" is the one slot rule')
+        rules["release"] = True
+    if "not-by-table" in raw:
+        never = raw["not-by-table"]
+        if not isinstance(never, Mapping) or set(never) - {"outcomes", "causes"}:
+            raise _fail(name, "not-by-table is { outcomes = [...], causes = [...] }")
+        rules["not_by_table"] = {k: _words(name, f"not-by-table.{k}", v) for k, v in never.items()}
+    if "always-person" in raw:
+        always = raw["always-person"]
+        if not isinstance(always, Mapping) or set(always) != {"causes"}:
+            raise _fail(name, "always-person is { causes = [...] }")
+        rules["always_person"] = _words(name, "always-person.causes", always["causes"])
+    if "running" in raw:
+        if not rules.get("probe", state.probe) or not isinstance(raw["running"], str):
+            raise _fail(name, 'running = "<duration>" is the ceiling of a probe = true state')
+        try:
+            rules["running"] = parse_duration(raw["running"])
+        except ValueError as error:
+            raise _fail(name, f"running: {error}") from None
+        limit = state.limit
+        if limit is None or limit.kind != "duration" or limit.duration is None:
+            raise _fail(name, "running is the ceiling of a state whose limit is a duration")
+        if rules["running"] < limit.duration:
+            why = f"running ({raw['running']}) is shorter than its limit ({limit.text})"
+            raise _fail(name, why)
+    if "answers" in raw:
+        offered = raw["answers"]
+        if not isinstance(offered, Mapping) or not offered:
+            raise _fail(name, 'answers is { <cause> = ["<answer>", ...], ... }')
+        rules["answers"] = {str(k): _words(name, f"answers.{k}", v) for k, v in offered.items()}
+        for cause, words in rules["answers"].items():
+            if unknown := sorted(set(words) - set(state.next)):
+                raise _fail(name, f"answers.{cause} names {unknown}, which are not its answers")
+    decides = {"not_by_table", "always_person", "answers"} & set(rules)
+    if decides and not state.decision:
+        raise _fail(name, "not-by-table, always-person and answers are a decision state's rules")
+    if state.terminal and rules:
+        raise _fail(name, "a terminal state has no rules")
+    if state.decision and set(rules) - decides:
+        raise _fail(name, "a decision state takes only not-by-table, always-person and answers")
+    return replace(state, **rules)
+
+
+def _history(raw: Any) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping) or set(raw) != {"rounds", "keep", "said"}:
+        raise StateTableError("[history] is { rounds = [...], keep = <n>, said = <n> }")
+    rounds = _words("[history]", "rounds", raw["rounds"])
+    for key in ("keep", "said"):
+        value = raw[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise StateTableError(f"[history] {key} is a whole number of at least 1")
+    return {"rounds": list(rounds), "keep": raw["keep"], "said": raw["said"]}
+
+
 def _targets(state: State) -> set[str]:
     targets = set(state.next.values())
     if state.default is not None and state.default.to is not None:
         targets.add(state.default.to)
     return targets
+
+
+#: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
+#: prerequisite items before the item takes a lane slot.
+PLANNER_OWNER = "dependency-planner"
+#: The planner's outcome for a need the lane file does not declare: a table whose planning stage
+#: takes it leads it to a decision, which asks a person (G3).
+UNKNOWN_NEED = "unknown-need"
+#: How a gap item's output begins a person's add-to-set request (the lane-file change asked
+#: for, sortyard.kernel.policy), so the planner tells it from a probe's or a build's gap item.
+ADD_TO_SET_REQUEST = "a person answered add-to-set"
+
+
+def _asks_unknown(state: State, states: Mapping[str, State]) -> bool:
+    """Whether a planner's state leads `unknown-need` to a decision, which asks a person."""
+    target = state.next.get(UNKNOWN_NEED)
+    return target is not None and target in states and states[target].decision
+
+
+def planned_queue(table: StateTable) -> State | None:
+    """The queue a planning stage leads to, or None when the table has no planning stage: its
+    initial state gives the slot back (`slot = "release"`) and leads to a queue (G3). No table
+    before G3 has one (a release state could then lead only to a decision), so work that goes
+    through the queue on a table without one goes, as it did, to the initial state."""
+    first = table.state(table.initial)
+    if not first.release:
+        return None
+    queues = [table.states[t] for t in sorted(_targets(first)) if t in table.states]
+    return next((s for s in queues if s.queue), None)
+
+
+def plans(table: StateTable) -> bool:
+    """Whether the table plans an item before it queues: a planning stage the planner owns,
+    which asks a person about a need the lane file does not declare (so admission need not
+    refuse one). One that does not lead `unknown-need` to a decision does not ask, so an
+    undeclared need is refused at admission, as on a table without a planning stage."""
+    first = table.state(table.initial)
+    return (
+        planned_queue(table) is not None
+        and first.owner == PLANNER_OWNER
+        and _asks_unknown(first, table.states)
+    )
 
 
 def load(text: str) -> StateTable:
@@ -299,7 +475,34 @@ def load(text: str) -> StateTable:
     states_raw = raw.get("states")
     if not isinstance(states_raw, Mapping) or not states_raw:
         raise StateTableError("the table declares no states")
-    states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
+    states = {
+        str(name): _state_at(version, str(name), body, reasons) for name, body in states_raw.items()
+    }
+    history = None
+    # Below level 9 a top-level [history] is ignored, as the releases before level 9 ignored
+    # every top-level key they do not read: a stored level 8 table that has one still loads.
+    if "history" in raw and version >= RULES_IN_TABLE:
+        history = _history(raw["history"])
+    if any(state.history for state in states.values()) and history is None:
+        raise StateTableError("a state carries history = true, and the table has no [history]")
+    deciding = [state.name for state in states.values() if state.decision]
+    for state in states.values():
+        # A round of no progress goes to the decision: there must be one to go to.
+        if state.progress and not deciding:
+            raise _fail(state.name, "progress sends a round to the decision; the table has none")
+        # A stay that gave its slot back holds none: it may only lead to a decision, which
+        # sends work after it through the queue (the scheduler grants a slot again), to the
+        # queue itself, or to another stay that holds none (G3: planning and its wait come
+        # before the queue).
+        slotless = [t for t in _targets(state) if t in states]
+        if state.release and not all(
+            states[t].decision or states[t].queue or states[t].release for t in slotless
+        ):
+            raise _fail(
+                state.name,
+                'a slot = "release" state leads only to a decision, the queue or'
+                ' another slot = "release" state',
+            )
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:
@@ -308,18 +511,24 @@ def load(text: str) -> StateTable:
         raise StateTableError("the table has no terminal state")
     for state in states.values():
         for target in sorted(_targets(state)):
-            if target != ORIGIN and target not in states:
+            if target in RESOLVED:
+                continue
+            if target not in states:
                 raise _fail(state.name, f"leads to {target!r}, which is not a state")
-            if state.decision and target != ORIGIN and states[target].decision:
+            if state.decision and states[target].decision:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
                 )
+        if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
+            # The planner answers unknown-need for a need the lane file does not declare (one
+            # a build found, too): only a person can say what the item does without it.
+            raise _fail(state.name, f"the planner's {UNKNOWN_NEED} must lead to a decision")
         if state.decision:
             # A repeated decision must put a timer between its rounds: its on-repeat answer
             # leads to a wait on a named need, which always has a limit.
             assert state.default is not None and state.default.on_repeat is not None
             repeat_target = state.next[state.default.on_repeat]
-            if repeat_target == ORIGIN or states[repeat_target].kind != "need":
+            if repeat_target in RESOLVED or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
@@ -332,7 +541,7 @@ def load(text: str) -> StateTable:
     ends = {state.name for state in states.values() if state.terminal}
     for start, graph, why, skip in (
         (ends, leads_from, "has no exit: no path from it reaches a terminal state", set()),
-        ({initial[0]}, edges, "cannot be reached from the initial state", {ORIGIN}),
+        ({initial[0]}, edges, "cannot be reached from the initial state", set(RESOLVED)),
     ):
         seen, todo = set(start), list(start)
         while todo:
@@ -342,7 +551,45 @@ def load(text: str) -> StateTable:
         for name in states:
             if name not in seen:
                 raise _fail(name, why)
-    return StateTable(version, reasons, states, initial[0], text)
+    return StateTable(version, reasons, states, initial[0], text, history)
+
+
+def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> State:
+    """A state as `_state` reads it, with its rule keys when the table is at level 9."""
+    if not isinstance(raw, Mapping):
+        return _state(name, raw, reasons)
+    keys = _RULE_KEYS & set(raw)
+    if keys and version < RULES_IN_TABLE:
+        raise _fail(name, f"{sorted(keys)}: rules level {RULES_IN_TABLE} keys (version = 9)")
+    state = _state(name, {k: v for k, v in raw.items() if k not in _RULE_KEYS}, reasons)
+    return _rules(name, raw, state) if keys else state
+
+
+def errors(text: str) -> list[str]:
+    """Every broken rule of a table that can be found, the loader's first among them: each
+    state is checked on its own, so one broken state does not hide another. Rules across
+    states (exits, reachability, a decision leading to a decision) are found once every state
+    passes on its own. Empty when `load` accepts the text."""
+    try:
+        load(text)
+    except StateTableError as error:
+        first = str(error)
+    else:
+        return []
+    raw = tomllib.loads(text)  # load got past parsing, or its first error says otherwise
+    reasons_raw, states_raw = raw.get("reasons"), raw.get("states")
+    if not isinstance(reasons_raw, Mapping) or not isinstance(states_raw, Mapping):
+        return [first]
+    reasons = {str(key): str(value) for key, value in reasons_raw.items()}
+    found = [first]
+    for name, body in states_raw.items():
+        try:
+            level = raw.get("version")
+            _state_at(level if isinstance(level, int) else 0, str(name), body, reasons)
+        except StateTableError as error:
+            if str(error) not in found:
+                found.append(str(error))
+    return found
 
 
 def _seconds(value: timedelta | None) -> float | None:
@@ -374,8 +621,49 @@ def to_record(table: StateTable) -> dict[str, Any]:
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
+        if table.version >= RULES_IN_TABLE:  # an older record is exactly what it always was
+            states[state.name]["rules"] = {
+                "review": list(state.review) if state.review is not None else None,
+                "probe": state.probe,
+                "history": state.history,
+                "progress": state.progress,
+                "unchanged_by": list(state.unchanged_by),
+                "release": state.release,
+                "not_by_table": {k: list(v) for k, v in state.not_by_table.items()},
+                "always_person": list(state.always_person),
+                # Only when set, so a record made before the key reads back the same.
+                **({"running": _seconds(state.running)} if state.running is not None else {}),
+                **({"start": _seconds(state.start)} if state.start is not None else {}),
+            }
+            if state.answers:  # D3; a record without it is what it always was
+                states[state.name]["rules"]["answers"] = {
+                    k: list(v) for k, v in state.answers.items()
+                }
     reasons, initial = dict(table.reasons), table.initial
-    return {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
+    record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
+    if table.version >= RULES_IN_TABLE:
+        record["history"] = dict(table.history) if table.history is not None else None
+    return record
+
+
+def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """A level 9 state's rules from its record; none for an older one."""
+    if not raw:
+        return {}
+    review = raw.get("review")
+    return {
+        "review": tuple(review) if review is not None else None,
+        "probe": bool(raw.get("probe")),
+        "history": bool(raw.get("history")),
+        "progress": bool(raw.get("progress")),
+        "unchanged_by": tuple(raw.get("unchanged_by") or ()),
+        "release": bool(raw.get("release")),
+        "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
+        "always_person": tuple(raw.get("always_person") or ()),
+        "running": _duration(raw.get("running")),
+        "start": _duration(raw.get("start")),
+        "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
+    }
 
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
@@ -391,8 +679,16 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             and Limit(**{**limit, "duration": _duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
             lifecycle=raw.get("lifecycle"),
+            **_rules_of(raw.get("rules")),
         )
-    return StateTable(record["version"], record["reasons"], states, record["initial"], "")
+    return StateTable(
+        record["version"],
+        record["reasons"],
+        states,
+        record["initial"],
+        "",
+        record.get("history"),
+    )
 
 
 def shipped_text() -> str:
@@ -404,16 +700,61 @@ def shipped() -> StateTable:
     return load(shipped_text())
 
 
+def one_pass_text() -> str:
+    """The one-pass workflow's table (SY-DEC-043, owner intent I118): the shipped table since it
+    became the default (sy-change-one-pass-default). Kept as a name for what adopted it."""
+    return shipped_text()
+
+
 def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTable:
-    """`table` with the checking state's limit set to `limit` (its text kept in words); the
-    table itself when `limit` is None, a lane that declares none keeping the table's own."""
+    """`table` with the checks' limit set to `limit` (its text kept in words) on the checking
+    state and on every other state the CI adapter owns (the one-pass workflow's
+    checking-after-fix, SY-DEC-043) whose limit is a duration; the table itself when `limit` is
+    None, a lane that declares none keeping the table's own."""
     if limit is None:
         return table
-    state = table.states["checking"]
-    assert state.limit is not None and state.limit.kind == "duration"
     text = f"{int(limit.total_seconds())}s"  # lane limits are whole seconds, shown as such
-    changed = replace(state, limit=replace(state.limit, text=text, duration=limit))
-    return replace(table, states={**table.states, "checking": changed})
+    states = dict(table.states)
+    for name, state in table.states.items():
+        if name != "checking" and not (
+            state.owner == "ci-adapter" and state.limit and state.limit.kind == "duration"
+        ):
+            continue
+        assert state.limit is not None and state.limit.kind == "duration"
+        states[name] = replace(state, limit=replace(state.limit, text=text, duration=limit))
+    return replace(table, states=states)
+
+
+#: The margin a checking limit from history gives the longest recent run, and what it is
+#: rounded up to (sy-checking-limit-from-history).
+HISTORY_MARGIN, HISTORY_STEP = 1.5, 60
+
+
+def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
+    """`table` with the limit of each state that has a `running` ceiling (checking and
+    checking-after-fix in the shipped table) worked out from `longest`, the seconds the
+    repository's longest recent check run took: that with `HISTORY_MARGIN`, rounded up to a
+    whole minute, no shorter than the state's own limit (the floor) and no longer than its
+    ceiling. The table itself with no history, and a state without the key is unchanged (a
+    table adopted before it keeps its limits). A lane's check-limit is applied instead of this
+    (`with_checking_limit`), never on top."""
+    if longest is None or longest <= 0:
+        return table
+    step = HISTORY_STEP
+    wanted = timedelta(seconds=-(-int(longest * HISTORY_MARGIN) // step) * step)
+    states = dict(table.states)
+    for name, state in table.states.items():
+        limit = state.limit
+        if state.running is None or limit is None or limit.duration is None:
+            continue
+        chosen = min(max(wanted, limit.duration), state.running)
+        if chosen == limit.duration:
+            continue
+        text = f"{int(chosen.total_seconds())}s"
+        longer = replace(limit, text=text, duration=chosen)
+        # The table's own limit stays the start window: a head no run started for is probed then.
+        states[name] = replace(state, limit=longer, start=limit.duration)
+    return replace(table, states=states)
 
 
 def merged_states(table: StateTable | None = None) -> list[str]:

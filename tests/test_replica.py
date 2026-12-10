@@ -41,6 +41,7 @@ import pytest
 import yaml
 
 from sortyard.kernel import capabilities
+from sortyard.kernel.states import shipped
 from sortyard.lane.worker import Work, WorkerConfig, brief
 from sortyard.services import api as api_service
 from sortyard.services import kernel
@@ -205,12 +206,17 @@ def test_up_in_an_existing_cluster_labels_its_namespace_and_installs_the_publish
     log.touch()
     record = f'echo "$(basename "$0") $*" >> {log}'
     stubs = {
-        # `get namespace` (is it there?) fails until a `create -f -`, whose input is recorded;
-        # then the label reads true. Every other call succeeds and prints nothing.
+        # `get namespace` (is it there?) is NotFound until a `create -f -`, whose input is
+        # recorded; then each reads its role. Every other call succeeds and prints nothing.
         "kubectl": f"""{record}
 case "$*" in
   *"create -f -"*) cat >> {log}; touch {tmp_path}/made ;;
-  *"get namespace"*jsonpath*) [ -e {tmp_path}/made ] && echo true ;;
+  *"get namespace"*jsonpath*)
+    [ -e {tmp_path}/made ] || {{ echo 'Error from server (NotFound): not found' >&2; exit 1; }}
+    case "$*" in
+      *"namespace sortyard-smoke-credentials "*) printf 'credentials|sortyard-smoke|u2' ;;
+      *) printf 'true||u1' ;;
+    esac ;;
   *"get namespace"*|*"get secret"*) exit 1 ;;
   # Whatever is piped in (a key, a manifest) is read to its end, as kubectl does; otherwise
   # the writer can meet a closed pipe and the script dies of SIGPIPE before the smoke test.
@@ -278,7 +284,9 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         f'echo "kubectl $*" >> {log}\n'
         f'case "$*" in *"delete --raw"*) cat >> {log}; echo >> {log} ;; esac\n'
         # As kubectl prints jsonpath: no final newline.
-        "printf 'true 1234-uid'"
+        'case "$*" in *"namespace sortyard-smoke-credentials "*)'
+        " printf 'credentials|sortyard-smoke|5678-uid' ;;"
+        " *) printf 'true||1234-uid' ;; esac"
     )
     (tmp_path / "labelled").mkdir()
     path = bare_path(tmp_path / "labelled", stubs)
@@ -289,7 +297,9 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         c.startswith("helm --kube-context some-cluster --namespace sortyard-smoke uninstall")
         for c in calls
     ), calls
-    (delete,) = [c for c in calls if " delete " in c]
+    # The replica's credential namespace (labelled as its store) is deleted first, the same way.
+    credentials, delete = [c for c in calls if " delete " in c]
+    assert "--raw /api/v1/namespaces/sortyard-smoke-credentials -f -" in credentials
     assert delete.startswith(
         "kubectl --context some-cluster --namespace sortyard-smoke delete "
         "--raw /api/v1/namespaces/sortyard-smoke -f -"
@@ -424,6 +434,13 @@ def test_replica_renders_the_deployment_topology_plus_the_engine_and_the_kernel(
         ("Secret", "sortyard-credential-byos-codex"),
         ("Secret", "sortyard-credential-byok-anthropic"),
         ("Secret", "sortyard-credential-byok-openai"),
+        # The credentials namespace each value is a Secret of its own in (R3), and the API's
+        # and the kernel's Roles there.
+        ("Namespace", "sortyard-credentials"),
+        ("Role", "sortyard-api-credentials"),
+        ("RoleBinding", "sortyard-api-credentials"),
+        ("Role", "sortyard-kernel-credentials"),
+        ("RoleBinding", "sortyard-kernel-credentials"),
     }
     # The API Deployment is the deployment's own, image tag aside.
     api_default = default[("Deployment", "sortyard-api")]
@@ -450,6 +467,10 @@ def test_replica_renders_the_deployment_topology_plus_the_engine_and_the_kernel(
     (namespace,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_JOBS_NAMESPACE"]
     assert namespace["value"] == "sortyard"
     c_replica["env"].remove(namespace)
+    # ... and the namespace each credential value is kept in (R3).
+    (values,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_CREDENTIALS_NAMESPACE"]
+    assert values["value"] == "sortyard-credentials"
+    c_replica["env"].remove(values)
     assert api_replica["spec"]["template"]["spec"].pop("serviceAccountName") == "sortyard-api"
     assert api_replica == api_default
     assert replica[("Service", "sortyard-api")] == default[("Service", "sortyard-api")]
@@ -583,7 +604,7 @@ def github(tmp_path: pathlib.Path) -> Iterator[tuple[str, Any]]:
         root=tmp_path / "git",
         repositories=[REPOSITORY],
     )
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}", host
     finally:
@@ -617,7 +638,10 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     runs = iter(range(100))
 
     def worker(mode: str, item: str, token: str) -> tuple[int, dict[str, Any]]:
-        call = {"tenant": "ws", "item": item, "dispatch": 1, "detail": {}}
+        # The stay's outcomes as the shipped one-pass table gives them (SY-DEC-043).
+        takes = sorted(shipped().state("building").next) if mode == "build" else None
+        detail = {"outcomes": takes} if takes else {}
+        call = {"tenant": "ws", "item": item, "dispatch": 1, "detail": detail}
         made = brief(mode, work, call, config)
         status, text = run_worker(tmp_path / f"job-{next(runs)}", made, token)
         return status, json.loads(text)
@@ -625,6 +649,7 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     write = client.token(REPOSITORY, {"contents": "write"})
     status, built = worker("build", "R-1", write.value)
     assert status == 0 and built["outcome"] == "built", built
+    assert "proof" not in built  # I123: the evidence is CI, not the worker
     # GitHub shows what was pushed: the pull request the client opens is of that commit.
     pulls = client.token(REPOSITORY, {"contents": "write", "pull_requests": "write"})
     client.open_pull(pulls, REPOSITORY, branch="sortyard/R-1", base="main", title="R-1", body="")
@@ -670,9 +695,9 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     script admits through the API's own door, which checks the item against its lanes."""
     module = load_module("replica_admit", REPLICA / "admit.py")
     script = SCRIPT.read_text()
-    workspace, project, binding = (
+    workspace, project, binding, on_behalf_of = (
         re.search(rf"^{name}=(\S+)$", script, re.MULTILINE).group(1)  # type: ignore[union-attr]
-        for name in ("LANE_WORKSPACE", "LANE_PROJECT", "LANE_BINDING")
+        for name in ("LANE_WORKSPACE", "LANE_PROJECT", "LANE_BINDING", "LANE_ON_BEHALF_OF")
     )
     database = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
     for name, value in {
@@ -695,7 +720,7 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
 
     def admit(item: str, lane: str = "example") -> int:
         code: int = module.main(
-            ["admit.py", item, "example/app", lane, workspace, project, binding]
+            ["admit.py", item, "example/app", lane, workspace, project, binding, on_behalf_of]
         )
         return code
 
@@ -722,11 +747,21 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     # replica/read.py reads through the same door, as the same operator: the item it admitted,
     # and a refusal for one that is not there.
     reader = load_module("replica_read", REPLICA / "read.py")
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding]) == 0
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding, on_behalf_of]
+        )
+        == 0
+    )
     status, reply = capsys.readouterr().out.split(" ", 1)
     assert status == "200" and json.loads(reply)["id"] == "replica-1-a"
     assert '"state": ' in reply  # the shape replica.sh's merged_via_api matches
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding]) == 1
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding, on_behalf_of]
+        )
+        == 1
+    )
     assert capsys.readouterr().out.startswith("404 ")
 
 

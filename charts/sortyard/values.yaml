@@ -11,6 +11,32 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+# Items (SY-DEC-040, the I117 amendment, P5).
+items:
+  # Whether a queued item may be amended in place (input versions, migration 0022). Set false
+  # while the release this one can be rolled back to does not read input versions: it would
+  # dispatch an amended item on its first spec.
+  amendInPlace: true
+
+# The definition registry (SY-DEC-040).
+definitions:
+  # The highest rules level a stored state table may be adopted at. Empty: every level the
+  # image reads. A new level is read by one release and adopted by the next: until the release
+  # that reads it is the rollback floor, pin this to the level before it.
+  adoptLevel: ""
+
+# Each item's trace (owner intent I123, the traces addendum; src/sortyard/telemetry.py).
+observability:
+  # The OTLP/HTTP collector the kernel sends each item's trace to, e.g. SigNoz's ingest
+  # https://signoz.ts.noncelogic.com (OTEL_EXPORTER_OTLP_ENDPOINT on the kernel; the spans go to
+  # <endpoint>/v1/traces, OTLP's JSON encoding). Empty: tracing is off and no span is made.
+  otlpEndpoint: ""
+  # An http://host:port proxy the kernel's exports alone go through (SORTYARD_OTLP_PROXY; CONNECT
+  # for an https collector), e.g. the install's tailnet node when the collector is reached only
+  # over the tailnet; NO_PROXY does not apply to it. Empty: as before, the process's own proxy
+  # settings apply to the exports (none on a default install).
+  otlpProxy: ""
+
 api:
   replicas: 1
   port: 8080
@@ -160,22 +186,56 @@ kernel:
   # API on exactly those. With any other store, or the workers in another cluster, it makes none
   # (register an estate's own store).
   credentialStore: ""
+  # R3: with the kubernetes store, each credential value is a Secret of its own, never modified,
+  # in this namespace (SORTYARD_CREDENTIALS_NAMESPACE); the API and the kernel get create, get
+  # and delete on Secrets there alone. createNamespace: the chart makes it (kept on uninstall);
+  # false when the estate makes it.
+  credentials:
+    namespace: sortyard-credentials
+    createNamespace: true
   # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
   # credential API (credentials, subscriptions, sign-ins) answers only there, any other workspace
-  # gets 404. Empty: nothing is shared by default, and every credential operation answers 503
+  # gets 404; the kernel gets it too, so Jobs never run on a credential registered as another
+  # workspace's. Empty: nothing is shared by default, and every credential operation answers 503
   # (reason credential_workspace).
   credentialWorkspace: ""
   # Claude Code sign-in from the console (Settings > Subscriptions). Claude Code has no device
   # code: a short Job runs `claude setup-token`, shows its authorize link and takes back the
-  # code the person pastes, and writes the token to the credential store itself. The kernel
-  # starts that Job (the API holds no Job rights), from `image`: an image that holds both
-  # `sortyard-worker` and the claude CLI, such as a lane's worker image (by digest). Empty: off,
-  # and starting a Claude sign-in answers 503. Needs the kernel on and the kubernetes store with
-  # the workers in this cluster; the chart then makes the channel Secret
-  # sortyard-sign-in-claude and the Job's service account <release>-sign-in, which may get and
-  # patch that Secret and patch sortyard-credential-byos-claude, nothing else.
+  # code the person pastes, and stages the token (R3: it never writes a credential); the kernel
+  # stores it as a compare-and-set on the slot's revision. The kernel starts that Job (the API
+  # holds no Job rights), from `image`: an image that holds both `sortyard-worker` of this
+  # release and the claude CLI, such as a lane's worker image built on it (by digest). Empty:
+  # off, and starting a Claude sign-in answers 503. Needs the kernel on and the kubernetes store
+  # with the workers in this cluster; the chart then makes the channel Secret
+  # sortyard-sign-in-claude, the staging Secret sortyard-sign-in-claude-staged and the Job's
+  # service account <release>-sign-in, which may get and patch the channel and patch the
+  # staging Secret, nothing else.
   signIn:
     image: ""
+  # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
+  # SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session cookie. On when
+  # publicUrl is set: the origin the browser reaches the API at (https; the redirect URI to
+  # register at the provider is publicUrl + /v1/auth/callback). `workspace` is the workspace a
+  # session is in. `provider` names the adapter (SORTYARD_AUTH_PROVIDER; empty: oidc). The
+  # generic OIDC adapter's settings are under `oidc`: the issuer, the client id (or the
+  # `client-id` key of existingSecret), the client secret (the `client-secret` key of
+  # existingSecret, a Secret the operator makes), the second-factor evidence rule (JSON; there is
+  # no default; only an explicit "accept_without_second_factor": "<reason>" in it accepts a
+  # sign-in without a second factor, recorded as such on the session), and the `claims`
+  # request (JSON; Google: request `amr`). The Secret's keys are optional: while it is missing the
+  # API starts with browser sign-in off. Operator tokens stay for machines and break-glass.
+  auth:
+    publicUrl: ""
+    workspace: ""
+    provider: ""
+    label: ""
+    oidc:
+      issuer: ""
+      clientId: ""
+      existingSecret: ""
+      evidence: ""
+      claims: ""
+      scopes: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
@@ -208,7 +268,13 @@ kernel:
     # one by reference to its Secret (an API key as the environment variable of its name, in
     # place of the lane secret of that name; a login file mounted read-only at
     # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
-    # (DECISIONS.md SY-DEC-031). With no stored credential of those kinds the Job runs as before.
+    # (DECISIONS.md SY-DEC-031). `envFrom` (optional) lists Secrets imported whole into the
+    # agent's environment. A Job given a stored credential gets no other model credential (R1):
+    # of the lane's secrets and the template's `secrets` and `envFrom`, every one reading a
+    # model credential source is left off (one of the credential store's Secrets, the `models`
+    # Secret, or the Secret and key a model variable or MODEL_API_KEY is read from, under any
+    # name), and the rest (a deploy token, trace settings) pass as configured. With no stored
+    # credential of those kinds the Job runs as before.
     providers: {}
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git
@@ -223,6 +289,10 @@ kernel:
     deadlineSeconds: 0
     ttlSeconds: 0
     tokenAgeSeconds: 0
+    # The runner doctrine: standing rules (R1..Rn) every build, fix and review brief carries,
+    # and that a review names when a finding breaks one. Text, at most 32000 characters.
+    # Empty: briefs carry none.
+    doctrine: ""
     # Lane secret name -> the Secret and key that hold it in the worker namespace:
     #   MODEL_API_KEY: {secret: models, key: api-key}
     # A name not listed is read from the Secret named after it (lower case, dashes), key = name.
@@ -283,11 +353,14 @@ redMain:
   intervalSeconds: 60
   # The watched lanes. Each names a lane of kernel.lanes (every repository it declares is
   # watched), the project its triage items go to, a role binding with the role operator
-  # (the observer issues itself short-lived tokens for it from the database), and `since`: when
-  # the lane took its repositories (RFC 3339, quoted); an older red run files nothing.
+  # (the observer issues itself short-lived break-glass tokens for it from the database),
+  # `onBehalfOf` (the accountable human those tokens name, SY-DEC-028 (4).3; required), and
+  # `since`: when the lane took its repositories (RFC 3339, quoted); an older red run files
+  # nothing.
   #   - lane: canary
   #     project: canary
   #     roleBinding: rb-red-main-canary
+  #     onBehalfOf: red-main-operator
   #     since: "2026-11-24T22:00:00Z"
   #     riskTier: medium   # optional
   lanes: []

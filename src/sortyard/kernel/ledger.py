@@ -23,9 +23,10 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel import asks
 from sortyard.kernel.item import Payload
 from sortyard.kernel.states import merged_states
-from sortyard.kernel.store import Conn
+from sortyard.kernel.store import Conn, merged_of, pins_ready
 
 LIFECYCLE_RECORD_TYPE = "harness.lifecycle.v1"
 #: The kinds of harness.lifecycle.v1 (k3s-harness control-plane/conductor/lifecycle_events.py).
@@ -35,6 +36,8 @@ LIFECYCLE_KINDS = frozenset(
     | {"tunable_default", "secret_repaired", "capacity_step"}
 )
 ACTOR = {"kind": "system", "id": "item-workflow"}
+#: What an Event of a stage run's transition records of the run (SY-DEC-028 (4).1).
+RUN_PARTIES = ("on_behalf_of", "acting_identity_id", "run_id")
 _APPEND_ONCE = "INSERT INTO sortyard.event (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING"
 
 
@@ -91,8 +94,27 @@ def _timestamp(value: str) -> str:
 _WHEN_GIVEN = ("owner", "limit", "outcome", "default", "action", "decision", "request")
 
 
-def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
+def _fix_diff(detail: Any) -> dict[str, Any]:
+    record = detail.get("fix_diff") if isinstance(detail, Mapping) else None
+    if not isinstance(record, Mapping):
+        return {}
+    places = {
+        k: [n for n in record.get(k) or [] if type(n) is int]
+        for k in ("answered", "unanswered", "unknown")
+        if k != "unknown" or k in record
+    }
+    earlier = record.get("earlier")
+    return {"fix_diff": {"earlier": earlier if type(earlier) is int else None, **places}}
+
+
+def event_for(
+    transition: Mapping[str, Any], run: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """The ledger Event (spec/event.schema.json, less the seq the ledger assigns) of a transition.
+
+    With ``run`` (a transition a service account makes on a stage run: its ``actor``, and the
+    run's ``on_behalf_of``, ``acting_identity_id`` and ``run_id``), the Event names those;
+    without, the item workflow is its actor, as before.
 
     It carries the state left, the state entered, the owner, the limit and the typed reason,
     and for an item that ended without merging what it left (`left_open`, as its row has it).
@@ -107,13 +129,23 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
         **{key: transition[key] for key in ("left_open",) if key in transition},
+        # What a review of a fix's diff recorded of the findings sent to the fix (rule
+        # fix-diff-review): the places of those answered and unanswered, numbers only.
+        # Only on the transition out of the review that made it (a retry of the next stay
+        # carries the same detail, and records nothing again).
+        **(
+            _fix_diff(transition.get("detail"))
+            if transition.get("from_state") == "reviewing"
+            else {}
+        ),
         "lifecycle": {"record_type": LIFECYCLE_RECORD_TYPE, "kind": lifecycle_kind(transition)},
     }
     return {
         "id": f"item-{_digest(tenant, item)}-{sequence}",
         "workspace_id": tenant,
         "ts": _timestamp(transition["entered_at"]),
-        "actor": ACTOR,
+        "actor": dict(run["actor"]) if run else ACTOR,
+        **({key: run[key] for key in RUN_PARTIES} if run else {}),
         "object": {"kind": "item", "id": item},
         "transition": {
             "name": transition["cause"],
@@ -121,7 +153,37 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
             "to": transition["state"],
         },
         "facts": facts,
-        "refs": [],
+        "refs": [f"audit-log:{audit_id(tenant, item, sequence)}"] if run else [],
+    }
+
+
+def audit_id(tenant: str, item: str, sequence: Any) -> str:
+    """The id of the AuditLog entry of a transition taken on a stage run: fixed by the
+    transition, as its Event's is, so recording it twice writes one."""
+    return f"audit-item-{_digest(tenant, item)}-{sequence}"
+
+
+def audit_for(transition: Mapping[str, Any], run: Mapping[str, Any]) -> dict[str, Any]:
+    """The AuditLog entry (spec/audit-log.schema.json) of a transition the item workflow takes
+    on a stage run on its own (an automatic one: review after build, say): an update of the
+    item by its actor on behalf of the principal the run is bound to, with the run's acting
+    identity and id, from the run's own stored binding (SY-DEC-028 (4).1)."""
+    tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
+    return {
+        "id": audit_id(tenant, item, sequence),
+        "workspace_id": tenant,
+        "ts": _timestamp(transition["entered_at"]),
+        "actor": dict(run["actor"]),
+        **{key: run[key] for key in RUN_PARTIES},
+        "channel": "system",
+        "action": "update",
+        "object": {"kind": "item", "id": item},
+        "before": {"state": transition.get("from_state")},
+        "after": {
+            "state": transition["state"],
+            "cause": transition["cause"],
+            "sequence": sequence,
+        },
     }
 
 
@@ -176,23 +238,35 @@ class Ledger:
                 (tenant, item, blocked_by),
             )
 
-    def record(self, transition: Mapping[str, Any]) -> None:
-        """The item workflow's record step: the item row, its runs and its Event, together."""
+    def record(self, transition: Mapping[str, Any], run: Mapping[str, Any] | None = None) -> None:
+        """The item workflow's record step: the item row, its runs and its Event, together.
+        ``run``: the stage run the transition is an action on (`event_for`)."""
         with self._connect() as conn:
             conn.execute(
                 "SELECT sortyard.record_item_transition(%s, %s)",
-                (Jsonb(dict(transition)), Jsonb(event_for(transition))),
+                (Jsonb(dict(transition)), Jsonb(event_for(transition, run))),
             )
+            if run:  # its AuditLog entry, in the same transaction, once
+                conn.execute(
+                    "INSERT INTO sortyard.audit_log (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING",
+                    [Jsonb(audit_for(transition, run))],
+                )
 
     def escalate(self, transition: Payload, facts: Payload, episode: str | None = None) -> None:
         """An escalation Event after a recorded transition's, dated as it: appended once, or
-        once for the tenant's `episode` when one is named, whichever item records it first."""
+        once for the tenant's `episode` when one is named, whichever item records it first.
+
+        Its facts name who is asked first (`asked`, SY-DEC-028's operator) and the items of its
+        project that wait on it, transitively (`held`, their count, and `held_ids`), read as it is
+        appended (SY-DEC-040, P4); the open asks list reads them again, as they are now."""
         event = event_for(transition)
         moved = {"name": "escalation", "from": transition["state"], "to": transition["state"]}
         once = f"escalation-{_digest(transition['tenant'], episode)}" if episode else None
         event |= {"id": once or f"{event['id']}-escalation", "transition": moved}
-        event["facts"] = dict(facts)
         with self._connect() as conn:
+            behind = asks.held(conn, str(transition["tenant"]), str(transition["item"]))
+            ask = {"asked": list(asks.ROUTE[:1]), "held": len(behind), "held_ids": behind}
+            event["facts"] = {**ask, **dict(facts)}
             conn.execute(_APPEND_ONCE, [Jsonb(event)])
 
 
@@ -225,8 +299,11 @@ def queue(
         links = cursor.execute(
             "SELECT l.item_id, l.blocked_by, b.state AS ended FROM sortyard.item_link AS l"
             " JOIN sortyard.item AS i ON i.workspace_id = l.workspace_id AND i.id = l.item_id"
+            " LEFT JOIN sortyard.item_spec AS bs"
+            "   ON (bs.workspace_id, bs.item_id) = (l.workspace_id, l.blocked_by)"
             " LEFT JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id,"
-            "   l.blocked_by) AND b.state_kind = 'terminal' AND NOT b.state = ANY(%s)"
+            "   l.blocked_by) AND b.state_kind = 'terminal'"
+            f"   AND NOT b.state = ANY({merged_of('bs', pins_ready(conn))})"
             " WHERE l.workspace_id = %s AND i.project_id = %s",
             (merged_states(), tenant, project),
         ).fetchall()

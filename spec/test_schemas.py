@@ -5,6 +5,7 @@ Run: python3 -m unittest projects/sortyard/spec/test_schemas.py
 The structural checks use only the standard library. The validator checks use the
 `jsonschema` package (Draft 2020-12) and are skipped, loudly, when it is not installed.
 """
+
 import json
 import pathlib
 import unittest
@@ -62,8 +63,17 @@ STORES = {"definition", "state", "config", "read-model"}
 # config) and embedded value objects with no identity of their own.
 NOT_WORKSPACE_SCOPED = {"installation", "workspace", "deployment-config", "resource-envelope"}
 POLICY_KINDS = {
-    "merge_gate", "pipeline_purity", "replica_required", "secrets", "model_budget",
-    "credential_pool", "retention", "runner", "handback", "stall", "escalation",
+    "merge_gate",
+    "pipeline_purity",
+    "replica_required",
+    "secrets",
+    "model_budget",
+    "credential_pool",
+    "retention",
+    "runner",
+    "handback",
+    "stall",
+    "escalation",
 }
 
 
@@ -97,8 +107,9 @@ def walk_refs(node):
 
 class StructureTest(unittest.TestCase):
     def test_every_required_object_has_a_schema(self):
-        missing = [name for name, stem in REQUIRED.items()
-                   if not (SPEC / f"{stem}.schema.json").is_file()]
+        missing = [
+            name for name, stem in REQUIRED.items() if not (SPEC / f"{stem}.schema.json").is_file()
+        ]
         self.assertEqual(missing, [], "domain objects with no schema")
 
     def test_notes_file_records_ambiguities(self):
@@ -141,20 +152,40 @@ class StructureTest(unittest.TestCase):
 
     def test_draft_enums_are_transcribed(self):
         task = load("task")["properties"]
-        self.assertEqual(task["state"]["enum"], [
-            "backlog", "todo", "claimed", "in_progress", "in_review", "merging", "done",
-            "blocked", "handed_back", "cancelled"])
-        self.assertEqual(task["origin"]["enum"],
-                         ["human", "sensor", "grooming", "eval-finding", "chain"])
-        stage = load("workflow")["$defs"]["stage"]["properties"]
-        self.assertEqual(stage["executor"]["enum"], ["agent", "deterministic"])
+        self.assertEqual(
+            task["state"]["enum"],
+            [
+                "backlog",
+                "todo",
+                "claimed",
+                "in_progress",
+                "in_review",
+                "merging",
+                "done",
+                "blocked",
+                "handed_back",
+                "cancelled",
+            ],
+        )
+        self.assertEqual(
+            task["origin"]["enum"], ["human", "sensor", "grooming", "eval-finding", "chain"]
+        )
+        self.assertEqual(
+            load("workflow")["properties"]["kind"]["enum"],
+            ["state-table", "decision-policy", "dependency-set"],
+        )
         self.assertEqual(set(load("policy")["properties"]["kind"]["enum"]), POLICY_KINDS)
-        self.assertEqual(load("policy")["properties"]["enforcement"]["enum"],
-                         ["refuse", "warn", "record"])
-        self.assertEqual(load("credential-custody")["properties"]["custody"]["enum"],
-                         ["store", "cli-owned-files", "operator-side"])
-        self.assertEqual(load("agent")["properties"]["harness"]["enum"],
-                         ["claude-code", "codex", "hermes", "custom"])
+        self.assertEqual(
+            load("policy")["properties"]["enforcement"]["enum"], ["refuse", "warn", "record"]
+        )
+        self.assertEqual(
+            load("credential-custody")["properties"]["custody"]["enum"],
+            ["store", "cli-owned-files", "operator-side"],
+        )
+        self.assertEqual(
+            load("agent")["properties"]["harness"]["enum"],
+            ["claude-code", "codex", "hermes", "custom"],
+        )
         self.assertEqual(load("eval")["properties"]["posture"]["enum"], ["advisory", "gating"])
         self.assertEqual(load("eval")["properties"]["posture"]["default"], "advisory")
 
@@ -170,13 +201,24 @@ def _ecma_matches(pattern, text):
     """An ECMA 262 `pattern` with \\p{...} classes (the u flag; Python's `re` cannot read them),
     evaluated by node, as the console's JavaScript reads it."""
     import subprocess
+
     out = subprocess.run(
-        ["node", "-e", "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
-         pattern, text], capture_output=True, text=True, check=True)
+        [
+            "node",
+            "-e",
+            "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
+            pattern,
+            text,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     return out.stdout == "true"
 
 
 if jsonschema is not None:
+
     def _pattern(validator, pattern, instance, schema):
         if isinstance(instance, str) and "\\p{" in pattern:
             if not _ecma_matches(pattern, instance):
@@ -184,7 +226,9 @@ if jsonschema is not None:
         else:
             yield from jsonschema._keywords.pattern(validator, pattern, instance, schema)
 
-    _Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})
+    _Validator = jsonschema.validators.extend(
+        jsonschema.Draft202012Validator, {"pattern": _pattern}
+    )
     _FORMATS = jsonschema.FormatChecker()
 
     @_FORMATS.checks("regex", raises=Exception)
@@ -195,6 +239,7 @@ if jsonschema is not None:
             _ecma_matches(value, "")
             return True
         import re
+
         re.compile(value)
         return True
 
@@ -205,12 +250,14 @@ class ValidatorTest(unittest.TestCase):
     def setUpClass(cls):
         cls.docs = {p.name: json.loads(p.read_text()) for p in all_schema_files()}
         cls.registry = Registry().with_resources(
-            (doc["$id"], Resource.from_contents(doc)) for doc in cls.docs.values())
+            (doc["$id"], Resource.from_contents(doc)) for doc in cls.docs.values()
+        )
 
     def validator(self, stem):
         cls = _Validator
-        return cls(self.docs[f"{stem}.schema.json"], registry=self.registry,
-                   format_checker=_FORMATS)
+        return cls(
+            self.docs[f"{stem}.schema.json"], registry=self.registry, format_checker=_FORMATS
+        )
 
     def assert_invalid(self, stem, instance):
         errors = list(self.validator(stem).iter_errors(instance))
@@ -231,10 +278,13 @@ class ValidatorTest(unittest.TestCase):
         good = dict(self.docs["secret.schema.json"]["examples"][0])
         self.assert_invalid("secret", {**good, "value": "hunter2"})
 
-    def test_no_human_gate_executor(self):
+    def test_a_workflow_is_a_state_table_or_a_decision_policy(self):
+        # SY-DEC-040: a registry definition is one of the two kinds the first slice stores,
+        # and carries nothing beyond its text, record and adoption.
         wf = json.loads(json.dumps(self.docs["workflow.schema.json"]["examples"][0]))
-        wf["stages"][0]["executor"] = "human-gate"
-        self.assert_invalid("workflow", wf)
+        self.assert_invalid("workflow", {**wf, "kind": "job-graph"})
+        self.assert_invalid("workflow", {**wf, "stages": []})
+        self.assert_invalid("workflow", {**wf, "version": "1.0.0"})
 
     def test_decision_requires_default_and_decide_by(self):
         good = self.docs["decision.schema.json"]["examples"][0]
@@ -261,17 +311,25 @@ class ValidatorTest(unittest.TestCase):
         # A product with no green deploy is reported as DOWN, in those words.
         self.assert_invalid("alert", {**ex("alert"), "summary": "Rove has no green deploy."})
         # An in-cluster GitHub write credential needs an explicit approval Decision.
-        self.assert_invalid("credential-custody",
-                            {**ex("credential-custody"), "custody": "store", "secret_ref": "sec-gh"})
+        self.assert_invalid(
+            "credential-custody",
+            {**ex("credential-custody"), "custody": "store", "secret_ref": "sec-gh"},
+        )
         # Grooming on a non-frontier model must stop, never complete.
         self.assert_invalid("grooming-pass", {**ex("grooming-pass", 1), "state": "completed"})
         # A bound binding carries no unbound reasons; an unbound one names at least one.
-        self.assert_invalid("execution-binding",
-                            {**ex("execution-binding"), "unbound_reasons": [{"code": "mirror_stale"}]})
-        self.assert_invalid("execution-binding", {**ex("execution-binding", 1), "unbound_reasons": []})
+        self.assert_invalid(
+            "execution-binding",
+            {**ex("execution-binding"), "unbound_reasons": [{"code": "mirror_stale"}]},
+        )
+        self.assert_invalid(
+            "execution-binding", {**ex("execution-binding", 1), "unbound_reasons": []}
+        )
         # Merge-gate review counts are scoped by regime.
         pol = ex("policy")
-        self.assert_invalid("policy", {**pol, "parameters": {"regime": "design_record", "review_count": 1}})
+        self.assert_invalid(
+            "policy", {**pol, "parameters": {"regime": "design_record", "review_count": 1}}
+        )
         # Revision rounds cap at four.
         self.assert_invalid("chain", {**ex("chain"), "revision_round": 5})
 

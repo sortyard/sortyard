@@ -1,0 +1,256 @@
+"""The field-check rule for console views, as one shared check (sy-console-view-delivery's review).
+
+Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json:
+one the schema declares directly or through any part of an "allOf". The check walks every message
+of the view's a2ui list that carries components (createSurface and updateComponents), not only
+the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
+data), and the row-relative selectors over a bound list (a Table's column keys and link fields, a
+Chart's x and y of each point). Every view test uses this one walker, so no two walkers disagree.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import pathlib
+from collections.abc import Iterator
+from typing import Any
+
+from sortyard.console.views import SPEC
+
+VIEWS_DIR = pathlib.Path(__file__).with_name("views")
+
+
+@functools.cache
+def _document(name: str) -> dict[str, Any]:
+    """A spec document by its file name under spec/ (openapi.json or a *.schema.json it
+    references), read when first needed (a checkout's: the check is run by its tests)."""
+    out: dict[str, Any] = json.loads((SPEC / name).read_text())
+    return out
+
+
+def _openapi() -> dict[str, Any]:
+    return _document("openapi.json")
+
+
+def _unescape(seg: str) -> str:
+    return seg.replace("~1", "/").replace("~0", "~")
+
+
+#: A schema node with the document it sits in, so a relative "$ref" resolves against that file.
+Node = tuple[dict[str, Any], str]
+
+
+def _ref_step(schema: dict[str, Any], doc: str) -> Node | None:
+    """The schema one "$ref" of this schema names: a fragment in the same document ("#/..."),
+    another spec document ("task.schema.json") or a fragment of one
+    ("common.schema.json#/$defs/id"); None when the schema has no "$ref"."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str):
+        return None
+    target, _, fragment = ref.partition("#")
+    if target:
+        doc = str(pathlib.PurePosixPath(doc).parent / target)
+    node: Any = _document(doc)
+    if fragment:
+        if not fragment.startswith("/"):
+            raise KeyError(f"{ref} is not a JSON Pointer reference")
+        for seg in fragment[1:].split("/"):
+            node = node[_unescape(seg)]
+    return node, doc
+
+
+def _deref(schema: dict[str, Any], doc: str = "openapi.json") -> Node:
+    """Follow "$ref" to the schema it names, through a chain of them."""
+    seen: set[tuple[int, str]] = set()
+    node: Node | None = (schema, doc)
+    while True:
+        assert node is not None
+        if (id(node[0]), node[1]) in seen:
+            raise KeyError(f"{node[0].get('$ref')} is a reference cycle")
+        seen.add((id(node[0]), node[1]))
+        nxt = _ref_step(*node)
+        if nxt is None:
+            return node
+        node = nxt
+
+
+def response_schema(operation_id: str) -> Node:
+    """The 200 application/json response schema of a GET operation in spec/openapi.json, with
+    the document it sits in."""
+    for item in _openapi()["paths"].values():
+        for op in item.values():
+            if isinstance(op, dict) and op.get("operationId") == operation_id:
+                schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+                return _deref(schema)
+    raise KeyError(f"no operation {operation_id}")
+
+
+def _parts(nodes: list[Node]) -> list[Node]:
+    """Every declaration that applies to a value these schemas describe: each schema itself, the
+    target of its "$ref" (its sibling keywords kept: OpenAPI 3.1 reads both), and every part of
+    its "allOf", at any depth, with the document each sits in. A value holds every part, so a
+    field any part declares is its field."""
+    out: list[Node] = []
+    todo = list(nodes)
+    while todo:
+        node = todo.pop(0)
+        if any(node[0] is seen for seen, _ in out):
+            continue
+        out.append(node)
+        target = _ref_step(*node)
+        if target is not None:
+            todo.append(target)
+        todo += [(part, node[1]) for part in node[0].get("allOf") or [] if isinstance(part, dict)]
+    return out
+
+
+def is_list(parts: list[Node]) -> bool:
+    """Whether a value these declarations describe is a list: any part says type array."""
+    for schema, _ in parts:
+        kind = schema.get("type")
+        if kind == "array" or (isinstance(kind, list) and "array" in kind):
+            return True
+    return False
+
+
+def declarations(node: Node, segments: list[str]) -> list[Node]:
+    """Every declaration of a path under a response, by its declared properties (array items by
+    index), every part of an "allOf" and the target and siblings of every "$ref" included, so two
+    parts declaring the same property each add their own child fields. A KeyError names a segment
+    the response does not declare. Every segment counts, an empty one ("/throughput//days")
+    included: it names a property called "", which no response declares."""
+    parts = _parts([node])
+    for raw in segments:
+        seg = _unescape(raw)
+        found: list[Node] = []
+        if is_list(parts):
+            if not seg.isdigit():
+                raise KeyError(f"{seg!r} is not an index of a list")
+            found = [(s["items"], d) for s, d in parts if isinstance(s.get("items"), dict)]
+            if not found:
+                raise KeyError(f"{seg!r} indexes a list whose items no part declares")
+            parts = _parts(found)
+            continue
+        declared: set[str] = set()
+        for part, part_doc in parts:
+            props = part.get("properties") or {}
+            declared |= set(props)
+            if seg in props and isinstance(props[seg], dict):
+                found.append((props[seg], part_doc))
+            # A map: its keys are the names propertyNames allows, each value additionalProperties.
+            values = part.get("additionalProperties")
+            names = (part.get("propertyNames") or {}).get("enum")
+            if isinstance(values, dict) and names is not None:
+                declared |= set(names)
+                if seg in names:
+                    found.append((values, part_doc))
+        if not found:
+            raise KeyError(f"{seg!r} is not a field of {sorted(declared)}")
+        parts = _parts(found)
+    return parts
+
+
+def field(node: Node, segments: list[str]) -> dict[str, Any]:
+    """The schema of a path under a response (its first declaration, "$ref" followed); see
+    declarations() for every part of it and the KeyError for an undeclared segment."""
+    first = declarations(node, segments)[0]
+    return _deref(*first)[0]
+
+
+def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, Any]]:
+    """Every {"@path": ...} at any depth of a component: (where it sits, the pointer)."""
+    if isinstance(value, dict):
+        if "@path" in value:
+            yield where, value["@path"]
+        for k, v in value.items():
+            if k != "@path":
+                yield from _path_bindings(v, f"{where}/{k}")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _path_bindings(v, f"{where}/{i}")
+
+
+def view_components(spec: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Every component of every message of a view spec that carries components (createSurface
+    and updateComponents), in order."""
+    for message in spec.get("a2ui", []):
+        if not isinstance(message, dict):
+            continue
+        for kind, body in message.items():
+            if kind != "version" and isinstance(body, dict):
+                yield from body.get("components") or []
+
+
+def unbound_values(spec: dict[str, Any]) -> list[str]:
+    """Every value the view spec shows that is not a field of its bound read's 200 response
+    schema, as "<component>/<where>: <path>: <why>". Empty when every shown value is a field."""
+    by_path = {b["path"]: b["operation"] for b in spec.get("bindings", [])}
+    problems: list[str] = []
+
+    def check(where: str, pointer: Any, extra: list[str] = ()) -> list[Node] | None:  # type: ignore[assignment]
+        if not isinstance(pointer, str) or not pointer.startswith("/"):
+            problems.append(f"{where}: {pointer!r}: not a data-model path")
+            return None
+        for bound, op in sorted(by_path.items(), key=lambda kv: -len(kv[0])):
+            if pointer == bound or pointer.startswith(bound + "/"):
+                # The pointer's own segments below the binding, empty ones kept (RFC 6901).
+                rest = pointer[len(bound) :]
+                segments = (rest.split("/")[1:] if rest else []) + list(extra)
+                try:
+                    return declarations(response_schema(op), segments)
+                except KeyError as e:
+                    shown = "/".join([pointer, *extra])
+                    problems.append(f"{where}: {shown}: {op}: {e.args[0]}")
+                    return None
+        problems.append(f"{where}: {pointer}: under no binding")
+        return None
+
+    def check_list(
+        where: str, pointer: Any, selectors: list[tuple[str, Any]], nested: bool = False
+    ) -> None:
+        rows = check(where, pointer)
+        if rows is None:
+            return
+        if not is_list(rows):
+            problems.append(f"{where}: {pointer}: is not a list")
+            return
+        for sel_where, sel in selectors:
+            key = str(sel)
+            if nested and "/" in key:
+                # A Table reads a key the row does not hold that has "/" in it as a nested field
+                # ("counts/queue": the row's counts object's queue), as the console's Table does.
+                held = len(problems)
+                if check(sel_where, pointer, ["0", key]) is None:
+                    del problems[held:]
+                    check(sel_where, pointer, ["0", *key.split("/")])
+                continue
+            check(sel_where, pointer, ["0", key])
+
+    for c in view_components(spec):
+        cid = c.get("id", "?")
+        for where, pointer in _path_bindings(c, cid):
+            check(where, pointer)
+        if c.get("component") == "Table" and isinstance(c.get("rows"), dict):
+            sels = [(f"{cid}/columns/{i}/key", col["key"]) for i, col in enumerate(c["columns"])]
+            sels += [
+                (f"{cid}/linkFields/{i}/field", f["field"])
+                for i, f in enumerate(c.get("linkFields", []))
+            ]
+            check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
+        elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):
+            sels = [(f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if axis in c]
+            check_list(f"{cid}/data", c["data"].get("@path"), sels)
+    return problems
+
+
+def check_bound_fields(spec: dict[str, Any]) -> None:
+    """Raise an AssertionError naming each component and path the field-check rule refuses."""
+    problems = unbound_values(spec)
+    if problems:
+        raise AssertionError("values not fields of their bound read:\n" + "\n".join(problems))
+
+
+def builtin_view_files() -> list[pathlib.Path]:
+    """Every built-in view file, so a view added later is checked without new test code."""
+    return sorted(VIEWS_DIR.glob("*.json"))

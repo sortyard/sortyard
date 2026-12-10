@@ -1,0 +1,62 @@
+{
+  "id": "requests",
+  "title": "Requests",
+  "spec": {
+    "route": "/requests/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "requests", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "requests",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "backlog_title", "backlog", "items_title", "items"]},
+            {"id": "title", "component": "Heading", "text": "Requests", "level": 1},
+            {"id": "backlog_title", "component": "Heading", "text": "Backlog", "level": 2},
+            {
+              "id": "backlog",
+              "component": "Table",
+              "rows": {"@path": "/backlog/items"},
+              "columns": [
+                {"key": "rank", "header": "Rank", "kind": "count"},
+                {"key": "id", "header": "Entry", "kind": "text"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"}
+              ],
+              "empty": "Nothing in this project's backlog"
+            },
+            {"id": "items_title", "component": "Heading", "text": "Items", "level": 2},
+            {
+              "id": "items",
+              "component": "Table",
+              "rows": {"@path": "/items/items"},
+              "columns": [
+                {"key": "id", "header": "Item", "kind": "link"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "entered_at", "header": "Entered", "kind": "age"}
+              ],
+              "route": "/items/{id}",
+              "linkFields": [{"name": "id", "field": "id"}],
+              "empty": "No items in this project"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/backlog",
+        "operation": "listBacklog",
+        "params": {"project_id": "{project_id}"},
+        "refresh_seconds": 30
+      },
+      {
+        "path": "/items",
+        "operation": "listItems",
+        "params": {"project_id": "{project_id}"},
+        "refresh_seconds": 30
+      }
+    ]
+  }
+}

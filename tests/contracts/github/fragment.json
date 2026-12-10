@@ -2765,6 +2765,247 @@
     "title": "GitHub app",
     "type": "object"
    },
+   "issue-comment": {
+    "properties": {
+     "author_association": {
+      "$ref": "#/components/schemas/author-association"
+     },
+     "body": {
+      "type": "string"
+     },
+     "body_html": {
+      "type": "string"
+     },
+     "body_text": {
+      "type": "string"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "html_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "issue_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "minimized": {
+      "$ref": "#/components/schemas/nullable-issue-comment-minimized"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "performed_via_github_app": {
+      "$ref": "#/components/schemas/nullable-integration"
+     },
+     "pin": {
+      "$ref": "#/components/schemas/nullable-pinned-issue-comment"
+     },
+     "reactions": {
+      "$ref": "#/components/schemas/reaction-rollup"
+     },
+     "updated_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "user": {
+      "$ref": "#/components/schemas/nullable-simple-user"
+     }
+    },
+    "required": [
+     "id",
+     "node_id",
+     "html_url",
+     "issue_url",
+     "user",
+     "url",
+     "created_at",
+     "updated_at"
+    ],
+    "title": "Issue Comment",
+    "type": "object"
+   },
+   "job": {
+    "properties": {
+     "check_run_url": {
+      "type": "string"
+     },
+     "completed_at": {
+      "format": "date-time",
+      "nullable": true,
+      "type": "string"
+     },
+     "conclusion": {
+      "enum": [
+       "success",
+       "failure",
+       "neutral",
+       "cancelled",
+       "skipped",
+       "timed_out",
+       "action_required"
+      ],
+      "nullable": true,
+      "type": "string"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "head_branch": {
+      "nullable": true,
+      "type": "string"
+     },
+     "head_sha": {
+      "type": "string"
+     },
+     "html_url": {
+      "nullable": true,
+      "type": "string"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "labels": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "name": {
+      "type": "string"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "run_attempt": {
+      "type": "integer"
+     },
+     "run_id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "run_url": {
+      "type": "string"
+     },
+     "runner_group_id": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "runner_group_name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "runner_id": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "runner_name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "started_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "status": {
+      "enum": [
+       "queued",
+       "in_progress",
+       "completed",
+       "waiting",
+       "requested",
+       "pending"
+      ],
+      "type": "string"
+     },
+     "steps": {
+      "items": {
+       "properties": {
+        "completed_at": {
+         "format": "date-time",
+         "nullable": true,
+         "type": "string"
+        },
+        "conclusion": {
+         "nullable": true,
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "number": {
+         "type": "integer"
+        },
+        "started_at": {
+         "format": "date-time",
+         "nullable": true,
+         "type": "string"
+        },
+        "status": {
+         "enum": [
+          "queued",
+          "in_progress",
+          "completed"
+         ],
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "status",
+        "conclusion",
+        "number"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "url": {
+      "type": "string"
+     },
+     "workflow_name": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "node_id",
+     "run_id",
+     "run_url",
+     "head_sha",
+     "workflow_name",
+     "head_branch",
+     "name",
+     "url",
+     "html_url",
+     "status",
+     "conclusion",
+     "started_at",
+     "completed_at",
+     "check_run_url",
+     "labels",
+     "runner_id",
+     "runner_name",
+     "runner_group_id",
+     "runner_group_name",
+     "created_at"
+    ],
+    "title": "Job",
+    "type": "object"
+   },
    "link": {
     "properties": {
      "href": {
@@ -3296,6 +3537,20 @@
     "title": "GitHub app",
     "type": "object"
    },
+   "nullable-issue-comment-minimized": {
+    "nullable": true,
+    "properties": {
+     "reason": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "required": [
+     "reason"
+    ],
+    "title": "Minimized Issue Comment",
+    "type": "object"
+   },
    "nullable-license-simple": {
     "nullable": true,
     "properties": {
@@ -3418,6 +3673,24 @@
      "updated_at"
     ],
     "title": "Milestone",
+    "type": "object"
+   },
+   "nullable-pinned-issue-comment": {
+    "nullable": true,
+    "properties": {
+     "pinned_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "pinned_by": {
+      "$ref": "#/components/schemas/nullable-simple-user"
+     }
+    },
+    "required": [
+     "pinned_at",
+     "pinned_by"
+    ],
+    "title": "Pinned Issue Comment",
     "type": "object"
    },
    "nullable-repository": {
@@ -5404,6 +5677,55 @@
     "title": "Pull Request Stack",
     "type": "object"
    },
+   "reaction-rollup": {
+    "properties": {
+     "+1": {
+      "type": "integer"
+     },
+     "-1": {
+      "type": "integer"
+     },
+     "confused": {
+      "type": "integer"
+     },
+     "eyes": {
+      "type": "integer"
+     },
+     "heart": {
+      "type": "integer"
+     },
+     "hooray": {
+      "type": "integer"
+     },
+     "laugh": {
+      "type": "integer"
+     },
+     "rocket": {
+      "type": "integer"
+     },
+     "total_count": {
+      "type": "integer"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     }
+    },
+    "required": [
+     "url",
+     "total_count",
+     "+1",
+     "-1",
+     "laugh",
+     "confused",
+     "heart",
+     "hooray",
+     "eyes",
+     "rocket"
+    ],
+    "title": "Reaction Rollup",
+    "type": "object"
+   },
    "referenced-workflow": {
     "properties": {
      "path": {
@@ -6814,6 +7136,17 @@
     }
    }
   },
+  "/installation/token": {
+   "delete": {
+    "operationId": "apps/revoke-installation-access-token",
+    "parameters": [],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "204": null
+    }
+   }
+  },
   "/repos/{owner}/{repo}": {
    "get": {
     "operationId": "repos/get",
@@ -6851,6 +7184,42 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/actions/jobs/{job_id}": {
+   "get": {
+    "operationId": "actions/get-job-for-workflow-run",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "job_id",
+      "schema": {
+       "format": "int64",
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/job"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs": {
    "get": {
     "operationId": "actions/download-job-logs-for-workflow-run",
@@ -6873,6 +7242,7 @@
       "in": "path",
       "name": "job_id",
       "schema": {
+       "format": "int64",
        "type": "integer"
       }
      }
@@ -7583,6 +7953,63 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/issues/{issue_number}/comments": {
+   "post": {
+    "operationId": "issues/create-comment",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "issue_number",
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": {
+     "properties": {
+      "body": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "body"
+     ],
+     "type": "object"
+    },
+    "requestBodyRequired": true,
+    "responses": {
+     "201": {
+      "$ref": "#/components/schemas/issue-comment"
+     },
+     "403": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "404": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "410": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/pulls": {
    "get": {
     "operationId": "pulls/list",
@@ -7810,6 +8237,68 @@
        }
       },
       "type": "object"
+     }
+    }
+   },
+   "patch": {
+    "operationId": "pulls/update",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "pull_number",
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": {
+     "properties": {
+      "base": {
+       "type": "string"
+      },
+      "body": {
+       "type": "string"
+      },
+      "maintainer_can_modify": {
+       "type": "boolean"
+      },
+      "state": {
+       "enum": [
+        "open",
+        "closed"
+       ],
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/pull-request"
+     },
+     "403": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
      }
     }
    }

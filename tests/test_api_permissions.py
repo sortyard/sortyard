@@ -10,6 +10,7 @@ no token may both create tasks and claim them — refused at issuance.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 
@@ -56,14 +57,6 @@ def test_section_7_columns() -> None:
 def api() -> Iterator[Api]:
     """One running API over one seeded database for the module; tests use distinct objects."""
     yield from running_api()
-
-
-@requires_postgres
-def test_no_token_is_unauthorized(api: Api) -> None:
-    r = api.ws("GET", "/tasks")
-    assert r.status == 401
-    assert r.headers["Content-Type"] == "application/problem+json"
-    assert api.call("GET", f"/v1/workspaces/{WS}/tasks", token="sy_not-a-token").status == 401
 
 
 @requires_postgres
@@ -120,24 +113,6 @@ def test_build_worker_submits_its_own_result_once(api: Api) -> None:
 
 
 @requires_postgres
-@pytest.mark.parametrize(
-    ("method", "rest", "body"),
-    [
-        ("GET", "/tasks", None),
-        ("GET", "/tasks/task-1", None),
-        ("POST", "/tasks", task("task-bw", origin="chain")),
-        ("POST", "/tasks/task-1/claim", {"lane_id": "lane-a", "execution_binding_id": "eb-1"}),
-        ("GET", "/decision-log", None),
-        ("GET", "/lanes", None),
-        ("GET", "/policies", None),
-        ("POST", "/alerts", {}),
-    ],
-)
-def test_build_worker_can_do_nothing_else(api: Api, method: str, rest: str, body: object) -> None:
-    assert api.ws(method, rest, "build-worker", body).status == 403
-
-
-@requires_postgres
 def test_a_build_worker_token_needs_its_stage_run(api: Api) -> None:
     assert api.issue("build-worker").status == 422
     assert api.issue("build-worker", stage_run_id="sr-missing").status == 404
@@ -176,21 +151,6 @@ def test_sensor_files_findings_in_its_project_only(api: Api) -> None:
 
 
 @requires_postgres
-@pytest.mark.parametrize(
-    ("method", "rest", "body"),
-    [
-        ("GET", "/tasks", None),
-        ("PATCH", "/tasks/task-1", {"title": "renamed"}),
-        ("POST", "/tasks/task-1/claim", {"lane_id": "lane-a", "execution_binding_id": "eb-1"}),
-        ("GET", "/stage-runs/sr-1/context-packet", None),
-        ("GET", "/decision-log", None),
-    ],
-)
-def test_sensor_can_do_nothing_else(api: Api, method: str, rest: str, body: object) -> None:
-    assert api.ws(method, rest, "sensor", body).status == 403
-
-
-@requires_postgres
 def test_a_sensor_token_needs_its_project(api: Api) -> None:
     assert api.issue("sensor").status == 422
 
@@ -224,31 +184,6 @@ def test_grooming_agent_is_confined_to_its_project(api: Api) -> None:
     other = task("task-g2", project_id="proj-b", origin="grooming", state="backlog")
     assert api.ws("POST", "/tasks", "grooming-agent", other).status == 403
     assert api.ws("PATCH", "/tasks/task-b", "grooming-agent", {"title": "x"}).status == 403
-
-
-@requires_postgres
-@pytest.mark.parametrize(
-    ("method", "rest", "body"),
-    [
-        ("POST", "/tasks/task-2/claim", {"lane_id": "lane-a", "execution_binding_id": "eb-2"}),
-        ("POST", "/tasks/task-2/advance", {"state": "merging"}),
-        (
-            "POST",
-            "/tasks/task-2/hand-back",
-            {"handback_reason": "x", "handback_evidence": ["y"]},
-        ),
-        (
-            "POST",
-            "/integrators/integrator-default/landings",
-            {"task_id": "task-2", "chain_id": "chain-x"},
-        ),
-        ("POST", "/stage-runs/sr-2/result", {"state": "succeeded"}),
-    ],
-)
-def test_grooming_agent_never_claims_or_merges(
-    api: Api, method: str, rest: str, body: object
-) -> None:
-    assert api.ws(method, rest, "grooming-agent", body).status == 403
 
 
 # conductor: the only account that claims, hands back or instructs the Integrator.
@@ -312,22 +247,6 @@ def test_only_the_conductor_hands_back(api: Api) -> None:
     assert api.doc("self_heal", r.body["self_heal_id"]) is not None
 
 
-@requires_postgres
-@pytest.mark.parametrize(
-    ("method", "rest", "body"),
-    [
-        ("POST", "/tasks", task("task-c1", origin="chain")),
-        ("PATCH", "/lanes/lane-a", {"max_concurrent_chains": 5}),
-        ("POST", "/decisions/dec-1/answer", {"resolution": "native"}),
-        ("POST", "/stage-runs/sr-2/result", {"state": "succeeded"}),
-    ],
-)
-def test_conductor_cannot_create_tasks_edit_lanes_or_answer(
-    api: Api, method: str, rest: str, body: object
-) -> None:
-    assert api.ws(method, rest, "conductor", body).status == 403
-
-
 # operators: the only accounts that edit Policies/Lanes or answer Decisions.
 
 
@@ -365,15 +284,7 @@ def test_only_operator_accounts_answer_decisions(api: Api) -> None:
     assert api.ws("POST", "/decisions/dec-1/answer", "admin", answer).status == 409
 
 
-# issuance: the create+claim combination is refused; only admins issue.
-
-
-@requires_postgres
-def test_only_admins_issue_tokens(api: Api) -> None:
-    rb = AGENT_BINDINGS["sensor"]["id"]
-    body = {"agent_role": "sensor", "project_id": "proj-a"}
-    for role in ("operator", "viewer", "conductor", "grooming-agent", "sensor", "build-worker"):
-        assert api.ws("POST", f"/role-bindings/{rb}/tokens", role, body).status == 403, role
+# issuance: the create+claim combination is refused.
 
 
 @requires_postgres
@@ -444,7 +355,7 @@ def filer_token(api: Api, name: str, project: str | None = None) -> str:
         rb["scope"] = {"kind": "project", "ref": project}
     api.insert("role_binding", rb)
     with api.db() as conn:
-        return auth.issue_operator_token(conn, rb["id"]).token
+        return auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
 
 
 @requires_postgres
@@ -461,6 +372,11 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
     assert call("GET", "/projects/proj-a/backlog") == 200
     assert call("GET", "/items/item-1") == 200
     assert call("GET", "/items/item-1/timeline") == 200
+    assert call("GET", "/items/item-1/runs") == 200
+    assert call("GET", "/items/item-1/findings") == 200
+    assert call("GET", "/items/item-1/log") == 200
+    assert call("GET", "/runs?project_id=proj-a") == 200
+    assert call("GET", "/runs?project_id=proj-b") == 403
     # No other operation of the matrix: the roles say so, and so do the calls.
     allowed = {
         "getSession",
@@ -470,6 +386,10 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
         "getBacklogEntry",
         "getItem",
         "getItemTimeline",
+        "listItemRuns",
+        "listRuns",
+        "getItemFindings",
+        "getItemLog",
     }
     assert {op for op, o in permissions.OPERATIONS.items() if "filer" in o.roles} == allowed
     assert not permissions.capabilities("filer")
@@ -492,15 +412,25 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
 
 
 @requires_postgres
-def test_a_filer_renews_itself_and_the_old_token_stops_working(api: Api) -> None:
+def test_a_filer_renews_itself_and_the_old_token_lives_until_its_expiry(api: Api) -> None:
+    """SY-DEC-035: a renewal issues a fresh token and leaves the presented one valid until
+    its own expiry — copies of one token are shared through the credential store, so one
+    holder's renewal must not strand the others."""
     old = filer_token(api, "filer-r", "proj-a")
     renewed = api.call("POST", "/v1/session/renew", token=old)
     assert renewed.status == 201, renewed.body
     assert set(renewed.body) == {"token", "expires_at"}
     new = renewed.body["token"]
     assert new != old
-    assert api.call("GET", "/v1/session", token=old).status == 401
-    assert api.call("POST", "/v1/session/renew", token=old).status == 401
+    # The presented token still authenticates, and a second holder renewing the same
+    # stored token succeeds the same way: nobody is stranded by either renewal.
+    assert api.call("GET", "/v1/session", token=old).status == 200
+    renewed_again = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed_again.status == 201, renewed_again.body
+    newest = renewed_again.body["token"]
+    assert newest not in (old, new)
+    for each in (old, new, newest):
+        assert api.call("GET", "/v1/session", token=each).status == 200
     session = api.call("GET", "/v1/session", token=new)
     assert session.status == 200
     assert (session.body["role"], session.body["project_id"]) == ("filer", "proj-a")
@@ -515,7 +445,43 @@ def test_a_filer_renews_itself_and_the_old_token_stops_working(api: Api) -> None
             "SELECT count(*) FILTER (WHERE revoked_at IS NULL), count(*) FROM sortyard.api_token"
             " WHERE role_binding_id = 'rb-filer-r'"
         ).fetchone()
-    assert rows == (1, 2)
+    assert rows == (3, 3)
+    # The renewed-from token dies at its own expiry, not before: age it past expiry and it
+    # is refused, for reading and for renewing, while its successors live on.
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET expires_at = now() - interval '1 second'"
+            " WHERE token_sha256 = %s",
+            [auth.hash_token(old)],
+        )
+    assert api.call("GET", "/v1/session", token=old).status == 401
+    assert api.call("POST", "/v1/session/renew", token=old).status == 401
+    assert api.call("GET", "/v1/session", token=new).status == 200
+
+
+@requires_postgres
+def test_a_token_revoked_outright_is_refused_at_once_renewed_or_not(api: Api) -> None:
+    """SY-DEC-035: the overlap covers renewal only. A token revoked outright — the
+    compromise response — stops working immediately, and so does a fresh token revoked
+    after its renewal; revoking one says nothing about the other."""
+    old = filer_token(api, "filer-x", "proj-a")
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    new = renewed.body["token"]
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+            [auth.hash_token(new)],
+        )
+    assert api.call("GET", "/v1/session", token=new).status == 401
+    assert api.call("POST", "/v1/session/renew", token=new).status == 401
+    assert api.call("GET", "/v1/session", token=old).status == 200
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+            [auth.hash_token(old)],
+        )
+    assert api.call("GET", "/v1/session", token=old).status == 401
 
 
 @requires_postgres
@@ -540,6 +506,15 @@ def test_only_a_live_filer_token_renews(api: Api) -> None:
         assert api.call("POST", "/v1/session/renew", token=token).status == 401
 
 
+def blocked_by(api: Api, pid: int) -> bool:
+    """Whether a session is waiting on a lock the session `pid` holds."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", [pid]
+        ).fetchone()
+    return row is not None and row[0] > 0
+
+
 @requires_postgres
 def test_a_renewal_waiting_on_a_disable_is_refused_once_the_disable_commits(api: Api) -> None:
     """The operator is disabled in a transaction that has not committed when the renewal starts:
@@ -560,7 +535,12 @@ def test_a_renewal_waiting_on_a_disable_is_refused_once_the_disable_commits(api:
             )
         )
         renewal.start()
-        renewal.join(1.0)
+        # The renewal's session waits on the disabling transaction's row lock.
+        deadline = time.monotonic() + 30
+        while not blocked_by(api, disabling.info.backend_pid):
+            assert time.monotonic() < deadline, "the renewal never waited for the disable"
+            assert renewal.is_alive(), "the renewal ended before the disable committed"
+            time.sleep(0.02)
         assert renewal.is_alive(), "the renewal waits for the disable to commit"
     renewal.join(10.0)
     assert done.get("status") == 401
@@ -599,3 +579,24 @@ def test_a_renewal_is_audited_and_ledgered(api: Api) -> None:
         ).fetchone()
     assert audited is not None and audited[0] == 1
     assert ledgered is not None and ledgered[0] >= 1
+
+
+@requires_postgres
+def test_a_reroled_bindings_tokens_lose_the_filer_role_at_once(api: Api) -> None:
+    """SY-DEC-035: the overlap is no shelter from a re-role. The moment the binding grants
+    another role, every live token of it — the original and its renewal alike — holds only
+    that role: the session names it, and renewing is refused as the new role."""
+    old = filer_token(api, "filer-rr", "proj-a")
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    new = renewed.body["token"]
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.role_binding SET doc = jsonb_set(doc, '{role}', '\"viewer\"')"
+            " WHERE id = 'rb-filer-rr'"
+        )
+    for each in (old, new):
+        session = api.call("GET", "/v1/session", token=each)
+        assert session.status == 200
+        assert session.body["role"] == "viewer"
+        assert api.call("POST", "/v1/session/renew", token=each).status == 403

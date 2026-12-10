@@ -13,28 +13,66 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+import urllib.parse
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from psycopg import sql
+from psycopg import IsolationLevel, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import models
+from sortyard import definitions, models, principals, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, ledger
-from sortyard.kernel.capabilities import Lane
-from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.kernel import admission, asks, ledger, scheduler, states
+from sortyard.kernel import policy as policies
+from sortyard.kernel import scope as scopes
+from sortyard.kernel.capabilities import Lane, branch_name
+from sortyard.kernel.item import (
+    INPUT_SIGNAL,
+    ITEM_WORKFLOW,
+    NEED,
+    NEW_HEAD,
+    NO_PROGRESS,
+    PERSON_OWNER,
+    RECHECK,
+    workflow_id,
+)
+from sortyard.kernel.preflight import CAPACITY_NEED
+from sortyard.kernel.states import (
+    UNKNOWN_NEED,
+    StateTable,
+    merged_states,
+    shipped,
+    with_checking_limit,
+    with_history_limit,
+)
+from sortyard.kernel.store import (
+    LOG_PAGE,
+    inputs_ready,
+    latest_input,
+    log_dispatch,
+    longest_check,
+    merged_of,
+    open_stay_keys,
+    pins_ready,
+    read_log,
+    scope_of,
+    scope_ready,
+    stay_log,
+)
 from sortyard.models import schema
-from sortyard.secrets import CredentialStore
+from sortyard.secrets import CredentialStore, slots
+from sortyard.telemetry import item_trace_id
 
 SignalItem = Callable[[str, str, Any], None]
 
@@ -42,17 +80,14 @@ SignalItem = Callable[[str, str, Any], None]
 @dataclass(frozen=True)
 class Kernel:
     """What admission needs beyond the database: the lanes this deployment runs, and how to
-    start an item's workflow (tenant, item, risk tier). `start_item` raises `ValueError` when
-    the item's workflow was started before."""
+    start an item's workflow (tenant, item, risk tier, the state table it runs on for its
+    life). `start_item` raises `ValueError` when the item's workflow was started before."""
 
     lanes: Mapping[str, Lane]
-    start_item: Callable[[str, str, str], None]
-    #: A lane's own start, for a lane whose items run on a table of its own (its check-limit);
-    #: it takes the same arguments as `start_item`, which serves every lane not named here.
-    lane_starts: Mapping[str, Callable[[str, str, str], None]] = field(default_factory=dict)
-
-    def start_for(self, lane: str) -> Callable[[str, str, str], None]:
-        return self.lane_starts.get(lane, self.start_item)
+    start_item: Callable[[str, str, str, StateTable], None]
+    #: Opens a connection of its own, to commit an item's pin before its start; None: the
+    #: pin is not kept (a retry after a lost start then resolves again).
+    connect: Callable[[], Conn] | None = None
 
 
 @dataclass
@@ -72,6 +107,15 @@ class Request:
     #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
     #: service runs without one.
     credentials: CredentialAccess | None = None
+    #: Run in order once the handler's transaction has committed (the router does): what must
+    #: not be seen before what the handler wrote is (a workflow signal after an input version).
+    after_commit: list[Callable[[], None]] = field(default_factory=list)
+    #: Opens another connection to the database, for what must commit before the request's
+    #: own transaction does (a shared credential's ownership, before its value is written).
+    connect: Callable[[], Conn] | None = None
+    #: The query parameters given with an empty value (`claims=`), which `query` leaves out: a
+    #: handler that must tell an empty value from an omitted one reads it here.
+    blank: frozenset[str] = frozenset()
 
     @property
     def actor(self) -> Doc:
@@ -131,8 +175,7 @@ def validate(model: type[models.Model], doc: Any, workspace_id: str) -> Doc:
     if violations:
         raise unprocessable("; ".join(violations), "schema")
     for key in ("id", "workspace_id"):
-        if not re.match(store.ID_PATTERN, str(doc.get(key, ""))):
-            raise unprocessable(f"{key} is not a valid id")
+        store.check_id(doc.get(key, ""), f"{key} is not a valid id")
     if doc["workspace_id"] != workspace_id:
         raise unprocessable("workspace_id must be the workspace in the path", "wrong_workspace")
     return decoded.to_dict()
@@ -1205,6 +1248,256 @@ def get_project_queue(req: Request) -> Reply:
     return Reply(200, {"items": ledger.queue(req.conn, req.workspace_id, project_id)})
 
 
+@handles("listProjectAsks")
+def list_project_asks(req: Request) -> Reply:
+    """A project's open asks, ranked by how many items wait on each (SY-DEC-040, P4)."""
+    project_id = req.params["project_id"]
+    in_project_scope(req.principal, project_id)
+    found = asks.open_asks(req.conn, req.workspace_id, project_id)
+    # An ask with a cause of its own (a withdrawn blocker) asks no question of the item's table:
+    # it is answered by relinking the item (amendItem, or a replacement) or withdrawing it.
+    questions = ask_questions(req, [ask["item_id"] for ask in found if ask["cause"] is None])
+    own: Doc = {"answers": []}
+    return Reply(
+        200,
+        {"asks": [{**ask, **questions.get(ask["item_id"], own)} for ask in found]},
+    )
+
+
+#: The pickup preview's reason codes, one per queued item (getPickupPreview).
+ELIGIBLE, HELD_DEPENDENCY, HELD_ENDED_BLOCKER, LANE_FULL, LANE_NOT_RUN = (
+    "eligible",
+    "held-dependency",
+    "held-ended-blocker",
+    "lane-full",
+    "lane-not-run",
+)
+#: How many next claims the pickup preview gives by default, and at most.
+PREVIEW_CLAIMS, PREVIEW_CLAIMS_MAX = 10, 50
+
+# A project's queued items that hold no grant: the items the scheduler reads as queued, an
+# admitted item with no state yet within its window included. Shown in the project queue's
+# order (`sortyard.kernel.ledger.queue`, link order).
+_PREVIEW_QUEUE = (
+    "SELECT i.id, i.title, s.lane, i.state FROM sortyard.item AS i"
+    " JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " WHERE i.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR s.lane = %s)"
+    "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > now() - %s)"
+    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
+    "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+    " ORDER BY i.position"
+)
+
+# A project's items holding a slot that have not ended (an ended item's slot is free).
+_PREVIEW_SLOTS = (
+    "SELECT i.id, i.title, g.lane, i.state, i.state_kind, g.granted_at"
+    " FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
+    " WHERE g.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR g.lane = %s)"
+    "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+    " ORDER BY g.granted_at, i.position"
+)
+
+
+def _preview_blockers(
+    conn: Conn, workspace_id: str, items: list[str]
+) -> dict[str, list[tuple[str, bool, bool]]]:
+    """By item: its blockers that are not merged, each (id, ended, in the item's project)."""
+    if not items:
+        return {}
+    rows = conn.execute(
+        "SELECT l.item_id, l.blocked_by, b.state_kind = 'terminal' AS ended,"
+        "       b.project_id = i.project_id AS here"
+        " FROM sortyard.item_link AS l"
+        " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (l.workspace_id, l.item_id)"
+        " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+        " LEFT JOIN sortyard.item_spec AS bs"
+        "   ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+        " WHERE l.workspace_id = %s AND l.item_id = ANY(%s)"
+        f"  AND NOT COALESCE(b.state = ANY({merged_of('bs', pins_ready(conn))}), false)"
+        " ORDER BY l.item_id, l.blocked_by",
+        (workspace_id, items, states.merged_states()),
+    ).fetchall()
+    found: dict[str, list[tuple[str, bool, bool]]] = {}
+    for item, blocker, ended, here in rows:
+        found.setdefault(item, []).append((blocker, bool(ended), bool(here)))
+    return found
+
+
+@contextmanager
+def _snapshot(req: Request) -> Iterator[Conn]:
+    """A read-only connection whose reads all see one snapshot of the database (REPEATABLE
+    READ): the request's own transaction is READ COMMITTED and already begun, so a grant
+    committed between two of its reads would show an item both queued and holding a slot."""
+    if req.connect is None:
+        raise ApiError(503, "Service Unavailable", "database unavailable", "database")
+    with req.connect() as conn:
+        before = conn.isolation_level, conn.read_only
+        conn.isolation_level, conn.read_only = IsolationLevel.REPEATABLE_READ, True
+        try:
+            with conn.transaction():
+                yield conn
+        finally:
+            conn.isolation_level, conn.read_only = before
+
+
+def _preview_query(req: Request) -> tuple[str, str | None, int]:
+    """getPickupPreview's parameters (project, lane or None, claims), or 400: an empty value
+    is malformed, never taken for an omitted one."""
+    for name in ("project_id", "lane_id", "claims"):
+        if name in req.blank:
+            raise store.bad_request(f"{name} may not be empty")
+    project_id = req.query.get("project_id")
+    if project_id is None:
+        raise store.bad_request("project_id is required")
+    if not store.is_id(project_id):
+        raise store.bad_request("project_id is not an identifier")
+    raw = req.query.get("claims", str(PREVIEW_CLAIMS))
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= PREVIEW_CLAIMS_MAX:
+        raise store.bad_request(f"claims is an integer from 1 to {PREVIEW_CLAIMS_MAX}")
+    return project_id, req.query.get("lane_id"), int(raw)
+
+
+@handles("getPickupPreview")
+def get_pickup_preview(req: Request) -> Reply:
+    """What the scheduler will grant next in a project, and why each queued item waits (I96,
+    DESIGN section 6 view 2). A read of the kernel's own records (the queue, the slot grants and
+    the lanes this deployment runs), all from one snapshot, through the scheduler's own order
+    (`sortyard.kernel.scheduler.ranking` per lane, `grant_order` across lanes for the open
+    stays the scheduler owns, as the observer's passes ask: an item with no open stay yet keeps
+    its place in its lane's ranking but asks nothing); it writes nothing. Another project's
+    items are never shown: a blocker there is counted in its item's reason, not named, and its
+    items holding or taking a lane's slots count in that lane's free slots only (a lane's
+    `held` counts this project's holders alone)."""
+    project_id, lane_id, claims = _preview_query(req)
+    in_project_scope(req.principal, project_id)
+    lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
+    if lane_id is not None and lane_id not in lanes:
+        raise not_found("lane", lane_id)
+    window = scheduler.FIRST_RECORD_WINDOW
+    merged = states.merged_states()
+    with _snapshot(req) as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            computed_at = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
+            queued = cursor.execute(
+                _PREVIEW_QUEUE, (req.workspace_id, project_id, lane_id, lane_id, window)
+            ).fetchall()
+            holders = cursor.execute(
+                _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
+            ).fetchall()
+        # Who asks the scheduler: the observer's passes ask for every open stay the scheduler
+        # owns, oldest first. An item admitted moments ago whose workflow has not yet recorded
+        # a state keeps its place in its lane's ranking, but asks nothing until it records its
+        # open stay, so nothing is granted to it before then. Ids alone are read (R7).
+        stays = open_stay_keys(conn, scheduler.SCHEDULER_OWNER)
+        # The project queue's own order (link order: a blocker before what it blocks).
+        place = {
+            row["id"]: n for n, row in enumerate(ledger.queue(conn, req.workspace_id, project_id))
+        }
+        queued.sort(key=lambda row: place.get(row["id"], len(place)))
+        lane_names: set[str] = {str(row["lane"]) for row in [*queued, *holders]}
+        if lane_id is not None:
+            lane_names.add(lane_id)
+        shown = sorted(lane_names & set(lanes))
+        free: dict[str, int] = {}
+        ranked: dict[str, list[scheduler.Key]] = {}
+        for name in shown:
+            free[name] = scheduler.free_slots(conn, lanes[name])
+            ranked[name] = [
+                (tenant, item)
+                for tenant, item, _, _ in scheduler.ranking(conn, lanes[name], merged)
+            ]
+        blockers = _preview_blockers(conn, req.workspace_id, [row["id"] for row in queued])
+    # The order the observer's passes get slots granted, every lane shown together: they ask
+    # for the open stays (`stays`), and the scheduler grants from each lane's ranking.
+    order = scheduler.grant_order(ranked, stays)
+    queue: list[Doc] = []
+    for position, row in enumerate(queued):
+        waits = blockers.get(row["id"], [])
+        ended = [b for b in waits if b[1]]
+        if ended:
+            reason, named = HELD_ENDED_BLOCKER, ended
+        elif waits:
+            reason, named = HELD_DEPENDENCY, waits
+        elif row["lane"] not in lanes:
+            reason, named = LANE_NOT_RUN, []
+        elif free[row["lane"]] > 0:
+            reason, named = ELIGIBLE, []
+        else:
+            reason, named = LANE_FULL, []  # every slot of its lane is held
+        queue.append(
+            {
+                "item_id": row["id"],
+                "title": row["title"],
+                "lane": row["lane"],
+                "state": row["state"],
+                "position": position,
+                "reason": reason,
+                "blockers": [b[0] for b in named if b[2]],
+            }
+        )
+    eligible = {doc["item_id"]: doc["lane"] for doc in queue if doc["reason"] == ELIGIBLE}
+    next_claims = [
+        {"item_id": item, "lane": eligible[item]}
+        for tenant, item in order
+        if tenant == req.workspace_id and item in eligible
+    ]
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "lane_id": lane_id,
+            "computed_at": computed_at.isoformat(),
+            "lanes": [
+                {
+                    "lane": name,
+                    "slots": lanes[name].slots,
+                    "free": free[name],
+                    "held": sum(1 for row in holders if row["lane"] == name),
+                }
+                for name in shown
+            ],
+            "queue": queue,
+            "slots": [
+                {
+                    "item_id": row["id"],
+                    "title": row["title"],
+                    "lane": row["lane"],
+                    "state": row["state"],
+                    "state_kind": row["state_kind"],
+                    "granted_at": row["granted_at"].isoformat(),
+                }
+                for row in holders
+            ],
+            "next_claims": next_claims[:claims],
+        },
+    )
+
+
+def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
+    """By item: the cause of the question it asks a person and the answers that fit it (D3,
+    as getItem's `question`), or a null cause and no answers where its table lists none or no
+    question is open (an ended item whose cleanup was refused)."""
+    held: dict[str, Doc] = {item: {"cause": None, "answers": []} for item in item_ids}
+    if not item_ids or not pins_ready(req.conn):
+        return held
+    rows = req.conn.execute(
+        "SELECT i.id, r.detail, p.table_record FROM sortyard.item AS i"
+        " JOIN sortyard.item_pin AS p ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+        " LEFT JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = ANY(%s)",
+        (req.workspace_id, list(item_ids)),
+    ).fetchall()
+    for item, detail, table in rows:
+        if open_question(detail) is None:
+            continue
+        question = question_answers(table, detail)
+        if question is not None:
+            held[item] = question
+    return held
+
+
 #: The kinds of state an item can be in (sortyard.kernel.states.State.kind).
 STATE_KINDS = ("queue", "work", "need", "decision", "terminal")
 
@@ -1270,6 +1563,165 @@ def list_item_projects(req: Request) -> Reply:
     )
 
 
+# --- item throughput (owner intent I96): computed on each call, never stored ---------------
+#
+# One project's item_run rows, read whole on every call: per UTC day of the window the items
+# merged and withdrawn and the escalations entered, with the hours from admission to merge of
+# that day's merges; the hours spent per state over the window; and, now, the oldest open item
+# of each state kind. Nothing here is cached or written.
+
+#: An escalation is a stay entered in a state a person owns (the shipped table's escalated).
+ESCALATION_OWNER = PERSON_OWNER
+
+# The whole response is read by one statement, so by one snapshot of the ledger, and everything
+# in it is cut off at one instant, `now` (the response's computed_at): a stay entered after it is
+# not counted, and a stay left after it is still open. A merge is a stay entered in one of the
+# item's merged states (its pinned table's when items pin them, else the image's, as the
+# scheduler and the asks read them); a withdrawal is any other terminal stay (an item that ends
+# without merging, whatever its table names that state). Elapsed time is taken between
+# timestamptz values in SQL, so it never depends on the session's time zone.
+_THROUGHPUT = (
+    "WITH r AS ("
+    "  SELECT r.*, {merged} AS merged_states"
+    "  FROM sortyard.item_run AS r"
+    "  JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    "  {spec_join}"
+    "  WHERE r.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "    AND r.entered_at <= %(now)s"
+    ")"
+    " SELECT 'entry' AS part, r.item_id, r.state, r.state_kind, r.entered_at AS at,"
+    "   r.state = ANY(r.merged_states) AS merged, r.owner = %(person)s AS escalation,"
+    "   extract(epoch FROM r.entered_at - coalesce(f.entered_at, r.entered_at))::float8 AS seconds"
+    " FROM r LEFT JOIN sortyard.item_run AS f"
+    "   ON (f.workspace_id, f.item_id, f.sequence) = (r.workspace_id, r.item_id, 1)"
+    " WHERE r.entered_at >= %(start)s"
+    "   AND (r.state_kind = 'terminal' OR r.state = ANY(r.merged_states) OR r.owner = %(person)s)"
+    " UNION ALL"
+    " SELECT 'stay', NULL, r.state, NULL, NULL, NULL, NULL, sum(extract(epoch FROM"
+    "   least(coalesce(r.left_at, %(now)s), %(now)s) - greatest(r.entered_at, %(start)s)"
+    " ))::float8"
+    " FROM r WHERE r.state_kind <> 'terminal' AND coalesce(r.left_at, %(now)s) > %(start)s"
+    " GROUP BY r.state"
+    " UNION ALL"
+    " SELECT * FROM (SELECT DISTINCT ON (r.state_kind) 'oldest', r.item_id, r.state,"
+    "   r.state_kind, r.entered_at, NULL::boolean, NULL::boolean,"
+    "   extract(epoch FROM %(now)s - r.entered_at)::float8"
+    "   FROM r WHERE r.state_kind <> 'terminal' AND (r.left_at IS NULL OR r.left_at > %(now)s)"
+    "   ORDER BY r.state_kind, r.entered_at, r.item_id) AS o"
+)
+
+
+def _throughput_query(pinned: bool) -> str:
+    """The throughput statement; the merged states are the item's pinned ones when items pin
+    them, else the image's."""
+    if pinned:
+        return _THROUGHPUT.format(
+            merged="COALESCE(s.merged_states, %(merged)s)",
+            spec_join="LEFT JOIN sortyard.item_spec AS s"
+            " ON (s.workspace_id, s.item_id) = (r.workspace_id, r.item_id)",
+        )
+    return _THROUGHPUT.format(merged="%(merged)s::text[]", spec_join="")
+
+
+def _hours(seconds: float) -> float:
+    return round(seconds / 3600, 4)
+
+
+def nearest_rank(values: Sequence[float], percent: int) -> float:
+    """The nearest-rank percentile: the smallest value with at least `percent`% of the values
+    at or below it (rank ceil(percent/100 * n), from 1)."""
+    ordered = sorted(values)
+    rank = max(1, -(-percent * len(ordered) // 100))
+    return ordered[rank - 1]
+
+
+def median(values: Sequence[float]) -> float:
+    """The middle value; with an even count, the mean of the two middle values."""
+    ordered, half = sorted(values), len(values) // 2
+    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+@handles("getItemThroughput")
+def get_item_throughput(req: Request) -> Reply:
+    """How a project's items moved over the last `days` UTC days (today included), computed
+    from its sortyard.item_run rows on this call."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    raw = req.query.get("days", "7")
+    if not WHOLE.fullmatch(raw) or not 1 <= int(raw) <= 90:
+        raise store.bad_request("days is a whole number from 1 to 90")
+    days = int(raw)
+    (now,) = req.conn.execute("SELECT now()").fetchone()  # type: ignore[misc]
+    now = now.astimezone(UTC)
+    first = now.date() - timedelta(days=days - 1)
+    start = datetime(first.year, first.month, first.day, tzinfo=UTC)
+    args = {
+        "ws": req.workspace_id,
+        "project": project_id,
+        "start": start,
+        "now": now,
+        "merged": merged_states(),
+        "person": ESCALATION_OWNER,
+    }
+    dates = [first + timedelta(days=n) for n in range(days)]
+    counts = {d: {"merged": 0, "withdrawn": 0, "escalations": 0} for d in dates}
+    to_merge: dict[Any, list[float]] = {d: [] for d in dates}
+    state_hours: dict[str, float] = {}
+    oldest: dict[str, dict[str, Any]] = {}
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_throughput_query(pins_ready(req.conn)), args).fetchall()
+    for row in rows:
+        if row["part"] == "stay":
+            state_hours[row["state"]] = _hours(row["seconds"])
+        elif row["part"] == "oldest":
+            oldest[row["state_kind"]] = {
+                "item_id": row["item_id"],
+                "state": row["state"],
+                "entered_at": row["at"].astimezone(UTC).isoformat(),
+                "age_seconds": int(row["seconds"]),
+            }
+        else:
+            day = row["at"].astimezone(UTC).date()
+            if row["merged"]:
+                counts[day]["merged"] += 1
+                to_merge[day].append(row["seconds"] / 3600)
+            elif row["state_kind"] == "terminal":
+                counts[day]["withdrawn"] += 1
+            if row["escalation"]:
+                counts[day]["escalations"] += 1
+    daily = [
+        {
+            "date": d.isoformat(),
+            **counts[d],
+            "merge_hours_median": round(median(to_merge[d]), 4) if to_merge[d] else None,
+            "merge_hours_p90": round(nearest_rank(to_merge[d], 90), 4) if to_merge[d] else None,
+        }
+        for d in dates
+    ]
+    # The window's figures are over every merge in it, never a combination of daily ones.
+    merges = [hours for d in dates for hours in to_merge[d]]
+    window = {
+        "merged": len(merges),
+        "merge_hours_median": round(median(merges), 4) if merges else None,
+        "merge_hours_p90": round(nearest_rank(merges, 90), 4) if merges else None,
+    }
+    return Reply(
+        200,
+        {
+            "project_id": project_id,
+            "days": days,
+            "window_start": start.isoformat(),
+            "computed_at": now.isoformat(),
+            "window": window,
+            "daily": daily,
+            "hours_by_state": dict(sorted(state_hours.items())),
+            "oldest_open": dict(sorted(oldest.items())),
+        },
+    )
+
+
 def load_item(req: Request) -> str:
     """The item this request names, checked to exist in the workspace and the caller's scope."""
     item_id = req.params["item_id"]
@@ -1286,12 +1738,752 @@ def load_item(req: Request) -> str:
 @handles("getItemTimeline")
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
-    return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+    pinned = (
+        req.conn.execute(
+            "SELECT definitions FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+            (req.workspace_id, item_id),
+        ).fetchone()
+        if pins_ready(req.conn)
+        else None
+    )
+    return Reply(
+        200,
+        {
+            "items": [
+                _served(e) for e in ledger.timeline(req.conn, req.workspace_id, item_id) or []
+            ],
+            "definitions": pinned[0] if pinned is not None else None,
+        },
+    )
+
+
+#: A whole-number query parameter: ASCII decimal digits, at most nine.
+WHOLE = re.compile(r"[0-9]{1,9}")
+
+
+def _whole(req: Request, name: str, low: int) -> int | None:
+    """The query parameter `name` as a whole number of at least `low`; None when absent."""
+    raw = req.query.get(name)
+    if raw is None:
+        return None
+    if not WHOLE.fullmatch(raw) or int(raw) < low:
+        raise store.bad_request(f"{name} is a whole number from {low}, in decimal digits")
+    return int(raw)
+
+
+def log_path(workspace: str, item: str, dispatch: int) -> str:
+    """Where getItemLog serves the log of one dispatch of an item."""
+    ws, it = urllib.parse.quote(workspace, safe=""), urllib.parse.quote(item, safe="")
+    return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
+
+
+@handles("getItemLog")
+def get_item_log(req: Request) -> Reply:
+    """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
+    their containers printed, as the kernel kept it. `dispatch` defaults to the item's open
+    worker stay's, else its latest that has a log; `after` is the last line read. The text is
+    served as it is stored: masked once, as it was written, with the one redaction (S1) every
+    item read uses."""
+    item_id = load_item(req)
+    after = _whole(req, "after", 0) or 0
+    dispatch = _whole(req, "dispatch", 1)
+    if dispatch is None:
+        dispatch = log_dispatch(req.conn, req.workspace_id, item_id)
+    read = (
+        read_log(req.conn, req.workspace_id, item_id, dispatch, after, LOG_PAGE)
+        if dispatch is not None
+        else None
+    )
+    lines = [{**line, "at": line["at"].isoformat()} for line in (read.lines if read else [])]
+    return Reply(
+        200,
+        {
+            "item_id": item_id,
+            "dispatch": dispatch,
+            "lines": lines,
+            "next": lines[-1]["seq"] if lines else after,
+            "complete": bool(read and read.complete),
+            "incomplete": bool(read and read.incomplete),
+            # The item's trace (I123, traces): kept on the dispatch's log row, so a log whose
+            # pod was gone before its first line still names it; else derived as getItem's.
+            "trace_id": (read.trace_id if read and read.trace_id else None)
+            or item_trace_id(req.workspace_id, item_id),
+        },
+    )
+
+
+# Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
+# stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
+# stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
+# pattern recognises, so it is never returned (`_shown`), nor is the prose a worker wrote having
+# read it (a stuck `reason`, a finding's key and `text`, a verify report's values in any other
+# shape than the worker's); a finding is shown as its blocking kind, and a stay's `finding` where
+# the CI adapter wrote it, with the failed checks' names where they are configured ones
+# (`_named`). Credential-shaped text left in the other strings is masked as well (`_masked`).
+_ITEM_RUNS = (
+    "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+MASK = redaction.MASK
+_masked = redaction.masked
+
+
+# Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
+# stuck fixer's `reason`, here and in a fix history's rounds), or the free-form message GitHub
+# gave refusing a merge (a merging stay's `refusals.said`, wherever the stay's detail is kept):
+# withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
+# reviewer runs the branch's code, so what either writes can repeat any credential those
+# printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
+# required check or the branch's code put in it. The raw logs a decision or a red-on-base wait
+# carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
+# withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
+PRINTED = frozenset(
+    {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
+)
+# Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
+# `recorded` ones a verify round answers, those outside the item's scope a review noticed (plan
+# item X1: a full review's `noticed`, a verify report's `outside`)): each is shown as its `kind`
+# only, and only where that is one that blocks (sortyard.services.worker.BLOCKING); its `key`
+# and `text`, like anything else the reviewer wrote into it, are withheld, as is the `finding`
+# that names one of them, and whatever such a key holds that is not a list.
+FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside"})
+BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
+# A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
+# checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
+# key, or text a service or worker returned, and is withheld.
+NO_RUN = re.compile(r"no check run started for head [0-9a-f]{40}(?:[0-9a-f]{24})?")
+FINDING_WITHHELD = "withheld (not a form the CI adapter writes)"
+# A need (G3: a worker's missing-dependency, the needs a planning stage asks about) is shown
+# only as a name; anything else a worker could have put there is withheld.
+NEEDS = frozenset({"need", "needs"})
+NEED_WITHHELD = "withheld (not a need's name)"
+# What a verify report counts, copied from the worker's termination message as it came: shown
+# only in the shapes the worker gives them, `fixed` one "0" or "1" per recorded finding and the
+# others whole numbers; any other value is withheld.
+BITS = re.compile(r"[01]*")
+COUNTS = frozenset({"dropped", "noticed_dropped"})
+
+
+def _closed(value: Any) -> Any:
+    """What a person's answer closed (D3: `{"answer", "findings", "follow_up", "held"}`), in the
+    shapes the kernel writes it: the answer and the follow-up as text, the findings as their
+    places, the held review of a fix's diff as its stay."""
+    if not isinstance(value, dict):
+        return {}
+    shown: dict[str, Any] = {}
+    if isinstance(value.get("answer"), str):
+        shown["answer"] = value["answer"]
+    places = value.get("findings")
+    if isinstance(places, list):
+        shown["findings"] = [n for n in places if isinstance(n, int) and not isinstance(n, bool)]
+    if isinstance(value.get("follow_up"), str):
+        shown["follow_up"] = value["follow_up"]
+    held = value.get("held")  # the held review of a fix's diff it closed, by its stay
+    if isinstance(held, int) and not isinstance(held, bool):
+        shown["held"] = held
+    return shown
+
+
+def _kept(key: str, inner: Any) -> bool:
+    """Whether `inner`, a detail's entry under `key`, is shown at all."""
+    if key in PRINTED:
+        return False
+    if key in COUNTS:
+        return isinstance(inner, int) and not isinstance(inner, bool)
+    if key == "fixed":
+        return isinstance(inner, str) and BITS.fullmatch(inner) is not None
+    return True
+
+
+def _shown(value: Any) -> Any:
+    """`value` (a stored detail) without what a check printed or a worker wrote, at any depth:
+    `PRINTED`, all but a blocking kind of each finding under `FOUND`, a `finding` not in a form
+    the CI adapter writes, and verify counts not in the worker's shapes."""
+    if isinstance(value, dict):
+        return {
+            key: _closed(inner)
+            if key == "closed"
+            else _found(inner)
+            if key in FOUND
+            else _finding(inner)
+            if key == "finding"
+            else _need(inner)
+            if key in NEEDS
+            else _shown(inner)
+            for key, inner in value.items()
+            if _kept(key, inner)
+        }
+    if isinstance(value, list):
+        return [_shown(inner) for inner in value]
+    return value
+
+
+def _need(value: Any) -> Any:
+    """A need, or a list of them, as names (`redaction.need_name`): a worker reports a need it
+    found missing, and may copy it from what a check printed; any other text is withheld."""
+    if isinstance(value, list):
+        return [_need(inner) for inner in value]
+    return value if redaction.need_name(value) else NEED_WITHHELD
+
+
+def _found(value: Any) -> Any:
+    """A list of findings as each one's blocking `kind`. Anything else is what the worker wrote
+    in place of the list (a verify report's `new` is taken as it came): withheld, as `[]`."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {"kind": found["kind"]} if found.get("kind") in BLOCKING else {}
+        for found in value
+        if isinstance(found, dict)
+    ]
+
+
+def _finding(value: Any) -> Any:
+    """A stay's `finding` where the CI adapter wrote it, else `FINDING_WITHHELD`."""
+    if isinstance(value, str) and (value.startswith(CHECKS_FAILED) or NO_RUN.fullmatch(value)):
+        return value
+    return FINDING_WITHHELD
+
+
+# The check names a CI or merge stay records (`failed`, `checks`, and a finding or wait that begins
+# `checks failed: `) are shown only where the stay's detail says they are configured ones
+# (`checks_configured`, as sortyard.lane.github records it): with none configured they are the
+# names GitHub reported for the head's runs, text the branch's code chose, so they are withheld,
+# as they are in a detail that does not say (an older stay's, a fix history's round).
+CHECKS_CONFIGURED = "checks_configured"  # sortyard.lane.github.CHECKS_CONFIGURED
+CHECKS_FAILED = "checks failed: "  # sortyard.lane.github.CHECKS_FAILED
+NAMES = frozenset({"failed", "checks", "base_failed"})
+NAMES_WITHHELD = CHECKS_FAILED + "names withheld (reported by GitHub, not configured)"
+
+
+def _named(value: Any) -> Any:
+    """`value` (a stored detail) without check names not marked configured, at any depth."""
+    if isinstance(value, list):
+        return [_named(inner) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get(CHECKS_CONFIGURED) is True:
+        return {key: inner if key in NAMES else _named(inner) for key, inner in value.items()}
+    return {
+        key: NAMES_WITHHELD
+        if isinstance(inner, str) and inner.startswith(CHECKS_FAILED)
+        else _named(inner)
+        for key, inner in value.items()
+        if key not in NAMES
+    }
+
+
+# Findings a review noticed outside the item's scope (plan item X1), wherever a detail holds
+# them: served by blocking kind alone, never their text or anchors (`_found`).
+NOTICED = frozenset({"noticed", "outside"})
+
+
+_HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _proof_entry(entry: Any) -> dict[str, Any] | None:
+    """One proof entry as served: its kind and command (masked), and, as the worker ran it
+    (T1), its exit status and the head it ran on. What the command printed stays on the record."""
+    if not isinstance(entry, dict):
+        return None
+    shown: dict[str, Any] = {
+        k: _masked(entry[k]) for k in ("what", "command") if isinstance(entry.get(k), str)
+    }
+    if type(entry.get("exit")) is int:
+        shown["exit"] = entry["exit"]
+    if isinstance(entry.get("head"), str) and _HEAD.fullmatch(entry["head"]):
+        shown["head"] = entry["head"]
+    return shown
+
+
+def _evidence(value: Any) -> Any:
+    """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
+    (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
+    `what` and `command` (masked) and the worker's `exit` and `head` (T1), a fix's `answers` as
+    their `codes`, the findings noticed outside the scope as their blocking kinds; anything
+    else under those keys is withheld.
+    What a command printed and what a fixer wrote can repeat a credential, and are kept on the
+    item's record, not served. An amendment's inputs are not evidence: the
+    timeline serves amendment events as recorded (`_served`)."""
+    if isinstance(value, list):
+        return [_evidence(inner) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    shown: dict[str, Any] = {}
+    for key, inner in value.items():
+        if key == "proof":
+            shown[key] = [_proof_entry(p) for p in (inner if isinstance(inner, list) else [])]
+            shown[key] = [p for p in shown[key] if p is not None]
+        elif key in NOTICED:  # findings outside the scope (X1): by blocking kind, as `FOUND`
+            shown[key] = _found(inner)
+        elif key == "answers":
+            codes = inner.get("codes") if isinstance(inner, dict) else None
+            valid = isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes) is not None
+            shown[key] = {"codes": codes} if valid else {}
+        else:
+            shown[key] = _evidence(inner)
+    return shown
+
+
+def redacted(detail: Any) -> Any:
+    """A stored detail as every item read serves it: getItem, getItemTimeline, listItemRuns and
+    getItemFindings (audit of 2026-12-07, S1: one function, so no read serves less redacted
+    text than another). Worker evidence is cut to what may be served (`_evidence`); what a
+    check printed or a worker wrote is withheld at any depth (`_shown`: PRINTED, findings by
+    blocking kind, a `finding` not in the CI adapter's form); check names not configured are
+    withheld (`_named`); and every credential-shaped string left is masked (`_masked`). A
+    stage run's record (`stage_run`, SY-DEC-028 (3)) names the credential it resolved by id and
+    scope, never a value: its fields are served by name (each value still masked), not withheld
+    as their names (`credential_id`, ...) would have them."""
+    shown = _masked(_named(_shown(_evidence(detail))))
+    run = detail.get("stage_run") if isinstance(detail, dict) else None
+    if isinstance(shown, dict) and isinstance(run, dict):
+        shown["stage_run"] = {key: _masked(value) for key, value in run.items()}
+        # Why a run stopped is the item's readers' to see; a personal credential's id in it
+        # (a personal pin that stopped the stage) is not, whoever's run it is.
+        reason = shown["stage_run"].get("credential_detail")
+        if isinstance(reason, str):
+            shown["stage_run"]["credential_detail"] = slots.withhold_personal(reason)
+    return shown
+
+
+# The Events whose facts are a person's inputs (an amendment, and an answer's new input version:
+# spec, scope, links), previous and new, as given: masked, never cut as workflow evidence.
+_INPUT_EVENTS = frozenset({"amend", "answer"})
+
+
+def _questions(facts: dict[str, Any]) -> dict[str, Any]:
+    """A transition's facts with the detail of the question it carries `redacted`: a decision
+    (and a request) carries the stay it came from, a red one's failed checks' raw output and an
+    unrelated-failure decision's check and fixer logs among it."""
+    shown = dict(facts)
+    for key in ("decision", "request"):
+        held = shown.get(key)
+        if not isinstance(held, dict):
+            continue
+        question = held.get("question")
+        if isinstance(question, dict) and "detail" in question:
+            shown[key] = {**held, "question": {**question, "detail": redacted(question["detail"])}}
+    question = shown.get("question")
+    if isinstance(question, dict) and "detail" in question:
+        shown["question"] = {**question, "detail": redacted(question["detail"])}
+    return shown
+
+
+def _served(entry: Any) -> Any:
+    """A timeline entry as served (audit S1). An Event of a person's inputs (an amendment, an
+    answer's input version) is served as recorded, credential-shaped text masked. An escalation
+    carries the stay's whole detail as its facts (sortyard.lane.runtime): its facts are
+    `redacted`, as the stay's detail is in every read. Any other has its worker evidence cut and
+    the detail of the question it carries `redacted`; credential-shaped text left is masked."""
+    transition = entry.get("transition") if isinstance(entry, dict) else None
+    name = transition.get("name") if isinstance(transition, dict) else None
+    if not isinstance(entry, dict) or name in _INPUT_EVENTS:
+        return _masked(entry)
+    facts = entry.get("facts")
+    if isinstance(facts, dict):
+        facts = redacted(facts) if name == "escalation" else _questions(_evidence(facts))
+        entry = {**entry, "facts": facts}
+    return _masked(entry)
+
+
+def _own_runs(value: Any, caller: Doc) -> Any:
+    """`value` (a stored detail) with the id of each stage run's personal credential
+    (`stage_run`, SY-DEC-028 (3)) withheld, at any depth, unless the caller is the principal
+    the run is bound to: a personal credential is its owner's alone, and an item's reader may
+    be anyone of the workspace."""
+    if isinstance(value, list):
+        return [_own_runs(inner, caller) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    own = caller.get("kind") == "operator" and caller.get("id")
+    shown = {key: _own_runs(inner, caller) for key, inner in value.items()}
+    run = shown.get("stage_run")
+    if (
+        isinstance(run, dict)
+        and run.get("credential_scope") == "personal"
+        and (not own or run.get("principal_id") != own)
+    ):
+        shown["stage_run"] = {**run, "credential_id": None}
+    return shown
+
+
+def _when(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+@handles("listItemRuns")
+def list_item_runs(req: Request) -> Reply:
+    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+            "detail": redacted(_own_runs(row["detail"] or {}, req.actor)),
+        }
+        for row in rows
+    ]
+    return Reply(200, {"items": runs})
+
+
+# Stays across the items of one project (listRuns, sy-api-runs): what a dashboard lists of
+# runs, newest first. Each stay is named by its item and place and carries its state, owner,
+# dispatch, attempt and times, never its detail, reason, limit or cause: reviewer-written text
+# is read only through the item's own reads (R7), and none of these columns holds any.
+_RUNS = (
+    "SELECT r.item_id, i.title, r.sequence, r.state, r.state_kind, r.owner, r.dispatch,"
+    "       r.attempt, r.entered_at, r.left_at, r.deadline"
+    " FROM sortyard.item_run AS r"
+    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (r.workspace_id, r.item_id)"
+    " WHERE r.workspace_id = %s AND i.project_id = %s"
+    "   AND (%s::text IS NULL OR r.state = %s::text)"
+    "   AND (%s::boolean IS NULL OR (r.left_at IS NULL) = %s::boolean)"
+    "   AND (%s::timestamptz IS NULL OR r.entered_at >= %s::timestamptz)"
+    " ORDER BY r.entered_at DESC, r.item_id DESC, r.sequence DESC LIMIT %s OFFSET %s"
+)
+#: An RFC 3339 date-time (section 5.6): a date, a time with seconds (60 only for a leap second)
+#: and any number of fraction digits, and a zone offset (Z, or hours 00-23 and minutes 00-59).
+RFC3339 = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]+))?"
+    r"(?:[Zz]|(?P<sign>[+-])(?P<off_hour>[0-9]{2}):(?P<off_minute>[0-9]{2}))"
+)
+_SINCE = "since is an RFC 3339 date-time with a zone offset"
+
+
+# The UTC days that ended with a leap second (IERS Bulletin C, 1972-06-30 to 2016-12-31; none
+# announced since): RFC 3339 allows second 60 only at the end of one of them.
+LEAP_SECOND_DAYS = frozenset(
+    date.fromisoformat(day)
+    for day in (
+        "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31",
+        "1977-12-31", "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30",
+        "1985-06-30", "1987-12-31", "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30",
+        "1994-06-30", "1995-12-31", "1997-06-30", "1998-12-31", "2005-12-31", "2008-12-31",
+        "2012-06-30", "2015-06-30", "2016-12-31",
+    )
+)  # fmt: skip
+
+
+class AfterAll(Exception):
+    """A `since` whose cutoff falls after the latest instant the server can represent: no stay
+    is at or after it."""
+
+
+def _since(raw: str | None) -> datetime | None:
+    """`since` as the earliest instant Postgres can hold that is not before it: a fraction finer
+    than a microsecond rounds up, so `entered_at >= since` keeps exactly the stays at or after
+    the time asked; a leap second (:60, only at the end of a UTC day in LEAP_SECOND_DAYS) is the
+    instant after the minute's last, as Postgres reads it. Every field is checked against its
+    range; nothing out of range is normalized. The offset is applied before rounding; a cutoff
+    after the latest representable instant raises AfterAll, one before the earliest is it."""
+    if raw is None:
+        return None
+    found = RFC3339.fullmatch(raw)
+    if found is None:
+        raise store.bad_request(_SINCE)
+    hour, minute, second = (int(found[k]) for k in ("hour", "minute", "second"))
+    offset = timedelta(0)
+    if found["sign"]:
+        off_hour, off_minute = int(found["off_hour"]), int(found["off_minute"])
+        if off_hour > 23 or off_minute > 59:
+            raise store.bad_request(_SINCE)
+        offset = timedelta(hours=off_hour, minutes=off_minute)
+        if found["sign"] == "-":
+            offset = -offset
+    if second > 60:
+        raise store.bad_request(_SINCE)
+    fraction = found["fraction"] or ""
+    micro = int(fraction[:6].ljust(6, "0"))
+    finer = fraction[6:].strip("0") != ""
+    # Year 0000 is valid RFC 3339 but not a Python year: read it 400 years on (the Gregorian
+    # calendar repeats every 400 years, exactly 146097 days) and move the instant back after
+    # the offset is applied, so the local year never limits a UTC cutoff Python can hold.
+    date_text, shift = found["date"], timedelta(0)
+    if date_text.startswith("0000-"):
+        date_text, shift = "0400" + date_text[4:], timedelta(days=146097)
+    try:
+        local = datetime.fromisoformat(date_text).replace(
+            hour=hour, minute=minute, second=min(second, 59), microsecond=micro, tzinfo=UTC
+        )
+    except ValueError:
+        raise store.bad_request(_SINCE) from None
+    try:
+        when = local - offset - shift
+    except OverflowError:
+        # Past either end of Python's range; no leap second is near either end.
+        if second == 60:
+            raise store.bad_request(_SINCE) from None
+        if local.year > 5000:  # past the end, not the start
+            raise AfterAll from None
+        return datetime.min.replace(tzinfo=UTC)  # before every stay, as the instant asked is
+    if second == 60:  # the leap second: the minute's end, its next instant in Postgres
+        if (when.hour, when.minute) != (23, 59) or when.date() not in LEAP_SECOND_DAYS:
+            raise store.bad_request(_SINCE)
+        return when.replace(microsecond=0) + timedelta(seconds=1)
+    if finer:
+        try:
+            when += timedelta(microseconds=1)
+        except OverflowError:
+            raise AfterAll from None
+    return when
+
+
+@handles("listRuns")
+def list_runs(req: Request) -> Reply:
+    """The stays of one project's items, newest first and a page at a time; `open`, `state` and
+    `since` keep some. A stay's detail is never served here (R7): the item reads serve it."""
+    project_id = req.query.get("project_id")
+    if not project_id:
+        raise store.bad_request("project_id is required")
+    in_project_scope(req.principal, project_id)
+    state = req.query.get("state")
+    if state == "":
+        raise store.bad_request("state names a state")
+    raw_open = req.query.get("open")
+    if raw_open not in (None, "true", "false"):
+        raise store.bad_request("open is true or false")
+    is_open = None if raw_open is None else raw_open == "true"
+    try:
+        since = _since(req.query.get("since"))
+    except AfterAll:
+        store.Page.parse(req.query)  # a bad page is still refused
+        return Reply(200, {"items": [], "next_cursor": None})
+    paging = store.Page.parse(req.query)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            _RUNS,
+            (
+                req.workspace_id,
+                project_id,
+                state,
+                state,
+                is_open,
+                is_open,
+                since,
+                since,
+                paging.limit + 1,
+                paging.offset,
+            ),
+        ).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+        }
+        for row in rows[: paging.limit]
+    ]
+    more = len(rows) > paging.limit
+    return Reply(200, {"items": runs, "next_cursor": paging.cursor_after(len(runs), more)})
+
+
+# An item's findings, round by round (getItemFindings; the plan's R1, the owner's convergence
+# signal: open findings should fall round on round to zero). Read from the item's stays: a
+# review's findings are the detail of the fixing stay it sent the item to, a verify round's report
+# is kept on its reviewing stay as it closes (sortyard.kernel.item), and a fix's answers
+# (SY-DEC-043) are the detail of the stay the fix left for. Served as the listItemRuns rules
+# allow: each finding by its place and its blocking kind, an answer by its code, never a key,
+# a text or a reason a worker wrote.
+ANSWER_CODES = {
+    "f": "fixed",
+    "a": "already-fixed",
+    "s": "stale",
+    "d": "disagree",
+    "u": "unrelated-failure",  # a failing check's, not a finding's (sy-red-on-base)
+}
+SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.worker.SETTLED
+CONFLICTS = re.compile(r"c(\d+)")
+# A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
+ANSWER_TEXT = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
+FINDING_RUNS = (
+    "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+def _kind(found: Any) -> str | None:
+    kind = found.get("kind") if isinstance(found, dict) else None
+    return kind if kind in BLOCKING else None
+
+
+def _answer(code: str) -> dict[str, Any]:
+    """One finding's answer from its code in a fix's `answers.codes` (sortyard.services.worker)."""
+    if code in ANSWER_CODES:
+        return {"answer": ANSWER_CODES[code]}
+    if matched := CONFLICTS.fullmatch(code):
+        return {"answer": "conflicts-with", "with": int(matched.group(1))}
+    return {"answer": None}  # "-": no valid answer
+
+
+def _head(detail: Mapping[str, Any]) -> str | None:
+    head = detail.get("head")
+    return (
+        head
+        if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", head)
+        else None
+    )
+
+
+def _listed(value: Any) -> list[dict[str, Any]]:
+    """A list of findings by place and blocking kind; anything else as none."""
+    found = value if isinstance(value, list) else []
+    return [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)]
+
+
+#: The answers by which a person closes a fix's open findings (D3), as getItemFindings serves them.
+PERSON_CLOSED = ("waive", "defer", "accept-out-of-scope")
+
+
+def _person_closed(rounds: list[dict[str, Any]], detail: Mapping[str, Any]) -> None:
+    """Mark the findings a person's answer closed (D3: `closed` on the stay the answer sent the
+    item to, by their places in the last fix round's findings) on that round, which then counts
+    them as no longer open."""
+    closed = detail.get("closed")
+    fixes = [r for r in rounds if r["kind"] == "fix"]
+    if not isinstance(closed, dict) or closed.get("answer") not in PERSON_CLOSED:
+        return
+    # A held review of a fix's diff (rule fix-diff-review) is closed only by the answer that
+    # names it (`held`: the decision stay it went to); any other closes the last fix's.
+    named = closed.get("held")
+    held = next((r for r in rounds if named is not None and r.get("_held") == named), None)
+    if named is not None and held is None:
+        return
+    if not fixes and held is None:
+        return
+    places = {n for n in closed.get("findings") or [] if isinstance(n, int)}
+    last = held if held is not None else fixes[-1]
+    for found in last["findings"]:
+        if found["index"] in places:
+            found["closed"] = closed["answer"]
+    if last["open"] is not None:
+        last["open"] = sum(
+            f.get("answer") not in SETTLED and "closed" not in f for f in last["findings"]
+        )
+
+
+def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The review, verify and fix rounds of an item's stays (in sequence order), each with its
+    findings and how many were open after it.
+
+    A review round ends a reviewing stay with a verdict: the item goes on to fixing (findings)
+    or merging (approved), or to the decision when the workflow stops a repeat of work already
+    done (no-progress), which keeps the review's findings on that stay. A fix round is the work
+    of the fixing stay those findings went to, followed by its dispatch: a person's request
+    interrupts a stay without ending the work, and a resume carries it on in a new stay of the
+    same dispatch. The fix ends with the first stay its work leaves for by any other cause; its
+    answers (SY-DEC-043) are on that stay."""
+    rounds: list[dict[str, Any]] = []
+    handed: dict[str, Any] | None = None  # the round whose findings the open fix answers
+    fix: Mapping[str, Any] | None = None  # the fixing stay that work began in
+    for n, row in enumerate(rows):
+        detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        _person_closed(rounds, detail)
+        before = rows[n - 1] if n else None
+        if before is None:
+            continue
+        if (
+            fix is not None
+            and before["state"] == "fixing"
+            and before["dispatch"] == fix["dispatch"]
+            and row["cause"] != "request"
+        ):
+            assert handed is not None
+            answers = detail.get("answers") if row["cause"] == "outcome" else None
+            codes = answers.get("codes") if isinstance(answers, dict) else None
+            head = _head(detail)
+            entry: dict[str, Any] = {
+                "kind": "fix",
+                "sequence": fix["sequence"],
+                "head": head,
+                "at": _when(before["left_at"]),
+                "committed": None
+                if head is None or handed["head"] is None
+                else head != handed["head"],
+                "to": row["state"],
+                "findings": [dict(f) for f in handed["findings"]],
+                "open": None,
+            }
+            if isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes):
+                given = codes.split(",")
+                for i, found in enumerate(entry["findings"]):
+                    found |= _answer(given[i] if i < len(given) else "-")
+                entry["open"] = sum(f["answer"] not in SETTLED for f in entry["findings"])
+            rounds.append(entry)
+            handed, fix = None, None
+            continue
+        verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
+        # A review of a fix's diff that held findings for a person (rule fix-diff-review).
+        held = row["state"] == "decision" and detail.get("rule") == policies.FIX_DIFF_RULE
+        verdict = verdict or held
+        if before["state"] != "reviewing" or not (verdict or row["cause"] == NO_PROGRESS):
+            continue
+        report = before["detail"] if isinstance(before["detail"], dict) else {}
+        found = _listed(detail.get("findings")) if row["state"] != "merging" else []
+        entry = {
+            "kind": "verify" if "fixed" in report else "review",
+            "sequence": before["sequence"],
+            "head": _head(report) or _head(detail),
+            "at": _when(before["left_at"]),
+            "verdict": "findings" if found else "approved",
+            "findings": found,
+            "open": len(found),
+        }
+        if held:  # a person's closing answer that names it closes these (`_person_closed`)
+            entry["_held"] = row["sequence"]
+        if "fixed" in report:  # a verify round: the recorded findings it judged, and others
+            bits = str(report.get("fixed") or "")
+            entry["recorded"] = [
+                {**f, "fixed": bits[f["index"] : f["index"] + 1] == "1"}
+                for f in _listed(report.get("recorded"))
+            ]
+            entry["noticed"] = _listed(report.get("noticed"))
+        # Findings anchored outside the item's scope (plan item X1): noticed, never worked.
+        if outside := [*(detail.get("noticed") or []), *(report.get("outside") or [])]:
+            entry["noticed"] = [*entry.get("noticed", []), *_listed(outside)]
+        if isinstance(dropped := detail.get("dropped"), int) and dropped > 0:
+            entry["dropped"] = dropped
+        rounds.append(entry)
+        # Findings sent to a fix open a fix round; a stopped repeat (no-progress) sends none.
+        handed, fix = (entry, row) if found and row["state"] == "fixing" else (None, None)
+    return [
+        {"round": i, **{k: v for k, v in entry.items() if k != "_held"}}
+        for i, entry in enumerate(rounds, 1)
+    ]
+
+
+@handles("getItemFindings")
+def get_item_findings(req: Request) -> Reply:
+    """An item's review, verify and fix rounds, each with its findings, their answers and the
+    findings left open after it: the convergence of its reviews."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
+    # Read through the one redaction every item read uses (audit S1): the rounds are built
+    # from what listItemRuns would serve of each stay, never from more.
+    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
+    known = [r["open"] for r in rounds if r["open"] is not None]
+    return Reply(
+        200,
+        {"item_id": item_id, "open": known[-1] if known else None, "rounds": rounds},
+    )
 
 
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
-    "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"
+    "       s.base, s.needs, COALESCE(v.spec, s.spec) AS spec, {scope} AS scope, v.priority,"
+    "       CASE WHEN s.item_id IS NOT NULL THEN COALESCE(v.version, 1) END AS input_version,"
+    "       {definitions} AS definitions, i.state, i.state_kind, i.owner,"
+    "       i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"
@@ -1299,6 +2491,7 @@ _ITEM = (
     "         WHERE (l.workspace_id, l.blocked_by) = (i.workspace_id, i.id) ORDER BY 1) AS blocks"
     " FROM sortyard.item AS i"
     " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    "{inputs}"
     " LEFT JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " WHERE i.workspace_id = %s AND i.id = %s"
@@ -1307,26 +2500,55 @@ _ITEM = (
 
 @handles("getSession")
 def get_session(req: Request) -> Reply:
-    """What the bearer token is: its workspace, role, actor and scope. Never the token."""
+    """What the bearer token is: its workspace, role, actor and scope. Never the token.
+
+    For a signed-in person the answer also carries ``identity``, the sign-in values first-owner
+    redemption compares (SY-DEC-028 (4).3): the ``issuer`` and ``subject`` their principal is
+    keyed by, and their ``email``/``email_verified`` hints. ``sortyard auth whoami`` prints them,
+    so a declarer can name the right ``--issuer`` and ``--email`` or ``--subject``. An operator or
+    service-account token names no sign-in principal, so it carries no ``identity``."""
     principal = req.principal
     expires = principal.expires_at
     assert expires is not None
-    return Reply(
-        200,
-        {
-            "workspace_id": principal.workspace_id,
-            "role": principal.role,
-            "actor": dict(principal.actor),
-            "project_id": principal.project_id,
-            "expires_at": expires.astimezone(UTC).isoformat().replace("+00:00", "Z"),
-        },
-    )
+    body: dict[str, Any] = {
+        "workspace_id": principal.workspace_id,
+        "role": principal.role,
+        "actor": dict(principal.actor),
+        "project_id": principal.project_id,
+        "expires_at": expires.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    identity = session_identity(req.conn, principal)
+    if identity is not None:
+        body["identity"] = identity
+    return Reply(200, body)
+
+
+def session_identity(conn: Conn, principal: auth.Principal) -> dict[str, Any] | None:
+    """The sign-in identity of a session caller — the ``issuer`` and ``subject`` their principal
+    is keyed by (SY-DEC-028 (1).2) and the ``email`` hint — or None for a token with no sign-in
+    principal (an operator or service-account token). These are the values first-owner redemption
+    compares (`principals._matches`: the declared issuer, and the declared subject if one was
+    declared, else the declared email asserted verified). Read from how the caller authenticated:
+    a session's token id is prefixed `session-`, and its actor is the human principal. Whether an
+    email was asserted verified is a per-sign-in hint the principal does not keep, so it is not
+    reported here; the declarer uses `--subject` for an issuer that verifies no email."""
+    if principal.actor.get("kind") != "operator" or not principal.token_id.startswith(
+        principals.SESSION_ID_PREFIX
+    ):
+        return None
+    row = conn.execute(
+        "SELECT issuer, subject, email FROM sortyard.principal WHERE id = %s",
+        [str(principal.actor.get("id") or "")],
+    ).fetchone()
+    if row is None:
+        return None
+    return {"issuer": row[0], "subject": row[1], "email": row[2]}
 
 
 @handles("renewSession")
 def renew_session(req: Request) -> Reply:
-    """A filer token for a fresh one of the same binding; the presented token stops working.
-    Answers the new token and its expiry, nothing else."""
+    """A filer token for a fresh one of the same binding; the presented token keeps working
+    until its own expiry (SY-DEC-035). Answers the new token and its expiry, nothing else."""
     issued = auth.renew_filer_token(req.conn, req.principal, req.token_ttl_seconds)
     body = issued.body()
     return Reply(201, {"token": body["token"], "expires_at": body["expires_at"]})
@@ -1460,26 +2682,372 @@ def get_item(req: Request) -> Reply:
     """One item as it was admitted (enough to file it again elsewhere) and where it is now."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        found = cursor.execute(_ITEM, (req.workspace_id, item_id)).fetchone()
+        # Before migration 0021 an item has no pinned definitions to show.
+        query = _ITEM.format(
+            definitions="s.definitions" if pins_ready(req.conn) else "NULL::jsonb",
+            inputs=latest_input("s", inputs_ready(req.conn)),
+            scope=scope_of("s", scope_ready(req.conn)),
+        )
+        found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
     assert found is not None
     entered = found["entered_at"]
+    pinned = None
+    if pins_ready(req.conn):
+        held = req.conn.execute(
+            "SELECT table_record FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+            (req.workspace_id, item_id),
+        ).fetchone()
+        pinned = held[0] if held is not None else None
+    stop = stop_of(req.conn, req.workspace_id, found, pinned)
+    # The current stay's detail is `redacted` as every item read serves it (audit S1); what a
+    # person gave (title, spec, scope) has credential-shaped text masked, as the timeline's
+    # amendment Events have. Need names (`secret:NAME`) are names, served as admitted.
+    # `question` is read from the stored detail.
     return Reply(
         200,
         {
             **found,
+            **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
+            "question": question_answers(pinned, found["detail"]),
             "entered_at": entered.isoformat() if entered else None,
-            "detail": found["detail"] or {},
+            "detail": redacted(_own_runs(found["detail"] or {}, req.actor)),
             "workflow_id": workflow_id(req.workspace_id, item_id),
+            "stop": stop,
+            "trace_id": item_trace_id(req.workspace_id, item_id),  # its spans' (I123, traces)
         },
     )
+
+
+#: What a stop's fields may hold: a name (a state, a cause, an outcome, an answer, a need), never
+#: free text, so nothing a person or a worker wrote reaches them.
+STOP_WORD = re.compile(r"[a-z0-9][a-z0-9@_.:-]{0,63}")
+#: The item's latest Events read to find what entered its current stay.
+STOP_EVENTS = 50
+
+
+def _doc(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _word(value: Any) -> str | None:
+    """`value` when it is a name, and one the one redaction (S1) leaves as it is; else None."""
+    if isinstance(value, str) and STOP_WORD.fullmatch(value) and _masked(value) == value:
+        return value
+    return None
+
+
+def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -> Doc | None:
+    """Why the item stopped, in plain fields (owner, I112 addendum), or None while it is not
+    stopped. A stop is what the project's open asks list (`kernel.asks`): a stay a decision or
+    a person owns (a decision, an escalation), a wait on model capacity the lane escalated, and
+    an ended item whose Job cleanup was refused. Each serves the phase it stopped from, the
+    workflow (the item workflow, the pinned state-table ref and its version) and what fired,
+    read from the Events that entered the stay (its question, for an escalation): names only."""
+    state, kind = found.get("state"), found.get("state_kind")
+    rows = conn.execute(
+        "SELECT doc FROM sortyard.event WHERE workspace_id = %s AND object_kind = 'item'"
+        " AND object_id = %s ORDER BY seq DESC LIMIT %s",
+        (workspace, found["id"], STOP_EVENTS),
+    ).fetchall()
+    events = [row[0] for row in rows if isinstance(row[0], dict)]
+    entered = next(
+        (
+            e
+            for e in events
+            if (e.get("transition") or {}).get("to") == state
+            and (e.get("transition") or {}).get("name") != "escalation"
+        ),
+        None,
+    )
+    escalations = [
+        e.get("facts") or {}
+        for e in events
+        if (e.get("transition") or {}).get("name") == "escalation"
+    ]
+    detail = _doc(found.get("detail"))
+    came = _doc(_doc(entered).get("transition")).get("from")
+    fired: dict[str, Any] = {}
+    phase = None
+    if kind == "decision" or found.get("owner") == PERSON_OWNER:
+        facts = _doc(_doc(entered).get("facts"))
+        decision, request = _doc(facts.get("decision")), _doc(facts.get("request"))
+        asked = _doc(detail.get("question")) or _doc(decision.get("question"))
+        phase = _word(asked.get("state")) or _word(came)
+        fired = {
+            "cause": _word(asked.get("cause")) or _word(facts.get("cause")),
+            "outcome": _word(asked.get("outcome")) or _word(facts.get("outcome")),
+            "action": _word(asked.get("action")) or _word(facts.get("action")),
+            "request": _word(request.get("answer")),
+            "decision": _word(decision.get("answer")),
+            "decided_by": _word(decision.get("source")),
+            "need": _word(detail.get("need")),
+        }
+        # A held review of a fix's diff: what it recorded of the findings sent to the fix.
+        held = _doc(_doc(asked.get("detail")).get("fix_diff")) or _doc(facts.get("fix_diff"))
+        if held:
+            fired["fix_diff"] = {
+                "earlier": held.get("earlier") if type(held.get("earlier")) is int else None,
+                **{
+                    k: [n for n in held.get(k) or [] if type(n) is int]
+                    for k in ("answered", "unanswered", "unknown")
+                    if k != "unknown" or k in held
+                },
+            }
+    elif (
+        kind == "need"
+        and detail.get("need") == CAPACITY_NEED
+        and any(f.get("need") == CAPACITY_NEED for f in escalations)
+    ):
+        phase = _word(came)
+        fired = {"cause": "model-capacity", "need": CAPACITY_NEED}
+    elif kind == "terminal" and any("job_cleanup_refused" in f for f in escalations):
+        phase = _word(state)
+        fired = {"cause": "job-cleanup-refused"}
+    else:
+        return None
+    ref = (found.get("definitions") or {}).get("state-table")
+    version = pinned.get("version") if isinstance(pinned, dict) else None
+    # The log of the dispatch the stop came from: its latest stay in the phase (I123).
+    logged = None if phase is None else stay_log(conn, workspace, str(found["id"]), phase)
+    return {
+        "phase": phase,
+        "log": None if logged is None else log_path(workspace, str(found["id"]), logged),
+        "workflow": {
+            "name": ITEM_WORKFLOW,
+            "table": ref if isinstance(ref, dict) else None,
+            "table_version": version if type(version) is int else None,
+        },
+        "fired": {key: value for key, value in fired.items() if value is not None},
+    }
+
+
+#: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,
+#: relink the new links. Each is written as a new input version (migration 0022).
+ANSWER_INPUTS = {"change-spec": "spec", "re-scope": "scope", "relink": "blocked_by"}
+
+_ASKED = (
+    "SELECT i.state, i.state_kind, r.detail, {table} AS table_record, {policy} AS policy,"
+    "       s.spec, s.item_id IS NOT NULL AS has_spec, i.project_id, s.lane, s.repository,"
+    "       s.base, s.needs, i.risk_tier, i.milestone_id, i.sequence,"
+    "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+    "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS links"
+    " FROM sortyard.item AS i"
+    " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " LEFT JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    "{pin}"
+    " WHERE i.workspace_id = %s AND i.id = %s"
+)
+
+
+def open_question(detail: Any) -> Doc | None:
+    """The question a person must answer, as the escalation recorded it on the item's stay
+    (the need "a different answer"), or None: no question is open."""
+    if not isinstance(detail, dict) or detail.get("need") != NEED:
+        return None
+    question = detail.get("question")
+    return question if isinstance(question, dict) else None
+
+
+def item_answers(table_record: Any) -> Mapping[str, Any]:
+    """The answers by cause the decision state of the item's pinned table lists (D3); empty for
+    an item on a table that lists none, or with no pinned table."""
+    if not isinstance(table_record, dict):
+        return {}
+    table = states.from_record(table_record)
+    return next((dict(s.answers) for s in table.states.values() if s.decision), {})
+
+
+def question_answers(table_record: Any, detail: Any) -> Doc | None:
+    """The item's open question as getItem lists it: its cause and the answers it takes (D3);
+    None when its table lists none."""
+    offered = item_answers(table_record)
+    if not offered:
+        return None
+    cause = policies.cause_of(open_question(detail))
+    return {"cause": cause, "answers": list(policies.offered(offered, cause))}
+
+
+#: A fix's outcome when it says it cannot go on (table version 7 on): a decision.
+STUCK = "stuck"
+
+
+def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Doc]:
+    """The findings an unresolved question leaves open: those its fix (the stay it came from)
+    was handed and did not settle (`unresolved`, their places in that stay's findings), each
+    with its place, its kind and that stay. Never a key or a text: what a reviewer wrote is not
+    carried into what is served or published."""
+    held = question.get("detail")
+    detail: Doc = held if isinstance(held, dict) else {}
+    if _held_detail(question):  # a held review of a fix's diff: its findings
+        return _held_review_findings(conn, tenant, item, detail)
+    places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
+    row = conn.execute(
+        "SELECT detail, sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND state = %s ORDER BY sequence DESC LIMIT 1",
+        (tenant, item, question.get("state")),
+    ).fetchone()
+    stay = row[1] if row else None
+    handed = row[0].get("findings") if row and isinstance(row[0], dict) else None
+    handed = handed if isinstance(handed, list) else []
+    found = []
+    for n in places:
+        finding = handed[n] if 0 <= n < len(handed) and isinstance(handed[n], dict) else {}
+        kind = finding.get("kind")
+        found.append({"index": n, "kind": kind if isinstance(kind, str) else None, "stay": stay})
+        found[-1]["anchor"] = {k: finding[k] for k in ("repository", "file") if k in finding}
+    return found
+
+
+def _held_detail(question: Doc) -> bool:
+    """Whether the question is a review of a fix's diff the rule fix-diff-review held."""
+    detail = question.get("detail")
+    return isinstance(detail, dict) and detail.get("rule") == policies.FIX_DIFF_RULE
+
+
+def _held_stay(conn: Conn, tenant: str, item: str) -> int | None:
+    """The sequence of the item's last held review: the decision stay the review went to."""
+    row = conn.execute(
+        "SELECT sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND from_state = 'reviewing' AND detail->>'rule' = %s ORDER BY sequence DESC LIMIT 1",
+        (tenant, item, policies.FIX_DIFF_RULE),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _held_review_findings(conn: Conn, tenant: str, item: str, detail: Doc) -> list[Doc]:
+    """The findings a review of a fix's diff held for a person (rule fix-diff-review), each with
+    its place in the held review's findings, its kind and the stay that holds them (the
+    decision the review went to): what a closing answer closes."""
+    stay = _held_stay(conn, tenant, item)
+    held = detail.get("findings")
+    found: list[Doc] = []
+    for n, finding in enumerate(held if isinstance(held, list) else []):
+        finding = finding if isinstance(finding, dict) else {}
+        kind = finding.get("kind")
+        found.append(
+            {
+                "index": n,
+                "kind": kind if isinstance(kind, str) else None,
+                "stay": stay,
+                "anchor": {k: finding[k] for k in ("repository", "file") if k in finding},
+            }
+        )
+    return found
+
+
+def handed_findings(conn: Conn, tenant: str, item: str) -> list[Any]:
+    """The findings the item's last stay with findings was handed (a fix's), as the item's
+    workflow holds them to carry on with a person's words."""
+    row = conn.execute(
+        "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND jsonb_typeof(detail->'findings') = 'array' ORDER BY sequence DESC LIMIT 1",
+        (tenant, item),
+    ).fetchone()
+    return list(row[0]) if row is not None and isinstance(row[0], list) else []
+
+
+def stuck_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Any]:
+    """The findings the fix that ended stuck was handed: its own stay's (the item's last stay
+    in the question's state), in their places; none when that stay was handed none."""
+    row = conn.execute(
+        "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND state = %s ORDER BY sequence DESC LIMIT 1",
+        (tenant, item, question.get("state")),
+    ).fetchone()
+    return list(row[0]) if row is not None and isinstance(row[0], list) else []
+
+
+def gravest(findings: Sequence[Doc]) -> str:
+    """The gravest kind of `findings` as the decision policy matches it (`kind`)."""
+    kinds = [f.get("kind") for f in findings]
+    return next((kind for kind in policies.GRAVE if kind in kinds), policies.OTHER)
+
+
+def admit_follow_up(
+    req: Request, item_id: str, found: Mapping[str, Any], closes: list[Doc], reason: str
+) -> str:
+    """Admit the follow-up item a defer opens (D3): the deferred findings as its spec, the
+    original's project, lane, repository, base, needs and risk tier, and a link to the original,
+    which it waits for. Admitted like any item; the same defer again admits nothing new.
+
+    The findings are carried by reference (the original item, its fix round's stay and their
+    places there, with their blocking kinds), never by a reviewer's key or text: the follow-up's
+    title, spec and pull request body are served and published, and what a reviewer wrote can
+    repeat a credential a check printed (getItemFindings serves findings the same way)."""
+    follow_up = f"{item_id}-defer-{found['sequence']}"
+    original = found["spec"] if isinstance(found["spec"], dict) else {}
+    tests = [
+        a["test"]
+        for a in original.get("acceptance") or []
+        if isinstance(a, dict) and isinstance(a.get("test"), str)
+    ]
+    places = [f["index"] for f in closes]
+    stay = closes[0].get("stay") if closes else None
+    where = f"stay {stay} of {item_id}" if isinstance(stay, int) else item_id
+    spec: Doc = {
+        "outcome": (
+            f"The {len(closes)} review finding(s) deferred from {item_id} are fixed: the findings"
+            f" at places {places} of the fix round of {where}, read with getItemFindings and"
+            f" listItemRuns on {item_id}."
+        ),
+        "acceptance": [
+            {"name": f"the deferred finding at place {n} of {item_id} is fixed"[:300],
+             "test": tests[0]}
+            for n in places
+        ]
+        if tests
+        else [],
+        "deferred": {
+            "from": item_id,
+            "stay": stay if isinstance(stay, int) else None,
+            "reason": reason,
+            "findings": [{"index": f["index"], "kind": f["kind"]} for f in closes],
+        },
+    }  # fmt: skip
+    repository = found["repository"]
+    needs = list(found["needs"] or [])  # as stored: admitting them again stores the same
+    text = {
+        "id": follow_up,
+        "project_id": found["project_id"],
+        "title": f"Deferred from {item_id}: {len(closes)} review finding(s)"[:200],
+        "lane": found["lane"],
+        "repository": repository,
+        "base": found["base"],
+        "risk_tier": found["risk_tier"],
+        "milestone_id": found["milestone_id"],
+        "replaces": None,
+    }
+    in_project_scope(req.principal, found["project_id"])
+    admit(req, text, {"needs": needs, "blocked_by": [item_id]}, spec)
+    return follow_up
+
+
+def _asked_row(req: Request, item_id: str) -> dict[str, Any]:
+    """The item as a person's answer is checked against: its stay, pinned table and policy,
+    admitted inputs and links. Not locked: the item's workflow writes its row, and the
+    signal waits for the workflow."""
+    pinned = pins_ready(req.conn)
+    query = _ASKED.format(
+        table="p.table_record" if pinned else "NULL::jsonb",
+        policy="s.decision_policy" if pinned else "NULL::jsonb",
+        pin=" LEFT JOIN sortyard.item_pin AS p"
+        " ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+        if pinned
+        else "",
+    )
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
+    assert found is not None  # load_item found it
+    return found
 
 
 @handles("requestItemChange")
 def request_item_change(req: Request) -> Reply:
     item_id = load_item(req)
     body = req.body
-    if not isinstance(body, dict) or set(body) - {"answer", "reason"}:
-        raise unprocessable("the body is {answer, reason}")
+    if not isinstance(body, dict) or set(body) - {"answer", "reason", *ANSWER_INPUTS.values()}:
+        raise unprocessable("the body is {answer, reason}, and the input an answer brings")
     answer, reason = body.get("answer"), body.get("reason")
     if not isinstance(answer, str) or not answer.strip():
         raise unprocessable("answer names the decision asked for")
@@ -1490,24 +3058,43 @@ def request_item_change(req: Request) -> Reply:
             503, "Service Unavailable", "this service runs without a workflow engine", "engine"
         )
     request_id = store.new_id("req")
+    request: Doc = {"id": request_id, "answer": answer, "reason": reason}
+    if answer == RECHECK:  # held to a new head since the last failed check (the workflow reads
+        request[NEW_HEAD] = True  # the mark, so a recheck recorded before it replays as it ran)
+    reply: Doc = {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason}
+    row = _asked_row(req, item_id)
+    offered_by = item_answers(row["table_record"])
+    brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
+    if not offered_by and brought:
+        raise unprocessable("the body is {answer, reason}")
+    grave_floor(req, item_id, row, answer)
+    if offered_by:  # D3: the item's table lists the answers its questions take
+        request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
+        reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
     payload = {
         "kind": "request",
         # Who asked, with the role the token carries: the decision policy may grant by role.
-        "request": {
-            "id": request_id,
-            "answer": answer,
-            "reason": reason,
-            "by": {**req.actor, "role": req.principal.role},
-        },
+        "request": {**request, "by": {**req.actor, "role": req.principal.role}},
     }
-    try:
-        req.signal_item(workflow_id(req.workspace_id, item_id), INPUT_SIGNAL, payload)
-    except WorkflowNotFound:
-        raise conflict(f"item {item_id!r} has no running workflow", "no_workflow") from None
-    except (EngineUnavailable, TimeoutError):
-        raise ApiError(
-            503, "Service Unavailable", "the workflow engine did not answer", "engine"
-        ) from None
+    signal_item = req.signal_item
+
+    def send() -> None:
+        try:
+            signal_item(workflow_id(req.workspace_id, item_id), INPUT_SIGNAL, payload)
+        except WorkflowNotFound:
+            raise conflict(f"item {item_id!r} has no running workflow", "no_workflow") from None
+        except (EngineUnavailable, TimeoutError):
+            raise ApiError(
+                503, "Service Unavailable", "the workflow engine did not answer", "engine"
+            ) from None
+
+    if "input_version" in request:
+        # The input the answer brought is committed before the workflow hears of it: the work
+        # it starts reads the item's latest committed inputs, which must be these. Sent again
+        # after a failed signal, the same input writes nothing new.
+        req.after_commit.append(send)
+    else:
+        send()
     # The request is an operator's act: it is in the audit log whether or not the workflow
     # grants it. What the workflow did with it is on the item's timeline.
     store.audit(
@@ -1521,7 +3108,458 @@ def request_item_change(req: Request) -> Reply:
         {"item_id": item_id, "answer": answer},
         reason,
     )
-    return Reply(202, {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason})
+    return Reply(202, reply)
+
+
+def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str) -> None:
+    """Refuse (403) an answer that would close a security or data-loss finding of the item's open
+    question unless the sender is an admin (audit of 2026-12-07, S4): whatever policy the item
+    pinned and whether or not its table lists answers, so an item admitted under an earlier
+    policy or table is held to it too. A pinned policy may restrict further; it is asked after."""
+    if answer not in policies.CLOSING or req.principal.role == "admin":
+        return
+    question = open_question(row["detail"])
+    closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+    kind = gravest(closes)
+    if kind in policies.GRAVE:
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"the answer {answer} would close a {kind} finding: it takes the role admin"
+            f" (the role {req.principal.role} may not close one)",
+            "decision_policy",
+            {"answer": answer, "role": req.principal.role, "roles": ["admin"]},
+        )
+
+
+def answer_checked(
+    req: Request,
+    item_id: str,
+    row: Mapping[str, Any],
+    offered_by: Mapping[str, Any],
+    answer: str,
+    reason: str,
+    brought: Doc,
+) -> Doc:
+    """A person's answer to the item's question, checked before it is sent (D3): it must be one
+    the question's cause lists (422), the decision policy must grant it to the sender's role
+    (403, naming the role it takes), and the input it brings is written. What the request
+    carries besides: the gravest kind of the findings it closes, the findings, the follow-up
+    item a defer admitted, the input version a change wrote."""
+    question = open_question(row["detail"])
+    cause = policies.cause_of(question)
+    fits = policies.offered(offered_by, cause)
+    if answer not in fits:
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            f"the answer {answer!r} does not fit the item's question (cause {cause}):"
+            f" it takes one of {list(fits)}",
+            "answer",
+            {"cause": cause, "answers": list(fits)},
+        )
+    needed = ANSWER_INPUTS.get(answer)
+    if needed is not None and needed not in brought:
+        raise unprocessable(f"the answer {answer} brings the item's new {needed}", "input")
+    if set(brought) - {needed}:
+        raise unprocessable(
+            f"the answer {answer} brings no {sorted(set(brought) - {needed})}", "input"
+        )
+    # Bound to the stay whose question it was checked against (the item's workflow takes it
+    # in that stay alone), and marked checked: the policy's rules for a person's answers match
+    # only such a request.
+    carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
+    closes: list[Doc] = []
+    if answer in policies.CLOSING:  # no open question closes nothing: no grave kind
+        closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+        carried["kind"] = gravest(closes)
+        carried["closes"] = [f["index"] for f in closes]
+        if question is not None and _held_detail(question):  # the held review it closes
+            carried["closes_held"] = (
+                closes[0]["stay"] if closes else _held_stay(req.conn, req.workspace_id, item_id)
+            )
+    elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
+        # The findings left open go on with the person's words, never dropped: the fix answers
+        # each again, and a security or data-loss one not settled comes back to a person.
+        held = closed_findings(req.conn, req.workspace_id, item_id, question)
+        if answer == "re-scope":  # a finding the new scope leaves out is not the fixer's (X1)
+            scope = scopes.of(brought.get("scope"), row["repository"])
+            held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
+        carried["carries"] = [f["index"] for f in held]
+    elif answer == "direct" and question is not None and _held_detail(question):
+        # A person's words for a review the fix-diff rule held go on with that review's held
+        # findings (the lead, 12-08 12:20 PM ET): the workflow hands them to the fix whole,
+        # which answers each by key. Marked on the request, so a request from before this was
+        # read replays as it was (Temporal keeps the signal's input in the history).
+        carried["carry_held"] = True
+    elif answer in policies.DIRECTING and question is not None and cause == STUCK:
+        # A fix that ended stuck (it said it cannot go on) was handed findings: a person's words
+        # for it (continue, direct, ...) go on with them, never instead of them (12-08: a
+        # continue on sy-two-party-audit-run-binding-2 handed the next fix only the words). A
+        # re-scope keeps those inside its new scope (X1).
+        # Only what the stuck fix itself was handed (its own stay's findings): a fix handed none
+        # (a re-scope left none in scope, say) carries none, never an older round's.
+        handed = stuck_findings(req.conn, req.workspace_id, item_id, question)
+        if answer == "re-scope":
+            scope = scopes.of(brought.get("scope"), row["repository"])
+            handed = [f if scopes.inside(scope, row["repository"], f) else None for f in handed]
+        carried["carries"] = [n for n, f in enumerate(handed) if f is not None]
+    elif answer == "re-scope" and question is not None and cause == UNKNOWN_NEED:
+        # A need the lane file does not declare stopped the work (G3), perhaps a fix of a
+        # review's findings: the fix the answer starts goes on with the findings that fix was
+        # handed which the new scope keeps (X1), a security or data-loss one wherever it is.
+        scope = scopes.of(brought.get("scope"), row["repository"])
+        handed = handed_findings(req.conn, req.workspace_id, item_id)
+        carried["carries"] = [
+            n for n, f in enumerate(handed) if scopes.inside(scope, row["repository"], f)
+        ]
+    rules = row["policy"]
+    policy = policies.from_record(rules) if rules else policies.shipped()
+    asked = {
+        "item": item_id,
+        "tenant": req.workspace_id,
+        "state": row["state"],
+        "cause": "request",
+        "outcome": None,
+        "default": None,
+        "action": None,
+        "request": {"answer": answer, **carried},
+        "detail": row["detail"] or {},
+    }
+    role = req.principal.role
+    if not policies.grants(policy, asked, answer, role):
+        roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
+        of = f" of a {carried['kind']} finding" if carried.get("kind") in policies.GRAVE else ""
+        takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"the decision policy does not grant the role {role} the answer {answer}{of}: " + takes,
+            "decision_policy",
+            {"answer": answer, "role": role, "roles": roles},
+        )
+    if needed is not None:
+        carried["input_version"] = answer_inputs(req, item_id, row, needed, brought, reason)
+    if answer == "defer" and closes:
+        carried["follow_up"] = admit_follow_up(req, item_id, row, closes, reason)
+    return carried
+
+
+def answer_inputs(
+    req: Request, item_id: str, row: Mapping[str, Any], key: str, brought: Doc, reason: str
+) -> int:
+    """Write the input a change-spec, re-scope or relink brings as the item's next input
+    version (migration 0022, as amendItem writes one); the version."""
+    if not row["has_spec"]:
+        raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
+    if not inputs_ready(req.conn):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "the database does not hold input versions yet (migration 0022)",
+            "migration",
+        )
+    if key == "blocked_by":
+        req.conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{req.workspace_id}",)
+        )
+    asked = amended_inputs({key: brought[key]})
+    version, _ = write_inputs(
+        req, item_id, asked, reason, row["spec"], row["links"], transition="answer"
+    )
+    return version
+
+
+# --- amending a queued item (SY-DEC-040 I117 amendment, P5; migration 0022) ---------------------
+#
+# An item that has not started work is amended in place: it keeps its id, its row and its place
+# in the queue, and each amendment is a new input version (sortyard.item_input) beside the
+# write-once item_spec, which stays version 1. A version holds every amendable input whole; the
+# item's timeline gets one Event per amendment naming who changed what and the previous value.
+# An item in work takes an amendment only as a decision answer (requestItemChange), never here.
+
+#: The deployment setting that turns amending in place off (chart `items.amendInPlace`): set
+#: false while a release that does not read input versions (before migration 0022's) is the
+#: rollback target, since it would dispatch an amended item on its first spec.
+AMEND_ENV = "SORTYARD_AMEND_IN_PLACE"
+#: The inputs an amendment may change.
+AMENDABLE = ("spec", "scope", "blocked_by", "priority")
+
+_INPUTS = (
+    "SELECT v.version, v.spec, v.scope, v.blocked_by, v.priority FROM sortyard.item_input AS v"
+    " WHERE v.workspace_id = %s AND v.item_id = %s ORDER BY v.version DESC LIMIT 1"
+)
+
+
+def amended_inputs(body: Doc) -> Doc:
+    """The inputs an amendItem body changes, each checked."""
+    asked = {key: body[key] for key in AMENDABLE if key in body}
+    if not asked:
+        raise unprocessable(f"name at least one input to change: {list(AMENDABLE)}")
+    if "spec" in asked:
+        spec = asked["spec"]
+        if not isinstance(spec, dict):
+            raise unprocessable("spec must be an object")
+        reasons = admission.spec_reasons(spec)
+        if reasons:
+            raise ApiError(
+                422, "Unprocessable Content", "; ".join(reasons), "amendment", {"reasons": reasons}
+            )
+    if "scope" in asked and asked["scope"] is not None and (why := scopes.reasons(asked["scope"])):
+        raise ApiError(  # its shape here; the lane's repositories where it is written
+            422, "Unprocessable Content", "; ".join(why), "amendment", {"reasons": why}
+        )
+    if "priority" in asked:
+        priority = asked["priority"]
+        if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)):
+            raise unprocessable("priority must be an integer or null")
+        if priority is not None and not -(2**31) <= priority < 2**31:
+            raise unprocessable("priority is out of range")
+    if "blocked_by" in asked:
+        links = asked["blocked_by"]
+        if not isinstance(links, list):
+            raise unprocessable("blocked_by must be a list of ids")
+        for each in links:
+            store.check_id(each, "blocked_by must be a list of ids")
+        asked["blocked_by"] = sorted(set(links))
+    return asked
+
+
+def link_cycle(conn: Any, tenant: str, item: str, blocked_by: Iterable[str]) -> list[str] | None:
+    """The cycle `item` blocked by `blocked_by` would close, as the ids along it from `item`
+    back to `item`, or None. The caller holds the tenant's link lock."""
+    edges: dict[str, set[str]] = {}
+    rows = conn.execute(
+        "SELECT item_id, blocked_by FROM sortyard.item_link"
+        " WHERE workspace_id = %s AND item_id <> %s",
+        (tenant, item),
+    ).fetchall()
+    for waiting, blocker in rows:
+        edges.setdefault(waiting, set()).add(blocker)
+    edges[item] = set(blocked_by)
+    # Depth first without recursion, so a chain of any length is walked: each frame is a node
+    # and the blockers of it still to try.
+    path = [item]
+    stack = [iter(sorted(edges.get(item, ())))]
+    seen: set[str] = set()
+    while stack:
+        nxt = next(stack[-1], None)
+        if nxt is None:
+            stack.pop()
+            path.pop()
+            continue
+        if nxt == item:
+            return [*path, item]
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        path.append(nxt)
+        stack.append(iter(sorted(edges.get(nxt, ()))))
+    return None
+
+
+def _json(value: Any) -> str:
+    """`value` as canonical JSON text, the form two inputs are compared in."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+@handles("amendItem")
+def amend_item(req: Request) -> Reply:
+    item_id = load_item(req)
+    body = object_body(req)
+    closed(body, {*AMENDABLE, "reason"}, ("reason",))
+    reason = non_empty_string(body, "reason")
+    asked = amended_inputs(body)
+    if os.environ.get(AMEND_ENV, "").strip().lower() in ("false", "0", "off", "no"):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            f"amending a queued item is off in this deployment ({AMEND_ENV}, chart "
+            "items.amendInPlace): the release it can be rolled back to does not read input "
+            "versions, and would dispatch the item on its first spec",
+            "setting",
+        )
+    if not inputs_ready(req.conn):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "the database does not hold input versions yet (migration 0022)",
+            "migration",
+        )
+    tenant = req.workspace_id
+    # The lock every link writer takes (Ledger.link, admission's replaces), then the item row,
+    # which its workflow's record step updates: a start recorded first refuses the amendment, an
+    # amendment committed first is what the start reads.
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{tenant}",))
+    # Then its lane's lock, which the scheduler holds from reading readiness (the links) to
+    # granting the slot: a grant is either seen here (409) or made after this commits, on the
+    # amended links. The lane is written once, at admission.
+    lane = req.conn.execute(
+        "SELECT lane FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item_id),
+    ).fetchone()
+    if lane is not None:
+        req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane[0]}",))
+    item = req.conn.execute(
+        "SELECT i.state, i.state_kind, s.spec, s.item_id IS NOT NULL,"
+        "       EXISTS (SELECT 1 FROM sortyard.item_slot AS t"
+        "               WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
+        # A stay in work before (an escalation frees the slot and a recheck queues it again):
+        # it has started work, so it is not amended here either. The planning stage (G3) is
+        # not work started: it comes before the queue and holds no slot.
+        "       OR EXISTS (SELECT 1 FROM sortyard.item_run AS r"
+        "               WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
+        "                 AND r.state_kind = 'work'"
+        "                 AND r.owner IS DISTINCT FROM %s),"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE i.workspace_id = %s AND i.id = %s FOR UPDATE OF i",
+        (states.PLANNER_OWNER, tenant, item_id),
+    ).fetchone()
+    assert item is not None
+    state, kind, admitted_spec, has_spec, worked, links = item
+    if (kind is not None and kind != "queue") or worked:
+        raise conflict(
+            f"item {item_id!r} is in work (state {state}): it is amended here only while it is"
+            " queued; an amendment in flight is a decision answer, asked for with"
+            " requestItemChange",
+            "in_work",
+        )
+    if not has_spec:
+        raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
+    version, inputs = write_inputs(req, item_id, asked, reason, admitted_spec, links)
+    return Reply(200, {"item_id": item_id, "version": version, "inputs": inputs})
+
+
+def scope_in_lane(req: Request, item_id: str, scope: Any) -> None:
+    """422 unless `scope` names only repositories of the item's lane (plan item X1), as
+    admission checks it; a lane this deployment does not run allows the item's own alone."""
+    found = req.conn.execute(
+        "SELECT lane, repository FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    lane = req.kernel.lanes.get(found[0]) if found is not None and req.kernel else None
+    allowed = list(lane.repositories) if lane is not None else [found[1]] if found else []
+    if why := scopes.reasons(scope, allowed):
+        raise ApiError(422, "Unprocessable Content", "; ".join(why), "scope", {"reasons": why})
+
+
+def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
+    """The scope an item was admitted with (migration 0025), or None (its own repository)."""
+    if not scope_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT scope FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def write_inputs(
+    req: Request,
+    item_id: str,
+    asked: Doc,
+    reason: str,
+    admitted_spec: Any,
+    links: Sequence[str],
+    transition: str = "amend",
+) -> tuple[int, Doc]:
+    """Write the item's inputs `asked` changes as a new input version (migration 0022), with its
+    Event (`transition`) and the previous values; the version of now and the inputs. The same
+    inputs again write nothing. The caller holds the tenant's link lock when links change."""
+    tenant = req.workspace_id
+    if asked.get("scope") is not None:
+        scope_in_lane(req, item_id, asked["scope"])
+    latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
+    version = latest[0] if latest is not None else 1
+    previous: Doc = {
+        "spec": latest[1] if latest is not None else admitted_spec,
+        "scope": latest[2] if latest is not None else admitted_scope(req.conn, tenant, item_id),
+        "blocked_by": sorted(links),
+        "priority": latest[4] if latest is not None else None,
+    }
+    inputs = {**previous, **asked}
+    changed = {key: {"from": previous[key], "to": inputs[key]} for key in AMENDABLE}
+    # Compared as JSON, not as Python values: true is not 1, nor 1.0 the same text as 1.
+    changed = {
+        key: value for key, value in changed.items() if _json(value["from"]) != _json(value["to"])
+    }
+    if not changed:  # the same inputs again: nothing is written
+        return version, previous
+    if "blocked_by" in changed:
+        new_links = inputs["blocked_by"]
+        if item_id in new_links:
+            loop = [item_id, item_id]
+            raise ApiError(
+                422,
+                "Unprocessable Content",
+                f"{item_id} cannot be blocked by itself: {' -> '.join(loop)}",
+                "cycle",
+                {"cycle": loop},
+            )
+        known = {
+            row[0]
+            for row in req.conn.execute(
+                "SELECT id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
+                (tenant, new_links),
+            )
+        }
+        unknown = [link for link in new_links if link not in known]
+        if unknown:
+            reasons = [
+                f"unknown-link: {link!r} is not an item of this workspace" for link in unknown
+            ]
+            raise ApiError(
+                422, "Unprocessable Content", "; ".join(reasons), "amendment", {"reasons": reasons}
+            )
+        cycle = link_cycle(req.conn, tenant, item_id, new_links)
+        if cycle is not None:
+            raise ApiError(
+                422,
+                "Unprocessable Content",
+                f"blocked_by {new_links} would make a cycle: {' -> '.join(cycle)}",
+                "cycle",
+                {"cycle": cycle},
+            )
+        admission.relink(req.conn, tenant, item_id, new_links)
+    by = {**req.actor, "role": req.principal.role}
+    req.conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item_id,
+            version + 1,
+            Jsonb(inputs["spec"]),
+            Jsonb(inputs["scope"]) if inputs["scope"] is not None else None,
+            inputs["blocked_by"],
+            inputs["priority"],
+            Jsonb(by),
+            reason,
+        ),
+    )
+    store.record(
+        req.conn,
+        tenant,
+        req.actor,
+        "item",
+        item_id,
+        action="update",
+        transition=transition,
+        before={"input_version": version, **previous},
+        after={"input_version": version + 1, **inputs},
+        reason=reason,
+        facts={
+            "version": version + 1,
+            "previous_version": version,
+            "changed": changed,
+            "by": by,
+            "reason": reason,
+        },
+    )
+    return version + 1, inputs
 
 
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")
@@ -1529,10 +3567,58 @@ _ADMIT_OPTIONAL = {"risk_tier": "medium", "base": "main", "milestone_id": None, 
 _ADMIT_LISTS = ("needs", "blocked_by")
 
 
+#: Who files the review findings a merged item left open in its project's backlog
+#: (sortyard.services.findings_filed), on its AuditLog entries and ledger Events.
+FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
+_FILED_ENTRY = (
+    "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
+    " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
+    "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
+    "   AND e.doc->'actor' = %s"
+    " WHERE b.workspace_id = %s AND b.id = %s LIMIT 1"
+)
+
+
+def claim_id(conn: Any, tenant: str, oid: str) -> None:
+    """Hold the id `oid` until the transaction ends. The findings filer takes it before it
+    checks and names an entry `oid`, admitItem before it checks and admits an item `oid`, so
+    neither checks the id while the other is claiming it (sy-review-findings-filed)."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"id:{tenant}:{oid}",))
+
+
+def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
+    """Refuse (422) an admitItem that takes the id of an entry the findings filer made, in any
+    state (open, admitted or dropped) and any project, or whose spec names another project's
+    item as the finding it came from: an item admitted from a filed finding is admitted from
+    its entry, in its own project (POST /backlog/{id}/admit), and reads only its own project's
+    findings. The id is claimed first, as the filer claims it, so a filing and this admission
+    cannot both take it."""
+    project = text["project_id"]
+    claim_id(req.conn, req.workspace_id, text["id"])
+    row = req.conn.execute(
+        _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
+    ).fetchone()
+    if row is not None:
+        raise unprocessable(
+            "id is a filed review finding's backlog entry: admit it through its entry,"
+            " in its own project"
+        )
+    finding = spec.get("finding")
+    source = finding.get("item_id") if isinstance(finding, dict) else None
+    if source is not None:
+        found = req.conn.execute(
+            "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (req.workspace_id, str(source)),
+        ).fetchone()
+        if found is None or found[0] != project:
+            raise unprocessable("spec.finding names an item of another project, or none")
+
+
 @handles("admitItem")
 def admit_item(req: Request) -> Reply:
     text, lists, spec = admission_request(object_body(req))
     in_project_scope(req.principal, text["project_id"])
+    not_a_filed_reference(req, text, spec)
     created, admitted = admit(req, text, lists, spec)
     return Reply(201 if created else 200, admitted)
 
@@ -1542,10 +3628,21 @@ AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
 
 def admission_request(body: Doc) -> AdmissionRequest:
     """An admitItem body, checked: its text fields with their defaults, its lists, its spec."""
-    closed(body, {*_ADMIT_TEXT, *_ADMIT_OPTIONAL, *_ADMIT_LISTS, "spec"}, [*_ADMIT_TEXT, "spec"])
+    closed(
+        body,
+        {*_ADMIT_TEXT, *_ADMIT_OPTIONAL, *_ADMIT_LISTS, "spec", "scope"},
+        [*_ADMIT_TEXT, "spec"],
+    )
     text: dict[str, Any] = {key: non_empty_string(body, key) for key in _ADMIT_TEXT}
+    # The repositories (and paths) it may change (plan item X1); admission checks them against
+    # the lane's. None: its own repository.
+    text["scope"] = body.get("scope")
+    if text["scope"] is not None and not isinstance(text["scope"], dict):
+        raise unprocessable("scope must be an object or null")
     for key, default in _ADMIT_OPTIONAL.items():
         text[key] = body.get(key, default)
+        if key == "base":  # admission judges it: a malformed base is its 422 (malformed-base)
+            continue
         if text[key] is not None and not (isinstance(text[key], str) and text[key]):
             raise unprocessable(f"{key} must be a non-empty string")
     lists = {key: body.get(key, []) for key in _ADMIT_LISTS}
@@ -1554,9 +3651,143 @@ def admission_request(body: Doc) -> AdmissionRequest:
             raise unprocessable(f"{key} must be a list of strings")
     if not isinstance(body["spec"], dict):
         raise unprocessable("spec must be an object")
-    if not re.match(store.ID_PATTERN, text["id"]):
-        raise unprocessable("id is not a valid id")
+    store.check_id(text["id"], "id is not a valid id")
+    for each in lists["blocked_by"]:
+        store.check_id(each, "blocked_by must be a list of ids")
     return text, lists, body["spec"]
+
+
+_PIN = (
+    "SELECT definitions, table_record, merged_states, decision_policy FROM sortyard.item_pin"
+    " WHERE workspace_id = %s AND item_id = %s"
+)
+
+
+def pin_for(
+    req: Request, asked: admission.Admission
+) -> tuple[StateTable | None, admission.Pinned | None, bool]:
+    """The table and definitions a new item is admitted under, and whether they were resolved
+    now (else read back from the pin an earlier, unfinished admission of the id left).
+
+    Its project's definitions, else the workspace's, else the defaults (SY-DEC-040); a lane's
+    check-limit applies on top. A stored version is checked again, by the rules of now, and an
+    item is refused rather than started on one that no longer passes. An id already admitted
+    gets nothing: its item keeps what it was admitted with."""
+    assert req.kernel is not None
+    req.conn.execute(  # the lock admission takes: one admission of an id at a time
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
+    )
+    known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
+    admitted = req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None
+    ready = pins_ready(req.conn)  # before migration 0021 nothing is pinned or read back
+    earlier = req.conn.execute(_PIN, (asked.tenant, asked.item)).fetchone() if ready else None
+    if earlier is not None:
+        refs, record, merged, rules = earlier
+        pinned = admission.Pinned(refs, tuple(merged), rules)
+        return states.from_record(record), pinned, False
+    if admitted:  # admitted before items were pinned: it keeps the table it started on
+        return None, None, False
+    if not ready:  # before migration 0021: as the release before, the image's table
+        return legacy_table(req, asked), None, False
+    found = {
+        kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
+        for kind in definitions.ALL_KINDS
+    }
+    stale = [
+        f"definition: {d.kind} {d.scope} version {d.version}: {error}"
+        for d in found.values()
+        if d.scope != "default"
+        for error in definitions.check(d.kind, d.text, definitions.READ)[0]
+    ]
+    if stale:
+        raise ApiError(
+            422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
+        )
+    lane = req.kernel.lanes.get(asked.lane)  # the lane file: a dependency set's only source
+    table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
+    pinned = admission.Pinned(
+        {kind: definition.ref() for kind, definition in found.items()},
+        tuple(merged_states(table)),
+        dict(found[definitions.DECISION_POLICY].record),
+    )
+    return table, pinned, True
+
+
+def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
+    """What an item starts on with nothing pinned, as before the registry: the image's table, a
+    lane's check-limit applied (and the deployment's decision policy answers it)."""
+    assert req.kernel is not None
+    return checking_limit(req, asked, shipped(), req.kernel.lanes.get(asked.lane))
+
+
+def checking_limit(
+    req: Request, asked: admission.Admission, table: StateTable, lane: Lane | None
+) -> StateTable:
+    """`table` with the checks' limit an item is admitted with: the lane's check-limit when it
+    sets one; else, on the states with a `running` ceiling, one worked out from how long the
+    repository's checks took in their latest runs (sy-checking-limit-from-history, plan C2),
+    between the table's limit and the ceiling; else the table's own."""
+    if lane is not None and lane.check_limit is not None:
+        return with_checking_limit(table, lane.check_limit)
+    # A base admission refuses (not a branch name, or one the lane excludes) has no history to
+    # read: admission answers 422 with its reasons, never the lookup an error (#229 review).
+    if not branch_name(asked.base) or (
+        lane is not None and lane.bases and asked.base not in lane.bases
+    ):
+        return table
+    # Only the checks the base wants count: the lane's configured ones, else those the base
+    # branch's latest heads ran (what the CI adapter kept, by base and head).
+    repository = lane.repositories.get(asked.repository) if lane is not None else None
+    names = repository.checks if repository is not None else None
+    longest = longest_check(req.conn, asked.repository, asked.base, names)
+    return with_history_limit(table, longest)
+
+
+def keep_pin(
+    req: Request, asked: admission.Admission, table: StateTable | None, pinned: Any
+) -> None:
+    """Commit what a new item was resolved to before its workflow is started, on a connection
+    of its own: if the start is taken and the answer lost, the retry pins the same."""
+    assert req.kernel is not None and table is not None and pinned is not None
+    if req.kernel.connect is None:
+        return
+    with req.kernel.connect() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions, table_record,"
+            " merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
+            (
+                asked.tenant,
+                asked.item,
+                Jsonb(dict(pinned.definitions)),
+                Jsonb(states.to_record(table)),
+                list(pinned.merged_states),
+                Jsonb(dict(pinned.decision_policy or {})),
+            ),
+        )
+
+
+def admit_under(
+    req: Request,
+    asked: admission.Admission,
+    table: StateTable | None,
+    pinned: admission.Pinned | None,
+) -> bool:
+    """The kernel's admission, its refusals as the API answers them."""
+    assert req.kernel is not None
+    lanes: Mapping[str, Lane] = req.kernel.lanes
+    try:
+        return admission.admit(req.conn, lanes, asked, table, pinned)
+    except admission.Different as different:
+        raise conflict(str(different), "different_item") from None
+    except admission.Refused as refused:
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            str(refused),
+            "admission",
+            {"reasons": refused.reasons},
+        ) from None
 
 
 def admit(
@@ -1601,24 +3832,36 @@ def admit(
         risk_tier=text["risk_tier"],
         milestone=text["milestone_id"],
         replaces=text["replaces"],
+        scope=text.get("scope"),
     )
-    try:
-        created = admission.admit(req.conn, req.kernel.lanes, asked)
-    except admission.Different as different:
-        raise conflict(str(different), "different_item") from None
-    except admission.Refused as refused:
-        raise ApiError(
-            422,
-            "Unprocessable Content",
-            str(refused),
-            "admission",
-            {"reasons": refused.reasons},
-        ) from None
+    table, pinned, fresh = pin_for(req, asked)
+    # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
+    # started already by an attempt that pinned nothing (before migration 0021, its answer
+    # lost), the item is admitted again as that attempt started it.
+    req.conn.execute("SAVEPOINT admission")
+    created = admit_under(req, asked, table, pinned)
+    if created and fresh:
+        keep_pin(req, asked, table, pinned)
+    # An identical retry of an item on a base its lane no longer takes is answered as admitted,
+    # and starts nothing: a workflow that runs goes on, one that is gone is not started again
+    # on an excluded base (#229 review).
+    lane = req.kernel.lanes.get(asked.lane)
+    excluded = lane is not None and bool(lane.bases) and asked.base not in lane.bases
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_for(asked.lane)(req.workspace_id, asked.item, asked.risk_tier)
-    except ValueError:
-        pass  # started by an earlier admission of the same item
+        # An item admitted before pins starts again (only if its workflow is gone) as it was.
+        started_on = table if table is not None else shipped()
+        if created or not excluded:
+            req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
+    except ValueError:  # started by an earlier admission of the same item
+        if created and fresh:  # one that pinned nothing: it runs on what the release before gave
+            req.conn.execute("ROLLBACK TO SAVEPOINT admission")
+            legacy = admission.Pinned(
+                {kind: definitions.default(kind).ref() for kind in definitions.ALL_KINDS},
+                tuple(merged_states()),
+                None,
+            )
+            created = admit_under(req, asked, legacy_table(req, asked), legacy)
     except (EngineUnavailable, TimeoutError):
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"
@@ -1682,10 +3925,10 @@ def backlog_fields(body: Doc) -> Doc:
             fields[key] = value
     if "blocked_by" in body:
         value = body["blocked_by"]
-        if not isinstance(value, list) or not all(
-            isinstance(each, str) and re.match(store.ID_PATTERN, each) for each in value
-        ):
+        if not isinstance(value, list):
             raise unprocessable("blocked_by must be a list of ids")
+        for each in value:
+            store.check_id(each, "blocked_by must be a list of ids")
         fields["blocked_by"] = sorted(set(value))
     return fields
 
@@ -1847,7 +4090,8 @@ def create_backlog_entry(req: Request) -> Reply:
     required = ["id", "project_id", "title", "spec"]
     closed(body, {"id", "project_id", "source", *_BACKLOG_EDITABLE}, required)
     entry_id = non_empty_string(body, "id")
-    if not re.match(store.ID_PATTERN, entry_id) or not admission.ref_safe(entry_id):
+    store.check_id(entry_id, "id is not a valid item id")
+    if not admission.ref_safe(entry_id):
         raise unprocessable("id is not a valid item id")
     project_id = non_empty_string(body, "project_id")
     asked: Doc = {
@@ -1973,25 +4217,31 @@ def drop_backlog_entry(req: Request) -> Reply:
     return Reply(200, save_entry(req, before, changes, "drop", **record))
 
 
-_ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs")
+_ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs", "scope")
 
 
 @handles("admitBacklogEntry")
 def admit_backlog_entry(req: Request) -> Reply:
     """Admit an open entry as the item of the same id, through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
-    A refusal leaves the entry open. The item as admitted is kept on the entry's `admit`
-    ledger Event, and an admitted entry answers it again, unchanged."""
+    The body may give the item's `scope` too (plan item X1). A refusal leaves the entry open.
+    The item as admitted is kept on the entry's `admit` ledger Event, and an admitted entry
+    answers it again, unchanged."""
     body = {} if req.body is None else object_body(req)
     closed(body, set(_ADMIT_OVERRIDES))
     for key, value in body.items():
         valid = isinstance(value, list) and all(isinstance(each, str) for each in value)
-        if not (valid if key == "needs" else isinstance(value, str) and value):
+        if key == "scope":  # the item's scope (plan item X1), checked as admitItem's
+            if value is not None and not isinstance(value, dict):
+                raise unprocessable("scope must be an object or null")
+        elif not (valid if key == "needs" else isinstance(value, str) and value):
             raise unprocessable(
                 f"{key} must be a list of strings"
                 if key == "needs"
                 else f"{key} must be a non-empty string"
             )
+    # The entry's id is the item's: checked as admitItem's id before it is looked up.
+    store.check_id(req.params["backlog_entry_id"], "id is not a valid id")
     entry = load_entry(req, lock=True)
     if entry["state"] == "dropped":
         raise conflict("a dropped entry is not admitted", "state")

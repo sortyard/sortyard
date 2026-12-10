@@ -8,20 +8,32 @@
 // operations). Every model-written string is a Text prop rendered through <InertText>; a URL is a
 // Url prop rendered through safeHttpUrl; neither passes through markdown or a raw-HTML sink.
 import { createComponentImplementation } from "@a2ui/react";
-import { useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
+import { CodeBlock, CodeBlockContent } from "../components/ui/code-block";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceLine,
+  TraceTitle,
+} from "../components/ui/trace";
+import { ChartBody } from "./chart";
 import { Table as UiTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
-import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
+import { InertText, isRowRoute, literal, ROUTES, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
 const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
+const CHART_KINDS = $defs.Chart.properties.kind.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
+const STATUSES: string[] = $defs.Timeline.properties.entries.items.properties.status.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
 const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
@@ -36,6 +48,34 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+// An item as the API lists it (getProjectQueue): a field other than id and title may be null, and
+// the fields a card does not show (milestone_id, risk_tier, limit, ...) are allowed and not read.
+const BoardItem = z
+  .object({
+    id: Text,
+    title: Text,
+    owner: Text.nullable().optional(),
+    state: Text.nullable(),
+    state_kind: Text.nullable().optional(),
+    age_seconds: z.union([z.number().int().min(0), path]).nullable().optional(),
+    reason: Text.nullable().optional(),
+    blocked_by: z.union([z.array(Text), path]).nullable().optional(),
+  })
+  .passthrough();
+
+// An entry's absent value may be omitted or null: either is 'not recorded', never a rejection.
+const Absent = <T extends z.ZodTypeAny>(t: T) => t.nullable().optional();
+const Entry = z
+  .object({
+    title: Text,
+    status: z.enum(STATUSES as [string, ...string[]]),
+    started_at: Absent(Text),
+    ended_at: Absent(Text),
+    fields: z.array(z.object({ label: Text, value: Absent(z.union([Text, Url])), url: Absent(Url) }).strict()).optional(),
+    body: Absent(Text),
+  })
+  .strict();
+
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
@@ -45,6 +85,15 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Timeline: strict({ entries: z.array(Entry) }),
+  Chart: strict({
+    kind: z.enum(CHART_KINDS as [string, ...string[]]),
+    data: path,
+    x: KEY,
+    y: KEY,
+    label: Text.optional(),
+    xLabel: Text.optional(),
+  }),
   Table: strict({
     columns: z.array(z.object({ key: KEY, header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
     rows: path,
@@ -54,6 +103,13 @@ const VALID: Record<string, z.ZodTypeAny> = {
       .array(z.object({ name: z.string().regex(FIELD), field: KEY }).strict())
       .refine((ps) => new Set(ps.map((p) => p.name)).size === ps.length)
       .optional(),
+  }),
+  Board: strict({
+    items: z.union([z.array(BoardItem), path]),
+    group_by: z.enum(["state", "state_kind"]),
+    columns: z.array(z.object({ value: Text, title: Text.optional() }).strict()).optional(),
+    route: Text.optional(),
+    id_param: z.string().regex(PARAM_NAME).optional(),
   }),
   Link: strict({
     label: Text,
@@ -75,7 +131,7 @@ export function isValidComponent(raw: unknown): boolean {
   // The route list is the schema's: a literal route outside it is invalid; a path is resolved later.
   const route = (raw as { route?: unknown }).route;
   if (name === "Table") return typeof route !== "string" || isRowRoute(route);
-  return name !== "Link" || typeof route !== "string" || routeHref(route, []) !== null;
+  return (name !== "Link" && name !== "Board") || typeof route !== "string" || ROUTES.includes(route);
 }
 
 type Resolved = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -103,7 +159,7 @@ function define(
   name: string,
   bind: Shape,
   render: (p: Resolved, buildChild: Rendering["buildChild"], raw: Resolved) => ReactNode,
-  invalid: (p: Resolved) => ReactNode = () => null,
+  invalid: (p: Resolved, buildChild: Rendering["buildChild"], raw: Resolved) => ReactNode = () => null,
 ) {
   const keys = Object.keys(bind);
   const impl = createComponentImplementation(
@@ -117,10 +173,59 @@ function define(
       const raw: Resolved = { id: model.id, component: model.type };
       for (const k of keys) if (Object.hasOwn(model.properties as object, k)) raw[k] = (model.properties as Resolved)[k];
       const rawOk = isValidComponent(raw);
-      return rawOk ? render(declared, buildChild, raw) : invalid(declared);
+      // A component bound to a failed binding shows that binding's error in its place.
+      return <Guarded raw={raw}>{rawOk ? render(declared, buildChild, raw) : invalid(declared, buildChild, raw)}</Guarded>;
     }) as never,
   );
   return { ...impl, tagName: `sortyard-console-${name.toLowerCase()}`, element: class extends PlainHost {} };
+}
+
+/**
+ * The data-model paths whose binding failed, each with the error to show (the view runtime's
+ * failed reads). A component bound to one of them renders that error where its data would be.
+ */
+export interface FailedBinding {
+  path: string;
+  error: ReactNode;
+  /** Paths below this one that another binding answered: data read there is not this failure's. */
+  answeredBelow?: readonly string[];
+}
+export const FailedBindings = createContext<readonly FailedBinding[]>([]);
+
+/** Every absolute data-model path a component's raw props bind to (`{"@path": "/..."}`), at any depth. */
+export function boundPaths(v: unknown, out = new Set<string>()): Set<string> {
+  if (Array.isArray(v)) v.forEach((x) => boundPaths(x, out));
+  else if (typeof v === "object" && v !== null)
+    for (const [k, x] of Object.entries(v)) {
+      if (k === "@path" && typeof x === "string") out.add(x);
+      else boundPaths(x, out);
+    }
+  return out;
+}
+/** Whether two data-model paths overlap: one is the other or lies below it. */
+export const overlaps = (a: string, b: string) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+/**
+ * Whether a failed binding takes away the data at path `p`: the paths overlap and `p` does not lie
+ * at or below a deeper binding that was answered (its data was fetched despite the outer failure).
+ */
+export const failedAt = (f: FailedBinding, p: string) =>
+  overlaps(p, f.path) && !(f.answeredBelow ?? []).some((a) => p === a || p.startsWith(a + "/"));
+
+function Guarded({ raw, children }: { raw: Resolved; children: ReactNode }) {
+  const failed = useContext(FailedBindings);
+  if (!failed.length) return children;
+  const paths = [...boundPaths(raw)].filter((p) => p.startsWith("/"));
+  const hit = failed.filter((f) => paths.some((p) => failedAt(f, p)));
+  if (!hit.length) return children;
+  // The errors stand where the failed data would be; a component that also binds data a binding
+  // answered still shows that data (a Stat keeps its label when only its value failed).
+  const intact = paths.some((p) => !failed.some((f) => failedAt(f, p)));
+  return (
+    <>
+      {hit.map((f) => f.error)}
+      {intact ? children : null}
+    </>
+  );
 }
 
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);
@@ -145,21 +250,21 @@ export const Heading = define("Heading", { text: Text, level: z.number().optiona
 });
 
 export const TextComponent = define("Text", { text: Text }, (p) => (
-  <p className="whitespace-pre-wrap break-words text-sm text-slate-700">
+  <p className="whitespace-pre-wrap break-words text-sm text-slate-700 dark:text-slate-200">
     <InertText value={p.text} />
   </p>
 ));
 
 export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optional() }, (p) => (
   <div className="flex flex-col gap-0.5">
-    <span className="text-xs text-slate-500">
+    <span className="text-xs text-slate-500 dark:text-slate-400">
       <InertText value={p.label} />
     </span>
     <span className="break-words text-2xl font-semibold">
       <InertText value={p.value} />
     </span>
     {literal(p.delta) !== "" ? (
-      <span className="break-words text-xs text-slate-600">
+      <span className="break-words text-xs text-slate-600 dark:text-slate-300">
         <InertText value={p.delta} />
       </span>
     ) : null}
@@ -169,9 +274,9 @@ export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optio
 const TONE_VARIANT = { neutral: "default", info: "outline", success: "default", warning: "default", danger: "destructive" } as const;
 const TONE_CLASS: Record<string, string> = {
   neutral: "",
-  info: "border-sky-200 bg-sky-50 text-sky-800",
-  success: "border-emerald-200 bg-emerald-50 text-emerald-800",
-  warning: "border-amber-200 bg-amber-50 text-amber-900",
+  info: "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-200",
+  success: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+  warning: "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200",
   danger: "",
 };
 
@@ -285,12 +390,219 @@ export const Link = define(
   (p) => plain(p),
 );
 
+// --- Timeline: a task's chain on one timeline (DESIGN §6.0). ---
+
+const STATUS_TONE: Record<string, { label: string; variant: "default" | "outline" | "destructive"; cls: string }> = {
+  running: { label: "running", variant: "outline", cls: "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-200" },
+  done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" },
+  error: { label: "error", variant: "destructive", cls: "" },
+  pending: { label: "pending", variant: "default", cls: "" },
+  absent: { label: "not recorded", variant: "outline", cls: "text-slate-500 dark:text-slate-400" },
+};
+
+const NOT_RECORDED = <span className="italic text-slate-500 dark:text-slate-400">not recorded</span>;
+
+const asObject = (v: unknown): Resolved => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Resolved) : {});
+
+// "1m 05s" from two timestamps, or null when either is absent or not a time.
+function duration(start: unknown, end: unknown): string | null {
+  const a = Date.parse(literal(start));
+  const b = Date.parse(literal(end));
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return null;
+  const s = Math.round((b - a) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+// A body is plain text; JSON detail (an object or array) is re-indented from the text as recorded, so
+// no number or string is read into a JavaScript value and changed (9007199254740993 stays), anything
+// else is shown as sent. It is re-indented only once its line is expanded: a collapsed line holds the
+// text as recorded and does no formatting work.
+const MAX_INDENT = 16;
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|[^\s{}[\]:,"]+/y;
+function bodyText(v: unknown): string {
+  const s = literal(v);
+  if (!/^\s*[[{]/.test(s)) return s;
+  try {
+    if (typeof JSON.parse(s) !== "object") return s;
+  } catch {
+    return s;
+  }
+  // Indentation stops growing past MAX_INDENT levels, so deep nesting costs linear, not quadratic, text.
+  let out = "";
+  let depth = 0;
+  const nl = () => `\n${"  ".repeat(Math.min(depth, MAX_INDENT))}`;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i];
+    if (/\s/.test(c)) {
+      i++;
+    } else if (c === "{" || c === "[") {
+      const close = c === "{" ? "}" : "]";
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === close) {
+        out += c + close;
+        i = j + 1;
+      } else {
+        depth++;
+        out += c + nl();
+        i++;
+      }
+    } else if (c === "}" || c === "]") {
+      depth--;
+      out += nl() + c;
+      i++;
+    } else if (c === ",") {
+      out += "," + nl();
+      i++;
+    } else if (c === ":") {
+      out += ": ";
+      i++;
+    } else {
+      JSON_TOKEN.lastIndex = i;
+      const m = JSON_TOKEN.exec(s);
+      if (!m) return s;
+      out += m[0];
+      i += m[0].length;
+    }
+  }
+  return out;
+}
+
+function TimelineField({ field }: { field: Resolved }) {
+  // `value` is Text or Url: an http/https address is the Url form and links; anything else is Text,
+  // inert. `url` is a Url and is shown in place of the value when recorded. Either way the shown
+  // string is a text node, and a link's href is only ever an http/https URL (safeHttpUrl).
+  const isUrl = literal(field.url) !== "";
+  const shown = isUrl ? field.url : field.value;
+  const href = safeHttpUrl(shown);
+  let value: ReactNode;
+  if (literal(shown) === "") value = NOT_RECORDED;
+  else if (href !== null) {
+    value = (
+      <a href={href} className="text-sky-700 underline dark:text-sky-300" target="_blank" rel="noopener noreferrer">
+        <InertText value={shown} />
+      </a>
+    );
+  } else value = <InertText value={shown} />;
+  return (
+    <div className="flex min-w-0 gap-2 text-xs">
+      <dt className="min-w-0 max-w-[40%] shrink-0 text-slate-500 [overflow-wrap:anywhere] dark:text-slate-400">
+        <InertText value={field.label} />
+      </dt>
+      <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
+    </div>
+  );
+}
+
+function TimelineEntry({ entry }: { entry: Resolved }) {
+  const [expanded, setExpanded] = useState(false);
+  const status = STATUS_TONE[STATUSES.includes(entry.status) ? entry.status : "absent"];
+  const started = literal(entry.started_at) !== "";
+  const ended = literal(entry.ended_at) !== "";
+  const took = duration(entry.started_at, entry.ended_at);
+  const fields = (Array.isArray(entry.fields) ? entry.fields : []).map(asObject);
+  const hasBody = literal(entry.body) !== "";
+  const formatted = useMemo(() => (expanded ? bodyText(entry.body) : ""), [expanded, entry.body]);
+  const line = (
+    <TraceLine status={entry.status === "running" || entry.status === "error" || entry.status === "pending" ? entry.status : undefined}>
+      <Badge variant={status.variant} className={status.cls}>
+        {status.label}
+      </Badge>
+      <TraceTitle className="font-semibold text-slate-900 dark:text-slate-100">
+        <InertText value={entry.title} />
+      </TraceTitle>
+      {took !== null ? <TraceDescription className="text-slate-600 dark:text-slate-300">{took}</TraceDescription> : null}
+    </TraceLine>
+  );
+  // Times and fields are always visible; only the body is behind the expansion.
+  const meta = (
+    <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4 dark:border-slate-700">
+      <div className="flex flex-wrap gap-x-4 text-xs text-slate-600 dark:text-slate-300">
+        <span>started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}</span>
+        <span>ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}</span>
+      </div>
+      {fields.length > 0 ? (
+        <dl className="flex flex-col gap-1">
+          {fields.map((f, i) => (
+            <TimelineField key={i} field={f} />
+          ))}
+        </dl>
+      ) : null}
+      {hasBody ? null : <span className="text-xs">body: {NOT_RECORDED}</span>}
+    </div>
+  );
+  if (!hasBody) {
+    return (
+      <div>
+        {line}
+        {meta}
+      </div>
+    );
+  }
+  return (
+    <TraceCollapsible open={expanded} onOpenChange={setExpanded}>
+      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+      {meta}
+      {/* The body stays in the DOM, hidden until expanded (a plain element: the library's content
+          part would unmount it and give it a generated id, which differs from render to render). */}
+      <div data-slot="trace-collapsible-content" data-state={expanded ? "open" : "closed"} hidden={!expanded} className="mt-2 mb-1 ml-1 min-w-0">
+        <CodeBlock size="sm">
+          <CodeBlockContent wrap>
+            <InertText value={expanded ? formatted : entry.body} />
+          </CodeBlockContent>
+        </CodeBlock>
+      </div>
+    </TraceCollapsible>
+  );
+}
+
+// Text typed here so the library resolves a data-model path inside a nested entry; `.catch` keeps
+// a malformed entry from making the processor discard the whole surface.
+const ENTRY_BIND = z.object({
+  title: Text.optional(),
+  status: z.unknown(),
+  started_at: Absent(Text),
+  ended_at: Absent(Text),
+  fields: z.array(z.object({ label: Text.optional(), value: Absent(z.union([Text, Url])), url: Absent(Url) }).passthrough()).optional(),
+  body: Absent(Text),
+});
+
+export const Timeline = define(
+  "Timeline",
+  // Entries are checked against the schema in isValidComponent; binding never rejects.
+  { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
+  (p) => {
+    const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
+    if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
+    return (
+      <Trace>
+        {entries.map((e, i) => (
+          <TimelineEntry key={i} entry={e} />
+        ))}
+      </Trace>
+    );
+  },
+);
+
+export const Chart = define(
+  "Chart",
+  { kind: z.string(), data: z.union([z.array(z.unknown()), path]), x: z.string(), y: z.string(), label: Text.optional(), xLabel: Text.optional() },
+  (p) => <ChartBody {...p} />,
+);
+
 // ---- Table: rows from a data-model list, every cell a text node (or an in-console link) ----
 const MAX_ROWS = 500;
 type Col = { key: string; header: unknown; kind: string };
 type Row = Record<string, unknown>;
 
-const own = (row: Row, key: string): unknown => (Object.hasOwn(row, key) ? row[key] : undefined);
+const ownField = (row: unknown, key: string): unknown =>
+  typeof row === "object" && row !== null && !Array.isArray(row) && Object.hasOwn(row, key) ? (row as Row)[key] : undefined;
+// A row field by its key; a key the row does not hold that has "/" in it names a nested field
+// ("counts/queue": the row's counts object's queue), each step an own field of an object.
+const own = (row: Row, key: string): unknown =>
+  Object.hasOwn(row, key) || !key.includes("/") ? ownField(row, key) : key.split("/").reduce<unknown>((v, k) => ownField(v, k), row);
 const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
 
 // An age is a number of seconds (or an ISO time); anything else is shown as it came.
@@ -307,7 +619,12 @@ function ageText(v: unknown): string {
 const num = (v: unknown, kind: string, now: number): number | null =>
   kind === "age" ? seconds(v, now) : typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? (Number.isFinite(+v) ? +v : null) : null;
 
+// A list cell: a list's text values joined by commas (anything else in it is left out); a value
+// that is not a list is shown as it came.
+const listText = (v: unknown): string => (Array.isArray(v) ? v.map(literal).filter((t) => t !== "").join(", ") : literal(v));
+
 function compare(a: unknown, b: unknown, kind: string, now: number): number {
+  if (kind === "list") return listText(a).localeCompare(listText(b));
   const x = num(a, kind, now);
   const y = num(b, kind, now);
   // Counts and ages: numbers in numeric order, then everything else in text order (one total order).
@@ -353,9 +670,10 @@ function TableView({ p }: { p: Resolved }) {
   );
 
   const cell = (c: Col, row: Row) => {
+    if (c.kind === "list") return <InertText value={listText(own(row, c.key))} />;
     const v = scalar(own(row, c.key));
     if (c.kind === "age") return <InertText value={ageText(v)} />;
-    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-500 dark:text-slate-200"><InertText value={v} /></Badge>;
+    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-600 dark:text-slate-200"><InertText value={v} /></Badge>;
     if (c.kind === "link" && typeof p.route === "string") {
       const href = routeHref(
         p.route,
@@ -433,3 +751,178 @@ export const Table = define(
   },
   (p) => <TableView p={p} />,
 );
+
+// "3d 4h", "5m 2s": whole seconds as a short age. Anything that is not a non-negative number shows nothing.
+export function formatAge(v: unknown): string {
+  const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "";
+  let s = Math.floor(n);
+  const parts: string[] = [];
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]] as const) {
+    if (s >= size || (unit === "s" && parts.length === 0)) {
+      parts.push(`${Math.floor(s / size)}${unit}`);
+      s %= size;
+    }
+    if (parts.length === 2) break;
+  }
+  return parts.join(" ");
+}
+
+const ITEM_ID = /^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/;
+const records = (v: unknown): Resolved[] =>
+  Array.isArray(v) ? v.filter((x): x is Resolved => typeof x === "object" && x !== null && !Array.isArray(x)) : [];
+const strings = (v: unknown): string[] =>
+  (Array.isArray(v) ? v : []).map(literal).filter((x) => x !== "");
+
+function BoardCard({ item, href, other }: { item: Resolved; href: string | null; other: string }) {
+  const kind = literal(item[other]);
+  const owner = literal(item.owner);
+  const age = formatAge(item.age_seconds);
+  const reason = literal(item.reason);
+  const blockers = strings(item.blocked_by);
+  const body = (
+    <Card className="flex flex-col gap-1 p-3">
+      <span className="break-all text-xs text-slate-500">
+        <InertText value={item.id} />
+      </span>
+      <span className="break-words text-sm font-medium">
+        <InertText value={item.title} />
+      </span>
+      {kind !== "" ? (
+        <span className="text-xs text-slate-500">
+          <InertText value={kind} />
+        </span>
+      ) : null}
+      {owner !== "" || age !== "" ? (
+        <span className="text-xs text-slate-600">
+          {owner !== "" ? <InertText value={owner} /> : null}
+          {owner !== "" && age !== "" ? " · " : null}
+          {age !== "" ? age : null}
+        </span>
+      ) : null}
+      {reason !== "" ? (
+        <span className="break-words text-xs text-amber-900 dark:text-amber-200">
+          Reason: <InertText value={reason} />
+        </span>
+      ) : null}
+      {blockers.length > 0 ? (
+        <span className="break-words text-xs text-red-700 dark:text-red-300">
+          Blocked by:{" "}
+          {blockers.map((b, i) => (
+            <span key={i}>
+              {i > 0 ? ", " : null}
+              <InertText value={b} />
+            </span>
+          ))}
+        </span>
+      ) : null}
+    </Card>
+  );
+  return href === null ? body : (
+    <a href={href} className="block" draggable={false}>
+      {body}
+    </a>
+  );
+}
+
+// What the library binds each literal item by: every string a Text, the rest left as sent. It never
+// rejects (a null or a missing field is the schema's to judge, in isValidComponent): a bind that
+// failed would make the processor discard the whole surface. An extra field is not bound: Surfaces
+// drops it before the processor sees the message, and the binder strips any that reach it.
+const BOUND_ITEM = z
+  .object({
+    id: Text.nullable().optional(),
+    title: Text.nullable().optional(),
+    owner: Text.nullable().optional(),
+    state: Text.nullable().optional(),
+    state_kind: Text.nullable().optional(),
+    age_seconds: z.unknown(),
+    reason: Text.nullable().optional(),
+    blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
+  })
+  .strip();
+
+export const Board = define(
+  "Board",
+  {
+    items: z.union([z.array(BOUND_ITEM), path]),
+    group_by: z.string().optional(),
+    columns: z.array(z.object({ value: Text, title: Text.optional() })).optional(),
+    route: Text.optional(),
+    id_param: z.string().optional(),
+  },
+  renderBoard,
+  // A definition the schema rejects shows no board, except for an unknown literal route: the cards
+  // are shown unlinked, with the route as inert text, as when a binding supplies that route.
+  (p, build, raw) => {
+    const { route, ...rest } = raw;
+    if (route !== undefined && isValidComponent(rest)) return renderBoard(p, build, raw);
+    return literal(p.route) !== "" ? (
+      <p className="break-words text-xs text-slate-500">
+        <InertText value={p.route} />
+      </p>
+    ) : null;
+  },
+);
+
+function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved): ReactNode {
+  const field = p.group_by === "state_kind" ? "state_kind" : "state";
+  const items = records(p.items);
+  const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
+  const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
+  for (const item of items) {
+    const key = literal(item[field]);
+    let col = columns.find((c) => c.key === key);
+    if (!col) {
+      col = { key, title: "", items: [] };
+      columns.push(col);
+    }
+    col.items.push(item);
+  }
+  // Defaults: the item route, and its one placeholder as the id param.
+  // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
+  const route = raw.route === undefined ? "/items/{id}" : literal(p.route);
+  const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
+  // A static route (no placeholder) has nothing to bind: its cards link to it as is, whatever id_param says.
+  const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
+  // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
+  // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
+  const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
+  const hrefOf = (item: Resolved): string | null =>
+    unlinked
+      ? null
+      : idParam === undefined
+        ? routeHref(route, [])
+        : ITEM_ID.test(literal(item.id))
+          ? routeHref(route, [{ name: idParam, value: literal(item.id) }], true)
+          : null;
+  const note = unlinked ? (
+    <p className="break-words text-xs text-slate-500">
+      Cards not linked: <InertText value={p.route} />
+    </p>
+  ) : null;
+  if (columns.length === 0) return (
+    <div className="flex flex-col gap-2">
+      <p className="text-sm text-slate-500">No items</p>
+      {note}
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-2">
+    {note}
+    <div className="flex flex-row items-start gap-3 overflow-x-auto">
+      {columns.map((c, i) => (
+        <section key={i} className="flex w-64 min-w-0 shrink-0 flex-col gap-2">
+          <h4 className="flex items-center justify-between text-sm font-semibold">
+            <span className="break-words">{c.title !== "" || c.key !== "" ? <InertText value={c.title !== "" ? c.title : c.key} /> : "(none)"}</span>
+            <span className="text-xs font-normal text-slate-500">{c.items.length}</span>
+          </h4>
+          {c.items.map((item, j) => (
+            <BoardCard key={j} item={item} href={hrefOf(item)} other={field === "state" ? "state_kind" : "state"} />
+          ))}
+        </section>
+      ))}
+    </div>
+    </div>
+  );
+}

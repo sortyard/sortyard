@@ -1,0 +1,374 @@
+"""Second-factor evidence rules, per issuer (SY-DEC-028 (1).4).
+
+The deployer must configure one rule; there is no default that accepts anything. A rule reads
+the verified claims of this sign-in's token and answers a `SecondFactor`, or refuses with a
+reason naming what it saw:
+
+- `amr_mfa` (a): `amr` contains `mfa` (RFC 8176), for an issuer documented to emit it only for
+  a multi-factor sign-in; the rule records that documentation (`source`).
+- `amr_factor_kinds` (b): `amr` lists methods of at least two distinct factor kinds
+  (knowledge, possession, inherence). One method alone, or two of one kind (`hwk`+`swk`), is
+  one factor.
+- `acr` (c): `acr` exactly equal to an allow-listed value (OIDC defines no order of `acr`
+  values, so there is no "at or above"), with the documentation (`source`) that the value is
+  emitted solely after a multi-factor sign-in for this request.
+- `claim` (d): a named issuer-specific claim (a dotted path, e.g.
+  `firebase.sign_in_second_factor`) with its accepted values listed. An ordinary identity or
+  token claim (`IDENTITY_CLAIMS`: the registered JWT claims, OIDC's ID-token and standard
+  claims, `email_verified` among them, and WorkOS's user and profile fields) is refused at
+  configuration, as any segment of the path and in any letter case: it says who signed in or
+  what the token is, never that a second factor was presented, whatever the issuer (a WorkOS
+  issuer the adapter cannot recognise by its URL or discovery document included).
+
+A named provider's refusal conditions hold under every rule (`provider`), checked before the
+rule itself, so no rule (`claim`, `acr`, `amr_factor_kinds`) accepts what the provider's table
+row refuses (SY-DEC-028 (1).4, (1).5):
+
+- `entra`: `amr` missing, `amr` without `mfa`, or `mfa` with no first-factor method of its own
+  (the Temporary Access Pass shape: Entra emits `mfa` alone, or `otp` and `mfa`, for a pass, so
+  `otp` is not an Entra first factor) are refused.
+- `google`: `amr` missing, or present without `mfa`, is refused.
+- `workos`: every token is refused, with the missing-evidence reason. WorkOS documents no
+  `amr`/`acr` in Connect ID tokens and no MFA claim at all, so no claim it carries (an
+  ordinary identity claim named in a `claim` rule included) is evidence of a second factor.
+  A token carrying WorkOS's own ids (`sub`, `sid` or `org_id` a WorkOS object id) is refused
+  so under every provider label: a WorkOS issuer behind a custom domain is still WorkOS.
+
+A rule may also carry `accept_without_second_factor`: the deployer's stated reason (owner intent
+I114: Google sends `amr` only once the app's brand is verified) for accepting a sign-in whose
+token evidences no second factor. Off unless set; the default stays strict. With it, a token the
+rule (or the provider's refusals) would refuse as `second_factor_missing` or
+`second_factor_insufficient` answers `SecondFactor(asserted=False, waived=<reason>)` instead,
+never a second factor; a token that does evidence one is still recorded as asserted. The
+waiver covers evidence that is absent or short, not a token a provider refusal names as
+untrustworthy: the WorkOS refusal and Entra's Temporary Access Pass shape still refuse, as does
+a malformed `amr`. Every other check (signature, issuer, audience, nonce, membership) is
+unchanged.
+
+A generic rule never overrides a provider-specific refusal. The label is not the deployer's
+choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
+names another provider, whether its host shows it (`sortyard.auth.oidc.issuer_profile`) or
+its discovery document does (`sortyard.auth.oidc.document_profiles`: a custom domain whose
+endpoints are the provider's, or whose document carries Entra's own members).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from sortyard.auth.ports import AuthConfigError, AuthRefused, SecondFactor
+
+KINDS = ("amr_mfa", "amr_factor_kinds", "acr", "claim")
+PROVIDERS = ("entra", "google", "workos", "okta", "keycloak", "generic")
+
+# RFC 8176 methods by factor kind. Methods not listed (`mfa`, `mca`, `geo`, `rba`, `user`,
+# `wia`) are of no kind: they never count towards the two kinds of rule (b).
+FACTOR_KINDS: dict[str, str] = {
+    "pwd": "knowledge",
+    "pin": "knowledge",
+    "kba": "knowledge",
+    "otp": "possession",
+    "hwk": "possession",
+    "swk": "possession",
+    "sms": "possession",
+    "tel": "possession",
+    "sc": "possession",
+    "pop": "possession",
+    "fpt": "inherence",
+    "face": "inherence",
+    "iris": "inherence",
+    "retina": "inherence",
+    "vbm": "inherence",
+}
+# A first-factor method of its own (Entra: what `mfa` must stand beside). Not `otp`: Entra
+# emits `otp` with `mfa` for a Temporary Access Pass, one factor presented as two.
+ENTRA_FIRST_FACTOR = frozenset(FACTOR_KINDS) - {"otp"}
+# Providers whose table row makes `amr` with `mfa` mandatory, whatever the rule.
+AMR_MFA_REQUIRED = frozenset({"entra", "google"})
+
+# Claims of every OIDC issuer that say who signed in or what the token is: never a `claim`
+# rule's evidence (RFC 7519 4.1, OIDC Core 2 and 5.1, RFC 8176 aside: amr and acr have rules of
+# their own). Checked on the first segment of the rule's dotted path.
+IDENTITY_CLAIMS = frozenset(
+    {
+        "iss", "sub", "aud", "exp", "nbf", "iat", "jti",
+        "auth_time", "nonce", "azp", "at_hash", "c_hash", "s_hash", "sid", "amr", "acr",
+        "name", "given_name", "family_name", "middle_name", "nickname",
+        "preferred_username", "profile", "picture", "website", "email", "email_verified",
+        "gender", "birthdate", "zoneinfo", "locale", "phone_number",
+        "phone_number_verified", "address", "updated_at",
+        # Registered token claims (RFC 8693 4, RFC 7800 3.1, RFC 9068 2.2): who acts, what
+        # the token may do and for whom; none says a second factor was presented.
+        "act", "may_act", "scope", "client_id", "cnf", "typ",
+        # WorkOS's own token claims (organisation, roles, entitlements): a WorkOS issuer
+        # behind a custom domain the adapter cannot recognise still has none of them taken
+        # as evidence.
+        "org_id", "role", "roles", "permissions", "entitlements", "feature_flags",
+        # WorkOS's user and profile fields, and the upstream IdP's attributes it relays: who
+        # signed in, as WorkOS or the IdP behind it says, never a factor WorkOS verified.
+        "first_name", "last_name", "profile_picture_url", "organization_id", "external_id",
+        "metadata", "connection_id", "connection_type", "idp_id", "raw_attributes",
+        "custom_attributes", "impersonator", "session_id",
+    }
+)  # fmt: skip
+# WorkOS object ids: a prefix and a ULID. A token whose `sub`, `sid` or `org_id` is one is a
+# WorkOS token, whatever the issuer's URL or the rule's provider label (a custom domain in
+# front of WorkOS whose discovery document names only that domain included).
+_WORKOS_ID = re.compile(r"(?:user|session|org)_[0-9A-HJKMNP-TV-Z]{26}")
+_WORKOS_ID_CLAIMS = ("sub", "sid", "org_id")
+
+MISSING = "second_factor_missing"
+INSUFFICIENT = "second_factor_insufficient"
+
+
+@dataclass(frozen=True)
+class EvidenceRule:
+    kind: str
+    provider: str = "generic"
+    source: str | None = None
+    values: tuple[str, ...] = ()
+    claim: str | None = None
+    without_second_factor: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.without_second_factor is not None and not self.without_second_factor.strip():
+            raise AuthConfigError(
+                "evidence rule accept_without_second_factor must state the reason the "
+                "second factor is waived"
+            )
+        if self.kind not in KINDS:
+            raise AuthConfigError(
+                f"second-factor evidence rule {self.kind!r} is unknown; one of {', '.join(KINDS)}"
+            )
+        if self.provider not in PROVIDERS:
+            raise AuthConfigError(
+                f"evidence rule provider {self.provider!r} is unknown; "
+                f"one of {', '.join(PROVIDERS)}"
+            )
+        if self.kind in ("amr_mfa", "acr") and not (self.source or "").strip():
+            raise AuthConfigError(
+                f"evidence rule {self.kind} must record the issuer documentation (source) "
+                "showing the value is emitted only after a multi-factor sign-in"
+            )
+        if self.kind in ("acr", "claim") and not self.values:
+            raise AuthConfigError(f"evidence rule {self.kind} needs its accepted values listed")
+        if self.kind == "claim" and not (self.claim or "").strip():
+            raise AuthConfigError("evidence rule claim needs the claim it reads named")
+        if self.kind == "claim" and any(
+            part.strip().lower() in IDENTITY_CLAIMS for part in (self.claim or "").split(".")
+        ):
+            raise AuthConfigError(
+                f"evidence rule claim {self.claim!r} is an ordinary identity or token claim, "
+                "not evidence of a second factor; name the issuer's own second-factor claim, "
+                "or use amr_mfa, amr_factor_kinds or acr"
+            )
+        if self.kind == "acr" and self.provider == "entra":
+            # Entra: `acrs` and `acr` are never evidence by themselves, only beside `amr`.
+            raise AuthConfigError("for entra, acr is not evidence on its own; use amr_mfa")
+
+    @classmethod
+    def parse(cls, text: str | Mapping[str, Any] | None) -> EvidenceRule:
+        """A rule from its configuration (JSON text or a mapping); none configured refuses."""
+        if text is None or (isinstance(text, str) and not text.strip()):
+            raise AuthConfigError(
+                "no second-factor evidence rule is configured for the issuer; there is no "
+                "default rule (SY-DEC-028 (1).4)"
+            )
+        try:
+            raw = json.loads(text) if isinstance(text, str) else dict(text)
+        except json.JSONDecodeError as error:
+            raise AuthConfigError(f"second-factor evidence rule is not JSON: {error}") from None
+        if not isinstance(raw, dict):
+            raise AuthConfigError("second-factor evidence rule must be a JSON object")
+        unknown = set(raw) - {
+            "rule",
+            "provider",
+            "source",
+            "values",
+            "claim",
+            "accept_without_second_factor",
+        }
+        if unknown:
+            raise AuthConfigError(f"evidence rule has unknown keys: {', '.join(sorted(unknown))}")
+        values = raw.get("values") or []
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise AuthConfigError("evidence rule values must be a list of non-empty strings")
+        waiver = raw.get("accept_without_second_factor")
+        if waiver is not None and not isinstance(waiver, str):
+            raise AuthConfigError(
+                "evidence rule accept_without_second_factor must be a string: the reason"
+            )
+        return cls(
+            without_second_factor=waiver,
+            kind=str(raw.get("rule") or ""),
+            provider=str(raw.get("provider") or "generic"),
+            source=raw.get("source"),
+            values=tuple(values),
+            claim=raw.get("claim"),
+        )
+
+    def _workos_refusal(self, claims: Mapping[str, Any]) -> None:
+        """WorkOS: every token refused, before any of its claims is read, whether the rule
+        names WorkOS or the token carries WorkOS's own ids."""
+        if self.provider == "workos" or _workos_token(claims):
+            raise AuthRefused(
+                MISSING,
+                _missing(claims, "second-factor")
+                + ": WorkOS documents no amr, acr or MFA claim in its tokens, so no claim it "
+                "carries is trusted as evidence (SY-DEC-028 (1).5); broker the upstream IdP "
+                "directly as its own issuer, or use an adapter that verifies the factor",
+            )
+
+    def _provider_refusals(self, claims: Mapping[str, Any], amr: list[str] | None) -> None:
+        """The named provider's refusal conditions, which hold under every rule."""
+        if self.provider not in AMR_MFA_REQUIRED:
+            return
+        if amr is None:
+            raise AuthRefused(MISSING, _missing(claims, "amr"))
+        if "mfa" not in amr:
+            raise AuthRefused(
+                INSUFFICIENT,
+                f"amr {_methods(amr)} does not contain mfa, which {self.provider} requires",
+            )
+        self._pass_refusal(amr)
+
+    def _pass_refusal(self, amr: list[str] | None) -> None:
+        """Entra: `mfa` with no first-factor method of its own (the Temporary Access Pass)."""
+        if (
+            self.provider == "entra"
+            and amr is not None
+            and "mfa" in amr
+            and not ENTRA_FIRST_FACTOR & set(amr)
+        ):
+            raise AuthRefused(
+                INSUFFICIENT,
+                f"amr {_methods(amr)} has mfa with no first-factor method of its own "
+                "(the Temporary Access Pass shape): one factor presented as two",
+            )
+
+    def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
+        """The second factor this sign-in's verified claims assert, or `AuthRefused`; with
+        the deployer's waiver, no second factor (`asserted=False`, `waived`) instead of a
+        missing or insufficient refusal. The refusals of a token that is not to be trusted
+        (WorkOS, the Temporary Access Pass shape, a malformed `amr`) are never waived."""
+        self._workos_refusal(claims)
+        self._pass_refusal(_amr(claims))
+        try:
+            return self._evaluate(claims)
+        except AuthRefused as refused:
+            if self.without_second_factor is None or refused.code not in (MISSING, INSUFFICIENT):
+                raise
+            return SecondFactor(
+                False, None, _auth_time(claims), "claim", waived=self.without_second_factor
+            )
+
+    def _evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
+        self._workos_refusal(claims)
+        amr = _amr(claims)
+        acr = claims.get("acr")
+        at = _auth_time(claims)
+        self._provider_refusals(claims, amr)
+        if self.kind == "amr_mfa":
+            if amr is None:
+                raise AuthRefused(MISSING, _missing(claims, "amr"))
+            if "mfa" not in amr:
+                raise AuthRefused(INSUFFICIENT, f"amr {_methods(amr)} does not contain mfa")
+            return SecondFactor(True, "+".join(amr), at, "claim")
+        if self.kind == "amr_factor_kinds":
+            if amr is None:
+                raise AuthRefused(MISSING, _missing(claims, "amr"))
+            kinds = {FACTOR_KINDS[m] for m in amr if m in FACTOR_KINDS}
+            if len(kinds) < 2:
+                raise AuthRefused(
+                    INSUFFICIENT,
+                    f"amr {_methods(amr)} names {len(kinds)} factor kind(s) "
+                    f"({', '.join(sorted(kinds)) or 'none'}); two distinct kinds are required",
+                )
+            return SecondFactor(True, "+".join(amr), at, "claim")
+        if self.kind == "acr":
+            if acr is None:
+                raise AuthRefused(MISSING, _missing(claims, "acr"))
+            if not isinstance(acr, str) or acr not in self.values:
+                raise AuthRefused(
+                    INSUFFICIENT, f"the token's acr is not in the allow-list {list(self.values)}"
+                )
+            return SecondFactor(True, acr, at, "claim")
+        # kind == "claim"
+        assert self.claim is not None
+        seen = _dotted(claims, self.claim)
+        if seen is None:
+            raise AuthRefused(MISSING, _missing(claims, self.claim))
+        if not isinstance(seen, str) or seen not in self.values:
+            raise AuthRefused(
+                INSUFFICIENT,
+                f"the token's {self.claim} is not an accepted value {list(self.values)}",
+            )
+        return SecondFactor(True, seen, at, "claim")
+
+
+# Every RFC 8176 method name: the only `amr` values a refusal repeats.
+REGISTERED_METHODS = frozenset(FACTOR_KINDS) | {"mfa", "mca", "geo", "rba", "user", "wia"}
+
+
+def _methods(amr: list[str]) -> str:
+    """A rejected `amr` as a refusal may repeat it: its registered method names, and only the
+    count of any others (a signed claim may echo a submitted credential)."""
+    named = [m for m in amr if m in REGISTERED_METHODS]
+    others = len(amr) - len(named)
+    return f"{named}" + (f" (and {others} unregistered method(s))" if others else "")
+
+
+def _workos_token(claims: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(claims.get(name), str) and _WORKOS_ID.fullmatch(claims[name])
+        for name in _WORKOS_ID_CLAIMS
+    )
+
+
+def _amr(claims: Mapping[str, Any]) -> list[str] | None:
+    amr = claims.get("amr")
+    if amr is None:
+        return None
+    if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
+        raise AuthRefused(INSUFFICIENT, "amr is not a list of method strings")
+    return list(amr)
+
+
+def _auth_time(claims: Mapping[str, Any]) -> dt.datetime | None:
+    value = claims.get("auth_time", claims.get("iat"))
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return timestamp(value, "auth_time")
+    return None
+
+
+def timestamp(value: float, name: str) -> dt.datetime:
+    """A token's NumericDate as a UTC time; non-finite or out of range is `AuthRefused`."""
+    try:
+        if not math.isfinite(value):
+            raise ValueError(name)
+        return dt.datetime.fromtimestamp(value, dt.UTC)
+    except (OverflowError, ValueError, OSError):
+        raise AuthRefused("invalid_token", f"the token's {name} is not a usable time") from None
+
+
+def _dotted(claims: Mapping[str, Any], path: str) -> Any:
+    here: Any = claims
+    for part in path.split("."):
+        if not isinstance(here, Mapping) or part not in here:
+            return None
+        here = here[part]
+    return here
+
+
+def _missing(claims: Mapping[str, Any], wanted: str) -> str:
+    seen = [name for name in ("amr", "acr") if name in claims]
+    return (
+        f"the token carries no {wanted} claim, so no second factor is evidenced for this "
+        f"sign-in (second-factor claims seen: {', '.join(seen) or 'none'})"
+    )

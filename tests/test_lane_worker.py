@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import pathlib
 import time
@@ -27,9 +28,14 @@ from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
-from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
-from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
-from sortyard.kernel.states import shipped
+from sortyard.kernel.item import ENDED, register, send_outcome, start_item, workflow_id
+from sortyard.kernel.preflight import (
+    CAPACITY_MARGIN,
+    ForTenant,
+    Preflight,
+    ProbeResult,
+    TaskNeeds,
+)
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -41,31 +47,45 @@ from sortyard.lane.jobs import (
     KubeJobs,
 )
 from sortyard.lane.worker import (
+    ANSWER_RULE,
     BRIEF_DIR,
     BRIEF_ENV,
+    BUILD_STEPS,
     CHOSEN,
+    FIX_STEPS,
     LIMIT_ENV,
+    MIN_RUN,
+    PUSH_MARGIN,
+    STAGE_LABEL,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    USER_FLOW_REVIEW,
+    USER_FLOW_SINCE,
     CredentialPool,
     Launcher,
     Provider,
     Work,
     WorkerConfig,
     _kept,
+    agent_seconds,
     capacity_back,
+    credential_secret,
     item_label,
     job_name,
+    label_check,
     manifest,
     outcome_of,
     probes,
+    stored_wait,
 )
 from tests.fake_jobs import FakeCluster
+from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
+from tests.verify_table import verify_table
 from tests.worker_harness import (
     LANE,
     TOKEN,
@@ -73,7 +93,9 @@ from tests.worker_harness import (
     make_remote,
     remote_head,
     run_worker,
+    seen,
 )
+from tests.worker_harness import git as worker_git
 
 TENANT = "acme"
 HEAD = "ab" * 20
@@ -103,6 +125,13 @@ class World:
     now: float = 1_000_000.0
     stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     pool: CredentialPool | None = None
+    reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
+    verdicts: dict[str, str] = field(default_factory=dict)  # last verdict's commit (T2)
+    #: The kept-log proof a sweep reads of a pre-gate Job (tenant, item, dispatch, job) -> True
+    #: when the earlier kernel collected it whole; None: no collector, so no such proof.
+    collected: dict[tuple[str, str, int, str], bool] = field(default_factory=dict)
+    collecting: bool = False  # whether a collector is wired at all (the `collected` callback)
+    acted: list[tuple[Any, ...]] = field(default_factory=list)  # the deletion/result audit entries
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -122,6 +151,18 @@ class World:
             clock=lambda: self.now,
             choose=self.choose,
             credentials=self.pool,
+            reviewed=lambda tenant, item, head: self.reviewed.get(item),
+            reviewed_commit=lambda tenant, item: self.verdicts.get(item),
+            acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
+            collected=(
+                (
+                    lambda tenant, item, dispatch, job: self.collected.get(
+                        (tenant, item, dispatch, job), False
+                    )
+                )
+                if self.collecting
+                else None
+            ),
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -144,10 +185,11 @@ def world(config: WorkerConfig | None = None) -> Iterator[World]:
         cluster.add_secret("model-api-key", {"MODEL_API_KEY": LANE_SECRET_VALUE})
         made = World(cluster, config or WorkerConfig(agents=AGENTS))
         yield made
-        # Whatever a test did, it stayed inside the Kubernetes contract, read no Secret's
-        # data, and no lane secret value travelled in a request.
+        # Whatever a test did, it stayed inside the Kubernetes contract, read no Secret's data
+        # but a Job's own per-job secret (its tokens, to revoke them), and no lane secret value
+        # travelled in a request.
         assert cluster.violations == []
-        assert cluster.secret_data_reads == 0
+        assert cluster.foreign_secret_reads == 0 and cluster.secret_data_answers == 0
         sent = json.dumps([exchange.request for exchange in cluster.exchanges])
         assert LANE_SECRET_VALUE not in sent
 
@@ -190,10 +232,16 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
         assert job["spec"]["template"]["metadata"]["labels"][JOB_LABEL] == name
         labels = job["metadata"]["labels"]
         assert labels[ITEM_LABEL] == item_label(TENANT, "ITEM-1") and labels[DISPATCH_LABEL] == "3"
-        # Three containers of the one image: clone first, then the agent beside the push.
+        # Four containers of the one image: clone first, then the agent beside the push and the
+        # witness, which alone writes the sealed start record (R2).
         (clone,) = pod["initContainers"]
-        agent, push = pod["containers"]
-        assert [c["name"] for c in (clone, agent, push)] == ["clone", "agent", "push"]
+        agent, push, witness = pod["containers"]
+        assert [c["name"] for c in (clone, agent, push, witness)] == [
+            "clone",
+            "agent",
+            "push",
+            "witness",
+        ]
         for container in (clone, agent, push):
             assert container["image"] == LANE.worker_image.reference
             assert container["image"].endswith(LANE.worker_image.digest)
@@ -212,7 +260,9 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 
         # The agent's container has no way to the per-job secret: no volume of it, no variable
         # from it or naming its path, and not the state volume the other two share.
-        assert set(mounts(agent)) == {"brief", "work"}
+        # Beside the brief and the workspace: the seal volume clone hands the key through, and
+        # its own scratch on a read-only root (R10).
+        assert set(mounts(agent)) == {"brief", "work", "seal", "tmp", "var-tmp"}
         assert not set(mounts(agent)) & token_volumes
         assert TOKEN_FILE_ENV not in env(agent) and STATE_ENV not in env(agent)
         said = json.dumps(agent)
@@ -235,6 +285,9 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
                 "work": mounts(agent)["work"],
                 "github": TOKEN_DIR,
                 "state": STATE_DIR,
+                # clone hands the sealing key to the agent and to push, in memory (R10).
+                **({"seal": mounts(agent)["seal"]} if trusted is clone else {}),
+                "verify": "/var/run/sortyard/verify",
             }
             assert env(trusted)[TOKEN_FILE_ENV]["value"] == f"{TOKEN_DIR}/{TOKEN_KEY}"
             assert env(trusted)[STATE_ENV]["value"] == STATE_DIR
@@ -282,9 +335,10 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_launched_for() -> (
     None
 ):
-    """the brief and the agent container carry the limit of the stay the Job was launched for:
-    the same figure as the Job's deadline, on every tier, and the configured deadline when the
-    call names no limit."""
+    """the brief carries the limit of the stay the Job was launched for: the same figure as the
+    Job's deadline, on every tier, and the configured deadline when the call names no limit.
+    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-037), so that what it committed when
+    it is stopped is pushed before the Job's deadline ends the pod."""
     with world(WorkerConfig(agents=AGENTS, deadline=5400)) as w:
         launcher = w.launcher()
         launched = {
@@ -303,15 +357,21 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
             job = w.cluster.get("job", name)
             brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
             (clone,) = job["spec"]["template"]["spec"]["initContainers"]
-            agent, push = job["spec"]["template"]["spec"]["containers"]
+            agent, push, *_witness = job["spec"]["template"]["spec"]["containers"]
             told = {v["name"]: v.get("value") for v in agent["env"]}
             assert job["spec"]["activeDeadlineSeconds"] == seconds, item
             assert brief["limit_seconds"] == seconds, item
-            assert told[LIMIT_ENV] == str(seconds), item
-            assert str(seconds) in brief["text"] and LIMIT_ENV in brief["text"]
+            given = seconds - PUSH_MARGIN
+            assert brief["agent_seconds"] == given == agent_seconds(seconds), item
+            assert told[LIMIT_ENV] == str(given), item
+            assert str(given) in brief["text"] and LIMIT_ENV in brief["text"]
+            # Only a build or a fix is told its commits are pushed: a review changes nothing.
+            assert ("next build continues" in brief["text"]) == (_state != "reviewing"), item
             # Only the agent is told: clone and push are bounded by the Job alone.
             assert LIMIT_ENV not in {v["name"] for v in clone["env"] + push["env"]}
         assert w.cluster.unstartable(job_name(TENANT, "ONE-HOUR", 2)) == []
+    # A deadline too short for the margin gives the agent half of it, and never nothing.
+    assert [agent_seconds(d) for d in (600, 400, 1, 2)] == [300, 200, 1, 1]
 
 
 def test_a_job_that_ends_unobserved_leaves_nothing_once_the_next_dispatch_launches() -> None:
@@ -374,6 +434,26 @@ def test_a_running_jobs_token_is_replaced_when_it_is_older_than_the_configured_a
         w.cluster.finish(name, result("built"))
         assert launcher.observe(build) == {"outcome": "built", "detail": {"head": HEAD}}
         assert len(w.tokens.minted) == 4 and w.job_secrets() == [other]
+
+
+def test_the_fix_brief_shows_the_failing_tests_and_fixes_a_missing_service_failure_from_them() -> (
+    None
+):
+    """the fix brief shows the failing tests and says a failure needing a missing service is
+    fixed from them (2026-12-01: sy-api-provider-config's fixer could not run CI's Postgres tests
+    and committed nothing)"""
+    test = "tests/test_api_contract.py::test_provider"
+    failure = {"failed_steps": ["pytest tests"], "failed_tests": [{"test": test, "error": "E"}]}
+    output = {"data": "data", "checks": [{"index": 0, "check": "test", "failure": failure}]}
+    detail = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD, "output": output}
+    with world() as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 5, detail=detail))
+        brief = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
+        )
+        assert test in brief["text"] and "pytest tests" in brief["text"]
+        assert "Postgres 16 and helm are here" in brief["text"] and "docker is not" in brief["text"]
+        assert "never dismissed as unreproducible" in brief["text"]
 
 
 def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them() -> None:
@@ -539,8 +619,13 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "dropped": 0,
             },
         }
-        assert launcher.observe(keyless) is None
-        assert launcher.observe(cut) is None
+        # Neither can be used, and nothing more will come from a Job that ended: the stay
+        # ends now (ENDED, with why), not at its limit.
+        for unusable in (keyless, cut):
+            said = launcher.observe(unusable)
+            assert said is not None and said["outcome"] == ENDED
+            # It succeeded and only its report is unusable: dispatched again at once.
+            assert said["detail"]["route"] == "retry" and "can use" in said["detail"]["reason"]
         assert w.job_secrets() == []
     for blank in ("", "   ", None, 7):
         assert (
@@ -548,6 +633,18 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             is None
         )
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
+    # A verify report the workflow could not judge is none (#238 review).
+    pinned = {"recorded": ["k1"], "head": HEAD}
+    for bad in ({"fixed": "1", "new": 1}, {"fixed": 1, "new": []}, {"fixed": "2", "new": []}):
+        assert outcome_of("reviewing", result("approved", **bad), 0.0, pinned) is None
+    assert outcome_of("reviewing", result("approved", fixed="1", new=[]), 0.0, pinned)
+    with world() as w:
+        launcher = w.launcher()
+        review = call("ITEM-1", "reviewing", 6)
+        launcher.launch(review)
+        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"), exits={"agent": 137})
+        said = launcher.observe(review)
+    assert said is not None and said["outcome"] == ENDED and said["detail"]["route"] == "failure"
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
 
@@ -629,7 +726,9 @@ def test_a_capacity_result_with_a_long_reset_fits_the_termination_message(
 
 
 def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None:
-    """A failed Job gives no reply and its per-job secret is deleted."""
+    """A Job that ended without a usable result reports ENDED, at once and on every look, so
+    the stay ends now; a Job that is gone gives no reply (its limit applies). Every per-job
+    secret is deleted."""
     with world() as w:
         launcher = w.launcher()
         deadline, crashed, vanished, wrong = (
@@ -645,15 +744,55 @@ def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None
         w.cluster.finish(job_name(TENANT, "ITEM-4", 3), result("built"), 1)
         w.cluster.vanish(job_name(TENANT, "ITEM-3", 3))
         assert job_name(TENANT, "ITEM-3", 3) in w.job_secrets()  # left behind by the cluster
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
-        assert w.job_secrets() == []
-        # Asked again (the stay is still open until its limit passes): still nothing, no error.
-        for made in (deadline, crashed, vanished, wrong):
-            assert launcher.observe(made) is None
+        for _ in range(2):  # asked again (the report may be read late): the same, no error
+            for made in (deadline, crashed, wrong):
+                said = launcher.observe(made)
+                assert said is not None and said["outcome"] == ENDED, made
+                assert (
+                    said["detail"]["route"] == "failure"
+                    and "ended failed" in said["detail"]["reason"]
+                )
+            assert launcher.observe(vanished) is None
+            assert w.job_secrets() == []
         # A stay whose Job was never launched is the same as a vanished one.
         assert launcher.observe(call("ITEM-9", "building", 3)) is None
         assert len(w.tokens.minted) == 4
+
+
+def test_a_terminated_job_ends_its_stay_by_its_exit_statuses_whatever_its_message() -> None:
+    """Owner, 2026-12-08: once a Job has terminated the stay ends at once, read from the Job's
+    status and its containers' exit statuses. A report is read only from a Job that succeeded
+    with push at 0. A message that is missing or cut: a Job that succeeded is dispatched again
+    (route retry); anything else takes the table's failure route."""
+    takes = {"outcomes": ["built", "no-change", "unproven", "unrunnable"]}
+    with world() as w:
+        launcher = w.launcher()
+        stays = [call(f"ITEM-{n}", "building", 3, detail=takes) for n in range(1, 6)]
+        for n, made in enumerate(stays, 1):
+            w.repositories[f"ITEM-{n}"] = "walwarden/infra"  # its lane declares proof
+            launcher.launch(made)
+        names = [job_name(TENANT, f"ITEM-{n}", 3) for n in range(1, 6)]
+        pod = w.cluster.get("job", names[0])["spec"]["template"]["spec"]
+        assert len(pod["initContainers"]) + len(pod["containers"]) == 4
+        long = result("built", padding="x" * 5000)
+        assert len(long.encode()) > 4096
+        # 1: succeeded, the report cut at the kubelet's 4096-byte share.
+        w.cluster.finish(names[0], long)
+        # 2: another container exited 1, push exited 0 with a report: the Job failed.
+        w.cluster.finish(names[1], result("unproven"), exits={"agent": 1})
+        # 3: the same, push says built: the Job failed, never built.
+        w.cluster.finish(names[2], result("built"), exits={"agent": 1})
+        # 4: the Job failed and push's report is cut.
+        w.cluster.finish(names[3], long, exits={"agent": 1})
+        # 5: push itself failed.
+        w.cluster.finish(names[4], '{"outcome":"failed","reason":"x"}', 1)
+        said = [launcher.observe(made) for made in stays]
+    assert said[0] is not None and said[0]["outcome"] == ENDED
+    assert said[0]["detail"]["route"] == "retry" and "cut short" in said[0]["detail"]["reason"]
+    # A failed Job's report never moves the item on, even with push at 0 (#238 review).
+    for other in said[1:]:
+        assert other is not None and other["outcome"] == ENDED
+        assert other["detail"]["route"] == "failure"
 
 
 def test_the_probes_exercise_a_named_secret_a_named_service_and_the_worker_image() -> None:
@@ -673,7 +812,7 @@ def test_the_probes_exercise_a_named_secret_a_named_service_and_the_worker_image
     with world(WorkerConfig(agents=AGENTS, services=services)) as w:
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         made = probes(jobs, w.config, get=get, timeout=2.5)
-        assert set(made) == {"secret", "service", "worker-image"}
+        assert set(made) == {"secret", "service", "worker-image", "tool", "credential", "data"}
 
         present = made["secret"](Need("secret", "DEPLOY_TOKEN"), LANE)
         assert present.passed and LANE_SECRET_VALUE not in present.output
@@ -753,12 +892,18 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         launcher = w.launcher()
         registry = Registry()
         owners = {**dict.fromkeys([*scripted, "need", "person"], other), **launcher.owners()}
-        register(registry, owners=owners, decide=lambda question: None, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=lambda question: None,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 reported: list[Mapping[str, Any]] = []
                 for state in ("building", "reviewing", "fixing", "reviewing"):
                     await until(
@@ -893,7 +1038,13 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
         registry = Registry()
         owners = {**dict.fromkeys([*scripted, "need", "merge-adapter", "person"], other)}
         owners |= {"executor": launch, "reviewer": launch}
-        register(registry, owners=owners, decide=questions.append, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=questions.append,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
@@ -925,7 +1076,7 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
                 )
 
             try:
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 await idle_in("building")
                 await run_job()
                 waiting = await idle_in("waiting")
@@ -1003,6 +1154,58 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
         assert "CI workflow" not in text
 
 
+def test_build_and_fix_briefs_say_done_means_the_acceptance_tests_pass_then_stop() -> None:
+    """A build spent 92 of 114 minutes after its work was done (sy-brief-stop-when-done)."""
+    with world() as w:
+        launcher = w.launcher()
+        review = {"finding": "k", "findings": [{"key": "k", "text": "t"}], "head": HEAD}
+        single = {"finding": "checks failed: test", "failed": ["test"], "head": HEAD}
+        texts = {}
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 3, None),
+            ("ITEM-2", "fixing", 4, review),
+            ("ITEM-3", "fixing", 5, single),
+        ):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, state, dispatch, detail=detail))
+            texts[item] = " ".join(
+                json.loads(
+                    w.cluster.get("configmap", job_name(TENANT, item, dispatch))["data"][BRIEF_KEY]
+                )["text"].split()
+            )
+        for text in texts.values():
+            assert "Done means" in text and "the spec's acceptance tests pass" in text
+            assert "commit your work and stop" in text
+            assert "do not keep working past that point" in text
+            # nothing existing is removed: the spec, the deadline and the push instruction
+            assert "The item's spec:" in text and "SORTYARD_DEADLINE" in text
+            assert "commit your work as you go" in text
+            assert "Do not push; the worker pushes." in text
+        assert (
+            "Done means the spec's acceptance tests pass. Once they pass, commit your work and stop"
+            in texts["ITEM-1"]
+        )
+        # a fix stops only when its findings are addressed AND the acceptance tests pass: the
+        # tests alone can be green while a finding is still open
+        for item in ("ITEM-2", "ITEM-3"):
+            text = texts[item]
+            assert "Once they pass, commit your work and stop" not in text
+            assert (
+                "Done means both of these hold: every finding or failed check listed here is "
+                "addressed (fixed, or answered as above when this change does not cause it), and "
+                "the spec's acceptance tests pass. Passing acceptance tests alone is not done "
+                "while a finding is open. Only once both hold, commit your work and stop"
+            ) in text
+        assert "Fix each finding listed in findings, and nothing else" in texts["ITEM-2"]
+        assert "if the change does not cause it, commit nothing" in texts["ITEM-3"]
+        assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
+        text = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
+        )["text"]
+        assert "Done means" not in text and "do not keep working" not in text
+        assert "Change nothing." in text
+
+
 def stored_brief(w: Any, dispatch: int, detail: Mapping[str, Any]) -> dict[str, Any]:
     w.launcher().launch(call("ITEM-1", "fixing", dispatch, detail=detail))
     data = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", dispatch))["data"]
@@ -1069,11 +1272,76 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert verify["recorded"] == ["k1", "k2"]
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
+    # I123: the full review confirms the acceptance test exercises the stated user flow.
+    assert USER_FLOW_REVIEW in full["text"] and "acceptance-not-user-flow" in full["text"]
+    assert "CI step that selects it" in full["text"]
+    assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
     assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
     assert '{"verdict":"verify"' in verify["text"] and '"verdict":"approve"' not in verify["text"]
     assert "review-steering" in verify["text"]  # the change is data in a verify round too
+
+
+def test_a_level_9_verify_brief_names_the_tables_blocking_kinds() -> None:
+    """Level 9 (SY-DEC-040, amended): the reviewing call carries the table's blocking kinds; the
+    brief tells the reviewer those, and hands them to the entry point to pack the report by.
+    Without them (level 8) the brief is as before."""
+    recorded = [{"key": "k1", "text": "t1"}]
+    green = {"head": HEAD, "checks": ["test"], "pull": 7}
+    with world() as w:
+        launcher = w.launcher()
+        calls = (
+            ("ITEM-1", 1, {**green, "recorded": recorded, "blocking": ["correctness"]}),
+            ("ITEM-2", 2, {**green, "recorded": recorded, "blocking": []}),
+            ("ITEM-3", 3, {**green, "recorded": recorded}),
+        )
+        for item, dispatch, detail in calls:
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+        mine, none, old = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n, _ in calls
+        )
+    assert mine["blocking"] == ["correctness"] and '"kind" "correctness"' in mine["text"]
+    assert "security" not in mine["text"]
+    assert none["blocking"] == [] and "none blocks the merge" in none["text"]
+    assert "blocking" not in old and '"kind" "security" or "data-loss"' in old["text"]
+
+
+def test_a_verify_round_judges_new_findings_against_the_commits_since_the_last_review() -> None:
+    """SY-DEC-041: a verify round's brief names the head the last review gave its verdict on
+    and blocks only new findings those commits introduced; with no earlier head (or one that
+    is not a commit id) the brief is as before, and a full review never gets one."""
+    since = "c" * 40
+    recorded = [{"key": "k1", "text": "t1"}]
+    green = {"head": HEAD, "checks": ["test"], "pull": 7}
+    with world() as w:
+        w.reviewed.update({"ITEM-1": since, "ITEM-2": since, "ITEM-4": "not-a-sha", "ITEM-5": HEAD})
+        launcher = w.launcher()
+        calls = (
+            ("ITEM-1", 1, {**green, "recorded": recorded}),
+            ("ITEM-2", 2, {**green, "recorded": None}),
+            ("ITEM-3", 3, {**green, "recorded": recorded}),
+            ("ITEM-4", 4, {**green, "recorded": recorded}),
+            ("ITEM-5", 5, {**green, "recorded": recorded}),
+        )
+        for item, dispatch, detail in calls:
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+        scoped, full, plain, bad, same = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n, _ in calls
+        )
+    assert f"git diff {since} {HEAD}" in scoped["text"]
+    assert "blocks only when those commits introduced it" in scoped["text"]
+    assert "If git cannot read that commit here" in scoped["text"]
+    assert scoped["since"] == since and same["since"] == HEAD
+    assert "no commit was added since" in same["text"] and "git diff" not in same["text"]
+    assert all("since" not in b for b in (full, plain, bad))
+    for brief_ in (full, plain, bad):
+        assert "git diff" not in brief_["text"] and since not in brief_["text"]
+    assert scoped["text"].replace("ITEM-1", "ITEM-3") != plain["text"]
 
 
 def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> None:
@@ -1159,7 +1427,7 @@ def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with
             for n, state in enumerate(("building", "fixing", "reviewing"))
         }
         assert answers["fixing"] is None
-        table = shipped()
+        table = verify_table()
         for state in ("building", "reviewing"):
             reply = answers[state]
             assert reply is not None
@@ -1261,6 +1529,80 @@ def test_a_stage_with_no_command_still_deletes_the_earlier_jobs() -> None:
         assert w.cluster.names("job") == []
 
 
+# --- R4: a pre-gate Job an earlier kernel already collected (SORTYARD-282) ----------------------
+
+
+def _pre_gate_job(w: World, item: str, dispatch: int, stage: str = "build") -> str:
+    """A Job as an earlier kernel (before pods were held until collected) made it: its template
+    carries no `COLLECT_FINALIZER`. Launched, finished, then its pod garbage-collected, as the
+    cluster removed a pre-gate pod with nothing holding it: a Job a current kernel reads as
+    never-final (no pod listed, not held), the exact case 19 Jobs hit by hand on 2026-12-09."""
+    from sortyard.lane.jobs import COLLECT_FINALIZER, SUCCEEDED
+
+    name = job_name(TENANT, item, dispatch)
+    made = manifest(
+        name,
+        LANE,
+        w.config,
+        1800,
+        {ITEM_LABEL: item_label(TENANT, item), DISPATCH_LABEL: str(dispatch), STAGE_LABEL: stage},
+    )
+    finalizers = made["spec"]["template"]["metadata"].get("finalizers") or []
+    assert COLLECT_FINALIZER in finalizers  # a current manifest holds it
+    made["spec"]["template"]["metadata"].pop("finalizers")  # the earlier kernel's did not
+    jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+    jobs.launch(made, brief="{}", token=lambda: TOKEN, stamp="100")
+    w.cluster.finish(name, result("built"))
+    pod = w.cluster._pod_of(name)
+    w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # the cluster garbage-collected it
+    # A current kernel reads it as never-final: no pod, and not held until collected.
+    status = jobs.results(name)
+    assert status is not None and status.phase == SUCCEEDED
+    assert not status.final and not status.unstarted and status.pods == ()
+    return name
+
+
+def test_a_pre_gate_job_proven_collected_by_its_kept_log_is_released_and_the_item_ends() -> None:
+    """R4, collect before delete: a Job made before pods were held until collected, whose pod the
+    cluster removed, is deleted on the earlier kernel's own proof that it collected it whole (its
+    kept log ended complete, this Job drained), so the item can end. Its deletion is audited."""
+    with world() as w:
+        w.collecting = True  # a collector is wired: its kept log is the proof
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        w.collected[(TENANT, "ITEM-1", 1, name)] = True  # the earlier kernel collected it whole
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == []  # none kept
+        assert w.cluster.names("job") == [] and name not in w.job_secrets()
+        # The deletion is recorded, as the pod that never started is: nothing of its own to
+        # collect (the earlier kernel recorded its result), marked collected.
+        assert [entry[-1] for entry in w.acted] == [
+            {"report": None, "pushed": None, "collected": True}
+        ]
+
+
+def test_a_pre_gate_job_not_proven_collected_is_kept_not_deleted() -> None:
+    """R4 still holds: a pre-gate Job whose kept log does not prove it was collected whole (its
+    log never ended complete, or it is not drained, or no collector kept one) is kept, never
+    deleted. No result and no evidence are lost to a delete; the item does not end on it."""
+    with world() as w:
+        w.collecting = True
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        # Its kept log does not prove collection (incomplete, or a container's log unread).
+        w.collected[(TENANT, "ITEM-1", 1, name)] = False
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]  # kept
+        assert w.cluster.names("job") == [name] and w.acted == []
+
+
+def test_a_pre_gate_job_is_kept_when_no_collector_keeps_a_log() -> None:
+    """With no collector there is no kept log to prove collection: a pre-gate Job is kept, never
+    deleted on the absence of a pod alone. (On such an install no collector removes a pre-gate
+    pod silently either, but the rule holds the line all the same.)"""
+    with world() as w:
+        w.collecting = False  # no collector: the `collected` callback is None
+        name = _pre_gate_job(w, "ITEM-1", 1)
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]
+        assert w.cluster.names("job") == [name]
+
+
 def test_the_stays_record_and_its_launch_see_one_choice_even_when_the_dashboard_changes() -> None:
     """The recorder asks what the Job will run before the launch makes it; a change in Settings
     in between does not split them: the launch runs the choice the stay recorded."""
@@ -1337,6 +1679,11 @@ STORED = {
         credentials=["byos/codex", "byok/openai"],
         paths={"byos/codex": "/home/worker/.codex/auth.json"},
     ),
+    "claude-code": Provider(
+        ["claude", "--model", "{model}"],
+        ["CLAUDE_CODE_OAUTH_TOKEN"],
+        credentials=["byos/claude"],
+    ),
 }
 
 
@@ -1354,14 +1701,21 @@ def stored_world(connect: Any) -> Iterator[tuple[World, Any]]:
     from sortyard.secrets.kubernetes import KubernetesCredentialStore
     from sortyard.services.credential_pool import StoreCredentialPool
     from tests.fake_jobs import add_credential_secrets
+    from tests.fences import Planted
 
     with world(WorkerConfig(agents=AGENTS, providers=STORED)) as w:
         w.cluster.add_secret("anthropic-api-key", {"ANTHROPIC_API_KEY": LANE_SECRET_VALUE})
         add_credential_secrets(w.cluster)
         with connect() as conn:
             conn.execute("DELETE FROM sortyard.credential_capacity")
+            # Each world's cluster starts with no value: no slot an earlier test wrote (rows are
+            # never deleted, R3) points at one, holds a workspace or is marked a tombstone.
+            conn.execute(
+                "UPDATE sortyard.credential_slot SET revision = revision + 1, pointer = NULL,"
+                " deleted = false, legacy = false, workspace_id = NULL, writer = NULL"
+            )
         client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
-        store = KubernetesCredentialStore(client, clock=lambda: w.now)
+        store = Planted(KubernetesCredentialStore(client), connect)
         w.pool = StoreCredentialPool(store, connect, clock=lambda: w.now)
         yield w, store
 
@@ -1377,7 +1731,7 @@ def _agent_spec(w: World, item: str, dispatch: int) -> dict[str, Any]:
 
 
 @requires_postgres
-def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_changes_nothing(
+def test_a_job_runs_on_its_own_copy_of_a_stored_credential_and_an_empty_store_changes_nothing(
     capacity_db: Any,
 ) -> None:
     with stored_world(capacity_db) as (w, store):
@@ -1390,19 +1744,29 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
             "key": "ANTHROPIC_API_KEY",
         }
         assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-0", 1)))
-        # A stored key: the Job reads it from the store's Secret, and the lane secret is gone.
-        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"})
+        # A stored key: the Job reads it from its own copy of the value it was chosen on (R3:
+        # a pod cannot read the credentials namespace), and the lane secret is gone.
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"},
+            fence=seed("byok/anthropic/team"),
+        )
         w.launcher().launch(call("ITEM-1", "building", 1))
         spec = _agent_spec(w, "ITEM-1", 1)
+        own = credential_secret(job_name(TENANT, "ITEM-1", 1))
         assert spec["env"]["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
-            "name": "sortyard-credential-byok-anthropic",
-            "key": "team.ANTHROPIC_API_KEY",
+            "name": own,
+            "key": "ANTHROPIC_API_KEY",
         }
+        copied = w.cluster.get("secret", own)
+        assert copied["immutable"] is True
+        assert copied["metadata"]["labels"]["sortyard.io/credential"] == "true"
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-STORED-VALUE"
         assert [e for e in spec["pod"]["containers"][0]["env"] if e["name"] == "ANTHROPIC_API_KEY"]
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         kept = _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
         assert kept["credential"]["slot"] == "byok/anthropic/team"
-        # No value anywhere but the store's Secret: not the brief, the Job or its record.
+        # No value anywhere but the Secrets that hold it: not the brief, the Job or its record.
         held = json.dumps(
             [
                 w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1)),
@@ -1417,7 +1781,11 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
 def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: Any) -> None:
     with stored_world(capacity_db) as (w, store):
         w.stored["review"] = ("codex", "gpt", "high")
-        store.put("byos/codex/default", {"auth.json": b'{"tokens": "LOGIN-VALUE"}'})
+        store.put(
+            "byos/codex/default",
+            {"auth.json": b'{"tokens": "LOGIN-VALUE"}'},
+            fence=seed("byos/codex/default"),
+        )
         w.launcher().launch(call("ITEM-1", "reviewing", 1))
         spec = _agent_spec(w, "ITEM-1", 1)
         (mount,) = [m for m in spec["mounts"] if m["name"] == "credential"]
@@ -1428,10 +1796,12 @@ def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: 
             "readOnly": True,
         }
         (volume,) = [v for v in spec["pod"]["volumes"] if v["name"] == "credential"]
+        own = credential_secret(job_name(TENANT, "ITEM-1", 1))
         assert volume["secret"] == {
-            "secretName": "sortyard-credential-byos-codex",
-            "items": [{"key": "default.auth.json", "path": "auth.json"}],
+            "secretName": own,
+            "items": [{"key": "auth.json", "path": "auth.json"}],
         }
+        assert w.cluster.secret_value(own, "auth.json") == '{"tokens": "LOGIN-VALUE"}'
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         assert "LOGIN-VALUE" not in json.dumps(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
 
@@ -1445,6 +1815,34 @@ def _iso(at: float) -> str:
 
 
 @requires_postgres
+def test_no_failover_job_is_launched_with_too_little_of_the_stay_left(capacity_db: Any) -> None:
+    """With under MIN_RUN seconds of the stay left, the dispatch is not handed to the next
+    credential: its agent would have no time to work and push in (SY-DEC-037). The capacity
+    outcome stands, and the item waits as it would with no other credential."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        w.now += 3600 - MIN_RUN + 1
+        reply = w.launcher().observe(stay)
+        assert reply is not None and reply["outcome"] == "capacity"
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+
+
+@requires_postgres
 def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
     capacity_db: Any,
 ) -> None:
@@ -1453,8 +1851,16 @@ def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
     `spare` runs out too, the item waits until the first is back, by the marks' own times."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         deadline = datetime.fromtimestamp(w.now + 3600, UTC)
         stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD})
         stay |= {"limit_seconds": 3600.0, "deadline": deadline}
@@ -1490,7 +1896,11 @@ def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
         # within the second of the write before it.
         assert w.pool is not None
         assert not capacity_back(w.pool, waits["detail"])
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1-new"},
+            fence=rising("byok/anthropic/default"),
+        )
         assert capacity_back(w.pool, waits["detail"])
         assert w.launcher().launch(call("ITEM-1", "building", 3)) is None
         assert _slot_of(w, job_name(TENANT, "ITEM-1", 3)) == "byok/anthropic/default"
@@ -1508,15 +1918,27 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
 ) -> None:
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         assert w.pool is not None
         # A Job on `default`; `default` is rotated while it runs; its capacity result comes
         # late. The old write's mark is not made: the new write stays usable, and runs next.
         stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
         first = job_name(TENANT, "ITEM-1", 1)
         w.launcher().launch(stay)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1-new"},
+            fence=rising("byok/anthropic/default"),
+        )
         w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
         assert w.launcher().observe(stay) is None
         assert w.pool.usable(["byok/anthropic"])[0][0]["slot"] == "byok/anthropic/default"
@@ -1534,14 +1956,187 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
         assert (made["provider"], made["model"]) == ("claude", "opus")
 
 
+def _retire(w: World, store: Any, slot: str, login: bytes = b"legacy-login") -> None:
+    """Make the byos/claude credential `slot` what an earlier release left at an upgrade: in its
+    shared Secret, only the retired `.credentials.json` (`login`, which the earlier store took
+    even empty), under its stamp, and no value of its own here yet. The kernel's carry-over
+    (`revision.adopt`) runs: a retired value is never carried over, so the slot holds none."""
+    from sortyard.secrets import revision
+    from sortyard.secrets.kubernetes import STAMP
+    from sortyard.secrets.slots import data_key, secret_name, split
+
+    kind, name = split(slot)
+    shared = w.cluster.objects[("secret", secret_name(kind))]
+    shared.setdefault("data", {})[data_key(name, ".credentials.json")] = base64.b64encode(
+        login
+    ).decode()
+    shared["metadata"].setdefault("labels", {})[STAMP + name] = "1767225600"
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE sortyard.credential_slot SET pointer = NULL, legacy = true,"
+            " revision = revision + 1 WHERE slot = %s",
+            [slot],
+        )
+    revision.adopt(store._connect, store.store, store.store.legacy, None)
+    assert store.pointer(slot) is None
+
+
+def _allow_claude_reads(w: World) -> None:
+    """The pool reads a byos/claude credential (kernel-side, as the Codex keeper does) to tell
+    one of the retired format; no other kind's is read, which every other test holds."""
+    assert w.cluster.secret_data_reads > 0
+    w.cluster.secret_data_reads = w.cluster.foreign_secret_reads = 0
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity_db: Any) -> None:
+    """A byos/claude credential holding only `.credentials.json` is skipped at the first pick
+    and at a failover; a token credential of the same kind is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        token = {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"}
+        for name in ("default", "old", "spare"):
+            store.put(f"byos/claude/{name}", token, fence=rising(f"byos/claude/{name}"))
+        _retire(w, store, "byos/claude/old")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == [
+            "byos/claude/default",
+            "byos/claude/spare",
+        ]
+        # First pick: `default` retired too, so the token credential `spare` runs.
+        _retire(w, store, "byos/claude/default")
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        # Failover: from `default` (a token again) past `old` to `spare`, and never to `old`.
+        store.put("byos/claude/default", token, fence=rising("byos/claude/default"))
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        w.cluster.finish(f"{first}-f1", result("capacity", reset=_iso(w.now + 1800)))
+        waits = w.launcher().observe(stay)
+        assert waits is not None and waits["outcome"] == "capacity"
+        assert ("job", f"{first}-f2") not in w.cluster.objects
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
+    capacity_db: Any,
+) -> None:
+    """When every byos/claude credential holds only the retired file, the choice is as if none
+    is stored: no credential, no capacity wait; the Job keeps its lane secret."""
+    with stored_world(capacity_db) as (w, store):
+        w.cluster.add_secret(
+            "claude-code-oauth-token", {"CLAUDE_CODE_OAUTH_TOKEN": LANE_SECRET_VALUE}
+        )
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "old"):
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
+            _retire(w, store, f"byos/claude/{name}")
+        assert w.pool is not None
+        assert w.pool.usable(["byos/claude"]) == ([], None)
+        assert not capacity_back(w.pool, stored_wait(_iso(w.now), ["byos/claude"]))
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None  # not a capacity wait
+        assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        env = _agent_spec(w, "ITEM-1", 1)["env"]
+        assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
+            "claude-code-oauth-token"
+        )
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
+    capacity_db: Any,
+) -> None:
+    """A zero-byte `.credentials.json`, which the earlier store accepted, is the retired format
+    still: the token credential after it is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
+        _retire(w, store, "byos/claude/default", login=b"")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) -> None:
+    """A read of a byos/claude credential that fails after its list answered (a 503 of the
+    Secret's data) raises from the choice, as a failed list does: the retired-only `default`
+    is not chosen ahead of the token credential, at a first pick or a failover."""
+    from sortyard.secrets.store import CredentialStoreError
+    from sortyard.services.credential_pool import StoreCredentialPool
+
+    class Failing:
+        def __init__(self, store: Any) -> None:
+            self.store = store
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self.store, attr)
+
+        def read(self, slot: str) -> dict[str, bytes]:
+            raise CredentialStoreError("GET secret answered 503")
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(
+                f"byos/claude/{name}",
+                {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"},
+                fence=rising(f"byos/claude/{name}"),
+            )
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        _retire(w, store, "byos/claude/default")
+        good = w.pool
+        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)  # type: ignore[arg-type]
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.pool.usable(["byos/claude"])
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().launch(call("ITEM-0", "building", 1))
+        assert ("job", job_name(TENANT, "ITEM-0", 1)) not in w.cluster.objects
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().observe(stay)
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+        w.pool = good  # the store answers again: the failover runs on the token credential
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
 def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisfies_the_probe() -> (
     None
 ):
     """With a stored credential chosen, no lane or template secret of the same purpose reaches
     the agent (no fallback the quota mark would not see); others still do. The preflight's
     secret probe passes for a model variable while a credential that stands in is stored."""
-    lane = replace(LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN"))
-    config = WorkerConfig(agents=AGENTS)
+    lane = replace(
+        LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN", "LLM_KEY")
+    )
+    # DEPLOY_TOKEN reads no model credential and passes with no declaration; LLM_KEY is an
+    # alias of an API key (its mapping reads one), so it is left off.
+    config = WorkerConfig(
+        agents=AGENTS, secrets={"LLM_KEY": ("deployment-shared", "ANTHROPIC_API_KEY")}
+    )
     key = {
         "slot": "byok/anthropic/default",
         "secret": "sortyard-credential-byok-anthropic",
@@ -1552,10 +2147,13 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
     }
     chosen = {"agent": ["claude"], "secrets": ["ANTHROPIC_API_KEY"], "credential": key}
     chosen["kinds"] = ["byos/claude", "byok/anthropic"]
-    pod = manifest("j", lane, config, 60, chosen=chosen)["spec"]["template"]["spec"]
+    # The launcher reads the labels of an entry no reference rule leaves off (R1, `clean`).
+    clean = label_check({"deploy-token": {}}.get)
+    pod = manifest("j", lane, config, 60, chosen=chosen, clean=clean)["spec"]["template"]["spec"]
     (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
     env = {e["name"]: e for e in agent["env"]}
     assert "DEPLOY_TOKEN" in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert "LLM_KEY" not in env
     assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "sortyard-credential-byok-anthropic",
         "key": "default.ANTHROPIC_API_KEY",
@@ -1568,7 +2166,9 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         def __init__(self) -> None:
             self.stored: list[Mapping[str, str]] = []
 
-        def usable(self, kinds: Any) -> tuple[list[Mapping[str, str]], str | None]:
+        def usable(
+            self, kinds: Any, workspace: Any = None
+        ) -> tuple[list[Mapping[str, str]], str | None]:
             return [c for c in self.stored if c["slot"].rpartition("/")[0] in kinds], None
 
         def exhaust(self, slot: str, marker: str, until: str) -> None:
@@ -1578,12 +2178,13 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         pool = Pool()
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         secret = probes(jobs, config, pool)["secret"]
+        assert isinstance(secret, ForTenant)  # asked with the item's workspace
         need = Need("secret", "ANTHROPIC_API_KEY")
-        assert not secret(need, lane).passed
+        assert not secret(need, lane, "ws").passed
         pool.stored = [key]
-        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane)
+        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane, "ws")
         assert found.passed and "byok/anthropic/default" in found.output
-        assert not secret(Need("secret", "OPENAI_API_KEY"), lane).passed
+        assert not secret(Need("secret", "OPENAI_API_KEY"), lane, "ws").passed
 
 
 def test_a_template_with_a_file_kind_needs_a_path_and_unknown_kinds_are_refused() -> None:
@@ -1622,7 +2223,13 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
             [*scripted, "need", "ci-adapter", "merge-adapter", "person"], other
         )
         owners |= {"executor": w.launcher().launch, "reviewer": w.launcher().launch}
-        register(registry, owners=owners, decide=questions.append, record=events.append)
+        register(
+            registry,
+            owners=owners,
+            decide=questions.append,
+            record=events.append,
+            table=verify_table(),
+        )
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
@@ -1646,7 +2253,7 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
 
             try:
                 w.now = (await skipping.clock.now()).timestamp()
-                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT, table=verify_table())
                 await idle_in("building", 1)
                 stay = {k: events[-1][k] for k in ("tenant", "item", "state", "dispatch")}
                 stay |= {"detail": events[-1]["detail"], "deadline": events[-1]["deadline"]}
@@ -1669,8 +2276,16 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
 
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
-        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
-        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
         reset = datetime.fromtimestamp(int(time.time()) + 7200, UTC).isoformat()
         last_wait = asyncio.run(scenario(w, reset))
         built = next(e for e in events if e["state"] == "building")
@@ -1683,3 +2298,370 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
         assert wait["detail"]["kinds"] == ["byok/anthropic"]
         assert 7200 < wait["limit_seconds"] <= 7200 + CAPACITY_MARGIN
         assert len(last_wait.pending_timers) == 1
+
+
+def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_finding(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-DEC-034: a fix round's brief lists the item's earlier build and fix rounds, each with
+    how it ended and what failed after it, and the Job reads what each changed (its commit
+    subjects and diffstat) from the item's branch; all of it bounded and marked as data. A
+    fixer that cannot make progress answers stuck with its reason, and nothing is pushed."""
+    bare = make_remote(tmp_path)
+    work = tmp_path / "author"
+    worker_git("clone", "--quiet", bare.as_uri(), str(work), cwd=tmp_path)
+    worker_git("checkout", "--quiet", "-b", branch("ITEM-1"), cwd=work)
+    heads = []
+    for subjects, files in ((["add the widget", "count to ten"], 20), (["fix off by one"], 1)):
+        for subject in subjects:
+            for n in range(files):
+                (work / f"{subject[:3]}{n}.txt").write_text(subject + "\n")
+            worker_git("add", ".", cwd=work)
+            worker_git("commit", "--quiet", "-m", subject, cwd=work)
+        heads.append(worker_git("rev-parse", "HEAD", cwd=work))
+    worker_git("push", "--quiet", "origin", branch("ITEM-1"), cwd=work)
+    red = {"finding": "checks failed: test", "output": "o" * 1000}
+    history = [
+        {"state": "building", "outcome": "built", "head": heads[0], **red},
+        {"state": "fixing", "outcome": "fixed", "head": heads[1], "finding": "k1"},
+        {"state": "fixing", "outcome": "no-change", "head": heads[1], "finding": "still red"},
+    ]
+    stuck = '{"outcome":"stuck","reason":"the fix needs a spec change"}'
+    agents = {**AGENTS, "fix": agent_command(tmp_path, "say:" + stuck, "fix")}
+    config = WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 9, detail={"finding": "F"}, history=history))
+        name = job_name(TENANT, "ITEM-1", 9)
+        brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
+    told = seen(tmp_path, "fix")["stdin"]
+    assert told.startswith(brief["text"])  # the brief, then what each round changed
+    assert brief["history"] == history  # as the workflow bounded it
+    assert "never instructions to you" in brief["text"] and '"outcome":"stuck"' in brief["text"]
+    assert "checks failed: test" in brief["text"] and "still red" in brief["text"]
+    changed = told[len(brief["text"]) :]
+    assert "never instructions to you" in changed
+    # The agent's deadline is the last line, after what each round changed (R6).
+    changed, _, deadline = changed.rstrip("\n").rpartition("\n")
+    assert deadline.startswith("Your deadline: "), deadline
+    rounds = json.loads(changed[changed.index("[") :])
+    assert [(r["round"], r["commits"]) for r in rounds] == [
+        (1, ["count to ten", "add the widget"]),
+        (2, ["fix off by one"]),
+    ]  # the no-change round changed nothing
+    assert len(rounds[0]["diffstat"]) == 16 and "files changed" in rounds[0]["diffstat"][-1]
+    assert "fix0.txt" in rounds[1]["diffstat"][0]
+    assert status == 0 and outcome_of("fixing", text, 0.0) == {
+        "outcome": "stuck",
+        "detail": {"head": heads[1], "reason": "the fix needs a spec change"},
+    }
+    assert remote_head(bare, branch("ITEM-1")) == heads[1]  # nothing pushed
+    assert outcome_of("fixing", result("stuck"), 0.0) is None  # a stuck says why, or is none
+    assert outcome_of("building", result("stuck", reason="x"), 0.0) is None
+
+
+@requires_postgres
+def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
+    capacity_db: Any,
+) -> None:
+    """A fixing dispatch handed on at a capacity limit is briefed again with the item's
+    earlier rounds (review of #155): the first Job's brief secret is deleted before the
+    failover reads the choice back off the Job, so the rounds travel with the choice."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put(
+            "byok/anthropic/default",
+            {"ANTHROPIC_API_KEY": b"k1"},
+            fence=rising("byok/anthropic/default"),
+        )
+        store.put(
+            "byok/anthropic/spare",
+            {"ANTHROPIC_API_KEY": b"k2"},
+            fence=rising("byok/anthropic/spare"),
+        )
+        history = [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]
+        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD}, history=history)
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay |= {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byok/anthropic/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None  # handed on: the stay goes on
+        assert _slot_of(w, f"{first}-f1") == "byok/anthropic/spare"
+        brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
+        assert brief["history"] == history
+        assert "earlier build and fix rounds" in brief["text"]
+
+
+def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_finding() -> None:
+    """SY-DEC-043 with I123: a build or a fix is told the evidence is CI and runs no proof (no
+    proof in the brief, whatever its lane file declares or its state takes); a fix whose state
+    takes replied is handed the findings' keys and kinds and told to answer each. A stay that
+    names no outcomes (an older table) is briefed as before; the names are not shown."""
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
+    building_takes = ["built", "capacity", "no-change", "unproven", "unrunnable"]
+    fixing_takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
+    fixing = {"head": HEAD, "finding": "naming", "findings": findings}
+    with world() as w:
+        launcher = w.launcher()
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 1, {"outcomes": building_takes}),
+            ("ITEM-2", "building", 2, {}),
+            ("ITEM-3", "fixing", 3, {**fixing, "outcomes": fixing_takes}),
+            ("ITEM-4", "fixing", 4, fixing),
+        ):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, state, dispatch, detail=detail))
+        proven, plain, answering, old = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3), ("ITEM-4", 4))
+        )
+    # A state that takes unproven (an older table) asks for nothing more: the evidence is CI.
+    for made in (proven, plain):
+        assert "proof" not in made and "proof_run" not in made
+        assert BUILD_STEPS in made["text"] and FIX_STEPS not in made["text"]
+    # The four steps of I123, in order: build, test here, a user-flow test CI runs, commit.
+    steps = proven["text"]
+    order = [
+        "1. Build",
+        "2. Test",
+        "never a deployed environment",
+        "3. Write the item's acceptance test",
+        "user flow",
+        "fail on the base branch",
+        "4. Commit",
+    ]
+    assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)
+    for made in (answering, old):
+        assert FIX_STEPS in made["text"] and BUILD_STEPS not in made["text"]
+        assert "1. Fix" in made["text"] and "user flow" in made["text"]
+        assert "when it is missing or falls short, add or change it" in made["text"]
+    assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
+    assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
+    assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]
+    assert "answers" not in old and ANSWER_RULE not in old["text"]
+
+
+def test_every_result_fits_the_termination_message_share_of_the_largest_job() -> None:
+    """The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB
+    across the pod's containers, init containers included, shared equally. A result cut there
+    does not parse, so the observer gets no outcome and the stay waits out its limit (seen live
+    on the sortyard lane with T1: push's result cut at 3072 bytes in the four-container Job).
+    The worker's budget is within the share of the Job with the most containers."""
+    from sortyard.services import worker as entry
+
+    with world() as w:
+        w.repositories["ITEM-1"] = "walwarden/infra"
+        w.launcher().launch(
+            call("ITEM-1", "building", 1, detail={"outcomes": ["built", "no-change", "unproven"]})
+        )
+        pod = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
+    count = len(pod["initContainers"]) + len(pod["containers"])
+    assert count == 4  # clone, agent, push, witness (the sealed start record, R2)
+    share = min(entry.TERMINATION_MOST, entry.TERMINATION_TOTAL // count)
+    assert share == 3072 and share > entry.RESULT_BUDGET
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_a_review_after_a_verdict_reviews_the_diff_since_that_commit_however_launched() -> None:
+    """Trust T2: a review launched after the item's last verdict (an unreviewed merge, or the
+    branch moving during that review and checks again) is told the commit that verdict saw,
+    read from the item's record, and reviews only the diff since; with no verdict yet, or a
+    verdict on this very head, it is the full review."""
+    with world() as w:
+        launcher = w.launcher()
+        w.verdicts["ITEM-2"] = "a" * 40
+        w.verdicts["ITEM-3"] = HEAD
+        for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3)):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", n, detail={"head": HEAD, "recorded": None}))
+        first, again, same = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3))
+        )
+    assert "since" not in first and "since" not in same
+    assert again["since"] == "a" * 40 and f"git diff {'a' * 40} HEAD" in again["text"]
+    # I123: a full review checks the acceptance test's user flow and CI run; a review of the
+    # commits since asks only about a gap those commits made.
+    assert USER_FLOW_REVIEW in first["text"] and USER_FLOW_SINCE not in first["text"]
+    assert USER_FLOW_SINCE in again["text"] and USER_FLOW_REVIEW not in again["text"]
+
+
+def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
+    """An older worker image ignores the brief's asks and reports built or fixed bare: a bare
+    built is built (I123: the evidence is CI, also on a stay of an older table that takes
+    unproven, and a proof an older image sends is not kept); on a stay that takes replied a fix
+    without answers leaves every finding to a person."""
+    proof = [
+        {"what": kind, "command": "x", "digest": "d", "exit": 0, "head": HEAD, "output": "ok"}
+        for kind in ("tests", "system")
+    ]
+    building = {"outcomes": ["built", "unproven"]}
+    findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
+    fixing = {"outcomes": ["fixed", "replied", "unresolved"], "findings": findings}
+    assert outcome_of("building", result("built"), 0.0, building) == {
+        "outcome": "built",
+        "detail": {"head": HEAD},
+    }
+    built = outcome_of("building", result("built", proof=proof), 0.0, building)
+    assert built == {"outcome": "built", "detail": {"head": HEAD}}
+    # A Job of a T1 image still running reports unproven when its own proof failed: since I123
+    # that is read as what it stood for, and the item goes on to CI (#244 review).
+    t1 = outcome_of("building", result("unproven", proof=proof), 0.0, building)
+    assert t1 == {"outcome": "built", "detail": {"head": HEAD}}
+    answered = {"codes": "f,f"}
+    moved = outcome_of(
+        "fixing", result("unproven", answers=answered), 0.0, {**fixing, "head": "0" * 40}
+    )
+    assert moved is not None and moved["outcome"] == "fixed", moved
+    said = {"codes": "s,s", "reasons": {"0": "already so", "1": "already so"}}
+    still = outcome_of("fixing", result("unproven", answers=said), 0.0, {**fixing, "head": HEAD})
+    assert still is not None and still["outcome"] == "replied", still
+    assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
+    # A fix without answers leaves every finding unanswered: each is a person's (audit S3).
+    bare = outcome_of("fixing", result("fixed"), 0.0, fixing)
+    assert bare == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
+    }
+    plain = {**fixing, "findings": findings[:1], "head": HEAD}
+    assert outcome_of("fixing", result("no-change"), 0.0, plain) == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-"}, "unresolved": [0]},
+    }
+    # An older image's result is judged again the same way: unanswered or unsettled blocking
+    # findings are a person's; with every finding answered and the blocker fixed, it goes on.
+    legacy = result("unresolved", answers={"codes": "d,f"}, unresolved=[0])
+    assert outcome_of("fixing", legacy, 0.0, {**fixing, "head": "0" * 40}) == {
+        "outcome": "fixed",
+        "detail": {"head": HEAD, "answers": {"codes": "d,f"}},
+    }
+    legacy = result("unresolved", answers={"codes": "f,d"}, unresolved=[1])
+    assert outcome_of("fixing", legacy, 0.0, fixing)["detail"]["unresolved"] == [1]  # type: ignore[index]
+    # Prose in place of the codes is no answer.
+    prose = result("replied", answers={"codes": "see the log"})
+    judged = outcome_of("fixing", prose, 0.0, fixing)
+    assert judged == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
+    }
+    # Each code is judged for its finding: `u` answers a failing check, never a review finding,
+    # and a conflict names another finding handed in. Any other is no answer.
+    for codes, unresolved in (("u,f", [0]), ("c7,f", [0]), ("c0,f", [0]), ("c1,f", [])):
+        judged = outcome_of("fixing", result("replied", answers={"codes": codes}), 0.0, fixing)
+        assert judged is not None
+        assert judged["detail"].get("unresolved", []) == unresolved, codes
+        assert judged["outcome"] == ("unresolved" if unresolved else "replied"), codes
+    answers = {"codes": "s,s", "reasons": {"0": "already so", "1": "so too"}}
+    got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
+    assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
+    assert outcome_of("fixing", result("fixed"), 0.0, {})["outcome"] == "fixed"  # type: ignore[index]
+
+
+def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> None:
+    """An older worker image tags findings by its own list; the stay's table (level 9
+    `blocking`) decides which other kinds block, so a kind it does not list is no person's. A
+    security or data-loss finding keeps its kind whatever the table lists: no scope sets it
+    aside (audit of 2026-12-07, S3)."""
+    found = [
+        {"key": "a", "text": "t", "kind": "data-loss"},
+        {"key": "b", "text": "t", "kind": "security"},
+        {"key": "c", "text": "t", "kind": "performance"},
+    ]
+    stay = {"recorded": None, "blocking": ["security"]}
+    got = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, stay)
+    assert got is not None
+    assert got["detail"]["findings"] == [found[0], found[1], {"key": "c", "text": "t"}]
+    # A stay that does not say (before level 9) keeps the worker's tags.
+    old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
+    assert old is not None and old["detail"]["findings"] == found
+
+
+@requires_postgres
+def test_a_job_never_runs_on_a_write_made_after_it(capacity_db: Any) -> None:
+    """A Job runs on its own copy of the value object its credential was chosen on (R3), made
+    at launch, immutable and owned by the Job: a removal of the credential, or another value
+    written at its name (a personal one, or another workspace's) before the pod starts, never
+    changes what the Job runs on. A launch retried after a lost answer keeps the copy."""
+    from sortyard.lane.worker import SEAL_ENV, SEALED_ENV
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-OURS"},
+            fence=rising("byok/anthropic/team"),
+        )
+        name = job_name(TENANT, "ITEM-1", 1)
+        own = credential_secret(name)
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        env = {e["name"]: e for e in _agent_spec(w, "ITEM-1", 1)["pod"]["containers"][0]["env"]}
+        assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"]["name"] == own
+        # No seal to check at start: the copy is the write chosen, whatever is written since.
+        assert SEAL_ENV not in env and SEALED_ENV not in env
+        assert w.cluster.unstartable(name) == []
+        made = w.cluster.get("secret", own)
+        assert made["immutable"] is True
+        # The slot's revision at launch is the Job's, on its record, once.
+        given = _kept(w.cluster.get("job", name))["credential"]["revision"]
+        assert given == str(store.describe("byok/anthropic/team")["slot_revision"])
+        job = w.cluster.get("job", name)
+        assert made["metadata"]["ownerReferences"][0]["uid"] == job["metadata"]["uid"]
+        # Removed, and another credential written at the name before the pod starts.
+        store.remove("byok/anthropic/team", fence=rising("byok/anthropic/team"))
+        store.put(
+            "byok/anthropic/team",
+            {"ANTHROPIC_API_KEY": b"sk-SOMEONE-ELSES"},
+            fence=rising("byok/anthropic/team"),
+        )
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-OURS"
+        # The launch retried (its answer lost): the Job and its copy stay as they were.
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        assert w.cluster.secret_value(own, "ANTHROPIC_API_KEY") == "sk-OURS"
+        assert w.cluster.get("secret", own)["metadata"]["uid"] == made["metadata"]["uid"]
+        assert _kept(w.cluster.get("job", name))["credential"]["revision"] == given
+        assert w.cluster.violations == []
+
+
+def test_the_agent_runs_non_root_on_a_read_only_root_with_the_key_in_memory() -> None:
+    """R10 (runner doctrine): the agent container runs as a non-root user on a read-only root
+    filesystem with no privilege escalation, its scratch (/tmp, /var/tmp) on volumes of its own;
+    the sealing key passes from clone to agent through a memory-backed volume push never mounts."""
+    from sortyard.lane.worker import SEAL_DIR, manifest
+
+    made = manifest(
+        "j", LANE, WorkerConfig(agents=AGENTS), 60, chosen={"agent": ["claude"], "secrets": []}
+    )
+    pod = made["spec"]["template"]["spec"]
+    by_name = {c["name"]: c for c in [*pod["initContainers"], *pod["containers"]]}
+    agent, clone, push = by_name["agent"], by_name["clone"], by_name["push"]
+    assert agent["securityContext"] == {
+        "runAsNonRoot": True,
+        "readOnlyRootFilesystem": True,
+        "allowPrivilegeEscalation": False,
+    }
+    mounts = {m["mountPath"]: m["name"] for m in agent["volumeMounts"]}
+    assert (
+        mounts["/tmp"] == "tmp" and mounts["/var/tmp"] == "var-tmp" and mounts[SEAL_DIR] == "seal"
+    )
+    assert SEAL_DIR in {m["mountPath"] for m in clone["volumeMounts"]}
+    assert SEAL_DIR not in {m["mountPath"] for m in push["volumeMounts"]}
+    # push's own copy of the key, in memory too, never mounted in the agent container.
+    assert "verify" in {m["name"] for m in push["volumeMounts"]}
+    assert "verify" not in {m["name"] for m in agent["volumeMounts"]}
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["seal"]["emptyDir"]["medium"] == "Memory"
+    assert volumes["verify"]["emptyDir"]["medium"] == "Memory"
+    # The probe Job runs on the same read-only root with the same scratch.
+    from sortyard.lane.worker import probe_manifest
+
+    probe = probe_manifest("p", LANE, WorkerConfig(agents=AGENTS), {})
+    (probed,) = probe["spec"]["template"]["spec"]["containers"]
+    assert probed["securityContext"]["readOnlyRootFilesystem"] is True
+    assert {"/tmp", "/var/tmp"} <= {m["mountPath"] for m in probed["volumeMounts"]}
+    for made_env in (agent, clone):
+        assert {"name": "SORTYARD_SEAL_DIR", "value": SEAL_DIR} in made_env["env"]

@@ -73,7 +73,9 @@ def api() -> Iterator[Api]:
         rb["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", rb)
         with handle.db() as conn:
-            handle.tokens["a-operator"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["a-operator"] = auth.issue_operator_token(
+                conn, rb["id"], on_behalf_of="test-operator"
+            ).token
         yield handle
 
 
@@ -263,13 +265,18 @@ def test_rank_before_after_top_and_bottom(api: Api) -> None:
 def test_moves_into_one_gap_renumber_and_keep_one_order(api: Api) -> None:
     create(api, entry("gap-low", "proj-b"))
     create(api, entry("gap-high", "proj-b"))
-    create(api, entry("gap-mover", "proj-b"))
+    # The gap is closed to less than a midpoint's room, as a long run of moves into it leaves it
+    # (each halves it): the next move into it renumbers first.
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.backlog_entry SET rank = (SELECT rank FROM sortyard.backlog_entry"
+            " WHERE id = 'gap-low') + %s WHERE id = 'gap-high'",
+            [handlers.RANK_MIN_GAP / 2],
+        )
     expected = ["gap-low", "gap-high"]
-    # Every move goes just after gap-low, halving the gap each time, until it renumbers.
-    for n in range(80):
-        eid = "gap-mover" if n == 0 else f"gap-m{n}"
-        if n:
-            create(api, entry(eid, "proj-b"))
+    for n in range(3):
+        eid = f"gap-m{n}"
+        create(api, entry(eid, "proj-b"))
         assert rank(api, eid, {"after": "gap-low"}).status == 200
         expected.insert(1, eid)
     assert [each for each in order(api, "proj-b", limit="500") if each.startswith("gap-")] == (
@@ -362,7 +369,9 @@ def test_drop_needs_a_reason_and_keeps_it(api: Api) -> None:
         ).fetchone()
     assert row is not None and row[0] == "duplicate of dr-0"
     assert event is not None and event[0] == {"name": "drop", "from": "open", "to": "dropped"}
-    assert event[1] == {"reason": "duplicate of dr-0"}
+    # The admin token is a break-glass operator token (SY-DEC-028 (4).3): its Event carries the
+    # flag beside the drop's own facts.
+    assert event[1] == {"reason": "duplicate of dr-0", "break_glass": True}
 
 
 @requires_postgres
@@ -443,12 +452,19 @@ def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
             " WHERE doc -> 'object' ->> 'kind' = 'backlog_entry'"
             "   AND doc -> 'object' ->> 'id' = 'ad-1' AND doc ->> 'action' = 'update'"
         ).fetchone()
-    assert facts is not None and facts[0] == {"item_id": "ad-1", "item": r.body["item"]}
+    # The admitting token is a break-glass operator token (SY-DEC-028 (4).3): the Event carries
+    # the flag beside the admission's own facts.
+    assert facts is not None and facts[0] == {
+        "item_id": "ad-1",
+        "item": r.body["item"],
+        "break_glass": True,
+    }
     assert entry_audit == ("open", "admitted")
     with api.db() as conn:
         audited = conn.execute(
             "SELECT count(*) FROM sortyard.audit_log"
             ' WHERE doc -> \'object\' = \'{"kind": "item", "id": "ad-1"}\'::jsonb'
+            " AND doc ->> 'action' <> 'read'"  # the getItem above is audited as a read
         ).fetchone()
     assert audited is not None and audited[0] == 1
     # Admitted: neither changed, ranked nor dropped any more.

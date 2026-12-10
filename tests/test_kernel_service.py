@@ -52,6 +52,7 @@ from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
+from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,8 +67,14 @@ MODEL_API_KEY = { secret = "models", key = "api-key" }
 [services]
 cluster-api = "http://cluster-api.test/healthz"
 """
-TABLE_OWNERS = sorted(
+# The shipped table's owners (the planning stage's `dependency-planner` among them, G3) and
+# the preflight's `capability-checker`, which the runtime keeps for items on a table with it.
+SHIPPED_OWNERS = sorted(
     {state.owner for state in shipped().states.values() if state.owner and not state.decision}
+)
+TABLE_OWNERS = sorted(
+    {state.owner for state in verify_table().states.values() if state.owner and not state.decision}
+    | set(SHIPPED_OWNERS)
 )
 
 
@@ -143,6 +150,8 @@ def test_a_setting_that_is_present_and_wrong_stops_the_service_too(
         "SORTYARD_LANES_DIR": [str(tmp_path / "empty"), str(tmp_path / "broken")],
         "SORTYARD_DECISION_POLICY": [str(tmp_path / "policy.toml")],
         "SORTYARD_OBSERVER_INTERVAL_SECONDS": ["0", "soon"],
+        # An http://host:port proxy only, with no credential in it (said on stderr otherwise).
+        "SORTYARD_OTLP_PROXY": ["socks5://tailnet:1055", "http://u:secret@tailnet:1055"],
     }
     for name, values in wrong.items():
         for value in values:
@@ -171,10 +180,14 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     runtime = kernel.assemble(settings)
     assert sorted(runtime.owners) == TABLE_OWNERS
     runtime.register(Registry())  # nothing missing
-    # Two owners have no look: the capability-checker answers in its own step, every time, and
-    # a person's answer comes as a decision request, which is not observed (SY-V3-CHURN-BOUNDED).
-    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == ["capability-checker", "person"]
-    for owner in TABLE_OWNERS:
+    # The capability checker and dependency planner answer in their own steps.
+    # The person observer only watches for an externally merged pull request.
+    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == [
+        "capability-checker",
+        "dependency-planner",
+    ]
+    assert runtime.owners["person"]({"state": "merging"}) is None
+    for owner in SHIPPED_OWNERS:
         without = {name: fn for name, fn in runtime.owners.items() if name != owner}
         with pytest.raises(ValueError) as refused:
             replace(runtime, owners=without).register(Registry())
@@ -286,10 +299,11 @@ def test_sortyard_kernel_is_a_console_script_of_the_package() -> None:
 def test_the_decision_policy_answers_what_a_rule_covers_and_nothing_else() -> None:
     """The decision step answers from the first matching rule; a question no rule covers gets
     no answer, so the item's default and then the table's apply. The shipped policy has three
-    rules, for an operator's withdraw and recheck requests and for an escalated item nobody
-    answered by its limit (below), and answers nothing else.
+    rules first, for an operator's withdraw and recheck requests and for an escalated item nobody
+    answered by its limit (below), then a person's answers by role (D3), and answers nothing
+    else.
     A file that cannot be read in full is refused."""
-    assert len(policy.shipped().rules) == 3
+    assert len(policy.shipped().rules) == 31  # 3, and D3's: 13 answers an operator, 15 an admin
     assert policy.shipped().decide({"state": "building", "cause": "limit"}) is None
     loaded = policy.load(
         """
@@ -332,9 +346,15 @@ reverse = "ask to resume"
 
     granted = shipped_rule(asked("withdraw", kind="operator", id="op-1", role="operator"))
     assert granted is not None and granted["answer"] == "withdraw" and granted["reverse"]
-    assert shipped().state("decision").next["withdraw"] == "withdrawn"
+    assert verify_table().state("decision").next["withdraw"] == "withdrawn"
+    # An admin is granted every answer of a person (D3), on a request requestItemChange checked
+    # against the item's question; one it did not check (an item whose table lists no answers,
+    # such as one admitted before them) is decided as before.
+    admins = asked("withdraw", kind="operator", id="op-1", role="admin")
+    assert shipped_rule(admins) is None
+    by_admin = shipped_rule({**admins, "request": {**admins["request"], "via": "answers"}})
+    assert by_admin is not None and by_admin["answer"] == "withdraw"
     for refused in (
-        asked("withdraw", kind="operator", id="op-1", role="admin"),
         asked("withdraw", kind="agent", id="sa-1", role="conductor"),
         asked("withdraw", kind="operator", id="operator"),
         asked("resume", kind="operator", id="op-1", role="operator"),
@@ -346,8 +366,11 @@ reverse = "ask to resume"
     # The second shipped rule (SY-V3-RED-FIXED-ON-BASE): an operator's recheck request.
     recheck = shipped_rule(asked("recheck", kind="operator", id="op-1", role="operator"))
     assert recheck is not None and recheck["answer"] == "recheck" and recheck["reverse"]
-    assert shipped().state("decision").next["recheck"] == "checking"
-    assert shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is None
+    assert verify_table().state("decision").next["recheck"] == "checking"
+    admin_recheck = asked("recheck", kind="operator", id="op-1", role="admin")
+    assert shipped_rule(admin_recheck) is None  # not checked against a question: as before
+    checked = {**admin_recheck, "request": {**admin_recheck["request"], "via": "answers"}}
+    assert shipped_rule(checked) is not None  # D3
     # The third (SY-V3-ESCALATION-FREES-SLOT): escalated past its limit is withdrawn; an
     # escalated item's other questions, and that action from another state, are not covered.
     unanswered = {"state": "escalated", "cause": "limit", "action": "unanswered"}
@@ -394,12 +417,16 @@ def test_an_item_takes_the_policys_answer_and_falls_to_the_tables_default_withou
             ("UNRULED", policy.shipped().decide),
         ):
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
-            register(registry, owners=by_owner, decide=decide, record=events.append)
+            by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
+            register(
+                registry, owners=by_owner, decide=decide, record=events.append, table=verify_table()
+            )
             async with time_skipping_engine() as skipping:
                 worker = asyncio.create_task(skipping.engine.run_worker(registry))
                 try:
-                    identifier = await start_item(skipping.engine, name, tenant="acme")
+                    identifier = await start_item(
+                        skipping.engine, name, tenant="acme", table=verify_table()
+                    )
                     await until(
                         lambda: skipping.engine.recorded(identifier),  # noqa: B023
                         lambda recorded: recorded.idle,
@@ -448,8 +475,14 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
 
     async def scenario() -> None:
         registry = Registry()
-        by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
-        register(registry, owners=by_owner, decide=owners.decide, record=Ledger(connect).record)
+        by_owner = {s.owner: owners.owner for s in verify_table().states.values() if s.owner}
+        register(
+            registry,
+            owners=by_owner,
+            decide=owners.decide,
+            record=Ledger(connect).record,
+            table=verify_table(),
+        )
         items = Items(connect)
 
         async def states() -> dict[str, str]:
@@ -461,7 +494,7 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
             try:
                 for item in "XYZ":
                     admitted(connect, lanes, item, lane=LANE.name)
-                    await start_item(local.engine, item, tenant=WS)
+                    await start_item(local.engine, item, tenant=WS, table=verify_table())
                 await until(states, lambda s: set(s.values()) == {"building"}, "three builds")
                 observer = Observer(local.engine, items.open_stays, {"executor": look})
                 with caplog.at_level(logging.WARNING, logger="sortyard.kernel.observer"):
@@ -499,3 +532,9 @@ def test_jobs_run_on_stored_credentials_only_with_the_kubernetes_store(
     assert isinstance(kernel.credential_pool(settings, jobs), StoreCredentialPool)
     other = kernel.Settings.from_env({**env, "SORTYARD_CREDENTIAL_STORE": "vault"})
     assert kernel.credential_pool(other, other.jobs()) is None
+    # The pool knows whose the store's credentials are (another workspace's are never used).
+    assert settings.credential_workspace is None
+    ours = kernel.Settings.from_env({**env, "SORTYARD_CREDENTIAL_WORKSPACE": "ws-estate"})
+    assert ours.credential_workspace == "ws-estate"
+    pool = kernel.credential_pool(ours, ours.jobs())
+    assert pool is not None and pool._workspace == "ws-estate"

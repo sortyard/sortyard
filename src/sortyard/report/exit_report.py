@@ -12,7 +12,8 @@ What counts as a hand (the build team's reading of "no hand action"; no owner wo
 - **A request.** A transition whose cause is `request` or that carries one, and the decision
   that answers it (its question's cause is `request`). A request is the one way a person moves
   an item: after admission, `requestItemChange` is the only operation that writes to one.
-- **An operator action.** An Event whose actor is not the system, or an entry of the audit log
+- **An operator action.** An Event whose actor is neither the system nor a service account
+  (the worker's push and report on a run are the workflow's), or an entry of the audit log
   by which a person acted on the item after admitting it (a request the workflow never put to
   a decision included). Admitting the item is how it starts, not a hand.
 
@@ -57,13 +58,17 @@ _EVENTS = (
     " WHERE e.workspace_id = %s AND e.object_kind = 'item' AND i.project_id = %s ORDER BY e.seq"
 )
 # A person's acts on an item after admitting it: a request, or any act on the item but its
-# creation. Admission audits ("create", "item"); a request audits ("create", "item_request")
-# with the item in `after`.
+# creation or a read. Admission audits ("create", "item"); a request audits ("create",
+# "item_request") with the item in `after`; a protected read (two-party audit, sortyard#268)
+# audits ("read", "item"), which changes nothing on the item and is no hand.
 _HANDS = (
     "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND ("
     "  (doc->'object'->>'kind' = 'item_request' AND doc->'after'->>'item_id' = ANY(%s))"
     "  OR (doc->'object'->>'kind' = 'item' AND doc->'object'->>'id' = ANY(%s)"
-    "      AND doc->>'action' <> 'create'))"
+    "      AND doc->>'action' NOT IN ('create', 'read')))"
+    # A service account's act on the item's run (the worker's push and report, SY-DEC-028
+    # (4).1) is the workflow's, not a person's: no hand.
+    "  AND coalesce(doc->'actor'->>'kind', '') NOT IN ('agent', 'system')"
     " ORDER BY recorded_at, id"
 )
 
@@ -93,7 +98,11 @@ def _transition(event: Mapping[str, Any]) -> dict[str, Any]:
         "decided_by": decision.get("source") if isinstance(decision, Mapping) else None,
         "lifecycle": (facts.get("lifecycle") or {}).get("kind"),
         "requested": _requested(facts),
-        "operator": actor.get("kind") != "system",
+        # A service account (the worker's push and report on the item's run) is no person.
+        "operator": actor.get("kind") not in ("system", "agent"),
+        # A review of a fix's diff: the places of the findings sent to the fix it found
+        # answered and unanswered (rule fix-diff-review; recorded, neither holds the merge).
+        "fix_diff": facts.get("fix_diff") if isinstance(facts.get("fix_diff"), Mapping) else None,
     }
 
 
@@ -123,6 +132,8 @@ def report(
     items = conn.execute(_ITEMS, (workspace, project)).fetchall()
     events: dict[str, list[tuple[int, dict[str, Any]]]] = {row[0]: [] for row in items}
     for item, seq, doc in conn.execute(_EVENTS, (workspace, project)).fetchall():
+        if (doc.get("actor") or {}).get("kind") == "agent":
+            continue  # a service account's act on a run (the worker's push, report): no move
         events[item].append((seq, doc))
     ids = list(events)
     hands: dict[str, list[dict[str, Any]]] = {item: [] for item in ids}
@@ -158,6 +169,9 @@ def report(
                 "hands_off": merged and not requested and not operator,
                 "transitions": transitions,
                 "operator_acts": hands[item],
+                "fix_diff": next(
+                    (move["fix_diff"] for move in reversed(transitions) if move["fix_diff"]), None
+                ),
                 "_order": (ended_at, last_seq),
             }
         )
@@ -214,6 +228,12 @@ def render(found: Mapping[str, Any]) -> str:
                 f"    {move['ts']}  {move['from'] or '-'} -> {move['to']}"
                 f"  {move['owner'] or '-'}  {move['cause']}"
                 + (f"  [{', '.join(notes)}]" if notes else "")
+            )
+        if fixed := entry.get("fix_diff"):
+            lines.append(
+                f"  fix-diff review: {len(fixed.get('answered') or [])} of"
+                f" {fixed.get('earlier')} findings sent to the fix answered; unanswered (by"
+                f" place): {fixed.get('unanswered') or 'none'}"
             )
         for act in entry["operator_acts"]:
             lines.append(f"  operator act: {act['ts']} {act['action']} by {act['by']}")

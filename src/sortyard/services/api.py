@@ -17,15 +17,27 @@ Admission (`POST .../items`) checks an item against the lane capability files in
 SORTYARD_LANES_DIR (`*.toml`, the files the kernel service reads) and starts its workflow on
 that engine. Without both settings admission is answered 503.
 
-Operator credential (interim, until OIDC sessions): ``sortyard-api --issue-operator-token
-<role-binding-id>`` prints a bearer token for an admin/operator/viewer/filer RoleBinding. The
-binding, its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
+Browser sign-in (owner intent I111): ``/v1/auth``, ``/v1/auth/start``, ``/v1/auth/callback`` and
+``/v1/auth/sign-out`` sign people in through the configured auth adapter and keep the session as a
+cookie (sortyard.api.signin, on with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api --declare-owner
+<workspace> --issuer URL --email ADDRESS`` (or ``--subject``) declares a workspace's first owner,
+who claims it by signing in; it prints an optional single-use claim code too.
+
+Operator credential (bootstrap and break-glass, SY-DEC-028 (4).3): ``sortyard-api
+--issue-operator-token <role-binding-id> --on-behalf-of HUMAN`` prints a bearer token for an
+admin/operator/viewer/filer RoleBinding. ``--on-behalf-of`` names the accountable human the token
+is issued for and is required: an operator token is a break-glass credential, so one without it is
+refused at issue, and the token is flagged ``break_glass`` (every AuditLog entry and ledger Event
+of an action it takes carries the flag). A service account gets its token from
+``issueServiceAccountToken`` instead and carries no ``--on-behalf-of``. The binding, its operator,
+the workspace and its projects come from ``sortyard-api --bootstrap FILE``
 (sortyard.api.bootstrap): it creates what a declaration file names and the database lacks.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import logging
 import os
@@ -47,14 +59,15 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import __version__, secrets
-from sortyard.api import auth, bootstrap, handlers, routing
+from sortyard import __version__, principals, secrets
+from sortyard.api import auth, bootstrap, handlers, routing, signin
 from sortyard.api.store import ApiError
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
+from sortyard.auth import AuthConfigError
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
-from sortyard.kernel.states import StateTable, shipped, with_checking_limit
+from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import namespace_of
 from sortyard.services import SERVICES
@@ -245,8 +258,11 @@ class Server(ThreadingHTTPServer):
         credentials: secrets.CredentialStore | None = None,
         codex: CodexIssuer | None = None,
         claude: ClaudeChannel | None = None,
+        sign_in: signin.SignIn | None = None,
     ) -> None:
         self.config = config
+        # Browser sign-in through the auth adapter (sortyard.api.signin); None: off.
+        self.sign_in = sign_in
         # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
         # cannot be opened answers the credential operations 503 and nothing else.
         self._credentials = credentials
@@ -267,26 +283,14 @@ class Server(ThreadingHTTPServer):
             self.signal_item = engine.signal
             if kernel is None and config.lanes_dir:
 
-                def starter(table: StateTable | None) -> Callable[[str, str, str], None]:
-                    def start(tenant: str, item: str, risk_tier: str) -> None:
-                        engine.call(
-                            lambda e: start_item(
-                                e, item, tenant=tenant, risk_tier=risk_tier, table=table
-                            )
+                def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+                    engine.call(
+                        lambda e: start_item(
+                            e, item, tenant=tenant, risk_tier=risk_tier, table=table
                         )
+                    )
 
-                    return start
-
-                lanes = load_lanes(config.lanes_dir)
-                self.kernel = handlers.Kernel(
-                    lanes,
-                    starter(None),
-                    {
-                        name: starter(with_checking_limit(shipped(), lane.check_limit))
-                        for name, lane in lanes.items()
-                        if lane.check_limit is not None
-                    },
-                )
+                self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start, self.connect)
         super().__init__((config.host, config.port), Handler)
 
     def credential_store(self) -> secrets.CredentialStore:
@@ -325,6 +329,13 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif path.startswith("/console/"):
             self._console(path[len("/console/") :])
+        elif path == signin.INFO_PATH:
+            self._reply(signin.info(self.server.sign_in))
+        elif path == signin.CALLBACK_PATH:
+            query = self.path.partition("?")[2]
+            self._reply(
+                signin.callback(self.server.sign_in, self.server.connect, self._headers(), query)
+            )
         else:
             self._operation("GET")
 
@@ -390,7 +401,37 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_POST(self) -> None:
-        self._operation("POST")
+        path = self.path.split("?", 1)[0]
+        if path == signin.START_PATH:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > signin.MAX_FORM:
+                self.close_connection = True
+                self._reply(signin.Reply(413))
+                return
+            raw = self.rfile.read(length) if length > 0 else b""
+            self._reply(
+                signin.start(self.server.sign_in, self.server.connect, self._headers(), raw)
+            )
+        elif path == signin.SIGN_OUT_PATH:
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= signin.MAX_FORM:
+                self.rfile.read(length)
+            elif length:
+                self.close_connection = True
+            self._reply(signin.sign_out(self.server.sign_in, self.server.connect, self._headers()))
+        else:
+            self._operation("POST")
+
+    def _headers(self) -> dict[str, str]:
+        return {k: v for k, v in self.headers.items()}
+
+    def _reply(self, reply: signin.Reply) -> None:
+        self.send_response(reply.status)
+        for key, value in reply.headers:
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(reply.body)))
+        self.end_headers()
+        self.wfile.write(reply.body)
 
     def do_PATCH(self) -> None:
         self._operation("PATCH")
@@ -441,7 +482,44 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, format: str, *args: object) -> None:
-        log.info("%s %s", self.address_string(), format % args)
+        # The sign-in callback's query carries the issuer's code and state: never logged.
+        line = format % args
+        if signin.CALLBACK_PATH in line:
+            line = re.sub(r"(/v1/auth/callback)\?\S*", r"\1?…", line)
+        log.info("%s %s", self.address_string(), line)
+
+
+def sync_credentials(server: Server) -> bool:
+    """Register the credential workspace's shared credentials the store holds in the resolver's
+    registry (`credential_precedence.sync_shared`): those stored before it, or by a sign-in
+    whose records were not finished. Each credential listing does it again; a store or a
+    database that does not answer now is logged and left to the next.
+
+    First, with a store that kept the earlier release's values (the kubernetes store's shared
+    Secrets), each is carried over to a value of its own, once (`revision.adopt`, R3): the
+    kernel does it too, but an installation with the API alone has no kernel, and its
+    credentials would read as not set until then."""
+    workspace = server.config.credential_workspace
+    if workspace is None:
+        return False
+    from sortyard import credential_precedence
+    from sortyard.secrets import revision
+    from sortyard.secrets.revision import Slots
+
+    try:
+        store_ = server.credential_store()
+        legacy = getattr(store_, "legacy", None)
+        names = getattr(store_, "legacy_names", None)
+        writers = getattr(store_, "legacy_writers", None)
+        if callable(legacy) and callable(names) and callable(writers):
+            revision.adopt(server.connect, store_, legacy, workspace, names, writers)
+        with server.connect() as conn:
+            slots = Slots(store_, server.connect)
+            credential_precedence.sync_shared(conn, workspace, slots)
+    except Exception as error:
+        log.warning("the credential registry was not synced at start: %s", error)
+        return False
+    return True
 
 
 def make_server(
@@ -452,8 +530,9 @@ def make_server(
     credentials: secrets.CredentialStore | None = None,
     codex: CodexIssuer | None = None,
     claude: ClaudeChannel | None = None,
+    sign_in: signin.SignIn | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel, credentials, codex, claude)
+    return Server(config, connect, signal_item, kernel, credentials, codex, claude, sign_in)
 
 
 def claude_channel(environ: Mapping[str, str] = os.environ) -> ClaudeChannel | None:
@@ -470,8 +549,12 @@ def claude_channel(environ: Mapping[str, str] = os.environ) -> ClaudeChannel | N
     return ApiChannel(client)
 
 
-def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
-    """Print a bearer token for an operator RoleBinding (the interim operator credential)."""
+def issue_operator_token(
+    config: Config, role_binding_id: str, ttl_seconds: int, on_behalf_of: str
+) -> int:
+    """Print a bearer token for an operator RoleBinding (the interim bootstrap/break-glass
+    credential). Every operator token names the accountable human it is issued for
+    (``--on-behalf-of``), required; the token is flagged break-glass (SY-DEC-028 (4).3)."""
     lifetime = min(ttl_seconds, config.token_ttl_seconds)
     if lifetime <= 0:
         print(
@@ -481,11 +564,40 @@ def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int)
         return 1
     try:
         with psycopg.connect(config.conninfo()) as conn:
-            issued = auth.issue_operator_token(conn, role_binding_id, lifetime)
+            issued = auth.issue_operator_token(
+                conn, role_binding_id, lifetime, on_behalf_of=on_behalf_of
+            )
     except (ValueError, psycopg.Error) as exc:
         print(f"sortyard-api: {exc}", file=sys.stderr)
         return 1
     print(issued.token)
+    return 0
+
+
+def declare_owner(
+    config: Config, workspace_id: str, issuer: str, email: str, subject: str, ttl_seconds: int
+) -> int:
+    """Declare a workspace's first owner and print the single-use claim code for that human
+    (SY-DEC-028 (4).3, amended for I111): their matching sign-in claims the workspace by
+    itself; the code is optional ("I have an owner claim code")."""
+    try:
+        with psycopg.connect(config.conninfo()) as conn:
+            claim = principals.declare_owner(
+                conn,
+                workspace_id,
+                issuer,
+                email=email or None,
+                subject=subject or None,
+                ttl=dt.timedelta(seconds=ttl_seconds),
+            )
+    except ApiError as error:
+        print(f"sortyard-api: {error.detail}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:
+        print(f"sortyard-api: {exc}", file=sys.stderr)
+        return 1
+    print(claim.code)
+    print(f"sortyard-api: claim {claim.id} expires {claim.expires_at.isoformat()}", file=sys.stderr)
     return 0
 
 
@@ -548,7 +660,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--issue-operator-token",
         metavar="ROLE_BINDING_ID",
         help="print a bearer token for an admin/operator/viewer/filer RoleBinding and exit "
-        "(the interim operator credential until OIDC sessions)",
+        "(the interim bootstrap/break-glass operator credential until OIDC sessions); needs "
+        "--on-behalf-of naming the accountable human",
+    )
+    parser.add_argument(
+        "--on-behalf-of",
+        default="",
+        metavar="HUMAN",
+        help="with --issue-operator-token: the accountable human the operator token is issued "
+        "for (SY-DEC-028 (4).3, required). An operator token is a break-glass credential; a "
+        "service account gets its token from issueServiceAccountToken and takes no --on-behalf-of",
     )
     parser.add_argument(
         "--ttl",
@@ -556,6 +677,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=auth.OPERATOR_TTL_SECONDS,
         metavar="SECONDS",
         help="lifetime of a token from --issue-operator-token (default 43200)",
+    )
+    commands.add_argument(
+        "--declare-owner",
+        metavar="WORKSPACE_ID",
+        help="declare the first owner of a workspace that has none: their matching sign-in "
+        "claims it; also prints an optional single-use claim code; needs --issuer and --email "
+        "or --subject",
+    )
+    parser.add_argument("--issuer", default="", help="with --declare-owner: the issuer URL")
+    parser.add_argument(
+        "--email", default="", help="with --declare-owner: the owner's verified email"
+    )
+    parser.add_argument(
+        "--subject", default="", help="with --declare-owner: the owner's subject at the issuer"
+    )
+    parser.add_argument(
+        "--claim-ttl",
+        type=int,
+        default=int(principals.CLAIM_TTL.total_seconds()),
+        metavar="SECONDS",
+        help="with --declare-owner: how long the declaration (and its optional code) lives "
+        "(default 86400, at most 7 days)",
     )
     commands.add_argument(
         "--bootstrap",
@@ -571,17 +714,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.bootstrap:
             parser.error("--bootstrap needs a file path (or - for standard input)")
         return run_bootstrap(Config.from_env(), args.bootstrap)
+    if args.declare_owner is not None:
+        if not args.declare_owner or not args.issuer or not (args.email or args.subject):
+            parser.error("--declare-owner needs a workspace id, --issuer and --email or --subject")
+        return declare_owner(
+            Config.from_env(),
+            args.declare_owner,
+            args.issuer,
+            args.email,
+            args.subject,
+            args.claim_ttl,
+        )
     if args.issue_operator_token is not None:
         if not args.issue_operator_token:
             parser.error("--issue-operator-token needs a role binding id")
-        return issue_operator_token(Config.from_env(), args.issue_operator_token, args.ttl)
+        if not args.on_behalf_of:
+            parser.error(
+                "--issue-operator-token needs --on-behalf-of naming the accountable human (an "
+                "operator token is a break-glass credential, SY-DEC-028 (4).3)"
+            )
+        return issue_operator_token(
+            Config.from_env(), args.issue_operator_token, args.ttl, args.on_behalf_of
+        )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     try:
         secrets.resolve()  # an unknown SORTYARD_CREDENTIAL_STORE stops the service here
     except secrets.CredentialStoreError as error:
         print(f"sortyard-api: {error}", file=sys.stderr)
         return 2
-    server = make_server(Config.from_env(), claude=claude_channel())
+    try:
+        sign_in = signin.open_sign_in(os.environ)
+    except AuthConfigError as error:
+        print(f"sortyard-api: {error}", file=sys.stderr)
+        return 2
+    server = make_server(Config.from_env(), claude=claude_channel(), sign_in=sign_in)
+    sync_credentials(server)
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)

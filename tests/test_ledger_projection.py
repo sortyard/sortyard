@@ -28,10 +28,10 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import ledger
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.ledger import LIFECYCLE_KINDS, Ledger, LinkRefused, event_for, lifecycle_kind
-from sortyard.kernel.states import shipped
 from tests.api_harness import INSTALLATION, OTHER_WS, WS
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
-from tests.pg import fresh_database, requires_postgres
+from tests.pg import migrated_database, requires_postgres
+from tests.verify_table import verify_table
 
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 ENTERED = "2026-11-23T10:00:00+00:00"
@@ -40,9 +40,7 @@ ENTERED = "2026-11-23T10:00:00+00:00"
 @pytest.fixture
 def connect() -> Iterator[Any]:
     """A fresh migrated database with two tenants; yields how to connect to it."""
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         opener = functools.partial(
             psycopg.connect, psycopg.conninfo.make_conninfo(dbname=database.name)
         )
@@ -58,7 +56,7 @@ def connect() -> Iterator[Any]:
 
 def transition(sequence: int, state: str, **fields: Any) -> dict[str, Any]:
     """A transition event as the item workflow hands it to its record step."""
-    table = shipped()
+    table = verify_table()
     declared = table.state(state)
     return {
         "item": "ITEM-1",
@@ -328,17 +326,17 @@ def test_each_event_maps_to_a_harness_lifecycle_v1_kind_with_owner_limit_and_rea
             "building": [{"outcome": "no-change"}],
         }
     )
-    table = shipped()
+    table = verify_table()
 
     async def scenario() -> Any:
         registry = StepRegistry()
         handlers = {s.owner: owners.owner for s in table.states.values() if s.owner}
-        register(registry, owners=handlers, decide=owners.decide, record=books.record)
+        register(registry, owners=handlers, decide=owners.decide, record=books.record, table=table)
         async with time_skipping_engine() as skipping:
             engine = skipping.engine
             worker = asyncio.create_task(engine.run_worker(registry))
             try:
-                identifier = await start_item(engine, "ITEM-1", tenant=WS)
+                identifier = await start_item(engine, "ITEM-1", tenant=WS, table=verify_table())
                 await until(
                     lambda: engine.recorded(identifier),
                     lambda r: r.idle and item_row(connect)[0] == "waiting",
@@ -398,7 +396,7 @@ def test_each_event_maps_to_a_harness_lifecycle_v1_kind_with_owner_limit_and_rea
 def test_the_lifecycle_mapping_covers_every_move_of_the_shipped_table() -> None:
     """Every move the shipped table allows has a decided answer: a v1 kind, or none because
     harness.lifecycle.v1 has no kind for it."""
-    table = shipped()
+    table = verify_table()
     seen: dict[tuple[str, str], str | None] = {}
     for state in table.states.values():
         targets = set(state.next.values()) | ({state.default.to} if state.default else set())
@@ -436,4 +434,4 @@ def test_the_lifecycle_mapping_covers_every_move_of_the_shipped_table() -> None:
     # cancelled item would not.
     cancelled = {"state_kind": "terminal", "from_kind": "decision", "lifecycle": None}
     assert lifecycle_kind(cancelled) is None
-    assert shipped().state("merged").lifecycle == "merged"
+    assert verify_table().state("merged").lifecycle == "merged"

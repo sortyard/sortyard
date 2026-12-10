@@ -308,6 +308,9 @@ class Watch:
     lane: str
     project: str
     role_binding: str
+    #: The accountable human the observer's break-glass operator token is issued for
+    #: (SY-DEC-028 (4).3): every token it mints names them and is flagged break-glass.
+    on_behalf_of: str
     since: datetime
     repositories: tuple[str, ...]
     risk_tier: str = "medium"
@@ -322,13 +325,16 @@ def load_watches(text: str, lanes: Mapping[str, Lane]) -> list[Watch]:
         raise ValueError("a watch file is {version = 1, lanes = [...]}")
     watches: list[Watch] = []
     seen: dict[str, str] = {}
-    keys = {"lane", "project", "role-binding", "since", "risk-tier"}
+    keys = {"lane", "project", "role-binding", "on-behalf-of", "since", "risk-tier"}
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) - keys:
             raise ValueError(f"a watched lane has only the keys {sorted(keys)}: {entry!r}")
-        texts = [entry.get(key) for key in ("lane", "project", "role-binding")]
+        texts = [entry.get(key) for key in ("lane", "project", "role-binding", "on-behalf-of")]
         if not all(isinstance(value, str) and value for value in texts):
-            raise ValueError(f"a watched lane names its lane, project and role-binding: {entry!r}")
+            raise ValueError(
+                "a watched lane names its lane, project, role-binding and on-behalf-of "
+                f"(the accountable human for its break-glass token): {entry!r}"
+            )
         since = entry.get("since")
         if not isinstance(since, datetime) or since.utcoffset() is None:
             raise ValueError(f"since is a date and time with its offset: {entry!r}")
@@ -344,6 +350,7 @@ def load_watches(text: str, lanes: Mapping[str, Lane]) -> list[Watch]:
                 lane=lane.name,
                 project=entry["project"],
                 role_binding=entry["role-binding"],
+                on_behalf_of=entry["on-behalf-of"],
                 since=since.astimezone(UTC),
                 repositories=tuple(sorted(lane.repositories)),
                 risk_tier=str(entry.get("risk-tier", "medium")),
@@ -588,12 +595,20 @@ class Observer:
 
 class OperatorTokens:
     """A short-lived operator token for one role binding, issued from the database as
-    `sortyard-api --issue-operator-token` does, and issued again before it expires."""
+    `sortyard-api --issue-operator-token` does, and issued again before it expires. The observer
+    is an unattended break-glass caller, so each token names the accountable human the watch
+    file gives (`on-behalf-of`, required; SY-DEC-028 (4).3), and its actions are flagged
+    break-glass."""
 
     TTL = timedelta(minutes=30)
 
-    def __init__(self, connect: Callable[[], psycopg.Connection[Any]], role_binding: str) -> None:
-        self._connect, self._binding = connect, role_binding
+    def __init__(
+        self,
+        connect: Callable[[], psycopg.Connection[Any]],
+        role_binding: str,
+        on_behalf_of: str,
+    ) -> None:
+        self._connect, self._binding, self._on_behalf_of = connect, role_binding, on_behalf_of
         self._issued: auth.Issued | None = None
         self._lock = threading.Lock()
 
@@ -603,7 +618,10 @@ class OperatorTokens:
             if self._issued is None or self._issued.expires_at - now < self.TTL / 2:
                 with self._connect() as conn:
                     self._issued = auth.issue_operator_token(
-                        conn, self._binding, int(self.TTL.total_seconds())
+                        conn,
+                        self._binding,
+                        int(self.TTL.total_seconds()),
+                        on_behalf_of=self._on_behalf_of,
                     )
             return self._issued.token
 
@@ -651,7 +669,9 @@ def build(env: Mapping[str, str]) -> tuple[Observer, float]:
         watch.lane: KernelApi(
             env["SORTYARD_API_URL"],
             env["SORTYARD_WORKSPACE"],
-            OperatorTokens(lambda: psycopg.connect(conninfo), watch.role_binding),
+            OperatorTokens(
+                lambda: psycopg.connect(conninfo), watch.role_binding, watch.on_behalf_of
+            ),
         )
         for watch in watches
     }

@@ -39,7 +39,9 @@ from typing import Any, Protocol
 
 from sortyard.engine import Engine, WorkflowNotFound
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Lane, Need
+from sortyard.kernel.item import UNKNOWN_NEED as UNKNOWN_NEED
 from sortyard.kernel.item import Owner, Payload, send_outcome, workflow_id
+from sortyard.kernel.states import PLANNER_OWNER as PLANNER_OWNER
 
 CHECKER_OWNER = "capability-checker"
 NEED_OWNER = "need"
@@ -88,6 +90,23 @@ class ProbeResult:
 
 # Exercises one need of a lane: push a scratch ref, read the named secret, call the API.
 Probe = Callable[[Need, Lane], ProbeResult]
+
+# A probe that may also have a method `many(needs, lane, (tenant, item, dispatch))` giving a
+# result for each of several needs at once: the preflight then calls it once for every need of
+# the item it probes (the in-worker probe runs one Job for them all, not one each).
+MANY = "many"
+
+
+@dataclass(frozen=True)
+class ForTenant:
+    """A probe whose answer depends on the item's workspace: the preflight calls ``probe`` with
+    the item's tenant as a third argument (a stored credential stands in for a secret only in
+    the workspace it belongs to). Called as a plain `Probe`, the tenant is None: unknown."""
+
+    probe: Callable[[Need, Lane, str | None], ProbeResult]
+
+    def __call__(self, need: Need, lane: Lane, tenant: str | None = None) -> ProbeResult:
+        return self.probe(need, lane, tenant)
 
 
 @dataclass(frozen=True)
@@ -158,6 +177,11 @@ class GapRegistry(Protocol):
 
     def get(self, gap_id: str) -> GapItem:
         """The gap item, or `KeyError`."""
+
+    def note(self, gap_id: str, text: str) -> GapItem:
+        """Add `text` to the open gap item's output, once, and return it, or `KeyError`: a later
+        request for the same need (a person's add-to-set, after a build opened the gap item)
+        reaches its resolver too. A closed gap item, or one that has the text, is unchanged."""
 
     def close(self, gap_id: str) -> GapItem:
         """Close the gap item and return it as closed, or `KeyError`. Closing a closed one
@@ -230,19 +254,51 @@ class Preflight:
             tenant=tenant, lane=lane, need=need, resolver=resolver, output=output, item=item
         )
 
-    def _probe(self, text: str, lane: Lane) -> ProbeResult:
-        """Exercise the need `text` names; anything short of a passing result is a failure."""
+    def _probe(self, text: str, lane: Lane, tenant: str) -> ProbeResult:
+        """Exercise the need `text` names for an item of `tenant`; anything short of a passing
+        result is a failure."""
         try:
             need = lane.check(text)
         except CapabilityError as error:
             return ProbeResult(False, str(error))
         try:
-            result = self._probes[need.kind](need, lane)
+            probe = self._probes[need.kind]
+            result = (
+                probe(need, lane, tenant) if isinstance(probe, ForTenant) else probe(need, lane)
+            )
         except Exception as error:
             return ProbeResult(False, f"the probe raised {type(error).__name__}: {error}")
         if not isinstance(result, ProbeResult) or not isinstance(result.passed, bool):
             return ProbeResult(False, f"the probe returned no result: {result!r}")
         return ProbeResult(result.passed, str(result.output))
+
+    def _batched(
+        self, texts: list[str], lane: Lane, key: tuple[str, str, int]
+    ) -> dict[str, ProbeResult]:
+        """The results of the needs whose probe takes many at once, one call per probe."""
+        groups: dict[int, tuple[Any, dict[str, Need]]] = {}
+        for text in texts:
+            try:
+                need = lane.check(text)
+            except CapabilityError:
+                continue  # `_probe` names why
+            probe = self._probes[need.kind]
+            if callable(getattr(probe, MANY, None)):
+                groups.setdefault(id(probe), (probe, {}))[1][text] = need
+        results: dict[str, ProbeResult] = {}
+        for probe, needs in groups.values():
+            try:
+                found = getattr(probe, MANY)(list(needs.values()), lane, key)
+            except Exception as error:
+                why = f"the probe raised {type(error).__name__}: {error}"
+                results.update(dict.fromkeys(needs, ProbeResult(False, why)))
+                continue
+            for text, need in needs.items():
+                result = found.get(need) if isinstance(found, Mapping) else None
+                if not isinstance(result, ProbeResult) or not isinstance(result.passed, bool):
+                    result = ProbeResult(False, f"the probe returned no result: {result!r}")
+                results[text] = ProbeResult(result.passed, str(result.output))
+        return results
 
     def check(self, call: Payload) -> Payload:
         """The capability-checker: one probe per need; `ready`, or `gap` and no build.
@@ -251,9 +307,13 @@ class Preflight:
         the item is linked to a gap item once, and when this run answers the item waits on
         exactly the gap items this run found.
         """
+        return self._check(call, self._task(str(call["tenant"]), str(call["item"])))
+
+    def _check(self, call: Payload, task: TaskNeeds | str, keep: Collection[str] = ()) -> Payload:
+        """`check`, on the item's lane and needs as read (or why they could not be). The item
+        stays linked to the gap items `keep` as well as to those this run opened."""
         tenant, item = str(call["tenant"]), str(call["item"])
         dispatch = int(call["dispatch"])
-        task = self._task(tenant, item)
         lane_name, resolver = self._where(task)
         limit: str | None = None
         if isinstance(task, str):
@@ -267,7 +327,11 @@ class Preflight:
             texts = dict.fromkeys([need.text for need in lane.defaults])
             for listed in task.needs:
                 texts.setdefault(listed if isinstance(listed, str) else repr(listed))
-            results = {text: self._probe(text, lane) for text in texts}
+            batched = self._batched(list(texts), lane, (tenant, item, dispatch))
+            results = {
+                text: batched[text] if text in batched else self._probe(text, lane, tenant)
+                for text in texts
+            }
         records = [
             ProbeRecord(tenant, item, lane_name, dispatch, need, found.passed, found.output)
             for need, found in results.items()
@@ -281,7 +345,7 @@ class Preflight:
         }
         failed = [record for record in records if not record.passed]
         opened = [self._open(tenant, item, task, record.need, record.output) for record in failed]
-        self._gaps.settle(tenant, item, keep=[gap.id for gap in opened])
+        self._gaps.settle(tenant, item, keep=[*(gap.id for gap in opened), *keep])
         if not failed:
             return {"outcome": "ready", "detail": detail}
         detail.update(
@@ -389,3 +453,241 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
     if failures:
         raise ItemsNotSignalled(gap, failures)
     return gap
+
+
+# --- the planning stage (plan item G3, I116's stage, P9) ------------------------------------
+
+PLANNING_STATE = "planning"
+# What a person may answer a need the lane file does not declare (D3, P9): add it to the lane
+# file (the item waits on a gap item naming that lane-file change, for the lane's resolver;
+# nothing is adopted: sets come from the lane file only, audit S2), re-scope the item, let it
+# proceed without the need, or withdraw it (the work should not run; the item ends `withdrawn`
+# with the reason). The shipped table lists them for the cause `unknown-need`.
+UNKNOWN_OPTIONS = ("add-to-set", "re-scope", "proceed", "withdraw")
+
+# From (tenant, item) to the items it must follow that have not merged (its prerequisites).
+PrerequisitesLookup = Callable[[str, str], tuple[str, ...]]
+
+
+def found_needs(detail: Any) -> list[str]:
+    """The needs a wait is to open gap items for, when no planning stage opened them: a need
+    found during the work (`missing-dependency` from a build or a fix: `{"need", "output"}`) or
+    a need a person answered `add-to-set` for (`needs` as well). A wait the planner or the
+    preflight opened names its `gaps`; a wait on capacity, on a person's answer, on the CI
+    provider or on the base names no `output`; neither is one of these."""
+    if not isinstance(detail, Mapping) or "gaps" in detail:
+        return []
+    if not isinstance(detail.get("need"), str) or not isinstance(detail.get("output"), str):
+        return []
+    listed = detail.get("needs")
+    texts = [n for n in listed if isinstance(n, str)] if isinstance(listed, list) else []
+    return list(dict.fromkeys(texts or [detail["need"]]))
+
+
+class Planner(Preflight):
+    """The `dependency-planner` owner of the planning stage, and the `need` owner of its wait.
+
+    The planning stage comes before the queue: the item holds no lane slot while it is planned
+    or waits (the shipped table gives `planning` and `waiting` `slot = "release"`). It resolves
+    the item's needs (the lane file's defaults, the needs the item declares, and the needs
+    it was found to lack in earlier work: the needs of the gap items it was linked to) and its
+    prerequisites (the items it is blocked by that have not merged), and answers:
+
+    - `unknown-need`, when the lane file does not declare a need: one decision naming every
+      such need, with the options add-to-set, re-scope, proceed and withdraw; nothing is probed;
+    - `gap`, when a probe failed: a gap item for the lane's resolver, as the preflight opens one,
+      and the item waits on that named need;
+    - `prerequisite`, when every probe passed and some item it must follow has not merged: it
+      queues, and the scheduler releases it when they merge;
+    - `ready` otherwise: it queues for a slot.
+
+    Reading the spec for needs with an agent is off by default (SY-DEC-040 question 7) and not
+    built here: a project that wants it adds it as an owner of its own.
+    """
+
+    def __init__(
+        self, *, prerequisites: PrerequisitesLookup | None = None, **preflight: Any
+    ) -> None:
+        super().__init__(**preflight)
+        self._prerequisites = prerequisites
+
+    def owners(self) -> dict[str, Owner]:
+        return {PLANNER_OWNER: self.plan, NEED_OWNER: self.wait}
+
+    def _found(self, tenant: str, item: str) -> list[GapItem]:
+        """The gap items of the needs earlier work found the item lacks: those it is linked to."""
+        return [
+            gap
+            for gap in self._gaps.for_item(tenant, item)
+            if gap.need not in (PREFLIGHT_NEED, CAPACITY_NEED)
+        ]
+
+    def plan(self, call: Payload) -> Payload:
+        """The planner: unknown-need, gap, prerequisite or ready (above). Safe to run again for
+        the same dispatch, as the preflight's check is.
+
+        A need a person already answered proceed or re-scope for (the call's `settled`, which
+        the item workflow keeps) is not asked about again, nor probed: the item goes on without
+        it. A need whose add-to-set gap item (the lane-file change a person asked for: the
+        call's `added` names those gap items by id, kept by the item workflow with the decision)
+        is still open is not asked about again either: the item waits on that gap item, before
+        any other need is asked about. Any other gap item (a probe's or a build's, for the same
+        need too) holds back no question, whatever its output says."""
+        tenant, item = str(call["tenant"]), str(call["item"])
+        listed = call.get("settled")
+        settled = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
+        task = self._task(tenant, item)
+        if not isinstance(task, str):
+            texts = dict.fromkeys(
+                [*(need.text for need in task.lane.defaults), *map(str, task.needs)]
+            )
+            found = self._found(tenant, item)
+            texts.update(dict.fromkeys(gap.need for gap in found))
+            undeclared = []
+            for text in texts:
+                try:
+                    task.lane.check(text)
+                except CapabilityError as error:
+                    if error.rule == "undeclared-need":
+                        undeclared.append(text)
+            unknown = [text for text in undeclared if text not in settled]
+            # Every need the lane file declares is probed first, so no answer to the question
+            # about the others (proceed, re-scope) lets the item past a failing one.
+            lane = task.lane
+            task = TaskNeeds(lane, tuple(text for text in texts if text not in undeclared))
+            # The item stays linked to the gap items of the found needs the lane file still
+            # does not declare and no person settled: they are the record that it lacks them,
+            # so a retry of this dispatch, or planning again once a failing declared need's gap
+            # item closes, still asks about them (or waits on the open one). Only a need the
+            # lane file now declares is probed and let go.
+            kept = [gap.id for gap in found if gap.need in unknown]
+            # A person's add-to-set is pending while a gap item it was answered for (the call's
+            # `added`: the ids of those gap items, which the item workflow keeps with the
+            # decision) is open. Any other gap item (a probe's or a build's, one opened after
+            # the answer for the same need too) is no such request, whatever its need or output:
+            # that need is asked.
+            given = call.get("added")
+            asked_for = (
+                {g for g in given if isinstance(g, str)} if isinstance(given, list) else set()
+            )
+            pending = [
+                gap for gap in found if gap.id in asked_for and gap.need in unknown and gap.open
+            ]
+            asking = [text for text in unknown if text not in {gap.need for gap in pending}]
+            checked = self._check(call, task, keep=kept)
+            if checked["outcome"] == "ready" and pending:
+                # Asked already: the lane-file change is open. The item waits on it before any
+                # other need is asked about, so no answer (proceed) lets it past a lane-file
+                # change a person asked for and that is still pending.
+                detail = {
+                    **checked["detail"],
+                    "need": pending[0].need,
+                    "needs": [gap.need for gap in pending],
+                    "gaps": [gap.id for gap in pending],
+                    "resolver": lane.resolver,
+                }
+                if lane.gap_limit_text is not None:
+                    detail["limit"] = lane.gap_limit_text
+                return {"outcome": "gap", "detail": detail}
+            if checked["outcome"] == "ready" and asking:
+                # Nothing to probe it against: a person says what the item does without it.
+                # The options are those the item's pinned table takes (the call's `options`,
+                # which the item workflow reads from it), so none is published that
+                # requestItemChange would refuse; a call without them: the shipped ones.
+                given_options = call.get("options")
+                options = (
+                    [o for o in given_options if isinstance(o, str)]
+                    if isinstance(given_options, list)
+                    else list(UNKNOWN_OPTIONS)
+                )
+                return {
+                    "outcome": UNKNOWN_NEED,
+                    "detail": {
+                        **checked["detail"],
+                        "lane": lane.name,
+                        "need": asking[0],
+                        "needs": asking,
+                        "options": options,
+                        "resolver": lane.resolver,
+                        "finding": f"the lane file does not declare {', '.join(asking)}",
+                    },
+                }
+        else:
+            checked = self._check(call, task)
+        if checked["outcome"] != "ready" or self._prerequisites is None:
+            return checked
+        waiting_on = self._prerequisites(tenant, item)
+        if not waiting_on:
+            return checked
+        detail = {**checked["detail"], "prerequisites": list(waiting_on)}
+        return {"outcome": "prerequisite", "detail": detail}
+
+    def wait(self, call: Payload) -> Payload | None:
+        """The need, as the preflight's, judged by the wait's own need: the gap items its detail
+        names (as linked), else those of the need or needs it names. A wait that names a need no
+        gap item stands for (model capacity, say) is not ended by any other gap item the item
+        is linked to: its limit ends it.
+
+        A wait entered with a need no planning opened a gap item for (`found_needs`: found during
+        the work, or added to the set by a person's answer) first opens or joins the gap item for
+        each, for the lane's resolver. A person's add-to-set that joins a gap item already open
+        for the need (a build's report opened it) adds its request to that gap item's output,
+        so the resolver is told of the lane-file change asked for. While an add-to-set's wait
+        waits, it replies with the ids of the gap items it waits on (`gaps`, no outcome), which
+        the item workflow keeps with the decision for the planning stage."""
+        detail = call.get("detail")
+        if call.get("action") == OPEN_GAP_ACTION or not isinstance(detail, Mapping):
+            return super().wait(call)
+        tenant, item = str(call["tenant"]), str(call["item"])
+        found = found_needs(detail)
+        if found:
+            # A need found during the work that it was linked for before, open or closed, is not
+            # opened again: a closed one sends it back to planning, which probes that need again.
+            # A person's add-to-set asks for a lane-file change that no gap item it was linked
+            # for before (a closed one for the need a build found) stands for: a gap item is
+            # opened for it unless one is open already, or one opened for this answer (its
+            # output names this answer's request) has closed: then it goes back to planning, as
+            # when that gap item's close was told, and opens no other.
+            linked = self._gaps.for_item(tenant, item)
+            added = isinstance(detail.get("answered"), Mapping)
+            own = str(detail["output"])
+            held = {gap.need for gap in linked if gap.open or not added or own in gap.output}
+            missing = [need for need in found if need not in held]
+            task = self._task(tenant, item) if missing else None
+            for need in missing:
+                assert task is not None
+                self._open(tenant, item, task, need, own)
+            if added:
+                for gap in self._gaps.for_item(tenant, item):
+                    if gap.open and gap.need in found and own not in gap.output:
+                        self._gaps.note(gap.id, own)
+            mine = [gap for gap in self._gaps.for_item(tenant, item) if gap.need in found]
+            judged = None if missing else self._judged(mine)
+            if judged is None and added:
+                # The gap items this answer's request waits on, by id: the item workflow keeps
+                # them with the decision, and planning waits on those and no other gap item of
+                # the same need (a probe's, opened after the request was answered).
+                return {"gaps": [gap.id for gap in mine if gap.open]}
+            return judged
+        listed = detail.get("gaps")
+        named = [g for g in listed if isinstance(g, str)] if isinstance(listed, list) else []
+        linked = self._gaps.for_item(tenant, item)
+        if named:
+            mine = [gap for gap in linked if gap.id in named]
+            if mine:
+                return self._judged(mine)
+            if all(self._closed(gap_id) for gap_id in named):
+                return {"outcome": "closed", "detail": {"closed_gaps": named}}
+            return None
+        needs = [detail.get("need"), *(detail.get("needs") or ())]
+        wanted = {need for need in needs if isinstance(need, str)}
+        if wanted:
+            return self._judged([gap for gap in linked if gap.need in wanted])
+        return super().wait(call)
+
+    @staticmethod
+    def _judged(gaps: Collection[GapItem]) -> Payload | None:
+        """`closed` when the wait's gap items are all closed; none, or one open: it waits."""
+        if not gaps or any(gap.open for gap in gaps):
+            return None
+        return {"outcome": "closed", "detail": {"closed_gaps": [gap.id for gap in gaps]}}

@@ -39,6 +39,12 @@ runner-pool = "example-runners"
 # The tests and the replica admit items of their own projects on this lane, so it names none.
 # projects = ["example"]
 
+# Optional: the only base branches the lane's items may name (an item's base defaults to main).
+# Admission refuses an item on any other base (undeclared-base): merging into another branch
+# could start that branch's own workflows, on runners the lane's runner-pool does not choose.
+# Left out, as here, an item may name any base. Given, it lists at least one branch, each once.
+# bases = ["main"]
+
 # Optional: how many of the lane's items may be out of the queue at once (dispatched and not
 # yet merged, a wait on a need included). Left out, one.
 slots = 2
@@ -62,6 +68,8 @@ ci = "registry.example/lanes/example-ci@sha256:0123456789abcdef0123456789abcdef0
 # files there; the probe for the repository exercises that too. checks names the checks a pull
 # request there must pass before review and merge: left out, the base branch's required checks
 # (and when it requires none, every check that runs); an empty list, the repository runs none.
+# proof (T1) is no longer run (owner intent I123: the evidence is CI); a file that still gives it
+# loads, and the key is ignored.
 [[repositories]]
 name = "example/app"
 workflow-files = true

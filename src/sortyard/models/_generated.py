@@ -80,6 +80,7 @@ __all__ = [
     "Mirror",
     "MirrorFreshness",
     "ObjectBase",
+    "OnBehalfOf",
     "Operator",
     "Policy",
     "PolicyCredentialPool",
@@ -130,7 +131,6 @@ __all__ = [
     "ThroughputWindowSubject",
     "VersionedRef",
     "Workflow",
-    "WorkflowStage",
     "Workspace",
     "MODELS",
 ]
@@ -210,9 +210,11 @@ class AlertSubject(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class Actor(Model):
-    """Who did something: a human operator, an agent (service account), the system, or a sensor."""
+    """Who did something: a human operator, an agent (service account), the system, a sensor, or an
+    acting identity of a principal (SY-DEC-028 (2)).
+    """
 
-    kind: Literal["operator", "agent", "system", "sensor"]
+    kind: Literal["operator", "agent", "system", "sensor", "identity"]
     id: str
 
 
@@ -272,7 +274,9 @@ class ArchetypeReplicaDefinition(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class AuditLogEntry(Model):
-    """One entry of the AuditLog (§3.9): every UI/API mutation — who, what, when, before, after."""
+    """One entry of the AuditLog (§3.9): every UI/API mutation, and every read of a protected
+    resource — who (actor and on_behalf_of), what, when, before, after.
+    """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/audit-log.schema.json"
     STORE: ClassVar[str | None] = "state"
@@ -282,12 +286,34 @@ class AuditLogEntry(Model):
     updated_at: str | None = None
     ts: str
     actor: Actor
+    on_behalf_of: OnBehalfOf | None = None
+    #: The acting identity the actor is, when it acts through one; null when the principal acts
+    #: directly. Absent on entries written before two-party audit.
+    acting_identity_id: str | None | Unset = UNSET
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the entry is on
+    #: behalf of the principal that run is bound to. Absent on an entry no run applies to.
+    run_id: str | None | Unset = UNSET
     channel: Literal["ui", "api", "mcp", "system"]
-    action: Literal["create", "update", "delete"]
+    #: read: a read of a protected resource; it names the resource and carries none of its content.
+    #: use: a stage run's use of a model credential; it names the credential by id and scope, never
+    #: its value. push, report: a stage run's worker Job pushed its work, or reported its result, as
+    #: the Job's own result says.
+    action: Literal["create", "update", "delete", "read", "use", "push", "report"]
     object: AuditLogEntryObject
     before: dict[str, Any] | None
     after: dict[str, Any] | None
     reason: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class OnBehalfOf(Model):
+    """The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the
+    workspace's reserved system principal (pre-run machine actions), or its reserved
+    legacy_operator principal (a human operator token, until the session cutover). Never empty.
+    """
+
+    kind: Literal["principal", "system", "legacy_operator"]
+    id: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -680,6 +706,13 @@ class Event(Model):
     seq: int
     ts: str
     actor: Actor
+    on_behalf_of: OnBehalfOf | None = None
+    #: The acting identity the actor is, when it acts through one; null when the principal acts
+    #: directly. Absent on entries written before two-party audit.
+    acting_identity_id: str | None | Unset = UNSET
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the Event is on
+    #: behalf of the principal that run is bound to. Absent on an Event no run applies to.
+    run_id: str | None | Unset = UNSET
     object: EventObject
     transition: EventTransition
     facts: dict[str, Any]
@@ -1672,10 +1705,20 @@ class ThroughputWindowSourceEventRange(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class Workflow(Model):
-    """A versioned, declarative stage graph (§3.4). Each stage has a role and an executor type of
-    agent or deterministic; there is deliberately no human-gate executor — humans act through
-    Decision objects. Stage order is the array order; parallelism exists only where a stage
-    declares parallel_with (§3.3a.3). A Chain pins the version it started on.
+    """One adopted version of a workflow definition in the definition registry (owner intent I112;
+    DECISIONS.md SY-DEC-040): the item state table (`state-table`, the format of
+    src/sortyard/kernel/item_states.toml) or the decision policy its decision step consults
+    (`decision-policy`, the format of decision_policy.toml), or the dependencies a lane's work
+    runs with (`dependency-set`: the lane capability file's defaults, repositories, secrets,
+    services and check-limit; plan item G1, migration 0023), in the scope of a workspace or, with
+    project_id, of one project. `text` is the TOML as adopted; `record` is the checked record the
+    item workflow runs on. Versions are numbered per scope and kind from 1 and are never changed.
+    A project resolves to its latest version, else its workspace's, else the image's file. An
+    item pins the state table it was admitted under for its whole life. The pre-kernel stage-list
+    shape of this object had no reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain
+    objects' `workflow` references (versioned_ref) belong to the Task surface SY-DEC-039 retires
+    and are not resolved against this store; the design-only /workflows operations that
+    materialised the stage list from git are replaced by the registry's /definitions operations.
     """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/workflow.schema.json"
@@ -1684,33 +1727,31 @@ class Workflow(Model):
     workspace_id: str
     created_at: str | None = None
     updated_at: str | None = None
+    #: The version number in its scope, from 1, as a decimal string.
     version: str
     content_hash: str | None = None
     #: Where the version was materialised from (§5.1: git mode or DB-only mode).
     source: Literal["git", "db"] | None = None
-    #: Built-ins: feature, incident, release, support (saas-product); change, drift, incident
-    #: (infrastructure); job; design-first.
-    name: str
-    archetype_id: str | None = None
-    requires_design_ref: bool | None = None
-    stages: list[WorkflowStage]
-
-
-@dataclass(frozen=True, kw_only=True)
-class WorkflowStage(Model):
-    name: str
-    role: VersionedRef
-    executor: Literal["agent", "deterministic"]
-    #: Stage names this stage is declared independent of and may run alongside.
-    parallel_with: list[str] | None = None
-    #: Heavy-capped stage (build/verify/proof class).
-    heavy: bool | None = None
-    skills: list[VersionedRef] | None = None
-    context_recipe: VersionedRef | None = None
-    declared_checks: list[str] | None = None
-    #: Branch on a Decision outcome; maps resolution value -> next stage name.
-    branches_on_decision: dict[str, str] | None = None
-    evals: list[VersionedRef] | None = None
+    kind: Literal["state-table", "decision-policy", "dependency-set"]
+    #: What the definition is of. The first slice has one: `item`, the delivery item's state table
+    #: and its decision policy.
+    name: str | None = None
+    #: The project whose definition this is; absent for the workspace's own.
+    project_id: str | None = None
+    #: The definition's TOML text, as adopted: never empty (`$defs/text`, what a request gives),
+    #: except on a version that follows the default, whose text is empty.
+    text: str
+    #: On a version that holds no text: what its scope follows instead (sy-definitions-follow-
+    #: default). `default`: the image's definition, as the running release ships it; such a
+    #: version's text is empty and its record {}.
+    follow: Literal["default"] | None = None
+    #: The checked record: for a state table, sortyard.kernel.states.to_record; for a decision
+    #: policy, {version, rules}.
+    record: dict[str, Any]
+    adopted_by: Actor
+    adopted_at: str | None = None
+    #: Why it was adopted, as the adopter said.
+    reason: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -39,6 +39,13 @@ optional credentials.
   SORTYARD_KUBE_CA_FILE                       file is required and the CA file is for https.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
+  OTEL_EXPORTER_OTLP_ENDPOINT                 an OTLP/HTTP collector (SigNoz): each item's
+                                              trace goes to <it>/v1/traces (sortyard.telemetry;
+                                              chart observability.otlpEndpoint). Unset: none
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT          the traces URL in full, instead
+  OTEL_EXPORTER_OTLP_HEADERS                  headers sent with each export (k=v,k=v)
+  SORTYARD_OTLP_PROXY                         an HTTP proxy the exports alone go through (chart
+                                              observability.otlpProxy)
 
 The worker configuration file says how workers run in this deployment
 (`sortyard.lane.worker.WorkerConfig`):
@@ -70,6 +77,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import pathlib
@@ -85,6 +93,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard import credential_precedence, redaction, telemetry
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -94,17 +103,24 @@ from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import Provider, WorkerConfig
+from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.secrets.revision import Slots
 from sortyard.secrets.slots import KINDS
+from sortyard.secrets.store import CredentialStoreError
 from sortyard.services import sign_in_launcher
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
+from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
+SERVICE = "sortyard-kernel"  # the service.name of its spans
 
+# Seconds one request of the log collector to the cluster may take (I123).
+LOG_TIMEOUT = 5.0
 REQUIRED = (
     "SORTYARD_ENGINE_TARGET",
     "SORTYARD_DATABASE_HOST",
@@ -126,8 +142,12 @@ _WORKER_KEYS = {
     "agents",
     "secrets",
     "providers",
+    "doctrine",
 }
 _WORKER_KEYS |= {"services"}
+# The runner doctrine's text is put in every brief (a ConfigMap holds a brief: 1 MiB at most):
+# bounded by the bytes it takes there, escaped as JSON, not by its characters.
+DOCTRINE_LIMIT = 32_000
 
 
 class SettingsError(Exception):
@@ -150,6 +170,13 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        if "doctrine" in raw:  # the runner doctrine's text, which every brief carries
+            text = raw["doctrine"]
+            if not isinstance(text, str) or len(json.dumps(text).encode()) > DOCTRINE_LIMIT:
+                raise ValueError(
+                    f"doctrine is text of at most {DOCTRINE_LIMIT} bytes as a brief holds it"
+                )
+            options["doctrine"] = raw["doctrine"]
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         for name, template in providers.items():  # kinds the store knows, file kinds placed
             for kind in template.credentials:
@@ -192,6 +219,14 @@ class Settings:
     # The credential store the API writes (SORTYARD_CREDENTIAL_STORE): Jobs run on its
     # credentials only when it is the kubernetes store, whose Secrets a Job references.
     credential_store: str = "kubernetes"
+    # Where each item's trace is sent (OTEL_EXPORTER_OTLP_*: sortyard.telemetry), and the headers
+    # sent with it (which may hold a collector's key); no endpoint: tracing is off.
+    otlp_endpoint: str | None = None
+    otlp_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    otlp_proxy: str | None = None
+    # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
+    # never run on a credential the registry holds as personal or as another workspace's.
+    credential_workspace: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -228,6 +263,11 @@ class Settings:
             raise SettingsError("SORTYARD_LANES_DIR holds no lane capability file (*.toml)")
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
+        proxy = telemetry.proxy_of(env)
+        try:
+            telemetry.proxy_host(proxy)
+        except ValueError as error:
+            raise SettingsError(str(error)) from None
         return cls(
             engine_target=env["SORTYARD_ENGINE_TARGET"],
             engine_namespace=env.get("SORTYARD_ENGINE_NAMESPACE", "default"),
@@ -251,11 +291,15 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
+            otlp_endpoint=telemetry.endpoint_of(env),
+            otlp_headers=telemetry.headers_of(env),
+            otlp_proxy=proxy,
+            credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
-    def jobs(self) -> Jobs:
+    def jobs(self, timeout: float = 15.0) -> Jobs:
         if self.kube_url is None:
-            return KubeJobs.in_cluster(self.jobs_namespace)
+            return KubeJobs.in_cluster(self.jobs_namespace, timeout=timeout)
         token_file = pathlib.Path(str(self.kube_token_file))
         context = (
             ssl.create_default_context(cafile=self.kube_ca_file) if self.kube_ca_file else None
@@ -265,6 +309,7 @@ class Settings:
             self.jobs_namespace,
             token=lambda: token_file.read_text().strip(),
             context=context,
+            timeout=timeout,
         )
 
 
@@ -285,7 +330,8 @@ def github_apps(settings: Settings) -> Apps[CheckOutput]:
     """The GitHub port: each repository's calls as the App that serves it, else the default."""
 
     def app(app_id: str, key: bytes) -> CheckOutput:
-        return CheckOutput(app_id, key, base_url=settings.github_api_url)
+        connect = functools.partial(psycopg.connect, settings.conninfo)  # runs read once
+        return CheckOutput(app_id, key, base_url=settings.github_api_url, connect=connect)
 
     try:
         default = app(settings.github_app_id, settings.github_app_key)
@@ -325,17 +371,70 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     if not isinstance(jobs, KubeJobs):
         return None
     connect = functools.partial(psycopg.connect, settings.conninfo)
-    return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
+    slots = Slots(KubernetesCredentialStore(jobs), connect)  # each slot by its pointer (R3)
+    return StoreCredentialPool(slots, connect, workspace=settings.credential_workspace)
 
 
-def assemble(settings: Settings) -> Runtime:
+async def credential_upkeep(
+    settings: Settings,
+    jobs: KubeJobs,
+    interval: float,
+    sleep: Callable[[float], Awaitable[Any]],
+) -> None:
+    """Each pass: carry over each value the earlier release stored in its shared Secret of a
+    kind (once, as a compare-and-set like any write: `revision.adopt`), then delete the value
+    objects no slot has pointed at for a while (`revision.collect`)."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    store = KubernetesCredentialStore(jobs)
+
+    def once() -> None:
+        revision.adopt(
+            connect,
+            store,
+            store.legacy,
+            settings.credential_workspace,
+            store.legacy_names,
+            store.legacy_writers,
+        )
+        revision.collect(connect, store)
+
+    while True:
+        try:
+            await asyncio.to_thread(once)
+        except (CredentialStoreError, psycopg.Error) as error:
+            log.warning("credential upkeep: %s", error)
+        await sleep(interval)
+
+
+def finding_filer(settings: Settings) -> FindingFiler:
+    """Files the review findings an item merged with open in its project's backlog
+    (sy-review-findings-filed), as references only: never a text the reviewer wrote."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    return FindingFiler(connect, web_of(settings.github_api_url))
+
+
+def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
-    cluster. Nothing is contacted here."""
+    cluster, each item's trace sent through `tracer` when given. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
+    pool = credential_pool(settings, jobs)
+    connect = functools.partial(psycopg.connect, settings.conninfo)
     return build(
-        credentials=credential_pool(settings, jobs),
-        connect=functools.partial(psycopg.connect, settings.conninfo),
+        credentials=pool,
+        # Each Job's log is kept masked with the one redaction (I123), its pods read with a
+        # request timeout of their own so a slow log never holds the collector's pass long.
+        mask=redaction.masked,
+        log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
+        # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
+        stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # ... and each worker Job runs on what its run resolved to, or is not made.
+        resolved_run=credential_precedence.resolved_runs(connect),
+        # SY-DEC-028 (4).1: each Job attempt's use of its stored credential, once its agent ran.
+        credential_use=credential_precedence.credential_uses(connect),
+        # And the push and report each ended Job's own result shows, on behalf of its run.
+        worker_acts=credential_precedence.worker_acts(connect),
+        connect=connect,
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
@@ -344,6 +443,8 @@ def assemble(settings: Settings) -> Runtime:
         choose=chosen(settings.conninfo),
         policy=settings.decisions,
         ci_outage=github_actions_outage,
+        tracer=tracer,
+        filed=source_finding(connect),
     )
 
 
@@ -352,9 +453,24 @@ async def serve(
     *,
     stop: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    collect_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    upkeep_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> int:
-    """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1)."""
-    runtime = assemble(settings)
+    """Run the worker, the observer loop, the log collector's loop (paced by
+    `collect_sleep`) and the credential upkeep (paced by `upkeep_sleep`, never by the
+    observer's `sleep`, so a pass of one is never taken for the other's) until `stop` is set
+    (0) or one of them ends (1)."""
+    tracer = (
+        telemetry.Tracer(
+            SERVICE,
+            settings.otlp_endpoint,
+            headers=settings.otlp_headers,
+            proxy=settings.otlp_proxy,
+        )
+        if settings.otlp_endpoint
+        else None
+    )
+    runtime = assemble(settings, tracer)
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
@@ -365,10 +481,33 @@ async def serve(
             runtime.observer(engine).run(settings.interval, sleep), name="observer"
         ),
     ]
+    if runtime.exporter is not None:  # each item's trace, once it has ended (I123, traces)
+        tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
+    if runtime.closer is not None:  # a withdrawn item's open pull request, closed with why
+        tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
+    filer = finding_filer(settings)  # the findings a merged item left open, in its backlog
+    tasks.append(asyncio.create_task(filer.run(settings.interval), name="findings-filed"))
+    if runtime.collector is not None:
+        tasks.append(
+            asyncio.create_task(
+                runtime.collector.run(settings.interval, collect_sleep), name="job-logs"
+            )
+        )
     jobs = settings.jobs()
-    launcher = sign_in_launcher.from_env(jobs) if isinstance(jobs, KubeJobs) else None
+    launcher = (
+        sign_in_launcher.from_env(jobs, functools.partial(psycopg.connect, settings.conninfo))
+        if isinstance(jobs, KubeJobs)
+        else None
+    )
     if launcher is not None:
         tasks.append(asyncio.create_task(launcher.run(settings.interval, sleep), name="sign-in"))
+    if isinstance(jobs, KubeJobs) and settings.credential_store == "kubernetes":
+        tasks.append(
+            asyncio.create_task(
+                credential_upkeep(settings, jobs, settings.interval, upkeep_sleep),
+                name="credentials",
+            )
+        )
     stopping: asyncio.Task[Any] = asyncio.create_task(stop.wait())
     log.info("sortyard-kernel serving lanes %s", sorted(settings.lanes))
     try:
@@ -381,6 +520,9 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
+        if runtime.exporter is not None and tracer is not None:  # sent before it stops
+            await asyncio.to_thread(runtime.exporter.run_pass)
+            await asyncio.to_thread(tracer.close)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:

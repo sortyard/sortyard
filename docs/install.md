@@ -18,9 +18,10 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Postgres | StatefulSet with one PersistentVolumeClaim, and a generated password Secret | `postgres.*` (or an existing server: `postgres.enabled=false`) |
 | Migrations | A Job after every install and upgrade | `migrations.*` |
 | Workflow engine | Temporal server Deployment + Service, and its schema Job, on the same Postgres | `engine.*` |
-| Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs | `kernel.*` |
+| Kernel | Deployment, ServiceAccount, and a Role in the worker namespace for its Jobs (and their pods' logs, which it keeps masked) | `kernel.*` |
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
+| Traces (optional) | Sent by the kernel to an OTLP/HTTP collector you run (SigNoz) | `observability.otlpEndpoint` |
 
 Every object is namespaced; nothing is cluster-wide.
 
@@ -106,20 +107,24 @@ default `kubernetes`). Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`,
 |---|---|---|
 | `GET /v1/workspaces/{ws}/credentials` | admin, operator, viewer | Each kind's file names and its credentials: name, keys, when and by whom last written, status. Never a value. |
 | `PUT /v1/workspaces/{ws}/credentials/{source}/{provider}/{name}` with `{"files": {...}}` | admin | Adds a name (201) or rotates it (200). `files` carries exactly the kind's file names: `CLAUDE_CODE_OAUTH_TOKEN`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. |
-| `DELETE` on the same path | admin | Removes that one credential (204). |
+| `DELETE` on the same path | admin; operator for `byos` only | Removes that one credential (204). An operator may remove a subscription (`byos/...`), never an API key (`byok/...`, 403). |
 
 A value goes to the store only: no response, audit entry or log line holds it. The audit
-entry names the credential, its keys and the admin. A body over 64 KiB is refused.
+entry names the credential, its keys and who wrote or removed it. A body over 64 KiB is refused.
 
 The chart settings:
 
-- `kernel.credentialStore`: empty or `kubernetes` uses the default store. With the kernel on,
-  or with `kubernetes` named explicitly, the chart makes four empty Secrets
-  `sortyard-credential-*` in the worker namespace, when the workers run in the release's
-  cluster. It also lets the API get, update and patch those four and nothing else; it never
-  creates or deletes a Secret. The Secrets carry `helm.sh/resource-policy: keep`, so an upgrade
-  leaves what was written and an uninstall leaves the Secrets. A later install of a release of
-  the same name and namespace takes them back.
+- `kernel.credentialStore`: empty or `kubernetes` uses the default store. Each value is a
+  Secret of its own, never modified (`immutable`, labelled `sortyard.io/credential`), in the
+  namespace `kernel.credentials.namespace` (default `sortyard-credentials`), which the chart
+  makes when `kernel.credentials.createNamespace` is true (kept on uninstall). Which value a
+  credential holds, and its revision, are the database's: every write is one compare-and-set
+  that moves the credential to its new value (runner doctrine R3). The chart gives the API and
+  the kernel each a Role there to create, get and delete Secrets, and nothing else; no pod
+  mounts one: the kernel copies the value a Job was chosen on into the Job's own immutable
+  Secret `<job>-credential`, deleted with the Job. The four Secrets `sortyard-credential-*` an
+  earlier release wrote in the worker namespace are still made and only read: at an upgrade the
+  kernel carries each value in them over to a value of its own, once.
 - `kernel.credentialWorkspace`: the store is the installation's, so its credentials belong to one
   workspace. The API answers the credential operations only there, and any other workspace gets
   404. Empty means nothing is shared by default, and every credential operation answers 503
@@ -139,13 +144,21 @@ Security).
 Claude Code signs in by authorize link and code (`startClaudeSignIn`, `pollClaudeSignIn` until it
 shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows, `pollClaudeSignIn` until
 complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
-claude CLI, such as a lane's worker image, by digest. The kernel starts a short Job from it that
-runs `claude setup-token` and writes the token to `byos/claude/<name>` (as
-`CLAUDE_CODE_OAUTH_TOKEN`) itself, so the token never passes through the API; the Job needs
-egress to claude.ai and console.anthropic.com. The chart then makes the channel Secret
-`sortyard-sign-in-claude` and the Job's service account `<release>-sign-in`, which may get and
-patch that Secret and patch `sortyard-credential-byos-claude`, nothing else; the API gets the
-channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
+claude CLI, such as a lane's worker image built on this release, by digest. The kernel starts a
+short Job from it that runs `claude setup-token` and stages the token in the Secret
+`sortyard-sign-in-claude-staged`; the kernel stores it to `byos/claude/<name>` (as
+`CLAUDE_CODE_OAUTH_TOKEN`) as a compare-and-set on the revision the Job was given at launch, so
+the token never passes through the API, and a Job whose credential was removed or written since
+writes nothing. The Job needs egress to claude.ai and console.anthropic.com. The chart then
+makes the channel Secret `sortyard-sign-in-claude`, the staging Secret and the Job's service
+account `<release>-sign-in`, which may get and patch the channel and patch the staging Secret,
+nothing else; the API gets the channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
+
+A workspace-wide admin or operator starts, polls and cancels either sign-in (Codex completes
+when a poll finds the code approved at the issuer; Claude also takes `submitClaudeSignIn` with
+the code Claude shows), sees the pending ones in `listSubscriptions`, and removes a subscription.
+A project-confined token is refused (403) by the sign-in operations; its `listSubscriptions`
+answers each subscription's state without the pending sign-ins.
 
 Worker Jobs do not read the store yet; the console's Settings > Subscriptions page will start and
 show these sign-ins.
@@ -242,6 +255,54 @@ Then make the workspace, a project per lane and the first operator (README, "Fir
 kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap - < bootstrap.toml
 ```
 
+### A worker Job's log
+
+While a build, fix or review Job runs, the kernel's log collector reads what its containers print
+every 15 s and keeps it in Postgres, masked (`***` in place of credential-shaped text), up to
+2 MiB per dispatch; it is read the same after the pod is gone. A log whose Job or pod was gone
+before its last lines were read is marked incomplete, and `--follow` then exits 3. Read it with the API
+(`getItemLog`) or the `sortyard` command line, which ships in the image and installs with the
+package (`pip install` of this repository):
+
+```sh
+export SORTYARD_URL=http://127.0.0.1:8080 SORTYARD_WORKSPACE=<workspace> SORTYARD_TOKEN=<token>
+sortyard logs <item>             # the item's latest dispatch, as kept so far
+sortyard logs <item> --follow    # and on, live, until its Job has ended
+sortyard logs <item> --dispatch 3
+```
+
+An item that stopped (getItem's `stop`) links to the log of the dispatch it stopped from
+(`stop.log`).
+
+### Traces
+
+The kernel sends one trace per item to an OTLP/HTTP collector, SigNoz's ingest for example, when
+`observability.otlpEndpoint` names it (the kernel's `OTEL_EXPORTER_OTLP_ENDPOINT`; spans go to
+`<endpoint>/v1/traces` in OTLP's JSON encoding). Empty, the default, tracing is off:
+
+```sh
+helm upgrade sortyard charts/sortyard -n sortyard --reuse-values \
+  --set observability.otlpEndpoint=https://signoz.ts.noncelogic.com
+```
+
+An item's trace is sent once the item has ended (merged or withdrawn), from what the kernel
+recorded as it worked, so every span says whether the item merged; a running item has no trace
+in SigNoz yet. Items that ended more than a day before tracing was turned on are not sent. The
+trace's root span is the item's workflow; under it, one span per stay (preflight, the build, CI,
+the review, the merge, any fix or decision); under a build, fix or review, a span per worker Job
+attempt (a credential failover is an attempt of its own), with the workflow and table version,
+the item's kind and risk tier, the provider, model, effort and time limits the Job ran with, the
+agent's measured duration and given seconds, what the agent reported of its run (turns, tool
+calls, compactions, tokens, when its command writes them; see "What an agent command may rely
+on" in the README for the stats file) and how it ended (built, fixed, stuck, approved, findings,
+`timed-out`, failed, withdrawn, interrupted). Attributes hold names, numbers and flags only:
+never log text, prompts, findings or credentials. getItem's `trace_id` is the item's trace id
+(the same whether or not tracing is on); getItemLog serves it with each dispatch's log, and each
+worker Job prints it as the first line of its log. A collector that is down or refuses costs
+only spans: they are sent from a bounded queue in the background, and the kernel logs the
+failure and goes on. The kernel also reads `OTEL_EXPORTER_OTLP_HEADERS` (`key=value,key=value`)
+for a collector that needs an ingestion key; the chart does not set it.
+
 ## Smoke test
 
 ### 1. The cluster runs an item end to end (scripted lane)
@@ -249,7 +310,9 @@ kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap 
 `replica/replica.sh` installs a second release into a scratch namespace of your cluster, with
 the published images, a fake GitHub and the scripted worker, then admits two items and waits
 for each to be built by a worker Job, reviewed, and merged (the second across a deletion of
-the kernel pod). It touches only that namespace, which it creates, and `down` deletes it.
+the kernel pod). It touches only that namespace and its credential store's namespace
+(`<namespace>-credentials`, never your install's `sortyard-credentials`), which it creates, and
+`down` deletes both.
 It needs `kubectl`, `helm`, `curl` and `openssl`; no Docker.
 
 ```sh
@@ -292,5 +355,27 @@ preflight opens a capability-gap item naming it and the item waits.
 ## Upgrade and removal
 
 Upgrade: the same `helm upgrade --install` with the new digest; the migration and engine schema
-Jobs run again and are safe to rerun. Remove: `helm uninstall sortyard -n sortyard`; the
+Jobs run again and are safe to rerun.
+
+**Upgrading to the one-pass default (SY-DEC-043).** From the release that makes the one-pass
+workflow the shipped state table, an item admitted in a workspace or project that adopted no
+table of its own runs it: a build must end with local proof (tests run and the changed system
+started, recorded on the item) and a fix answers every finding. Before admitting new work on
+that release, either give every lane a worker image built on a release that carries the
+one-pass contract (its agent is asked for the proof and the answers, and a build without proof
+is `unproven`, a decision), or adopt the earlier table at the workspace through the definition
+registry (`POST .../definitions/state-table/versions`) to keep the verify-round flow.
+`definitions.adoptLevel` governs only which rules level an adoption may store; it does not pick
+the default. **The evidence is CI (owner intent I123).** From the release that carries it the worker runs no
+proof of its own (T1's `proof` container and its `unproven` outcome are gone): a build or fix
+runs the project's tests as its own practice, writes the user-flow test that proves the item's
+outcome into the repository's CI, and pushes; the pull request's CI is the evidence. A lane
+file that still declares `proof = {...}` on a `[[repositories]]` entry keeps loading (the key
+is read and ignored): drop it after the install. Rebuild every lane's worker image on that
+release (the Job is clone, agent and push again). A Job still running an image from before
+that reports `unproven` is read as what T1 turned into it (built, or fixed or replied), so the
+item goes on to CI. Items already admitted keep the table they were pinned to; after a rollback to a
+release before the one-pass contract (sortyard 00a0eb5 and earlier read it; 1a1ce46 and
+earlier do not), an item pinned to the one-pass table whose stay reports `unproven`,
+`replied` or `unresolved` waits out its limit and goes to a decision. Remove: `helm uninstall sortyard -n sortyard`; the
 Postgres PersistentVolumeClaim is kept until you delete it.

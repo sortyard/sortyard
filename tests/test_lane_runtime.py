@@ -35,10 +35,11 @@ from sortyard.engine import Engine
 from sortyard.kernel import preflight
 from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
+from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
 from sortyard.lane.github import GitHubError, branch_of
-from sortyard.lane.jobs import ITEM_LABEL
+from sortyard.lane.jobs import BRIEF_KEY, ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
@@ -48,9 +49,12 @@ from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.runtime_harness import OTHER_REPO, REPO, Service, World, drive, world
+from tests.verify_table import verify_table
 from tests.worker_harness import agent_command
 
 HAPPY = ["admitted", "preflight", "building", "checking", "reviewing", "merging", "merged"]
+# The shipped table plans the item before it takes a slot (G3): planning replaced preflight.
+PLANNED = ["planning", "admitted", "building", "checking", "reviewing", "merging", "merged"]
 
 
 def all_merged(w: World, count: int) -> bool:
@@ -78,7 +82,7 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
     and jobs fakes with no hand action."""
 
     async def scenario() -> None:
-        async with world(tmp_path) as w:
+        async with world(tmp_path, adopted=None) as w:  # the shipped default (SY-DEC-043)
             needs = ["secret:MODEL_API_KEY", "service:cluster-api"]
             admitted = w.admit("ITEM-1", needs=needs, title="Count to ten")
             assert admitted.status == 201, admitted.body
@@ -87,8 +91,8 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
                 await drive(w, service, lambda: all_merged(w, 1), "ITEM-1 merged")
             finally:
                 await service.kill()
-            assert w.path("ITEM-1") == HAPPY
-            # Preflight exercised every need before the build: the lane's defaults, the
+            assert w.path("ITEM-1") == PLANNED
+            # Planning exercised every need before the slot and the build: the lane's defaults, the
             # item's repository and the two it listed, each with a recorded result.
             probes = Items(w.connect).probe_results(WS, "ITEM-1")
             assert {probe.need for probe in probes} == {
@@ -100,6 +104,8 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
             assert all(probe.passed for probe in probes)
             # One Job per dispatch: the build, then the review. Nothing else was launched.
             assert [brief["mode"] for brief in w.ran] == ["build", "review"]
+            # I123: the build runs no proof of the worker's; the evidence is CI.
+            assert "proof" not in w.ran[0] and "proof_run" not in w.ran[0]
             assert len(job_creates(w)) == 2
             # The runtime opened the pull request, once, with the item's title and a body
             # naming the item, and it was merged once at the commit the review read.
@@ -191,6 +197,113 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
 
 
 @requires_postgres
+def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Trust T2, end to end on the shipped table: the review finds what is missing, the fix
+    commits it, the checks pass; the merge adapter reads from the item's record that the head is
+    not the commit the review saw, so the fix's diff goes to a review of its own (told the
+    reviewed commit), and only the commit that review approved is merged."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add fix.txt")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: all_merged(w, 1), "ITEM-1 merged")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1") == [
+                *PLANNED[:5],
+                "fixing",
+                "checking-after-fix",
+                "merging",
+                "reviewing",
+                "merging",
+                "merged",
+            ]
+            reviews = [brief for brief in w.ran if brief["mode"] == "review"]
+            assert len(reviews) == 2
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            first_verdict = next(r for r in runs if r["from_state"] == "reviewing")
+            built_head = first_verdict["detail"]["head"]
+            fix_head = next(r for r in runs if r["state"] == "checking-after-fix")["detail"]["head"]
+            assert built_head != fix_head
+            # The second review was told the commit the first one saw, and to review the diff.
+            assert reviews[1]["since"] == built_head
+            assert f"git diff {built_head} HEAD" in reviews[1]["text"]
+            assert "since" not in reviews[0]
+            # The merge recorded the commit its review saw: the fix's head, not the build's.
+            merged = next(r for r in runs if r["state"] == "merged")
+            assert merged["detail"]["reviewed"] == fix_head
+            (pull,) = w.repo.pulls
+            assert pull.merged and pull.merges == 1
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    "fixed_after_review", [False, True], ids=["approved", "fixed-after-review"]
+)
+def test_person_owned_merge_observes_the_externally_merged_checked_head(
+    tmp_path: pathlib.Path,
+    fixed_after_review: bool,
+) -> None:
+    merging = """[states.merging]
+owner = "person"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision", action = "unanswered" }
+reason = "person-must-answer"
+next = { merged = "merged" }"""
+    text = shipped().text
+    begin = text.index("[states.merging]")
+    end = text.index("\n\n", begin)
+    adopted = text[:begin] + merging + text[end:]
+    actions = (
+        {"build": "commit:feature.txt", "fix": "commit:fix.txt"} if fixed_after_review else None
+    )
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=adopted, actions=actions) as w:
+            assert w.admit("MANUAL", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states()["MANUAL"] == "merging", "manual hold")
+                assert stays(w)["MANUAL"]["owner"] == "person"
+                (pull,) = w.repo.pulls
+                await service.run_pass()
+                assert pull.open and not pull.merged
+                assert not w.fake.seen("pulls/merge") and not w.fake.seen("pulls/update")
+                pull.open = False
+                pull.merged = True  # the fake provider observes the operator's GitHub merge
+                pull.merge_sha = w.fake.commit(w.repo, [w.repo.refs["refs/heads/main"]])
+                await service.run_pass()
+                await drive(w, service, lambda: all_merged(w, 1), "observed external merge")
+                await service.run_pass()
+            finally:
+                await service.kill()
+            assert not w.fake.seen("pulls/merge") and not w.fake.seen("pulls/update")
+            runs = w.api.ws("GET", "/items/MANUAL/runs", "viewer").body["items"]
+            (merged,) = [run for run in runs if run["state"] == "merged"]
+            assert merged["detail"] == {
+                "head": pull.head,
+                "pull": pull.number,
+                "sha": pull.merge_sha,
+                "source": "external",
+            }
+            assert len(w.fake.seen("pulls/create")) == 1
+            assert [brief["mode"] for brief in w.ran] == (
+                ["build", "review", "fix"] if fixed_after_review else ["build", "review"]
+            )
+            assert stays(w) == {}
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_the_service_is_stopped_mid_build_and_mid_check_and_every_item_still_merges(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -274,8 +387,9 @@ GONE: dict[str, list[str]] = {"job": [], "secret": [], "configmap": []}
 def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_leaves_its_pull_request_open(  # noqa: E501
     tmp_path: pathlib.Path,
 ) -> None:
-    """Withdrawing an item mid-build deletes its Job and per-job secret and leaves its pull
-    request open. The cleanup needs no hand action and is finished by a restarted service."""
+    """Withdrawing an item mid-build deletes its Job and per-job secret and records its pull
+    request as left open. The cleanup needs no hand action and is finished by a restarted
+    service."""
 
     def ask(w: World, item: str, role: str = "operator") -> Any:
         body = {"answer": "withdraw", "reason": "the lane moves back"}
@@ -336,10 +450,12 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             pull = w.repo.pull_of(branch_of("B"))
             assert pull.open and len(w.repo.pulls) == 1
 
-            # An admin asks: the shipped policy honours the operator role only. The request
-            # is decided (resume, the table's default) and A's build carries on untouched.
-            assert ask(w, "A", "admin").status == 202
-            await drive(w, service, lambda: len(decided(w, "A")) == 1, "the admin's request")
+            # A request the policy does not grant (resume): on a table that lists no answers
+            # (D3 refuses it on one that does) it is decided by the table's default, and A's
+            # build carries on untouched.
+            body = {"answer": "resume", "reason": "the lane moves back"}
+            assert w.api.ws("POST", "/items/A/requests", "operator", body).status == 202
+            await drive(w, service, lambda: len(decided(w, "A")) == 1, "the resume request")
             assert decided(w, "A") == [("resume", "table")]
             await drive(w, service, lambda: w.states()["A"] == "building", "A building again")
             assert left_in_cluster(w, "A") == running["A"]
@@ -381,6 +497,15 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 for _ in range(5):
                     await service.run_pass()
                     await w.turn()
+                # Each workflow ends a moment after its last record, in a pass a worker runs: W's
+                # last pass may have been left to the service killed above, and the engine hands
+                # it to this one only after its timeout. Wait while a worker runs.
+                for item in "ABCW":
+                    await until(
+                        lambda item=item: w.engine.recorded(workflow_id(WS, item)),  # type: ignore[misc]
+                        lambda recorded: recorded.status == "completed",
+                        f"the workflow of {item} ended",
+                    )
             finally:
                 await service.kill()
             ended = dict.fromkeys("ABW", "withdrawn")
@@ -397,8 +522,10 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 "C:build",
                 "C:review",
             ]
-            # B's pull request is left open, unmerged, and the record names it. A had none.
-            assert pull.open and not pull.merged and pull.merges == 0
+            # B's pull request is not merged, and the record names it as read when B ended
+            # (open). A had none. Closing it is the withdrawn-pull loop's
+            # (tests/test_withdraw_closes_pull.py).
+            assert not pull.merged and pull.merges == 0
             assert [p.branch for p in w.repo.pulls if p.merged] == [branch_of("C")]
             read = {item: w.api.ws("GET", f"/items/{item}", "viewer").body for item in "AB"}
             assert read["B"]["state"] == read["A"]["state"] == "withdrawn"
@@ -428,15 +555,9 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 {"A": "withdrawn"},
             )
             # Withdrawing twice, or withdrawing a merged item, changes nothing: once the
-            # engine has closed the workflow (a moment after its last record) the request
-            # is refused; one sent in that moment is accepted and never read.
+            # engine has closed the workflow (above) the request is refused.
             before = {item: w.path(item) for item in "ABCD"}
             for item in "ABCW":
-                await until(
-                    lambda item=item: w.engine.recorded(workflow_id(WS, item)),  # type: ignore[misc]
-                    lambda recorded: recorded.status == "completed",
-                    f"the workflow of {item} ended",
-                )
                 again = ask(w, item)
                 assert (again.status, again.body["reason_code"]) == (409, "no_workflow")
             assert {item: w.path(item) for item in "ABCD"} == before
@@ -484,8 +605,8 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                # Launched, not only recorded: R's refused delete below must be its withdrawal's.
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 merged, kept = w.repo.pull_of(branch_of("M")), w.repo.pull_of(branch_of("R"))
                 assert merged.open and kept.open
 
@@ -493,7 +614,14 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 merged.open, merged.merged = False, True
                 merged.merge_sha = w.fake.commit(w.repo, [w.repo.refs["refs/heads/main"]])
                 assert withdraw(w, "M") == 202
-                await drive(w, service, lambda: w.states()["M"] == "withdrawn", "M withdrawn")
+                # Withdrawn is recorded before M's Jobs are deleted: wait for them to go too,
+                # so the deletes refused below are R's, never M's cleanup still under way.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["M"] == "withdrawn" and left_in_cluster(w, "M") == GONE,
+                    "M withdrawn and its Jobs deleted",
+                )
                 assert left_open(w, "M") == {
                     "repository": REPO,
                     "branch": branch_of("M"),
@@ -517,7 +645,14 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 assert w.states()["R"] == "decision"
                 w.fake.repos[REPO] = hidden
                 del w.cluster.refuse[("DELETE", "job")]
-                await drive(w, service, lambda: w.states()["R"] == "withdrawn", "R withdrawn")
+                # GitHub read, the record is made before the Jobs are deleted (as M's was):
+                # wait for both, not for the state alone.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["R"] == "withdrawn" and left_in_cluster(w, "R") == GONE,
+                    "R withdrawn and its Jobs deleted",
+                )
             finally:
                 await service.kill()
             assert left_open(w, "R") == {
@@ -529,7 +664,9 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 "merge_sha": None,
             }
             assert left_in_cluster(w, "R") == left_in_cluster(w, "M") == GONE
-            assert kept.open and not kept.merged and merged.merges == kept.merges == 0
+            # Not merged by the kernel; closing R's is the withdrawn-pull loop's, recorded above
+            # as open when R ended (tests/test_withdraw_closes_pull.py).
+            assert not kept.merged and merged.merges == kept.merges == 0
 
     asyncio.run(scenario())
 
@@ -538,6 +675,20 @@ def slotted(w: World) -> set[str]:
     with w.connect() as conn:
         rows = conn.execute("SELECT item_id FROM sortyard.item_slot WHERE workspace_id = %s", [WS])
         return {row[0] for row in rows.fetchall()}
+
+
+def fix_launched(w: World, *items: str) -> bool:
+    """Each item is mid-fix with its fix Job launched, not only recorded as fixing: the launch
+    deletes the item's earlier Jobs first, so a test that refuses deletes before the launch is
+    done holds the launch (and the item, withdrawals included) in its retries instead."""
+    if any(w.states().get(item) != "fixing" for item in items):
+        return False
+    briefs = []
+    for name in w.cluster.names("configmap"):
+        data = w.cluster.get("configmap", name).get("data") or {}
+        if BRIEF_KEY in data:
+            briefs.append(json.loads(data[BRIEF_KEY]))
+    return all(any(b["item"] == item and b["mode"] == "fix" for b in briefs) for item in items)
 
 
 @requires_postgres
@@ -558,8 +709,7 @@ def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 assert w.admit("X").status == 201
                 pull = w.repo.pull_of(branch_of("R"))
 
@@ -628,8 +778,7 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"R": "fixing", "M": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "R and M mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "R", "M"), "R and M mid-fix")
                 assert w.admit("X").status == 201
                 w.cluster.refuse[("DELETE", "job")] = 403
                 assert withdraw(w, "R") == 202
@@ -640,10 +789,9 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                     lambda recorded: recorded.status == "completed",
                     "the workflow of R ended",
                 )
-                # Only R's. The cluster refuses every Job delete, M's too: M's fix launch, which
-                # first deletes its earlier Jobs, is refused and retried, and each pass the
-                # observer deletes the per-job secret of M's stay whose Job is not running. Those
-                # are M's, not R's cleanup; counting them made this test fail now and then
+                # Only R's. The cluster refuses every Job delete, M's too: each pass the observer
+                # may delete the per-job secret of M's stay whose Job is not running. Those are
+                # M's, not R's cleanup; counting them made this test fail now and then
                 # (SORTYARD-264, SY-V3-CLEANUP-TEST-SCOPED).
                 asked = deletes(w, "R")
                 for _ in range(5):
@@ -671,7 +819,7 @@ def use_agents(w: World, build: str) -> None:
     """Configure the service's agent commands as `world` does, with `build` as the build's."""
     agents = {
         "build": agent_command(w.root, build, "build"),
-        "fix": agent_command(w.root, "commit:repair.txt", "fix"),
+        "fix": agent_command(w.root, "fix-or-stuck:repair.txt", "fix"),
         "review": agent_command(w.root, "review", "review"),
     }
     text = (w.root / "worker.toml").read_text().split("[agents]\n")[0]
@@ -735,11 +883,12 @@ def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_
 def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches_no_more_jobs(
     tmp_path: pathlib.Path,
 ) -> None:
-    """SY-V3-CHURN-BOUNDED, end to end: an item whose check is red on every head is fixed, hits
-    the repeat-finding limit, is resumed once by the table, and hits it again. The second time
-    the decision goes to a person: the item is escalated in the tracker, one escalation Event
-    says what a person must answer, and no further Job is launched however long it waits. An
-    operator's request is how it leaves."""
+    """SY-V3-CHURN-BOUNDED and SY-DEC-034, end to end: an item whose check is red on every head
+    is fixed, and the next fix, seeing in its history that the same finding came back after
+    the first, answers stuck with its reason. The table never answers stuck itself, so the
+    decision goes to a person: the item is escalated in the tracker, one escalation Event says
+    what a person must answer (the fixer's reason among it), and no further Job is launched
+    however long it waits. An operator's request is how it leaves."""
 
     async def scenario() -> None:
         async with world(tmp_path) as w:
@@ -776,18 +925,20 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
             facts = escalated["facts"]
             assert facts["person_must_answer"] is True and facts["need"] == "a-different-answer"
             question = facts["question"]
-            assert (question["state"], question["cause"], question["action"]) == (
+            assert (question["state"], question["cause"], question["outcome"]) == (
                 "fixing",
-                "limit",
-                "narrow-or-split",
+                "outcome",
+                "stuck",
             )
+            # A stuck fixer's reason is what a worker wrote: withheld from the timeline as from
+            # every item read (audit of 2026-12-07, S1: one redaction).
+            assert "reason" not in question["detail"]
             answers = [
                 (e["facts"]["decision"]["answer"], e["facts"]["decision"]["source"])
                 for e in w.timeline("E")
                 if e["transition"]["name"] == "decision"
             ]
             assert answers == [
-                ("resume", "table"),
                 ("escalate", "escalation"),
                 ("resume", "table"),
                 ("withdraw", "policy"),
@@ -1038,6 +1189,9 @@ def in_checking_with_its_pull_request(w: World, item: str) -> bool:
     return w.states()[item] == "checking" and bool(w.repo.pulls)
 
 
+ENSURE_MINT = {"pull_requests": "write", "contents": "read"}  # what `ensure_pull` asks for
+
+
 @requires_postgres
 def test_a_pull_request_closed_unmerged_while_checking_is_reopened_or_answered_on_the_next_pass(
     tmp_path: pathlib.Path,
@@ -1137,9 +1291,12 @@ def test_a_pull_request_closed_unmerged_again_after_it_was_opened_again_is_answe
                 await drive(w, service, lambda: in_checking_with_its_pull_request(w, "T"), "T")
                 (first,) = w.repo.pulls
                 w.fake.close(w.repo, first)
-                await service.run_pass()
+                await service.run_pass()  # one pass, and nothing outside moves meanwhile
+                # Closed once: that pass opens one again for the branch, and the item stays in
+                # checking, with no limit passed and no decision.
                 first, second = w.repo.pulls
-                assert second.open
+                assert second.open and (first.branch, second.branch) == (branch_of("T"),) * 2
+                assert w.states()["T"] == "checking"
                 w.fake.close(w.repo, second)
                 await service.run_pass()
                 await drive(w, service, lambda: w.states()["T"] == "fixing", "T fixing")
@@ -1230,7 +1387,7 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
     with the dead one but the engine server and the database, and the item merges."""
 
     def launch(w: World, name: str) -> subprocess.Popen[bytes]:
-        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.2"}
+        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.05"}
         with (tmp_path / f"{name}.log").open("wb") as log:
             return subprocess.Popen(
                 [sys.executable, "-m", "sortyard.services.kernel"], env=env, stdout=log, stderr=log
@@ -1296,7 +1453,6 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     from unittest.mock import MagicMock
 
     from sortyard.kernel.item import LIMIT_STATUS
-    from sortyard.kernel.states import shipped
     from sortyard.lane.github import DEPENDENCY, NO_RUN
     from sortyard.lane.runtime import build
     from sortyard.lane.worker import Work, WorkerConfig, brief
@@ -1304,7 +1460,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     from tests.test_lane_github import call
     from tests.test_lane_github import world as github_world
 
-    table = shipped()
+    table = verify_table()
     assert table.state("checking").next["dependency-unavailable"] == "waiting"
     assert table.state("waiting").next["operational"] == "checking"
     status: list[bool | None] = [None]
@@ -1320,7 +1476,17 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
     )
     monkeypatch.setattr(
-        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+        runtime,
+        "Items",
+        lambda connect: SimpleNamespace(
+            spec=lambda t, i: spec,
+            record_probe=None,
+            reviewed_head=None,
+            reviewed_commit=None,
+            stay_open=None,
+            serial=None,
+            holding_open=None,
+        ),
     )
     with github_world() as w:
         built = build(
@@ -1370,7 +1536,11 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         status[0] = False
         assert wait(waiting) == {"outcome": "operational", "detail": {}}
         w.fake.check(w.repo, pull.head, "test", None)
-        assert look(limit) is None  # a head with a run is read the ordinary way
+        # A head with a run in progress is not late (sy-checking-limit-from-history): answered
+        # running, which a table with a `running` ceiling waits on and an older one ignores.
+        assert look(limit) is None  # a stay without a ceiling is not told so
+        late = look({**limit, "running": True})
+        assert late is not None and late["outcome"] == "running"
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))
 
 
@@ -1401,7 +1571,17 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
     )
     monkeypatch.setattr(
-        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+        runtime,
+        "Items",
+        lambda connect: SimpleNamespace(
+            spec=lambda t, i: spec,
+            record_probe=None,
+            reviewed_head=None,
+            reviewed_commit=None,
+            stay_open=None,
+            serial=None,
+            holding_open=None,
+        ),
     )
     status: list[bool | None] = [True]  # the CI provider is down throughout
     reads: list[bool | None] = []
@@ -1442,3 +1622,115 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         assert len(reads) == 2 and len(gaps.all()) == 1
         status[0] = False
         assert dispatch(ci_wait) == {"outcome": "operational", "detail": {}}
+
+
+@requires_postgres
+def test_a_withdrawn_items_job_still_running_past_the_limit_is_collected_before_the_item_ends(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 (collect before delete): R is withdrawn while its fix Job's pod runs on a node. Its
+    record step does not delete the Job, and past `CLEANUP_ESCALATE_AFTER` it escalates once
+    but keeps the collection pending: the workflow does not complete and the Job stays, until
+    the pod has ended; then the Job is collected and deleted and the item's end completes."""
+    monkeypatch.setattr(runtime, "UNREAD_FIRST_AFTER", 1.0)
+    monkeypatch.setattr(runtime, "CLEANUP_ESCALATE_AFTER", 2.0)
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.held, w.red_once = {"R:fix"}, {"R"}
+            assert w.admit("R").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: fix_launched(w, "R"), "R mid-fix")
+                (job,) = left_in_cluster(w, "R")["job"]
+                pod = w.cluster._pod_of(job)
+                pod["spec"]["nodeName"] = "node-1"  # bound to a node: it may start
+                pod["status"] = {"phase": "Running"}
+                assert withdraw(w, "R") == 202
+                await drive(w, service, lambda: bool(escalations(w, "R")), "R escalated")
+                for _ in range(3):
+                    await service.run_pass()
+                    await w.turn()
+                assert job in left_in_cluster(w, "R")["job"]  # kept: not collected
+                recorded = await w.engine.recorded(workflow_id(WS, "R"))
+                assert recorded is None or recorded.status != "completed"
+                w.cluster.fail(job)  # its deadline ended it: its pod is gone
+                await until(
+                    lambda: w.engine.recorded(workflow_id(WS, "R")),
+                    lambda done: done.status == "completed",
+                    "the workflow of R ended",
+                )
+            finally:
+                await service.kill()
+            assert left_in_cluster(w, "R")["job"] == []
+            (escalated,) = escalations(w, "R")
+            assert "job_collection_pending" in escalated["facts"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_withdrawn_items_jobs_not_listed_past_the_limit_are_collected_before_the_item_ends(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 (collect before delete; no path gives up after a time limit): R is withdrawn mid-fix
+    while the cluster refuses to list or read its Jobs, so nothing of them is collected. Past
+    `CLEANUP_ESCALATE_AFTER` its record step escalates once but does not give up: the workflow
+    does not complete and the Job stays, until the Jobs are read again; then the Job is
+    collected and deleted and the item's end completes."""
+    monkeypatch.setattr(runtime, "UNREAD_FIRST_AFTER", 1.0)
+    monkeypatch.setattr(runtime, "CLEANUP_ESCALATE_AFTER", 2.0)
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.held, w.red_once = {"R:fix"}, {"R"}
+            assert w.admit("R").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: fix_launched(w, "R"), "R mid-fix")
+                (job,) = left_in_cluster(w, "R")["job"]
+                w.cluster.refuse[("GET", "job")] = 500
+                assert withdraw(w, "R") == 202
+                await drive(w, service, lambda: bool(escalations(w, "R")), "R escalated")
+                for _ in range(3):
+                    await service.run_pass()
+                    await w.turn()
+                assert job in left_in_cluster(w, "R")["job"]  # kept: not collected
+                recorded = await w.engine.recorded(workflow_id(WS, "R"))
+                assert recorded is None or recorded.status != "completed"
+                del w.cluster.refuse[("GET", "job")]
+                await until(
+                    lambda: w.engine.recorded(workflow_id(WS, "R")),
+                    lambda done: done.status == "completed",
+                    "the workflow of R ended",
+                )
+            finally:
+                await service.kill()
+            assert left_in_cluster(w, "R")["job"] == []
+            (escalated,) = escalations(w, "R")
+            assert "job_collection_pending" in escalated["facts"]
+            assert "job_cleanup_refused" not in escalated["facts"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_merged_items_end_collects_and_deletes_every_job_before_the_merge_is_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R4 (collect before delete) after the last worker observation: an item that merges is
+    at its end, so its Jobs are collected from their containers' own results and deleted once
+    final before the merge is recorded; none is left for a push nobody audits."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            assert w.admit("M").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("M") == "merged", "M merged")
+            finally:
+                await service.kill()
+            assert w.path("M") == HAPPY
+            assert left_in_cluster(w, "M")["job"] == []
+
+    asyncio.run(scenario())

@@ -142,7 +142,7 @@ def test_a_project_scope_with_no_project_named_is_refused_and_never_read_as_the_
         },
     )
     with api.db() as conn:
-        held = auth.issue_operator_token(conn, "rb-old-op").token
+        held = auth.issue_operator_token(conn, "rb-old-op", on_behalf_of="test-operator").token
     assert answer(api, "dec-a", held).status == 200  # confined to proj-a, it acts there
     assert answer(api, "dec-b", held).status == 403
     drop_ref(api, "rb-old-op")
@@ -158,7 +158,7 @@ def test_a_project_scope_with_no_project_named_is_refused_and_never_read_as_the_
     assert "item-unnamed" not in items(api)
     # And no operator token is issued for it.
     with api.db() as conn, pytest.raises(ValueError, match="names no project"):
-        auth.issue_operator_token(conn, "rb-old-op")
+        auth.issue_operator_token(conn, "rb-old-op", on_behalf_of="test-operator")
 
     # A service account bound to a project scope with no project named: no token is issued
     # (it would be workspace-wide), and one issued before is refused.
@@ -198,7 +198,7 @@ def test_a_disabled_operators_token_is_refused_and_none_is_issued_for_it(api: Ap
     rb = role_binding("rb-leaving", "operator", "op-leaving", "operator")
     assert api.ws("POST", "/role-bindings", "admin", rb).status == 201
     with api.db() as conn:
-        token = auth.issue_operator_token(conn, "rb-leaving").token
+        token = auth.issue_operator_token(conn, "rb-leaving", on_behalf_of="test-operator").token
     # Active, it admits an item and may ask for the seeded one's withdrawal.
     admitted = api.call(
         "POST", f"/v1/workspaces/{WS}/items", body=admission("item-ok"), token=token
@@ -228,7 +228,7 @@ def test_a_disabled_operators_token_is_refused_and_none_is_issued_for_it(api: Ap
 
     # No token is issued for a disabled operator.
     with api.db() as conn, pytest.raises(ValueError, match="disabled"):
-        auth.issue_operator_token(conn, "rb-leaving")
+        auth.issue_operator_token(conn, "rb-leaving", on_behalf_of="test-operator")
     with api.db() as conn:
         held = conn.execute(
             "SELECT count(*) FROM sortyard.api_token WHERE role_binding_id = 'rb-leaving'"

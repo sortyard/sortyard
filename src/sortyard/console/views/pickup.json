@@ -1,0 +1,85 @@
+{
+  "id": "pickup",
+  "title": "Pickup Preview",
+  "spec": {
+    "route": "/pickup/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "pickup", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "pickup",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": ["title", "lanes_title", "lanes", "queue_title", "queue", "claims_title", "claims", "slots_title", "slots"]
+            },
+            {"id": "title", "component": "Heading", "text": "Pickup Preview", "level": 1},
+            {"id": "lanes_title", "component": "Heading", "text": "Lanes", "level": 2},
+            {
+              "id": "lanes",
+              "component": "Table",
+              "rows": {"@path": "/preview/lanes"},
+              "columns": [
+                {"key": "lane", "header": "Lane", "kind": "text"},
+                {"key": "slots", "header": "Slots", "kind": "count"},
+                {"key": "free", "header": "Free", "kind": "count"},
+                {"key": "held", "header": "Held here", "kind": "count"}
+              ],
+              "empty": "No lane holds or waits on this project's items"
+            },
+            {"id": "queue_title", "component": "Heading", "text": "Queue", "level": 2},
+            {
+              "id": "queue",
+              "component": "Table",
+              "rows": {"@path": "/preview/queue"},
+              "columns": [
+                {"key": "position", "header": "#", "kind": "count"},
+                {"key": "item_id", "header": "Item", "kind": "text"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "lane", "header": "Lane", "kind": "text"},
+                {"key": "reason", "header": "Reason", "kind": "text"},
+                {"key": "blockers", "header": "Waits on", "kind": "list"}
+              ],
+              "empty": "Nothing is queued in this project"
+            },
+            {"id": "claims_title", "component": "Heading", "text": "Next claims", "level": 2},
+            {
+              "id": "claims",
+              "component": "Table",
+              "rows": {"@path": "/preview/next_claims"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "text"},
+                {"key": "lane", "header": "Lane", "kind": "text"}
+              ],
+              "empty": "No item will be claimed next"
+            },
+            {"id": "slots_title", "component": "Heading", "text": "Holding a slot", "level": 2},
+            {
+              "id": "slots",
+              "component": "Table",
+              "rows": {"@path": "/preview/slots"},
+              "columns": [
+                {"key": "item_id", "header": "Item", "kind": "text"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "lane", "header": "Lane", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "granted_at", "header": "Held for", "kind": "age"}
+              ],
+              "empty": "No item of this project holds a slot"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/preview",
+        "operation": "getPickupPreview",
+        "params": {"project_id": "{project_id}"},
+        "refresh_seconds": 30
+      }
+    ]
+  }
+}

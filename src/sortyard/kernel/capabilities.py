@@ -12,10 +12,12 @@ turned into typed values here, and refused when it breaks one of the section's t
 - **No optional credentials.** A secret marked optional cannot be declared.
 
 A task lists its needs against the file as references (`secret:NAME`, `repository:owner/name`,
-`service:NAME`, `runner-pool`, `worker-image`). A need the lane does not declare is refused:
-`Lane.check` refuses one need, and `Lane.needs_for` turns a task's whole list into the needs to
-exercise, lane defaults first. `sortyard.kernel.preflight` exercises them; it checks a task's
-needs one at a time with `Lane.check`, so that a refused need is named in a gap item.
+`service:NAME`, `runner-pool`, `worker-image`), and the needs found inside a worker
+(`tool:PROGRAM`, `credential:VARIABLE`, `data:PATH`), which naming declares. A need the lane
+does not declare is refused: `Lane.check` refuses one need, and `Lane.needs_for` turns a
+task's whole list into the needs to exercise, lane defaults first. `sortyard.kernel.preflight`
+exercises them; it checks a task's needs one at a time with `Lane.check`, so that a refused
+need is named in a gap item.
 
 Loading is a pure function of the text, as the state table's is. `lane_example.toml`, shipped
 next to this module, shows the format.
@@ -38,20 +40,64 @@ RUNNER_POOL = "runner-pool"
 REPOSITORY = "repository"
 SECRET = "secret"
 SERVICE = "service"
+# Needs found inside a worker (plan item G2, I116): a program on the image's PATH, a credential
+# variable the worker can read, a path it can read. Naming one declares it: whether the lane
+# has it is what the probe, run in a pod of the lane's worker image with the lane's secrets,
+# finds out (`sortyard.lane.worker.WorkerProbe`).
+TOOL = "tool"
+CREDENTIAL = "credential"
+DATA = "data"
+IN_WORKER = (TOOL, CREDENTIAL, DATA)
 # Every kind of need. The first two have one instance per lane and take no name.
-KINDS = (WORKER_IMAGE, RUNNER_POOL, REPOSITORY, SECRET, SERVICE)
+KINDS = (WORKER_IMAGE, RUNNER_POOL, REPOSITORY, SECRET, SERVICE, *IN_WORKER)
 _UNNAMED = frozenset({WORKER_IMAGE, RUNNER_POOL})
 
 _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
+# A branch name a lane's bases may list: one `git check-ref-format --branch` takes. Any other
+# character is allowed, non-ASCII ones too; git refuses control characters, space, ~ ^ : ? * [ \,
+# `..`, `@{`, a component that is empty, starts with `.` or ends with `.lock`, a name that
+# ends with `.`, and a branch that starts with `-` or is HEAD. `@` alone is a branch git takes
+# (`git check-ref-format --branch @`, refs/heads/@).
+_REF_REFUSED = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
+
+
+def branch_name(name: object) -> bool:
+    """Whether `name` is a branch name git takes (`git check-ref-format --branch`): text that
+    is valid UTF-8 (no unpaired surrogate) and passes git's rules. Anything else (None, a
+    number) is not."""
+    if not isinstance(name, str):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return _branch(name)
+
+
+def _branch(name: str) -> bool:
+    if name == "HEAD" or name.startswith("-") or name.endswith("."):
+        return False
+    parts = name.split("/")
+    return not _REF_REFUSED.search(name) and all(
+        part and not part.startswith(".") and not part.endswith(".lock") for part in parts
+    )
+
+
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+# A data need names an absolute path, no `..` part, no empty part: the probe has no clone, and
+# the agent runs in one, so a relative path would be read from two places.
+_PATH = re.compile(r"/(?!\.\.(/|$))[A-Za-z0-9._-]+(/(?!\.\.(/|$))[A-Za-z0-9._-]+)*")
+_CREDENTIAL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # a variable in the worker's environment
+_PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
+_FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}
+    | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
-    "repositories": frozenset({"name", "workflow-files", "checks"}),
+    "repositories": frozenset({"name", "workflow-files", "checks", "proof"}),
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
@@ -67,6 +113,24 @@ class CapabilityError(ValueError):
     def __init__(self, rule: str, message: str) -> None:
         super().__init__(f"{rule}: {message}")
         self.rule = rule
+
+
+# A need as a name (G3): what a worker reports missing, and what an item read serves under
+# `need`. A worker writes it, and may copy it from what a check printed, so it is taken only in
+# the shape of a name: no spaces or quotes, at most 200 characters, no run of 20 or more letters
+# and digits, at most 8 digits in all (a token, a key or a hash has them; a program, a variable,
+# a service or a path does not).
+_NEED_TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@_.:/+-]{0,199}")
+_LONG_RUN = re.compile(r"[A-Za-z0-9]{20}")
+
+
+def plain_need(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and _NEED_TEXT.fullmatch(value) is not None
+        and _LONG_RUN.search(value) is None
+        and sum(c.isdigit() for c in value) <= 8
+    )
 
 
 @dataclass(frozen=True, order=True)
@@ -85,8 +149,8 @@ class Need:
 
     @classmethod
     def parse(cls, text: object) -> Need:
-        """`"secret:NAME"`, `"repository:owner/name"`, `"service:NAME"`, `"runner-pool"` or
-        `"worker-image"`."""
+        """`"secret:NAME"`, `"repository:owner/name"`, `"service:NAME"`, `"tool:PROGRAM"`,
+        `"credential:VARIABLE"`, `"data:PATH"`, `"runner-pool"` or `"worker-image"`."""
         if not isinstance(text, str):
             raise CapabilityError("malformed-need", f"a need is a string, not {text!r}")
         kind, separator, name = text.partition(":")
@@ -98,9 +162,8 @@ class Need:
             if separator:
                 raise CapabilityError("malformed-need", f"{text!r}: {kind} takes no name")
             return cls(kind)
-        pattern = _REPOSITORY_NAME if kind == REPOSITORY else _NAME
-        if not pattern.fullmatch(name):
-            form = "owner/name" if kind == REPOSITORY else "a name"
+        if not _PATTERNS.get(kind, _NAME).fullmatch(name):
+            form = _FORMS.get(kind, "a name")
             raise CapabilityError("malformed-need", f"{text!r}: {kind} needs {form} after ':'")
         return cls(kind, name)
 
@@ -124,6 +187,54 @@ class Repository:
     name: str
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
+    #: The commands that prove a change works (T1), which the worker, not the model, runs in the
+    #: sandbox on the commit it pushes; None when the repository declares none.
+    proof: Proof | None = None
+
+
+@dataclass(frozen=True)
+class Proof:
+    """A repository's proof commands (T1), as a lane file may still give them. Since owner intent
+    I123 nothing runs them (the evidence is the repository's CI on the pull request): the key is
+    read and checked so that lane files that give it keep loading, and is otherwise ignored."""
+
+    tests: str
+    system: str
+    seconds: int = 900
+
+
+#: The proof's limit in seconds when the file gives none, and the most it may give.
+PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
+PROOF_KINDS = ("tests", "system")
+
+
+def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
+    """One `[[repositories]]` entry of a lane file (or a dependency set) as a `Repository`."""
+    workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
+    if not isinstance(workflow_files, bool):
+        raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
+    checks = entry.get("checks")
+    if checks is not None and not (
+        isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
+    ):
+        raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
+    proof, raw = None, entry.get("proof")
+    if raw is not None:
+        if not isinstance(raw, Mapping) or set(raw) - {*PROOF_KINDS, "seconds"}:
+            why = "proof is a table of tests, system (commands) and seconds"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        commands = [raw.get(kind) for kind in PROOF_KINDS]
+        if not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in commands):
+            why = "proof gives both tests and system, each a command"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        seconds = raw.get("seconds", PROOF_SECONDS)
+        if type(seconds) is not int or not 0 < seconds <= PROOF_MAX_SECONDS:
+            why = f"proof seconds is a whole number from 1 to {PROOF_MAX_SECONDS}"
+            raise _fail("malformed-file", lane, f"{where}: {why}")
+        proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
+    return Repository(
+        entry["name"], workflow_files, None if checks is None else tuple(checks), proof
+    )
 
 
 @dataclass(frozen=True)
@@ -145,8 +256,12 @@ class Lane:
     version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
+    #: The only base branches its items may name (SY-LANE-BASE-ALLOWLIST); none named, any.
+    bases: tuple[str, ...] = ()
 
     def declares(self, need: Need) -> bool:
+        if need.kind in IN_WORKER:
+            return bool(need.name)  # naming it declares it; the probe finds whether it is there
         named = {REPOSITORY: self.repositories, SECRET: self.secrets, SERVICE: self.services}
         return not need.name if need.kind in _UNNAMED else need.name in named.get(need.kind, ())
 
@@ -268,17 +383,7 @@ def load(text: str) -> Lane:
             raise _fail("no-optional-credentials", lane, f"secret {secret['name']!r} {why}")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", lane):
-        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
-        if not isinstance(workflow_files, bool):
-            raise _fail("malformed-file", lane, f"{where}: workflow-files is a boolean")
-        checks = entry.get("checks")
-        if checks is not None and not (
-            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
-        ):
-            raise _fail("malformed-file", lane, f"{where}: checks is a list of names")
-        repositories[entry["name"]] = Repository(
-            entry["name"], workflow_files, None if checks is None else tuple(checks)
-        )
+        repositories[entry["name"]] = _repository(entry, lane)
     slots = raw.get("slots", 1)
     if type(slots) is not int or slots < 1:
         raise _fail("malformed-file", lane, f"slots must be a whole number above 0, not {slots!r}")
@@ -287,6 +392,10 @@ def load(text: str) -> Lane:
     ids = [p if isinstance(p, str) else "" for p in projects] if isinstance(projects, list) else []
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
+    bases = raw.get("bases", ())  # when given, distinct branch names, at least one
+    names = [b if isinstance(b, str) else "" for b in bases] if isinstance(bases, list) else []
+    if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
+        raise _fail("malformed-file", lane, f"bases must be distinct branch names: {bases!r}")
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -307,6 +416,7 @@ def load(text: str) -> Lane:
         version=1,
         slots=slots,
         projects=tuple(projects),
+        bases=tuple(bases),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
@@ -319,3 +429,144 @@ def load(text: str) -> Lane:
 def example_text() -> str:
     """The text of the example lane capability file this package ships."""
     return resources.files("sortyard.kernel").joinpath("lane_example.toml").read_text()
+
+
+# --- the dependency set (plan item G1, I116; SY-DEC-040) ------------------------------------
+#
+# What a lane's work depends on (its default needs, the repositories it pushes to, the secrets
+# it reads, the services it calls, its checking limit) is a definition of kind dependency-set
+# in the registry (`sortyard.definitions`), adopted per workspace or project, versioned and
+# pinned at admission like the state table. The lane file keeps the rest (images, runner pool,
+# resolver, slots, projects) and stays the dependency set of a project that has adopted none.
+# An adopted set replaces those keys of the item's lane, whole: what it does not declare, the
+# item does not have.
+
+#: The keys of a dependency set: the lane file's keys it takes over, and its format version.
+SET_KEYS = frozenset({"version", "defaults", "repositories", "secrets", "services", "check-limit"})
+_SET = "dependency-set"  # how a set's errors name it, where a lane's name its lane
+
+
+@dataclass(frozen=True)
+class DependencySet:
+    """A loaded dependency set: the needs it declares and its items' checking limit."""
+
+    repositories: Mapping[str, Repository]
+    secrets: tuple[str, ...]
+    services: tuple[str, ...]
+    defaults: tuple[Need, ...]
+    check_limit: timedelta | None = None
+
+
+def set_record(text: str) -> dict[str, Any]:
+    """The checked record of a dependency set's TOML text (its keys as data), or
+    `CapabilityError`. `load_set` reads the record back."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise CapabilityError("malformed-file", f"not TOML: {error}") from error
+    load_set(raw)
+    return raw
+
+
+def load_set(raw: Mapping[str, Any]) -> DependencySet:
+    """A dependency set from its record, or `CapabilityError` naming the rule it breaks."""
+    if type(raw.get("version")) is not int or raw["version"] != 1:
+        raise _fail("malformed-file", _SET, f"version must be 1, not {raw.get('version')!r}")
+    unknown = sorted(set(raw) - SET_KEYS)
+    if unknown:
+        raise _fail("unknown-key", _SET, f"unknown keys {unknown} (a set holds {sorted(SET_KEYS)})")
+    secrets = _entries(raw, "secrets", _SET)
+    for secret in secrets:
+        optional = secret.get("optional", False)
+        if not isinstance(optional, bool):
+            raise _fail("malformed-file", _SET, f"secret {secret['name']!r}: optional is a boolean")
+        if optional:
+            why = "is declared optional; a set either reads a secret or does not declare it"
+            raise _fail("no-optional-credentials", _SET, f"secret {secret['name']!r} {why}")
+    repositories: dict[str, Repository] = {}
+    for entry in _entries(raw, "repositories", _SET):
+        repositories[entry["name"]] = _repository(entry, _SET)
+    services = tuple(entry["name"] for entry in _entries(raw, "services", _SET))
+    named = {REPOSITORY: repositories, SECRET: [s["name"] for s in secrets], SERVICE: services}
+    defaults = raw.get("defaults", [])
+    if not isinstance(defaults, list):
+        raise _fail("malformed-file", _SET, "defaults must be a list of needs")
+    needs: dict[Need, None] = {}
+    for text in defaults:
+        need = Need.parse(text)
+        if need.kind in IN_WORKER:
+            pass  # naming it declares it: the in-worker probe finds whether the lane has it
+        elif need.kind not in _UNNAMED and need.name not in named[need.kind]:
+            raise CapabilityError(
+                "undeclared-need", f"{_SET}: defaults name {need.text!r}, which it does not declare"
+            )
+        needs.setdefault(need)
+    return DependencySet(
+        repositories=repositories,
+        secrets=tuple(entry["name"] for entry in secrets),
+        services=services,
+        defaults=tuple(needs),
+        check_limit=_limit(raw, "check-limit", _SET, strict=True),
+    )
+
+
+def with_set(lane: Lane, record: Mapping[str, Any] | None) -> Lane:
+    """The lane an item runs on: `lane` with an adopted dependency set's keys in place of its
+    file's. No set (None, or the empty record of the default): the lane file, as it is."""
+    if not record:
+        return lane
+    dependencies = load_set(record)
+    declared = replace(
+        lane,
+        repositories=dependencies.repositories,
+        secrets=dependencies.secrets,
+        services=dependencies.services,
+        check_limit=dependencies.check_limit,
+        defaults=(),
+    )
+    return replace(
+        declared, defaults=declared.needs_for([WORKER_IMAGE, RUNNER_POOL, *dependencies.defaults])
+    )
+
+
+def _duration(limit: timedelta) -> str:
+    seconds = int(limit.total_seconds())
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def _quoted(value: str) -> str:
+    """`value` as a TOML basic string: a quote, a backslash and every control character escaped,
+    so that it reads back as `value` whatever it holds."""
+    escaped = "".join(
+        "\\" + c if c in '"\\' else f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c
+        for c in value
+    )
+    return f'"{escaped}"'
+
+
+def set_text(lane: Lane) -> str:
+    """A lane file's dependencies as the text of a dependency set: what a project adopts as its
+    version 1 to run as the lane file runs it (`with_set(lane, set_record(set_text(lane)))`
+    is `lane`). Every name is written as a TOML string that reads back as it is."""
+
+    def strings(values: Iterable[str]) -> str:
+        return "[" + ", ".join(map(_quoted, values)) + "]"
+
+    lines = ["version = 1"]
+    extra = [n.text for n in lane.defaults if n.kind not in _UNNAMED]
+    lines.append(f"defaults = {strings(extra)}")
+    if lane.check_limit is not None:
+        lines.append(f'check-limit = "{_duration(lane.check_limit)}"')
+    for repository in lane.repositories.values():
+        lines += ["", "[[repositories]]", f"name = {_quoted(repository.name)}"]
+        if repository.workflow_files:
+            lines.append("workflow-files = true")
+        if repository.checks is not None:
+            lines.append(f"checks = {strings(repository.checks)}")
+    for section, names in (("secrets", lane.secrets), ("services", lane.services)):
+        for name in names:
+            lines += ["", f"[[{section}]]", f"name = {_quoted(name)}"]
+    return "\n".join(lines) + "\n"

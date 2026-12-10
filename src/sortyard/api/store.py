@@ -13,8 +13,11 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -28,6 +31,10 @@ Doc = dict[str, Any]
 
 #: The id pattern of common.schema.json#/$defs/id.
 ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+
+#: A control character (C0, DEL, C1): never part of any identifier, so a value carrying one is a
+#: malformed request (400), not a well-formed one the API cannot take (422).
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class ApiError(Exception):
@@ -81,6 +88,21 @@ def conflict(detail: str, reason_code: str) -> ApiError:
 
 def unprocessable(detail: str, reason_code: str = "invalid") -> ApiError:
     return ApiError(422, "Unprocessable Content", detail, reason_code)
+
+
+def is_id(value: object) -> bool:
+    """Whether `value` is an identifier: ID_PATTERN matched whole. The one place the API matches
+    ID_PATTERN (`$` alone also matches before a trailing newline, so re.match would pass "x\\n")."""
+    return isinstance(value, str) and re.fullmatch(ID_PATTERN, value) is not None
+
+
+def check_id(value: object, detail: str) -> None:
+    """Refuse `value` unless it is an identifier: a value carrying a control character (a
+    trailing newline, say) is malformed, 400; any other value outside the pattern, 422."""
+    if isinstance(value, str) and _CONTROL.search(value):
+        raise bad_request(detail)
+    if not is_id(value):
+        raise unprocessable(detail)
 
 
 def now() -> str:
@@ -149,7 +171,7 @@ class Page:
         if not 1 <= limit <= 500:
             raise bad_request("limit must be between 1 and 500")
         offset = 0
-        if query.get("cursor"):
+        if "cursor" in query:  # given empty (an operation that keeps blanks) is malformed
             try:
                 decoded = base64.urlsafe_b64decode(query["cursor"].encode()).decode()
                 kind, _, value = decoded.partition(":")
@@ -230,6 +252,129 @@ def exists(conn: Conn, table: str, workspace_id: str, oid: str) -> bool:
     return conn.execute(query.format(_table(table)), [workspace_id, oid]).fetchone() is not None
 
 
+#: The reserved principal a pre-run machine action (a service account, a sensor, grooming,
+#: housekeeping, the system itself) is on behalf of (SY-DEC-028 (4).2): one per workspace, the
+#: entry's own workspace naming which.
+SYSTEM_PRINCIPAL: Doc = {"kind": "system", "id": "system"}
+#: The reserved principal a human operator token acts for until the session cutover (build
+#: entry 8): an operator token names no principal, and the party is never left empty.
+LEGACY_OPERATOR: Doc = {"kind": "legacy_operator", "id": "legacy_operator"}
+
+
+class EmptyParty(ApiError):
+    """An audit or ledger write without both parties: refused before anything is written."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(500, "Internal Server Error", detail, "empty_party")
+
+
+@dataclass(frozen=True)
+class Parties:
+    """Who acted (``actor``: the acting identity, or the principal itself acting directly) and
+    for whom (``on_behalf_of``: the accountable human principal, the workspace's system
+    principal for a machine action, or the legacy operator for an operator token)."""
+
+    actor: Doc
+    on_behalf_of: Doc
+    acting_identity_id: str | None = None
+    #: The stage run a service account's action was taken on (SY-DEC-028 (4).1); None when no
+    #: run applies, and then the field is left out.
+    run_id: str | None = None
+
+    def fields(self) -> Doc:
+        both: Doc = {
+            "actor": self.actor,
+            "on_behalf_of": self.on_behalf_of,
+            "acting_identity_id": self.acting_identity_id,
+        }
+        return both if self.run_id is None else {**both, "run_id": self.run_id}
+
+
+def _filled(party: Any) -> bool:
+    return (
+        isinstance(party, Mapping)
+        and isinstance(party.get("kind"), str)
+        and bool(party.get("kind"))
+        and isinstance(party.get("id"), str)
+        and bool(party.get("id"))
+    )
+
+
+def parties(
+    conn: Conn,
+    workspace_id: str,
+    actor: Doc,
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+    run_id: str | None = None,
+) -> Parties:
+    """Both parties of a write by ``actor``; refused (`EmptyParty`) if either is empty.
+
+    ``on_behalf_of`` is derived when not given: an acting identity's principal, as stored; a
+    human principal (a signed-in session) itself; an operator token's `LEGACY_OPERATOR`; and
+    for an agent, a sensor or the system, the workspace's `SYSTEM_PRINCIPAL`."""
+    if not _filled(actor):
+        raise EmptyParty(f"an audit write names no actor: {actor!r}")
+    if actor["kind"] == "identity":
+        acting_identity_id = actor["id"]
+    if on_behalf_of is None:
+        on_behalf_of = _on_behalf_of(conn, workspace_id, actor)
+    if not _filled(on_behalf_of):
+        raise EmptyParty(f"an audit write by {actor!r} names no principal it acts for")
+    return Parties(dict(actor), dict(on_behalf_of), acting_identity_id, run_id)
+
+
+#: The authenticated caller of the request being answered: its actor, the principal it is on
+#: behalf of, and whether it authenticated with a break-glass operator token (SY-DEC-028 (4).3),
+#: read from how it authenticated (its token type), never inferred from its id.
+_CALLER: ContextVar[tuple[Doc, Doc, bool] | None] = ContextVar("sortyard_caller", default=None)
+
+
+@contextmanager
+def caller(actor: Doc, on_behalf_of: Doc, break_glass: bool = False) -> Iterator[None]:
+    """Within this block, a write by ``actor`` (the request's authenticated caller) is on
+    behalf of ``on_behalf_of``, as the caller's credential established it; ``break_glass`` flags
+    every AuditLog entry and ledger Event of the action when the caller is a break-glass operator
+    token (SY-DEC-028 (4).3)."""
+    token = _CALLER.set((dict(actor), dict(on_behalf_of), break_glass))
+    try:
+        yield
+    finally:
+        _CALLER.reset(token)
+
+
+def _break_glass(actor: Doc) -> bool:
+    """Whether the action ``actor`` is taking is through a break-glass operator token: true only
+    when the request's authenticated caller is that actor and authenticated break-glass."""
+    known = _CALLER.get()
+    return known is not None and known[0] == actor and known[2]
+
+
+def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
+    kind, oid = actor["kind"], actor["id"]
+    known = _CALLER.get()
+    if known is not None and known[0] == actor:
+        return dict(known[1])
+    if kind == "identity":
+        row = conn.execute(
+            "SELECT principal_id FROM sortyard.acting_identity WHERE workspace_id = %s AND id = %s",
+            [workspace_id, oid],
+        ).fetchone()
+        return {"kind": "principal", "id": "" if row is None else row[0]}
+    if kind == "operator":
+        # Outside a request (sign-in, invites: `sortyard.principals`), an operator actor is a
+        # person of this workspace; any other operator id is a legacy operator account.
+        row = conn.execute(
+            "SELECT p.kind FROM sortyard.principal AS p JOIN sortyard.workspace_member AS m"
+            " ON m.principal_id = p.id WHERE m.workspace_id = %s AND p.id = %s",
+            [workspace_id, oid],
+        ).fetchone()
+        if row is not None and row[0] == "human":
+            return {"kind": "principal", "id": oid}
+        return dict(LEGACY_OPERATOR)
+    return dict(SYSTEM_PRINCIPAL)
+
+
 def append_event(
     conn: Conn,
     workspace_id: str,
@@ -242,16 +387,24 @@ def append_event(
     after: str | None = None,
     facts: Doc | None = None,
     refs: Sequence[str] = (),
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
-    """Append one ledger Event; returns it with its assigned ``seq``."""
+    """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
+    (`parties`), and is refused, unwritten, without them."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
+    all_facts = dict(facts or {})
+    if _break_glass(actor):
+        all_facts["break_glass"] = True
     event: Doc = {
         "id": new_id("evt"),
         "workspace_id": workspace_id,
         "ts": now(),
-        "actor": actor,
+        **both.fields(),
         "object": {"kind": kind, "id": oid},
         "transition": {"name": transition, "from": before, "to": after},
-        "facts": facts or {},
+        "facts": all_facts,
         "refs": list(refs),
     }
     row = conn.execute("SELECT sortyard.append_event(%s)", [Jsonb(event)]).fetchone()
@@ -270,18 +423,28 @@ def audit(
     after: Doc | None,
     reason: str | None = None,
     channel: str = "api",
+    *,
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
+    """Write one AuditLog entry. It carries both parties (`parties`): with either empty it is
+    refused and nothing is written. ``run_id`` names the stage run a service account acted on
+    (SY-DEC-028 (4).1)."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
     entry: Doc = {
         "id": new_id("audit"),
         "workspace_id": workspace_id,
         "ts": now(),
-        "actor": actor,
+        **both.fields(),
         "channel": channel,
         "action": action,
         "object": {"kind": kind, "id": oid},
         "before": before,
         "after": after,
     }
+    if _break_glass(actor):
+        entry["break_glass"] = True
     if reason:
         entry["reason"] = reason
     insert(conn, "audit_log", entry)
@@ -303,9 +466,29 @@ def record(
     facts: Doc | None = None,
     refs: Sequence[str] = (),
     channel: str = "api",
+    on_behalf_of: Doc | None = None,
+    acting_identity_id: str | None = None,
+    run_id: str | None = None,
 ) -> Doc:
-    """A mutation's paper trail: the AuditLog entry and the ledger Event. Returns the Event."""
-    entry = audit(conn, workspace_id, actor, action, kind, oid, before, after, reason, channel)
+    """A mutation's paper trail: the AuditLog entry and the ledger Event, both with the same
+    two parties (and the stage run a service account acted on, ``run_id``). Returns the
+    Event."""
+    both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
+    entry = audit(
+        conn,
+        workspace_id,
+        actor,
+        action,
+        kind,
+        oid,
+        before,
+        after,
+        reason,
+        channel,
+        on_behalf_of=both.on_behalf_of,
+        acting_identity_id=both.acting_identity_id,
+        run_id=both.run_id,
+    )
     return append_event(
         conn,
         workspace_id,
@@ -317,7 +500,16 @@ def record(
         after=_state(after),
         facts=facts,
         refs=[f"audit-log:{entry['id']}", *refs],
+        on_behalf_of=both.on_behalf_of,
+        acting_identity_id=both.acting_identity_id,
+        run_id=both.run_id,
     )
+
+
+def audit_read(conn: Conn, workspace_id: str, actor: Doc, kind: str, oid: str) -> Doc:
+    """A read of a protected resource: one AuditLog entry, action ``read``, naming the resource
+    and both parties, and none of its content."""
+    return audit(conn, workspace_id, actor, "read", kind, oid, None, None)
 
 
 def _state(doc: Doc | None) -> str | None:

@@ -1,11 +1,17 @@
-// The API token lives in sessionStorage only: never a URL, localStorage or a log.
+// A person signed in through the identity provider holds the session as an HttpOnly cookie the
+// console never sees (sortyard.api.signin). A break-glass API token lives in sessionStorage only:
+// never a URL, localStorage or a log.
 export const TOKEN_KEY = "sortyard.token";
+// Sent on every request: the API refuses a write authenticated by the session cookie without it
+// (a cross-site form cannot set it).
+export const CONSOLE_HEADER = "X-Sortyard-Console";
 export const PROJECT_KEY = "sortyard.project";
 export const THEME_KEY = "sortyard.theme";
 
 export interface Session {
   workspace_id: string;
   role: string;
+  actor?: { kind: string; id: string };
   project_id: string | null;
   expires_at: string;
 }
@@ -52,22 +58,42 @@ export function setToken(token: string): void {
 export function clearSession(): void {
   sessionEpoch++;
   sessionStorage.removeItem(TOKEN_KEY);
+  sessionPrincipal = null;
 }
 
-/** GET an API path with the bearer token; a 401 clears the session and throws Unauthorized. */
-export const apiGet = <T>(path: string, token: string | null = getToken()): Promise<T> =>
-  apiRequest<T>("GET", path, undefined, token);
+// Whose cookie session this tab checked (GET /v1/session's actor id), sent in the console
+// header: the API refuses a request whose cookie now holds someone else's session (another tab
+// signed out and in as another person), and any write before the check ("1").
+let sessionPrincipal: string | null = null;
+export function setSessionPrincipal(id: string | null): void {
+  sessionPrincipal = id;
+}
+const consoleHeader = (): string => sessionPrincipal ?? "1";
+
+/** GET an API path with the bearer token (or the session cookie when there is none); a 401
+ * clears the session and throws Unauthorized. A `probe` (the startup check of the cookie) throws
+ * Unauthorized on a 401 but signs nothing out: no session yet is not a session lost. */
+export const apiGet = <T>(path: string, token: string | null = getToken(), probe = false): Promise<T> =>
+  apiRequest<T>("GET", path, undefined, token, probe);
 
 /** PUT, POST, PATCH or DELETE a JSON body, under the same rules as apiGet. */
 export const apiSend = <T>(method: "PUT" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> =>
   apiRequest<T>(method, path, body, getToken());
 
-async function apiRequest<T>(method: string, path: string, body: unknown, token: string | null): Promise<T> {
+async function apiRequest<T>(
+  method: string,
+  path: string,
+  body: unknown,
+  token: string | null,
+  probe = false,
+): Promise<T> {
   const epoch = sessionEpoch;
   // A request that never answers ends as a network error (unavailable), not a hang.
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
-  const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" };
+  const headers: Record<string, string> = { Accept: "application/json", [CONSOLE_HEADER]: consoleHeader() };
+  // No token: the session cookie (same origin) authenticates, sent by the browser itself.
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   try {
     const res = await fetch(path, {
@@ -75,16 +101,18 @@ async function apiRequest<T>(method: string, path: string, body: unknown, token:
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: ctl.signal,
+      credentials: "same-origin",
     });
-    return await settle<T>(res, epoch, token);
+    return await settle<T>(res, epoch, token, probe);
   } finally {
     // The deadline covers the body too: it is cleared only once the body has been read.
     clearTimeout(timer);
   }
 }
 
-async function settle<T>(res: Response, epoch: number, token: string | null): Promise<T> {
+async function settle<T>(res: Response, epoch: number, token: string | null, probe = false): Promise<T> {
   if (res.status === 401) {
+    if (probe) throw new Unauthorized("401");
     // Only clear if no sign-in or sign-out happened since the request was issued: a late
     // 401 from a previous session must not erase a newer one, even with the same token.
     if (sessionEpoch === epoch && getToken() === token) {
@@ -111,8 +139,90 @@ async function settle<T>(res: Response, epoch: number, token: string | null): Pr
   return (await res.json()) as T;
 }
 
-export const fetchSession = (token: string): Promise<Session> =>
-  apiGet<Session>("/v1/session", token);
+export const fetchSession = (token: string | null, probe = false): Promise<Session> =>
+  apiGet<Session>("/v1/session", token, probe);
+
+/** Whether this installation signs people in through an identity provider, and its name. */
+export interface SignInInfo {
+  enabled: boolean;
+  label: string | null;
+}
+
+export async function fetchSignInInfo(): Promise<SignInInfo> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch("/v1/auth", { headers: { Accept: "application/json" }, signal: ctl.signal });
+    if (!res.ok) return { enabled: false, label: null };
+    const body = (await res.json()) as Partial<SignInInfo>;
+    return { enabled: body.enabled === true, label: typeof body.label === "string" ? body.label : null };
+  } catch {
+    return { enabled: false, label: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** End the identity-provider session (the API revokes it and clears its cookie). True only
+ * when the API confirmed it: otherwise the session may still be live, and the console says so. */
+export async function endCookieSession(): Promise<boolean> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch("/v1/auth/sign-out", {
+      method: "POST",
+      headers: { [CONSOLE_HEADER]: consoleHeader() },
+      credentials: "same-origin",
+      signal: ctl.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// What the API's sign-in callback reports, as a fixed word (sortyard.api.signin), in words.
+const SIGN_IN_ERRORS: Record<string, string> = {
+  second_factor_missing:
+    "That sign-in did not use a second factor. Turn on 2-Step Verification for your account and sign in again.",
+  second_factor_insufficient:
+    "That sign-in did not use a second factor. Turn on 2-Step Verification for your account and sign in again.",
+  not_a_member: "You signed in, but that account is not a member of this workspace. Ask an owner for an invite.",
+  owner_pending: "This workspace is waiting for its owner to sign in with a different account.",
+  claim_mismatch: "That claim code was declared for a different account.",
+  claim_invalid: "That claim code is not valid here.",
+  claim_used: "That claim code has already been used.",
+  claim_expired: "That owner claim has expired. Ask the operator to declare the owner again.",
+  claim_spent: "That owner claim was tried too many times. Ask the operator to declare the owner again.",
+  owner_exists: "This workspace already has an owner. Ask an owner for an invite.",
+  expired: "The sign-in took too long. Try again.",
+  other_browser: "The sign-in was finished in a different browser than it began in. Try again.",
+  unknown_sign_in: "That sign-in was already used or is unknown. Try again.",
+  issuer_refused: "The identity provider did not complete the sign-in.",
+  issuer_unavailable: "The identity provider could not be reached. Try again.",
+  sign_in_off: "Sign-in with an identity provider is not configured on this installation.",
+};
+
+export function signInErrorText(code: string): string {
+  return SIGN_IN_ERRORS[code] ?? `The sign-in was refused (${code}). Try again.`;
+}
+
+/** The sign-in error the callback put in the address, in words (read only; `clearSignInError`
+ * removes it, so a reload does not show it again). */
+export function readSignInError(): string | null {
+  const code = new URL(window.location.href).searchParams.get("sign_in_error");
+  if (code === null) return null;
+  return signInErrorText(/^[a-z][a-z0-9_]{0,47}$/.test(code) ? code : "refused");
+}
+
+export function clearSignInError(): void {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("sign_in_error")) return;
+  url.searchParams.delete("sign_in_error");
+  window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+}
 
 export async function fetchProjects(workspaceId: string): Promise<ItemProject[]> {
   const body = await apiGet<{ items: ItemProject[] }>(

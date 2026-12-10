@@ -6,8 +6,11 @@ it to refuse, naming the state. The shipped table itself is held to HARNESS-V3 s
 
 from __future__ import annotations
 
+import asyncio
+import pathlib
 import re
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -24,11 +27,15 @@ from sortyard.kernel.states import (
     to_record,
     with_checking_limit,
 )
+from tests.old_tables import old_table
+from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, until
 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
 SECTION_3_1 = {
     "admitted": "scheduler",
-    "preflight": "capability-checker",
+    # The planning stage replaced preflight (G3, I116's stage, plan P9): the item's needs and
+    # prerequisites are resolved before it takes a slot.
+    "planning": "dependency-planner",
     "building": "executor",
     "checking": "ci-adapter",
     "reviewing": "reviewer",
@@ -43,6 +50,16 @@ SECTION_3_1 = {
     # Not a section 3.1 state: the terminal state of an item the kernel stopped driving
     # (SY-V3-ITEM-WITHDRAW).
     "withdrawn": None,
+}
+# The one-pass workflow's own stays (SY-DEC-043): a fix of a red check before the review, the
+# checks after the fix, and the wait on a need after it. Not section 3.1 states.
+ONE_PASS = {
+    "fixing-checks": "executor",
+    "checking-after-fix": "ci-adapter",
+    "waiting-after-fix": "need",
+    "waiting-on-ci": "need",
+    "waiting-on-base": "need",
+    "waiting-on-base-after-fix": "need",
 }
 
 
@@ -87,11 +104,8 @@ def test_loading_fails_for_a_state_without_owner_limit_default_or_reason(
         ("limit", '"0m"', "not a duration"),
         ("limit", '"99999999999d"', "not a duration"),
         ("limit", '"99999d"', "longer than ten years"),
-        (
-            "limit",
-            '{ by = "repeat-finding", low = "1h" }',
-            "needs a default that moves the item on",
-        ),
+        # No limit counts rounds (SY-DEC-034): the repeat-finding limit is not read any more.
+        ("limit", '{ by = "repeat-finding", rounds = 6, low = "1h" }', "no limit counts rounds"),
         ("limit", '"none"', "only a queue state"),
         ("limit", '"same-pass"', "only a decision state"),
         ("limit", '{ by = "risk-tier" }', "a limit table is"),
@@ -155,7 +169,7 @@ next = { rebuild = "building", escalate = "decision" }
         load(shipped_text() + second)
 
     with pytest.raises(StateTableError, match="exactly one state must be initial"):
-        load(without(shipped_text(), "admitted", "initial"))
+        load(without(shipped_text(), "planning", "initial"))
     answer = '{ answer = "resume", reverse = "%s", on-repeat = "%s" }'
     with pytest.raises(StateTableError, match="a default answer needs"):
         load(replaced(shipped_text(), "decision", "default", answer % ("", "wait")))
@@ -183,9 +197,9 @@ next = { rescued = "building" }
 def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state() -> None:
     """The shipped table declares every section 3.1 state and no blocked state."""
     table = shipped()
-    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1
+    assert {name: state.owner for name, state in table.states.items()} == SECTION_3_1 | ONE_PASS
     assert "blocked" not in {name.lower() for name in table.states}
-    assert table.initial == "admitted"
+    assert table.initial == "planning"
     terminal = {name: state.lifecycle for name, state in table.states.items() if state.terminal}
     # Two ways to end, and only one of them is a merged change.
     assert terminal == {"merged": "merged", "withdrawn": None}
@@ -217,7 +231,8 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert limit("checking") == timedelta(minutes=10)
     assert limit("reviewing") == timedelta(minutes=30)
     assert limit("merging") == timedelta(minutes=30)
-    assert default("preflight") == ("to", "waiting", 0)
+    assert default("planning") == ("to", "waiting", 0)
+    assert limit("planning") == timedelta(minutes=10)
     assert default("building") == ("retry", "decision", 1)
     assert default("checking") == ("retry", "decision", 1)
     # Dispatch the reviewer again, twice; then a decision, not a redispatch for ever.
@@ -230,9 +245,11 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert default("waiting") == ("to", "decision", 0)
     building, fixing, waiting = (table.state(n).limit for n in ("building", "fixing", "waiting"))
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
-    assert fixing is not None and fixing.kind == "repeat-finding"
-    assert fixing.rounds == 6 and "more than 6 findings" in fixing.text  # the round budget
-    assert set(fixing.by_tier) == {"low", "medium", "high"}  # bounded by time as well
+    # No round, repeat or no-change count (SY-DEC-034, intent I102): fixing is bounded by time,
+    # and the fixer ends the loop itself with stuck, which goes to the decision.
+    assert fixing is not None and fixing.kind == "by-risk-tier" and fixing.rounds == 0
+    assert set(fixing.by_tier) == {"low", "medium", "high"}
+    assert table.state("fixing").next["stuck"] == "decision"
     assert waiting is not None and waiting.kind == "by-need"
 
     # The decision state answers in the same pass, and its own default says how to reverse it.
@@ -258,26 +275,39 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 6
-    assert [state.kind for state in table.states.values()] == [
-        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
-        *["terminal", "terminal"],
-    ]
+    assert table.version == 9
+    kinds = {name: state.kind for name, state in table.states.items()}
+    assert kinds == {
+        **dict.fromkeys(["admitted"], "queue"),
+        **dict.fromkeys(
+            ["planning", "building", "checking", "checking-after-fix", "reviewing", "fixing"],
+            "work",
+        ),
+        **dict.fromkeys(["fixing-checks", "merging"], "work"),
+        **dict.fromkeys(["waiting", "waiting-on-ci", "waiting-after-fix", "escalated"], "need"),
+        **dict.fromkeys(["waiting-on-base", "waiting-on-base-after-fix"], "need"),
+        "decision": "decision",
+        **dict.fromkeys(["merged", "withdrawn"], "terminal"),
+    }
 
 
-def test_a_round_budget_is_a_whole_number_on_a_repeat_finding_limit_only() -> None:
-    fixing = '{ by = "repeat-finding", rounds = %s, low = "30m", medium = "1h", high = "2h" }'
-    for bad in ('"6"', "-1", "true", "2.5"):
-        with pytest.raises(StateTableError, match="state 'fixing': limit rounds must be"):
-            load(replaced(shipped_text(), "fixing", "limit", fixing % bad))
-    unbudgeted = load(replaced(shipped_text(), "fixing", "limit", fixing % 0)).state("fixing")
-    assert unbudgeted.limit is not None and unbudgeted.limit.rounds == 0
-    assert "findings" not in unbudgeted.limit.text
-    risk = '{ by = "risk-tier", rounds = 6, low = "30m" }'
-    with pytest.raises(StateTableError, match="not a duration"):
-        load(replaced(shipped_text(), "building", "limit", risk))
-    # A record made before the budget existed (an item in flight) reads back with none.
-    record = to_record(shipped())
+def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_none() -> None:
+    """A table before version 7 had fixing's repeat-finding limit, with a round budget. The
+    loader reads no such limit any more (SY-DEC-034); an item started on one carries its table
+    as a record, which reads it back as it was, and one recorded before the budget existed
+    reads back with none."""
+    fixing = '{ by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }'
+    for version in (6, 7):
+        v8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
+        old = v8.replace("version = 8", f"version = {version}")
+        assert f"version = {version}" in old
+        with pytest.raises(StateTableError, match=r"state .fixing.: .*no limit counts rounds"):
+            load(replaced(old, "fixing", "limit", fixing))
+    v6 = (pathlib.Path(__file__).parent / "item_states_v6.toml").read_text()
+    record = to_record(old_table(v6))
+    limit = from_record(record).state("fixing").limit
+    assert limit is not None and (limit.kind, limit.rounds) == ("repeat-finding", 6)
+    assert "more than 6 findings" in limit.text
     del record["states"]["fixing"]["limit"]["rounds"]
     limit = from_record(record).state("fixing").limit
     assert limit is not None and limit.rounds == 0
@@ -342,7 +372,11 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
     table = shipped()
     assert dispatched_without_bound(table) == []
     waits = [n for n, s in table.states.items() if s.default and s.default.kind == "redispatch"]
-    assert waits == []  # escalated, the last, ends at its limit since version 3
+    # escalated ends at its limit since version 3. The base-green waits (sy-red-on-base) are
+    # waits on a named need that the base going green ends: a red base is not the change's
+    # fault, so their limit dispatches the need owner again rather than ask a person.
+    assert waits == ["waiting-on-base", "waiting-on-base-after-fix"]
+    assert all(table.states[n].owner == "need" for n in waits)
     for state in table.states.values():
         if state.default is not None and state.default.kind == "retry":
             assert state.default.retries >= 1 and state.default.to != state.name, state.name
@@ -398,3 +432,53 @@ def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refuse
     for bad in ("soon", "0m", "10", "-5m", 30, "30m\n"):
         with pytest.raises(CapabilityError, match="check-limit"):
             _lane(bad)
+
+
+def test_a_twentieth_fix_round_on_the_same_finding_is_dispatched_like_the_first() -> None:
+    """SY-DEC-034 (owner intent I102): nothing counts fix rounds. The checks fail with the same
+    finding twenty times; each red goes to a fix, dispatched as the first was (no decision, no
+    limit passed), and the item merges once they pass."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: test"}}
+    fakes = Fakes(script={"checking": [red] * 20})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    fixes = fakes.calls_for("fixing")
+    assert len(fixes) == 20 and fakes.questions == []
+    shape = {(c["cause"], c["action"], c["detail"]["finding"]) for c in fixes}
+    assert shape == {("outcome", None, "checks failed: test")}
+    assert len(fixes[19]["history"]) == 20  # the build and nineteen fixes: it sees each
+
+
+def test_checkings_time_limit_and_an_unanswered_escalations_limit_still_apply() -> None:
+    """Time limits on hung work are not round caps and stay (SY-DEC-034): checks that never
+    report pass checking's 10 minutes, and a fixer's stuck, escalated to a person, waits on
+    escalated's 24 hours, whose default takes it to the decision unanswered."""
+    stuck = {"outcome": "stuck", "detail": {"head": "a" * 40, "reason": "needs a spec change"}}
+    red = {"outcome": "red", "detail": {"finding": "F-1"}}
+    fakes = Fakes(script={"checking": [SILENT, SILENT, red], "fixing": [stuck]})
+    fakes.decisions = [None, {"answer": "withdraw", "reverse": "Admit it again."}]
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            one_timer(await k.idle_in(identifier, "checking"), timedelta(minutes=10))
+            await k.clock.advance(timedelta(minutes=10))
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("checking")),
+                lambda calls: len(calls) == 3,  # the limit's status read, then the rerun
+                "the checks rerun",
+            )
+            escalated = await k.idle_in(identifier, "escalated")
+            one_timer(escalated, timedelta(hours=24))
+            await k.clock.advance(timedelta(hours=24))
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "withdrawn"
+    assert decided(fakes) == [
+        ("fixing", "outcome", "escalate", "escalation"),
+        ("escalated", "limit", "withdraw", "policy"),
+    ]
