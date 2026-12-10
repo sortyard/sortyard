@@ -35,6 +35,7 @@ from sortyard.engine import Engine
 from sortyard.kernel import preflight
 from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
+from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
 from sortyard.lane.github import GitHubError, branch_of
@@ -239,6 +240,65 @@ def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
             assert merged["detail"]["reviewed"] == fix_head
             (pull,) = w.repo.pulls
             assert pull.merged and pull.merges == 1
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    "fixed_after_review", [False, True], ids=["approved", "fixed-after-review"]
+)
+def test_person_owned_merge_observes_the_externally_merged_checked_head(
+    tmp_path: pathlib.Path,
+    fixed_after_review: bool,
+) -> None:
+    merging = """[states.merging]
+owner = "person"
+limit = { by = "need", otherwise = "24h" }
+default = { to = "decision", action = "unanswered" }
+reason = "person-must-answer"
+next = { merged = "merged" }"""
+    text = shipped().text
+    begin = text.index("[states.merging]")
+    end = text.index("\n\n", begin)
+    adopted = text[:begin] + merging + text[end:]
+    actions = (
+        {"build": "commit:feature.txt", "fix": "commit:fix.txt"} if fixed_after_review else None
+    )
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=adopted, actions=actions) as w:
+            assert w.admit("MANUAL", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states()["MANUAL"] == "merging", "manual hold")
+                assert stays(w)["MANUAL"]["owner"] == "person"
+                (pull,) = w.repo.pulls
+                await service.run_pass()
+                assert pull.open and not pull.merged
+                assert not w.fake.seen("pulls/merge") and not w.fake.seen("pulls/update")
+                pull.open = False
+                pull.merged = True  # the fake provider observes the operator's GitHub merge
+                pull.merge_sha = w.fake.commit(w.repo, [w.repo.refs["refs/heads/main"]])
+                await service.run_pass()
+                await drive(w, service, lambda: all_merged(w, 1), "observed external merge")
+                await service.run_pass()
+            finally:
+                await service.kill()
+            assert not w.fake.seen("pulls/merge") and not w.fake.seen("pulls/update")
+            runs = w.api.ws("GET", "/items/MANUAL/runs", "viewer").body["items"]
+            (merged,) = [run for run in runs if run["state"] == "merged"]
+            assert merged["detail"] == {
+                "head": pull.head,
+                "pull": pull.number,
+                "sha": pull.merge_sha,
+                "source": "external",
+            }
+            assert len(w.fake.seen("pulls/create")) == 1
+            assert [brief["mode"] for brief in w.ran] == (
+                ["build", "review", "fix"] if fixed_after_review else ["build", "review"]
+            )
+            assert stays(w) == {}
 
     asyncio.run(scenario())
 

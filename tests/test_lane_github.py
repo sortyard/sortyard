@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,10 +42,12 @@ from sortyard.lane.github import (
     GitHubError,
     HttpGitHub,
     MergeAdapter,
+    Pull,
     RepositoryProbe,
     Target,
     Token,
     branch_of,
+    observe_external_merge,
 )
 from sortyard.services import check_output
 from sortyard.services.check_output import (
@@ -70,6 +73,67 @@ REPO = "walwarden/app"
 ITEM = "ITEM-1"
 BRANCH = "sortyard/ITEM-1"
 DIGEST = "sha256:" + "c3" * 32
+
+
+@pytest.mark.parametrize(
+    ("checked_changes", "pull_changes"),
+    [
+        ({}, {}),
+        ({"pull": None}, {}),
+        ({"checks": ["wrong-check"]}, {}),
+        ({"head": "f" * 40}, {}),
+        ({}, {"merged": False}),
+        ({}, {"open": True}),
+        ({}, {"number": 16}),
+        ({}, {"base": "main"}),
+        ({}, {"base_repository": "walwarden/other"}),
+        ({}, {"head_ref": "another-branch"}),
+        ({}, {"head_repository": "walwarden/fork"}),
+        ({}, {"head": "f" * 40}),
+        ({}, {"merge_sha": None}),
+        ({}, {"merge_sha": "not-a-commit"}),
+    ],
+)
+def test_external_merge_only_acknowledges_the_exact_green_pull(
+    checked_changes: dict[str, Any], pull_changes: dict[str, Any]
+) -> None:
+    head, commit, number = "a" * 40, "b" * 40, 15
+    target = Target(REPO, "release/staging", checks=("check",))
+    checked = {"head": head, "pull": number, "checks": ["check"], **checked_changes}
+    pull = Pull(
+        number=number,
+        head=head,
+        base=target.base,
+        open=False,
+        merged=True,
+        mergeable=None,
+        mergeable_state="unknown",
+        merge_sha=commit,
+        head_ref=BRANCH,
+        head_repository=REPO,
+        base_repository=REPO,
+    )
+    github = Mock(spec_set=("token", "pull"))
+    github.pull.return_value = replace(pull, **pull_changes)
+
+    result = observe_external_merge(github, target, BRANCH, head, checked)
+
+    if checked_changes:
+        assert result is None
+        github.token.assert_not_called()
+        return
+    github.token.assert_called_once_with(REPO, {"pull_requests": "read"})
+    github.pull.assert_called_once_with(github.token.return_value, REPO, number)
+    assert result == (
+        None
+        if pull_changes
+        else {
+            "outcome": "merged",
+            "detail": {"head": head, "pull": number, "sha": commit, "source": "external"},
+        }
+    )
+
+
 LANE = load(
     f"""
 version = 1

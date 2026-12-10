@@ -319,6 +319,12 @@ service account, and a Role in the worker namespace that grants what the worker 
 calls and nothing else. The API then mounts the lane files too and admits items
 (`POST /v1/workspaces/{id}/items`).
 
+When a project state table makes `merging` person-owned, the observer waits for GitHub to
+confirm that someone merged the pull request. It acknowledges only the recorded green check's
+pull request and head, with the admitted repository and base and the item's worker branch still
+matching. This look requests pull-request read access and records the merge commit on the item's
+terminal run.
+
 What it runs on is values, mounted as files (`charts/sortyard/values.yaml`, `kernel.*`): the
 lane capability files (`kernel.lanes`, format `src/sortyard/kernel/lane_example.toml`), the
 decision policy (`kernel.decisionPolicy`) and how workers run (`kernel.worker`: the agent

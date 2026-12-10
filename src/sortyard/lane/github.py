@@ -64,6 +64,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import (
     BASE_LOG,
+    HEAD,
     LIMIT_STATUS,
     OUTPUT_UNAVAILABLE,
     RED_ON_BASE,
@@ -171,6 +172,9 @@ class Pull:
     mergeable_state: str
     merge_sha: str | None
     closed: int = 0  # set by `find_pull`: the branch's pull requests closed unmerged
+    head_ref: str | None = None
+    head_repository: str | None = None
+    base_repository: str | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +295,9 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
         mergeable=raw.get("mergeable"),
         mergeable_state=str(raw.get("mergeable_state") or "unknown"),
         merge_sha=raw.get("merge_commit_sha"),
+        head_ref=raw["head"].get("ref"),
+        head_repository=(raw["head"].get("repo") or {}).get("full_name"),
+        base_repository=(raw["base"].get("repo") or {}).get("full_name"),
     )
 
 
@@ -955,6 +962,39 @@ class CiAdapter(_Adapter):
             OUTPUT_UNAVAILABLE,
             {**red, "cause": OUTPUT_UNAVAILABLE, "fault": "pipeline", "reason": why},
         )
+
+
+def observe_external_merge(
+    port: GitHub, target: Target, branch: str, head: str, checked: Mapping[str, Any]
+) -> Payload | None:
+    """Read the exact pull request accepted by CI, using only a pull-request read token."""
+    number, checks = checked.get("pull"), checked.get("checks")
+    if (
+        checked.get("head") != head
+        or type(number) is not int
+        or number <= 0
+        or not isinstance(checks, list)
+        or not all(name in checks for name in target.checks or ())
+    ):
+        return None
+    token = port.token(target.repository, {"pull_requests": "read"})
+    pull = port.pull(token, target.repository, number)
+    if (
+        not pull.merged
+        or pull.open
+        or pull.number != number
+        or pull.base != target.base
+        or pull.base_repository != target.repository
+        or pull.head_ref != branch
+        or pull.head_repository != target.repository
+        or pull.head != head
+        or not isinstance(pull.merge_sha, str)
+        or not HEAD.fullmatch(pull.merge_sha)
+    ):
+        return None
+    return Observation(
+        "merged", {"pull": number, "head": head, "sha": pull.merge_sha, "source": "external"}
+    ).reply()
 
 
 class MergeAdapter(_Adapter):
