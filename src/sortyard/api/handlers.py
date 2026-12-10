@@ -41,8 +41,10 @@ from sortyard.kernel.item import (
     INPUT_SIGNAL,
     ITEM_WORKFLOW,
     NEED,
+    NEW_HEAD,
     NO_PROGRESS,
     PERSON_OWNER,
+    RECHECK,
     workflow_id,
 )
 from sortyard.kernel.preflight import CAPACITY_NEED
@@ -3028,6 +3030,8 @@ def request_item_change(req: Request) -> Reply:
         )
     request_id = store.new_id("req")
     request: Doc = {"id": request_id, "answer": answer, "reason": reason}
+    if answer == RECHECK:  # held to a new head since the last failed check (the workflow reads
+        request[NEW_HEAD] = True  # the mark, so a recheck recorded before it replays as it ran)
     reply: Doc = {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason}
     row = _asked_row(req, item_id)
     offered_by = item_answers(row["table_record"])
