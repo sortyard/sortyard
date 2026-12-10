@@ -8,7 +8,9 @@ item's project and base branch if it names any (`projects`, `bases`), and declar
 repository and every need, every blocked_by link resolves to an item of the same tenant, and
 the risk tier is one the state table has limits for. A spec carrying `runner: "platform"` also
 names its cases (a `cases` entry beginning `CASE`) and states what it will not do (a `cases`
-entry containing `OUT OF SCOPE`); a spec with any other runner, or none, is not asked to.
+entry containing `OUT OF SCOPE`); a spec with any other runner, or none, is not asked to. A
+`runner: "platform"` spec whose `holds` names a doctrine rule R1-R10 is refused (needs-local-agent):
+until the design workflow ships, such risky work is built by a local agent, not the queue.
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
@@ -312,6 +314,36 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+#: A doctrine rule token, R1 through R10 (RUNNER-DOCTRINE), as a spec's `holds` names it.
+_DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9])R(?:10|[1-9])(?![0-9])")
+
+NEEDS_LOCAL_AGENT = (
+    "needs-local-agent: a platform item that holds a doctrine rule (R1-R10) must be built by a"
+    " local agent until the design workflow ships"
+)
+
+
+def held_rules(holds: Any) -> list[str]:
+    """The doctrine rules (R1-R10) a spec's `holds` names: a string ("R2", "R2, R4", a leading
+    `Holds: R2, R4` line) or a list of them. Anything else, "none" or no value names none."""
+    values = [holds] if isinstance(holds, str) else holds if isinstance(holds, list) else []
+    found: list[str] = []
+    for value in values:
+        if isinstance(value, str):
+            found += [rule for rule in _DOCTRINE_RULE.findall(value) if rule not in found]
+    return found
+
+
+def routing_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """needs-local-agent when a `runner: "platform"` spec holds a doctrine rule: the declared
+    hold (which RUNNER-DOCTRINE mandates for credential, evidence, chart and RBAC work) is the
+    sound signal of risky work at admission. A spec with any other runner gives none: local
+    agents are expected to hold rules. When sy-workflow-design ships this routes into it."""
+    if spec.get("runner") != PLATFORM_RUNNER or not held_rules(spec.get("holds")):
+        return []
+    return [NEEDS_LOCAL_AGENT]
+
+
 def check(
     conn: Conn,
     lanes: Mapping[str, Lane],
@@ -337,6 +369,7 @@ def check(
     reasons.extend(spec_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
+    reasons.extend(routing_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")

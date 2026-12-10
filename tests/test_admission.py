@@ -1090,3 +1090,74 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
             assert admission.consistency_reasons({"runner": "platform", "cases": BOUNDED}) == []
 
     asyncio.run(scenario())
+
+
+NEEDS_LOCAL_AGENT = (
+    "needs-local-agent: a platform item that holds a doctrine rule (R1-R10) must be built by a"
+    " local agent until the design workflow ships"
+)
+
+
+@requires_postgres
+def test_admission_refuses_a_platform_spec_that_holds_a_doctrine_rule() -> None:
+    """admission refuses a runner:platform spec whose holds names an R1-R10 rule with reason
+    needs-local-agent and writes no row, admits a platform spec that holds no rule, and never
+    refuses a non-platform spec for holding a rule
+
+    A caller files items over POST /items."""
+
+    async def scenario() -> None:
+        async with admitting() as (api, engine):
+            before = rows(api)
+            platform = {**SPEC, "runner": "platform", "cases": BOUNDED}
+            for holds in ("R2", ["R2", "R4"], "Holds: R2, R4", "R10", ["none", "R1"]):
+                reply = api.ws(
+                    "POST", "/items", "operator", body(spec={**platform, "holds": holds})
+                )
+                assert reply.status == 422, holds
+                assert reply.body["reasons"] == [NEEDS_LOCAL_AGENT], holds
+            # Refused: no item, item_spec or item_link row, and no workflow.
+            assert rows(api) == before and await unknown(engine, "ITEM-1")
+            # A platform spec that holds no rule admits.
+            free: tuple[Any, ...] = (None, "", [], "none", "Holds: none", "R11", ["X9"])
+            for n, none in enumerate(free):
+                spec = dict(platform) if none is None else {**platform, "holds": none}
+                reply = api.ws("POST", "/items", "operator", body(f"FREE-{n}", spec=spec))
+                assert reply.status == 201, (none, reply.body)
+            # Any other runner, or none, is never refused for holding a rule.
+            for n, extra in enumerate(
+                ({"runner": "local-agent"}, {"runner": "canary"}, {"runner": "filer"}, {})
+            ):
+                spec = {**SPEC, **extra, "holds": ["R1", "R2", "R10"]}
+                reply = api.ws("POST", "/items", "operator", body(f"LOCAL-{n}", spec=spec))
+                assert reply.status == 201, (extra, reply.body)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_needs_local_agent_comes_together_with_every_other_reason() -> None:
+    """the needs-local-agent reason is returned together with all other reasons and every
+    existing admission test passes unchanged"""
+
+    async def scenario() -> None:
+        async with admitting() as (api, _engine):
+            spec = {"runner": "platform", "holds": "Holds: R3", "feasibility": ["op:noSuchOp"]}
+            reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
+            assert rules(reply) == [
+                "infeasible-ref",
+                "needs-local-agent",
+                "no-acceptance-test",
+                "no-named-cases",
+                "no-out-of-scope",
+                "no-outcome",
+                "unresolved-link",
+            ]
+            assert NEEDS_LOCAL_AGENT in reply.body["reasons"]
+            # Direct callers get the same reason from the kernel.
+            assert admission.routing_reasons({"runner": "platform", "holds": "R5"}) == [
+                NEEDS_LOCAL_AGENT
+            ]
+            assert admission.routing_reasons({"runner": "local-agent", "holds": "R5"}) == []
+
+    asyncio.run(scenario())
