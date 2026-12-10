@@ -1116,19 +1116,46 @@ def test_admission_refuses_a_platform_spec_that_holds_a_doctrine_rule() -> None:
                 )
                 assert reply.status == 422, holds
                 assert reply.body["reasons"] == [NEEDS_LOCAL_AGENT], holds
+            # A leading `Holds:` line in the outcome declares the hold as well, with no
+            # `holds` field or with one that names none.
+            for outcome, declared in (
+                ("Holds: R2, R4\nthe widget counts to ten", None),
+                ("the widget counts to ten\nHolds: R10 - credential slots", None),
+                ("holds: R3 and R7", "none"),
+            ):
+                spec = {**platform, "outcome": outcome}
+                if declared is not None:
+                    spec["holds"] = declared
+                reply = api.ws("POST", "/items", "operator", body(spec=spec))
+                assert reply.status == 422, outcome
+                assert reply.body["reasons"] == [NEEDS_LOCAL_AGENT], outcome
             # Refused: no item, item_spec or item_link row, and no workflow.
             assert rows(api) == before and await unknown(engine, "ITEM-1")
             # A platform spec that holds no rule admits.
-            free: tuple[Any, ...] = (None, "", [], "none", "Holds: none", "R11", ["X9"])
+            # An identifier that only contains a rule's letters (R2D2, R10beta) is not one.
+            free: tuple[Any, ...] = (
+                None, "", [], "none", "Holds: none", "R11", ["X9"], "R2D2", ["R10beta"], "XR2",
+            )  # fmt: skip
             for n, none in enumerate(free):
                 spec = dict(platform) if none is None else {**platform, "holds": none}
                 reply = api.ws("POST", "/items", "operator", body(f"FREE-{n}", spec=spec))
                 assert reply.status == 201, (none, reply.body)
+            # An outcome declaring no rule, or naming one only in prose, admits.
+            for n, outcome in enumerate(
+                (
+                    "Holds: none - no R1-R10 rule held\nthe widget counts to ten",
+                    "the widget counts to ten; it never touches R2 credentials",
+                    "Holds: R2D2\nthe widget counts to ten",
+                )
+            ):
+                spec = {**platform, "outcome": outcome}
+                reply = api.ws("POST", "/items", "operator", body(f"PROSE-{n}", spec=spec))
+                assert reply.status == 201, (outcome, reply.body)
             # Any other runner, or none, is never refused for holding a rule.
             for n, extra in enumerate(
                 ({"runner": "local-agent"}, {"runner": "canary"}, {"runner": "filer"}, {})
             ):
-                spec = {**SPEC, **extra, "holds": ["R1", "R2", "R10"]}
+                spec = {**SPEC, **extra, "holds": ["R1", "R2", "R10"], "outcome": "Holds: R2\nx"}
                 reply = api.ws("POST", "/items", "operator", body(f"LOCAL-{n}", spec=spec))
                 assert reply.status == 201, (extra, reply.body)
 

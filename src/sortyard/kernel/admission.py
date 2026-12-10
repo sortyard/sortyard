@@ -314,8 +314,17 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
-#: A doctrine rule token, R1 through R10 (RUNNER-DOCTRINE), as a spec's `holds` names it.
-_DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9])R(?:10|[1-9])(?![0-9])")
+#: A doctrine rule token, R1 through R10 (RUNNER-DOCTRINE), as a spec's `holds` names it: a
+#: complete token, so neither "R2D2", "R10beta", "XR2" nor "R11" names a rule.
+_DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9_])R(?:10|[1-9])(?![A-Za-z0-9_])")
+
+#: A `Holds:` line in a spec's outcome and the rule list it begins with ("Holds: R2, R4 - why"):
+#: the list ends at the first word that is not a rule, so "Holds: none - no R1-R10 rule held"
+#: declares none.
+_HOLDS_LINE = re.compile(
+    r"^[ \t]*Holds[ \t]*:[ \t]*(R\w*(?:[ \t]*(?:,|&|\band\b)?[ \t]*R\w*)*)",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 NEEDS_LOCAL_AGENT = (
     "needs-local-agent: a platform item that holds a doctrine rule (R1-R10) must be built by a"
@@ -334,12 +343,24 @@ def held_rules(holds: Any) -> list[str]:
     return found
 
 
+def declared_holds(spec: Mapping[str, Any]) -> list[str]:
+    """Every doctrine rule a spec declares it holds: those its `holds` field names, and those a
+    `Holds:` line beginning a line of its outcome names (the doctrine's "Holds: R1, R4" next to
+    the cases). Free-text outcome prose other than such a line is not read."""
+    found = held_rules(spec.get("holds"))
+    outcome = spec.get("outcome")
+    if isinstance(outcome, str):
+        for line in _HOLDS_LINE.findall(outcome):
+            found += [rule for rule in held_rules(line) if rule not in found]
+    return found
+
+
 def routing_reasons(spec: Mapping[str, Any]) -> list[str]:
     """needs-local-agent when a `runner: "platform"` spec holds a doctrine rule: the declared
     hold (which RUNNER-DOCTRINE mandates for credential, evidence, chart and RBAC work) is the
     sound signal of risky work at admission. A spec with any other runner gives none: local
     agents are expected to hold rules. When sy-workflow-design ships this routes into it."""
-    if spec.get("runner") != PLATFORM_RUNNER or not held_rules(spec.get("holds")):
+    if spec.get("runner") != PLATFORM_RUNNER or not declared_holds(spec):
         return []
     return [NEEDS_LOCAL_AGENT]
 
