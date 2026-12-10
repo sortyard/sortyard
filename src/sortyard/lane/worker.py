@@ -264,8 +264,11 @@ FIX_STEPS = (
 STOP_WHEN_DONE = {
     BUILD: "Done means the spec's acceptance tests pass. Once they pass, commit your work and "
     "stop: do not keep working past that point.",
-    FIX: "Done means the findings are addressed and the spec's acceptance tests pass. Once they "
-    "pass, commit your work and stop: do not keep working past that point.",
+    # The stop waits on both: acceptance tests can pass while a finding is still open.
+    FIX: "Done means both of these hold: every finding or failed check listed here is addressed "
+    "(fixed, or answered as above when this change does not cause it), and the spec's acceptance "
+    "tests pass. Passing acceptance tests alone is not done while a finding is open. Only once "
+    "both hold, commit your work and stop: do not keep working past that point.",
 }
 
 

@@ -1159,14 +1159,27 @@ def test_build_and_fix_briefs_say_done_means_the_acceptance_tests_pass_then_stop
             )
         for text in texts.values():
             assert "Done means" in text and "the spec's acceptance tests pass" in text
-            assert "Once they pass, commit your work and stop" in text
+            assert "commit your work and stop" in text
             assert "do not keep working past that point" in text
             # nothing existing is removed: the spec, the deadline and the push instruction
             assert "The item's spec:" in text and "SORTYARD_DEADLINE" in text
             assert "commit your work as you go" in text
             assert "Do not push; the worker pushes." in text
-        assert "Done means the spec's acceptance tests pass." in texts["ITEM-1"]
-        assert "the findings are addressed" in texts["ITEM-2"]
+        assert (
+            "Done means the spec's acceptance tests pass. Once they pass, commit your work and stop"
+            in texts["ITEM-1"]
+        )
+        # a fix stops only when its findings are addressed AND the acceptance tests pass: the
+        # tests alone can be green while a finding is still open
+        for item in ("ITEM-2", "ITEM-3"):
+            text = texts[item]
+            assert "Once they pass, commit your work and stop" not in text
+            assert (
+                "Done means both of these hold: every finding or failed check listed here is "
+                "addressed (fixed, or answered as above when this change does not cause it), and "
+                "the spec's acceptance tests pass. Passing acceptance tests alone is not done "
+                "while a finding is open. Only once both hold, commit your work and stop"
+            ) in text
         assert "Fix each finding listed in findings, and nothing else" in texts["ITEM-2"]
         assert "if the change does not cause it, commit nothing" in texts["ITEM-3"]
         assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
