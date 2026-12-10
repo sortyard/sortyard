@@ -37,9 +37,12 @@ an item from spinning between rounds with no timer, or churning between rounds f
   a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
   and the reason. That is always escalated, whatever answers it: a person is asked. Nothing is
   counted; the same work on the same head is not done twice. A recheck request is not new work
-  (sy-recheck-needs-new-input): it keeps that memory, and takes back what the decisions since a
-  person's last other answer cleared of it, so a recheck with no new head since the last failed
-  check comes to the same decision (its reason names no new head), and one on a new head goes on.
+  either (sy-recheck-needs-new-input): when the check it asks for fails on the head the last
+  failed check was on, whatever check fails, the item goes to that same decision (cause
+  `no-progress`, always a person's) with a reason naming no new head, never to a fix of the old
+  failure; a recheck on a new head, or one whose check passes, goes on as before. Only a request
+  marked `needs_new_head` (sent so from this change on) is held to it, so an item whose recheck
+  was recorded before replays as it ran.
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
   record step does), so an answer that sends the item back to work goes to the queue first and
   on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
@@ -247,7 +250,14 @@ async def send_request(
         INPUT_SIGNAL,
         {
             "kind": "request",
-            "request": {"id": request_id, "answer": answer, "reason": reason, "by": dict(by)},
+            "request": {
+                "id": request_id,
+                "answer": answer,
+                "reason": reason,
+                "by": dict(by),
+                # A recheck is held to a new head (sy-recheck-needs-new-input).
+                **({NEW_HEAD: True} if answer == RECHECK else {}),
+            },
         },
     )
 
@@ -386,6 +396,8 @@ SETTLING = ("proceed", "re-scope")
 ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 RECHECK = "recheck"  # a request for the checks again: new work only on a new head
+NEW_HEAD = "needs_new_head"  # marks a recheck request held to that (an older one is not)
+CI_OWNER, NEED_OWNER = "ci-adapter", "need"  # the owners of a check stay and of a wait
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
 ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
@@ -648,12 +660,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # head, finding), and the heads a fix left unchanged (no-change).
     worked: set[tuple[str, str, str | None]] = set()
     unchanged: set[tuple[str, str]] = set()  # (the state it may not come back to, the head)
-    # What the decisions since a person's last other answer cleared of that memory. A recheck
-    # request takes it back (sy-recheck-needs-new-input): a recheck is not new work, so a red
-    # on a head no newer than the last failed check is no progress, not a fix round again.
-    cleared: set[tuple[str, str, str | None]] = set()
-    cleared_unchanged: set[tuple[str, str]] = set()
-    rechecked = False  # a recheck request is the latest decision: no progress names no new head
+    # The head the last check failed on (its outcome sent the item to a fix), else None; and,
+    # after a marked recheck request was answered recheck, that head, until the next check's
+    # outcome (sy-recheck-needs-new-input): a check failing on it again is not a fix round.
+    failed_on: str | None = None
+    recheck_of: str | None = None
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -823,22 +834,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = list(handed)
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
-            if requested and answer == RECHECK:
-                # A recheck asks for the checks again, not for new work: what was done on a
-                # head, and what a fix left unchanged, still holds for it, so the same red on
-                # the same head goes to a person (no new head) and only a new head goes on.
-                worked |= cleared
-                unchanged |= cleared_unchanged
-                rechecked = True
-            else:
-                cleared |= worked
-                cleared_unchanged |= unchanged
-                if requested:  # a person's other answer is a new start: nothing is held
-                    cleared.clear()
-                    cleared_unchanged.clear()
-                worked.clear()  # any decision, a person's too, is a new start for the same work
-                unchanged.clear()
-                rechecked = False
+            worked.clear()  # any decision, a person's too, is a new start for the same work
+            unchanged.clear()
+            # A recheck asks for the checks again, not for new work: held to a new head when its
+            # request is marked so (a request recorded before the mark replays as it ran).
+            marked = requested and isinstance(question["request"], Mapping)
+            marked = marked and question["request"].get(NEW_HEAD) is True
+            recheck_of = failed_on if marked and answer == RECHECK else None
             if not requested:
                 last_decision = [*asked, answer]
                 table_answered += [key] if source == "table" else []
@@ -1125,6 +1127,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 unchanged |= {
                     (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by
                 }
+            if state.owner == CI_OWNER or state.name in rules.probe:  # a check's outcome
+                # It failed when it sends the item to a fix (a red head: red on the base,
+                # unread output and the rest are not a failure a fix is for).
+                fails = isinstance(head, str) and table.state(after).owner == EXECUTOR
+                if fails and head == recheck_of:
+                    # A recheck with no new head since the last failed check: the same head
+                    # fails again, whatever check fails. Not a fix round of the old failure:
+                    # version 8's no-progress decision, which a person answers.
+                    why = (
+                        f"no new head: a recheck was asked, but head {head} is the one the last"
+                        f" check failed on; {after} again would fix that head again"
+                    )
+                    detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
+                    after = deciders[0].name
+                if fails or (isinstance(head, str) and head != failed_on):
+                    failed_on = head if fails else None  # a new head is not the failed one
+                if table.state(after).owner not in (CI_OWNER, NEED_OWNER):
+                    recheck_of = None  # on to other work: the hold ends (a wait keeps it)
             done = (after, str(head), None if finding is None else str(finding))
             if after in rules.progress and isinstance(head, str):
                 # No progress (version 8): this work was done on this head since the last
@@ -1132,15 +1152,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if done in worked or (after, head) in unchanged:
                     said = "" if finding is None else f" with the finding {done[2]}"
                     why = f"no progress: {after} again on head {head}{said}, nothing changed"
-                    if rechecked:
-                        why = (
-                            f"no new head: a recheck was asked, but head {head} is the one the"
-                            f" last failed check was on; {after} again{said} would repeat it"
-                        )
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
                     after = deciders[0].name
                 worked.add(done)
-                rechecked = False
             state = table.state(after)
             if not state.decision:
                 last_decision = None
