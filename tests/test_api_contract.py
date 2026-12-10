@@ -425,6 +425,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelCodexSignIn", "admin", 200),  # likewise
     ("setCredential", "admin", 201),
     ("listCredentials", "viewer", 200),
+    ("listMembers", "viewer", 200),
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
     ("getDefaultDefinition", "viewer", 200),

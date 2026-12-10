@@ -179,6 +179,8 @@ _OPERATIONS = [
     ),
     _op("adoptDefinitionVersion", "POST", "/definitions/{kind}/versions", "admin operator"),
     _op("checkDefinition", "POST", "/definitions/{kind}/check", "admin operator"),
+    # The workspace's members, persons and its machine principal (sy-automation-principal).
+    _op("listMembers", "GET", "/members", "admin operator viewer"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),

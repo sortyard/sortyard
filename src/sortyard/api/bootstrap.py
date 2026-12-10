@@ -13,6 +13,10 @@ The declaration is TOML and holds no credential::
     [[projects]]                # Project objects (spec/project.schema.json)
     [[operators]]               # Operator objects (spec/operator.schema.json)
     [[role_bindings]]           # RoleBinding objects (spec/role-binding.schema.json)
+    [[machine_principals]]      # automation's own principals (sy-automation-principal)
+    id = "principal:sortyard-automation"
+    display_name = "Sortyard automation"
+    role_binding = "rb-sortyard-automation"
 
 Each entry is the object as its schema defines it, without ``workspace_id`` (it is the declared
 workspace's). ``workspace.installation_id`` may be left out: it is then the deployment's
@@ -24,15 +28,24 @@ transaction: a declaration with any refused entry writes nothing. An object that
 the declared content is left alone; one that exists with different content is refused and
 named, never overwritten. Each object created gets the AuditLog entry and ledger event an API
 mutation writes, with the actor ``system/bootstrap``.
+
+A **machine principal** (lead decision 2026-12-09) is automation's own accountable party: a
+principal of kind ``machine`` (never a person: it never signs in), a member of the workspace with
+role ``member`` (no admin, no shared-credential write), and the RoleBinding its entry names
+(role ``operator``, the whole workspace), for which ``--issue-operator-token`` issues its token.
+A token of it acts on the machine principal's own behalf (`sortyard.api.auth`), so the runs of
+the items it admits are bound to it and their credential uses audited under it. A machine
+principal's binding is its entry's alone: a ``[[role_bindings]]`` entry naming it is refused.
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from typing import Any
 
-from sortyard import models
+from sortyard import models, principals
 from sortyard.api import handlers, store
 from sortyard.api.store import ApiError, Conn, Doc
 from sortyard.models import schema
@@ -57,11 +70,37 @@ class Refused(Exception):
         self.reasons = reasons
 
 
+#: The issuer a machine principal is keyed by (its subject is its id): no auth adapter asserts
+#: it, so no sign-in ever reaches a machine principal.
+MACHINE_ISSUER = "sortyard:machine"
+#: The kernel role of a machine principal's binding: its membership's (`member`) on the matrix.
+MACHINE_BINDING_ROLE = "operator"
+
+
+@dataclass(frozen=True)
+class Machine:
+    """A declared machine principal: its id, display name and the RoleBinding of its token."""
+
+    id: str
+    display_name: str
+    role_binding: str
+
+    def binding(self, workspace_id: str) -> Doc:
+        return {
+            "id": self.role_binding,
+            "workspace_id": workspace_id,
+            "principal": {"kind": "operator", "id": self.id},
+            "role": MACHINE_BINDING_ROLE,
+            "scope": {"kind": "workspace"},
+        }
+
+
 @dataclass(frozen=True)
 class Declaration:
     workspace: Doc
     #: (table, document) in the order they are written.
     objects: tuple[tuple[str, Doc], ...]
+    machines: tuple[Machine, ...] = ()
 
     @property
     def workspace_id(self) -> str:
@@ -127,12 +166,63 @@ def parse(text: str, installation_id: str) -> Declaration:
                 reasons.append(f"{where}: {table} {doc['id']!r} is declared twice")
             seen.add(doc["id"])
             objects.append((table, doc))
+    machines = _machines(raw.get("machine_principals", []), workspace["id"], objects, reasons)
     if reasons:
         raise Refused(reasons)
-    return Declaration(workspace, tuple(objects))
+    return Declaration(workspace, tuple(objects), tuple(machines))
 
 
-_TOP = ("workspace", *SECTIONS)
+_TOP = ("workspace", *SECTIONS, "machine_principals")
+_MACHINE_KEYS = frozenset({"id", "display_name", "role_binding"})
+
+
+def _machines(
+    entries: Any, workspace_id: str, objects: list[tuple[str, Doc]], reasons: list[str]
+) -> list[Machine]:
+    """The declared machine principals, each with its binding validated as the API validates
+    a RoleBinding; a reason for each refused entry."""
+    if not isinstance(entries, list):
+        reasons.append("machine_principals: must be an array of tables ([[machine_principals]])")
+        return []
+    machines: list[Machine] = []
+    for n, entry in enumerate(entries):
+        where = f"machine_principals[{n}]"
+        if not isinstance(entry, dict):
+            reasons.append(f"{where}: must be a table")
+            continue
+        if set(entry) != _MACHINE_KEYS or not all(isinstance(v, str) and v for v in entry.values()):
+            reasons.append(
+                f"{where}: a machine principal has exactly a non-empty id, display_name and"
+                " role_binding"
+            )
+            continue
+        machine = Machine(entry["id"], entry["display_name"], entry["role_binding"])
+        if not _PRINCIPAL_ID.match(machine.id):
+            reasons.append(f"{where}: {machine.id!r} is not a principal id")
+            continue
+        try:
+            handlers.validate(models.RoleBinding, machine.binding(workspace_id), workspace_id)
+        except ApiError as refused:
+            reasons.append(f"{where} ({machine.id}): its role binding: {refused.detail}")
+            continue
+        if any(m.id == machine.id for m in machines):
+            reasons.append(f"{where}: machine principal {machine.id!r} is declared twice")
+        bindings = [d["id"] for t, d in objects if t == "role_binding"]
+        bindings += [m.role_binding for m in machines]
+        if machine.role_binding in bindings:
+            reasons.append(f"{where}: role_binding {machine.role_binding!r} is declared twice")
+        machines.append(machine)
+    for table, doc in objects:
+        named = doc["principal"]["id"] if table == "role_binding" else None
+        if named is not None and any(m.id == named for m in machines):
+            reasons.append(
+                f"role_binding {doc['id']}: a machine principal's binding is its"
+                " [[machine_principals]] entry's alone"
+            )
+    return machines
+
+
+_PRINCIPAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
 
 def _has_nul(value: Any) -> bool:
@@ -207,7 +297,8 @@ def apply(conn: Conn, declaration: Declaration, installation: Doc) -> Outcome:
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             [f"sortyard.bootstrap:{workspace_id}"],
         )
-        planned = [("workspace", declaration.workspace), *declaration.objects]
+        machine_bindings = [("role_binding", m.binding(workspace_id)) for m in declaration.machines]
+        planned = [("workspace", declaration.workspace), *declaration.objects, *machine_bindings]
         for table, doc in planned:
             stored = _stored(conn, table, doc["id"])
             name = f"{table} {doc['id']}"
@@ -239,6 +330,10 @@ def apply(conn: Conn, declaration: Declaration, installation: Doc) -> Outcome:
                     f"role_binding {doc['id']}: its scope names project {scope.get('ref')!r},"
                     " which is neither declared nor in the workspace"
                 )
+        machines = [
+            (machine, *_machine_plan(conn, workspace_id, machine, reasons))
+            for machine in declaration.machines
+        ]
         installation_id = declaration.workspace["installation_id"]
         make_installation = (
             any(table == "workspace" for table, _ in create)
@@ -269,4 +364,101 @@ def apply(conn: Conn, declaration: Declaration, installation: Doc) -> Outcome:
                 channel="system",
             )
             outcome.created.append(describe(table, doc))
+        for machine, make_principal, make_member in machines:
+            _machine_write(conn, workspace_id, machine, make_principal, make_member, outcome)
     return outcome
+
+
+def _machine_plan(
+    conn: Conn, workspace_id: str, machine: Machine, reasons: list[str]
+) -> tuple[bool, bool]:
+    """Whether the machine principal and its membership are to be created; a reason for each
+    that exists with other content (a principal of another kind under its id, a person's
+    included, or a membership with another role), which is never overwritten."""
+    declared = {
+        "kind": principals.MACHINE,
+        "issuer": MACHINE_ISSUER,
+        "subject": machine.id,
+        "display_name": machine.display_name,
+    }
+    row: Any = conn.execute(
+        "SELECT kind, issuer, subject, display_name FROM sortyard.principal WHERE id = %s",
+        [machine.id],
+    ).fetchone()
+    stored = None if row is None else dict(zip(declared, row, strict=True))
+    if stored is not None and (differs := _differs(declared, stored)):
+        reasons.append(
+            f"principal {machine.id} exists with different content (differs in:"
+            f" {', '.join(differs)}); it is not overwritten"
+        )
+    found = principals.member(conn, workspace_id, machine.id)
+    if found is not None and (found.role, found.project_scope) != (principals.MEMBER, None):
+        reasons.append(
+            f"workspace_member {machine.id} exists with role {found.role!r}"
+            f"{'' if found.project_scope is None else ' confined to ' + found.project_scope};"
+            " a machine principal is a member of the whole workspace, it is not overwritten"
+        )
+    return stored is None, found is None
+
+
+def _machine_write(
+    conn: Conn,
+    workspace_id: str,
+    machine: Machine,
+    make_principal: bool,
+    make_member: bool,
+    outcome: Outcome,
+) -> None:
+    """Create what the machine principal lacks: the principal (kind machine), then its
+    membership (role member), each with its AuditLog entry and ledger Event."""
+    if make_principal:
+        conn.execute(
+            "INSERT INTO sortyard.principal (id, issuer, subject, kind, display_name)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [machine.id, MACHINE_ISSUER, machine.id, principals.MACHINE, machine.display_name],
+        )
+        store.record(
+            conn,
+            workspace_id,
+            ACTOR,
+            "principal",
+            machine.id,
+            action="create",
+            transition="create",
+            before=None,
+            after={
+                "id": machine.id,
+                "kind": principals.MACHINE,
+                "display_name": machine.display_name,
+            },
+            channel="system",
+        )
+        outcome.created.append(f"principal {machine.id} (machine)")
+    else:
+        outcome.unchanged.append(f"principal {machine.id}")
+    if make_member:
+        conn.execute(
+            "INSERT INTO sortyard.workspace_member"
+            " (workspace_id, principal_id, principal_kind, role) VALUES (%s, %s, %s, %s)",
+            [workspace_id, machine.id, principals.MACHINE, principals.MEMBER],
+        )
+        store.record(
+            conn,
+            workspace_id,
+            ACTOR,
+            "workspace_member",
+            machine.id,
+            action="create",
+            transition="member.added",
+            before=None,
+            after={
+                "workspace_id": workspace_id,
+                "principal_id": machine.id,
+                "role": principals.MEMBER,
+                "project_scope": None,
+            },
+            channel="system",
+        )
+        outcome.created.append(f"workspace_member {machine.id} (member)")
+    else:
+        outcome.unchanged.append(f"workspace_member {machine.id}")

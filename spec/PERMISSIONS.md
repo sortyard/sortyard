@@ -252,7 +252,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `pollClaudeSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `submitClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `cancelClaudeSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `listMembers` | GET | `/v1/workspaces/{workspace_id}/members` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `listMembers` | GET | `/v1/workspaces/{workspace_id}/members` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `changeMemberRole` | PATCH | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |
 | `removeMember` | DELETE | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |
 | `createInvite` | POST | `/v1/workspaces/{workspace_id}/invites` | design |  | ✓ |  |  |  |  |  |  |  |  |

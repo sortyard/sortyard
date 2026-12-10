@@ -115,9 +115,11 @@ def _call(what: Callable[[], Any]) -> Any:
 def shared_write(req: Request) -> None:
     """A signed-in person (a session) writes a workspace-shared credential by their workspace
     role (SY-DEC-028 (2).4): an owner or admin, never role=member or a viewer (403 `role`).
-    A subscription sign-in writes one too (sortyard.api.subscriptions): each of its operations
-    asks the same."""
-    if not req.principal.token_id.startswith(principals.SESSION_ID_PREFIX):
+    A machine principal's token (sy-automation-principal) is asked the same, by its membership:
+    a member, so never. A subscription sign-in writes one too (sortyard.api.subscriptions):
+    each of its operations asks the same."""
+    session = req.principal.token_id.startswith(principals.SESSION_ID_PREFIX)
+    if not session and not req.principal.machine:
         return
     member = principals.member(req.conn, req.workspace_id, str(req.actor.get("id", "")))
     resource = principals.Resource("model_credential", req.workspace_id)

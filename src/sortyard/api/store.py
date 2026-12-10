@@ -311,7 +311,8 @@ def parties(
     """Both parties of a write by ``actor``; refused (`EmptyParty`) if either is empty.
 
     ``on_behalf_of`` is derived when not given: an acting identity's principal, as stored; a
-    human principal (a signed-in session) itself; an operator token's `LEGACY_OPERATOR`; and
+    human principal (a signed-in session) or a machine principal (its own token) itself; any
+    other operator token's `LEGACY_OPERATOR`; and
     for an agent, a sensor or the system, the workspace's `SYSTEM_PRINCIPAL`."""
     if not _filled(actor):
         raise EmptyParty(f"an audit write names no actor: {actor!r}")
@@ -353,13 +354,14 @@ def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
         return {"kind": "principal", "id": "" if row is None else row[0]}
     if kind == "operator":
         # Outside a request (sign-in, invites: `sortyard.principals`), an operator actor is a
-        # person of this workspace; any other operator id is a legacy operator account.
+        # person of this workspace, or its machine principal (sy-automation-principal); any
+        # other operator id is a legacy operator account.
         row = conn.execute(
             "SELECT p.kind FROM sortyard.principal AS p JOIN sortyard.workspace_member AS m"
             " ON m.principal_id = p.id WHERE m.workspace_id = %s AND p.id = %s",
             [workspace_id, oid],
         ).fetchone()
-        if row is not None and row[0] == "human":
+        if row is not None and row[0] in ("human", "machine"):
             return {"kind": "principal", "id": oid}
         return dict(LEGACY_OPERATOR)
     return dict(SYSTEM_PRINCIPAL)

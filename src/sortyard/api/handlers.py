@@ -2516,6 +2516,34 @@ def get_session(req: Request) -> Reply:
     )
 
 
+@handles("listMembers")
+def list_members(req: Request) -> Reply:
+    """Every member of the workspace (SY-DEC-028 (2).3): its principal, the principal's kind
+    (`human`, or `machine`: automation's own principal, sy-automation-principal), its workspace
+    role and project scope."""
+    rows = req.conn.execute(
+        "SELECT m.principal_id, p.kind, m.role, m.project_scope"
+        " FROM sortyard.workspace_member AS m JOIN sortyard.principal AS p"
+        " ON p.id = m.principal_id WHERE m.workspace_id = %s ORDER BY m.principal_id",
+        [req.workspace_id],
+    ).fetchall()
+    return Reply(
+        200,
+        {
+            "items": [
+                {
+                    "workspace_id": req.workspace_id,
+                    "principal_id": pid,
+                    "principal_kind": kind,
+                    "role": role,
+                    "project_scope": scope,
+                }
+                for pid, kind, role, scope in rows
+            ]
+        },
+    )
+
+
 @handles("renewSession")
 def renew_session(req: Request) -> Reply:
     """A filer token for a fresh one of the same binding; the presented token keeps working

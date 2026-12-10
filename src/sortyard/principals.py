@@ -63,6 +63,10 @@ from sortyard.auth import session as auth_session
 from sortyard.auth.ports import Assertion, AuthRefused
 
 OWNER, ADMIN, MEMBER, VIEWER = "owner", "admin", "member", "viewer"
+#: The principal kinds (migration 0017, 0033): a person who signs in; the workspace's reserved
+#: system principal (holds no role); automation's own principal, declared in the bootstrap
+#: file (`sortyard.api.bootstrap`), a member that never signs in (sy-automation-principal).
+HUMAN, SYSTEM, MACHINE = "human", "system", "machine"
 ROLES = (OWNER, ADMIN, MEMBER, VIEWER)
 #: Higher is wider; a grant never goes above its granter's rank.
 RANK = {VIEWER: 0, MEMBER: 1, ADMIN: 2, OWNER: 3}
@@ -359,6 +363,27 @@ def member(conn: Conn, workspace_id: str, principal_id: str, *, lock: str = "") 
         [workspace_id, principal_id],
     ).fetchone()
     return None if row is None else Member(principal_id, workspace_id, row[0], row[1])
+
+
+def machine_member(conn: Conn, workspace_id: str, principal_id: str) -> Member | None:
+    """The machine principal ``principal_id`` as a member of the workspace, as stored now;
+    None when it is not a machine principal (a person, the system, no principal) or not a
+    member."""
+    row = conn.execute(
+        "SELECT m.role, m.project_scope FROM sortyard.workspace_member AS m"
+        " JOIN sortyard.principal AS p ON p.id = m.principal_id"
+        " WHERE m.workspace_id = %s AND m.principal_id = %s AND p.kind = %s",
+        [workspace_id, principal_id, MACHINE],
+    ).fetchone()
+    return None if row is None else Member(principal_id, workspace_id, row[0], row[1])
+
+
+def is_machine(conn: Conn, principal_id: str) -> bool:
+    """Whether ``principal_id`` names a machine principal."""
+    row = conn.execute(
+        "SELECT 1 FROM sortyard.principal WHERE id = %s AND kind = %s", [principal_id, MACHINE]
+    ).fetchone()
+    return row is not None
 
 
 def members(conn: Conn, workspace_id: str) -> list[Member]:

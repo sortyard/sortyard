@@ -33,6 +33,7 @@
  "listItemRuns": "/v1/workspaces/{workspace_id}/items/{item_id}/runs",
  "listItems": "/v1/workspaces/{workspace_id}/projects/{project_id}/items",
  "listLanes": "/v1/workspaces/{workspace_id}/lanes",
+ "listMembers": "/v1/workspaces/{workspace_id}/members",
  "listPolicies": "/v1/workspaces/{workspace_id}/policies",
  "listPolicyVersions": "/v1/workspaces/{workspace_id}/policies/{policy_id}/versions",
  "listPrioritizationPolicies": "/v1/workspaces/{workspace_id}/prioritization-policies",

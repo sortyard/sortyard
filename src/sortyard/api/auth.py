@@ -22,6 +22,14 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
   and reads) renews itself (``renewSession``): a fresh token of the same binding; the
   presented one is not revoked and stays valid until its own expiry (SY-DEC-035).
+- **Machine-principal tokens** — an operator token of the role binding a workspace's machine
+  principal is declared with (``[[machine_principals]]`` of the bootstrap file,
+  ``sortyard.api.bootstrap``; sy-automation-principal). It authenticates as that principal: its
+  role is its membership's (`MACHINE_ROLES`: ``member`` acts as ``operator``, never ``admin``),
+  narrowed by the binding's, and every action it takes is on the machine principal's own behalf
+  (`on_behalf_of`), never a person's or `store.LEGACY_OPERATOR`. Only a principal of kind
+  ``machine`` is reached this way: an operator binding naming a person's principal id stays a
+  legacy operator token.
 
 A binding whose scope is a project names that project (``scope.ref``; the RoleBinding schema
 refuses one without it at creation). One stored without it, from before that rule or written
@@ -62,6 +70,8 @@ class Principal:
     stage_run_id: str | None = None
     token_id: str = ""
     expires_at: datetime | None = None
+    #: The token is a machine principal's (``actor["id"]`` names it): on its own behalf.
+    machine: bool = False
 
     @property
     def is_agent(self) -> bool:
@@ -188,7 +198,38 @@ def issue_operator_token(
             f"role binding {role_binding_id!r} is for operator "
             f"{binding['principal'].get('id')!r}, which is disabled"
         )
+    named = str(binding["principal"].get("id", ""))
+    if (
+        principals.is_machine(conn, named)
+        and machine_role(conn, binding["workspace_id"], named, binding["role"]) is None
+    ):
+        raise ValueError(
+            f"role binding {role_binding_id!r} is for machine principal {named!r}, which"
+            " is not a member of its workspace with role member or viewer, or the binding"
+            f" grants {binding['role']!r} (a machine principal's binding is operator or"
+            " viewer)"
+        )
     return _store_token(conn, binding, binding["role"], ttl_seconds)
+
+
+#: The kernel role a machine principal's membership acts with: a ``member`` as ``operator``,
+#: a ``viewer`` as ``viewer``. No other role: a machine principal never administers.
+MACHINE_ROLES = {principals.MEMBER: "operator", principals.VIEWER: "viewer"}
+
+
+def machine_role(
+    conn: Conn, workspace_id: str, principal_id: str, binding_role: Any
+) -> tuple[str, str | None] | None:
+    """The kernel role and project scope a token of a machine principal's binding acts with:
+    the lower of its membership's (`MACHINE_ROLES`) and the binding's (operator or viewer),
+    read now; None when it is no member of the workspace or either role grants nothing."""
+    member = principals.machine_member(conn, workspace_id, principal_id)
+    if member is None:
+        return None
+    held = MACHINE_ROLES.get(member.role)
+    if held is None or binding_role not in MACHINE_ROLES.values():
+        return None
+    return min(held, str(binding_role), key=_ranks), member.project_scope
 
 
 def renew_filer_token(
@@ -463,13 +504,17 @@ def _ranks(kernel_role: str) -> int:
 def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
     """The accountable party of an authenticated caller, from how it authenticated: a signed-in
     person's session is on behalf of that person, an acting identity of its principal, a
-    human operator token of the workspace's `store.LEGACY_OPERATOR`, and a service account of
-    the workspace's `store.SYSTEM_PRINCIPAL`."""
+    machine principal's token of that machine principal, any other human operator token of the
+    workspace's `store.LEGACY_OPERATOR`, and a service account of the workspace's
+    `store.SYSTEM_PRINCIPAL`."""
     kind, oid = principal.actor.get("kind"), str(principal.actor.get("id") or "")
     if kind == "identity":
         identity = principals.get_identity(conn, principal.workspace_id, oid)
         return {"kind": "principal", "id": "" if identity is None else identity.principal_id}
     if kind == "operator" and principal.token_id.startswith("session-"):
+        return {"kind": "principal", "id": oid}
+    if kind == "operator" and principal.machine:
+        # A machine principal's own token: on its own behalf (sy-automation-principal).
         return {"kind": "principal", "id": oid}
     if kind == "operator":
         return dict(store.LEGACY_OPERATOR)
@@ -535,6 +580,7 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
     token_id, workspace_id, principal, role, project_id, stage_run_id, binding, expires_at = row
     if binding.get("principal") != principal or unnamed_project(binding):
         return None
+    machine = False
     if role in permissions.AGENT_ROLES:
         if binding.get("role") != "agent-service-account":
             return None
@@ -547,6 +593,13 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
             project_id = scope.get("ref")
         if operator_disabled(conn, workspace_id, principal):
             return None
+        machine = principals.is_machine(conn, str(principal.get("id", "")))
+        if machine:
+            acts = machine_role(conn, workspace_id, str(principal.get("id", "")), role)
+            if acts is None:
+                return None
+            role = acts[0]
+            project_id = project_id if project_id is not None else acts[1]
     return Principal(
         actor=dict(principal),
         role=role,
@@ -555,4 +608,5 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
         stage_run_id=stage_run_id,
         token_id=token_id,
         expires_at=expires_at,
+        machine=machine,
     )

@@ -21601,12 +21601,11 @@
       ],
       "get": {
         "operationId": "listMembers",
-        "x-sortyard-status": "design",
-        "summary": "The workspace's members: principal and role",
+        "summary": "The workspace's members: principal, kind and role",
         "tags": [
           "Admin"
         ],
-        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "Every member of the workspace (SY-DEC-028 (2).3): its principal, the principal's kind (`human`, a person who signs in, or `machine`, a workspace's automation principal declared in its bootstrap file: sy-automation-principal), its workspace role and its project scope.",
         "responses": {
           "200": {
             "description": "OK",
@@ -24288,12 +24287,13 @@
         ]
       },
       "Member": {
-        "description": "A human principal's membership of a workspace.",
+        "description": "A principal's membership of a workspace: a person's, or the workspace's machine principal's.",
         "type": "object",
         "additionalProperties": false,
         "required": [
           "workspace_id",
           "principal_id",
+          "principal_kind",
           "role",
           "project_scope"
         ],
@@ -24303,6 +24303,13 @@
           },
           "principal_id": {
             "$ref": "common.schema.json#/$defs/id"
+          },
+          "principal_kind": {
+            "description": "human: a person who signs in; machine: automation's own principal (never signs in, never an admin).",
+            "enum": [
+              "human",
+              "machine"
+            ]
           },
           "role": {
             "$ref": "#/components/schemas/WorkspaceRole"

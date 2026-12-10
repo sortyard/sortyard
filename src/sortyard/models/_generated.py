@@ -307,7 +307,8 @@ class AuditLogEntry(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class OnBehalfOf(Model):
-    """The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the
+    """The accountable party an action is on behalf of (SY-DEC-028 (4)): a principal (a person, or
+    the workspace's machine principal acting with its own token: sy-automation-principal), the
     workspace's reserved system principal (pre-run machine actions), or its reserved
     legacy_operator principal (a human operator token, until the session cutover). Never empty.
     """
