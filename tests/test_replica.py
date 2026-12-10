@@ -747,11 +747,21 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     # replica/read.py reads through the same door, as the same operator: the item it admitted,
     # and a refusal for one that is not there.
     reader = load_module("replica_read", REPLICA / "read.py")
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding]) == 0
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding, on_behalf_of]
+        )
+        == 0
+    )
     status, reply = capsys.readouterr().out.split(" ", 1)
     assert status == "200" and json.loads(reply)["id"] == "replica-1-a"
     assert '"state": ' in reply  # the shape replica.sh's merged_via_api matches
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding]) == 1
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding, on_behalf_of]
+        )
+        == 1
+    )
     assert capsys.readouterr().out.startswith("404 ")
 
 
