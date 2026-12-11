@@ -159,7 +159,7 @@ under the bundle, refusing traversal, and answers `index.html` for any path that
 | `console_view` | [0007 L12](../../../charts/sortyard/migrations/0007_console_views.sql#L12) | `(workspace_id, id)`, `route` equal to `spec->>'route'`, `version`, `created_by` |
 | `console_view_version` | [0007 L31](../../../charts/sortyard/migrations/0007_console_views.sql#L31) | one row per version, append-only ([L45](../../../charts/sortyard/migrations/0007_console_views.sql#L45)) |
 
-Both are empty in practice: no code writes them. Built-in views are package files, not rows.
+No code in Sortyard writes these tables; the read handlers still serve any stored rows ([`api/views.py`](../../../src/sortyard/api/views.py#L45)). Built-in views are package files, not rows. **Not verified:** whether any deployment holds rows in them.
 
 ### Opening a view
 
@@ -168,7 +168,7 @@ sequenceDiagram
     participant B as Browser console
     participant API as API process
     participant DB as Postgres
-    B->>API: GET /console/v/project/walwarden
+    B->>API: GET /console/v/project/PROJECT_ID
     API-->>B: index.html, single-page fallback
     B->>API: GET /v1/session with cookie and console header
     API-->>B: workspace, role, actor

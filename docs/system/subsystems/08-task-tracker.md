@@ -252,17 +252,28 @@ sequenceDiagram
     API->>DB: backlog_entry row, audit_log, event
     P->>API: admitBacklogEntry
     API->>K: admission.check and admit
-    K->>DB: item, item_link, item_spec in one transaction
-    API->>E: start_item, inside the same transaction
-    API->>DB: entry state admitted, audit_log, event
+    K->>DB: item, item_link, item_spec in the request transaction
+    API->>DB: item_pin for a new item, on a connection of its own, committed at once
+    API->>E: start_item, inside the request transaction
+    alt engine does not answer
+        API-->>P: 503 engine, request transaction rolled back, item_pin stays
+    else started
+        API->>DB: entry state admitted, audit_log, event
+    end
     E->>DB: transitions, item_run stays
     Note over E,DB: a stop no rule answers goes to escalated
     P->>API: listProjectAsks
     API->>K: open_asks
     K-->>P: asks ranked by held items, with cause and answers
     P->>API: requestItemChange answer and reason
-    API->>DB: item_input version if the answer brings input, audit_log
-    API->>E: signal INPUT_SIGNAL after commit
+    alt the answer brings input
+        API->>DB: item_input version, audit_log
+        API->>DB: commit
+        API->>E: signal INPUT_SIGNAL after commit
+    else an ordinary answer
+        API->>E: signal INPUT_SIGNAL inside the request transaction
+        API->>DB: audit_log, then commit
+    end
     API-->>P: 202 with request id
     E->>DB: the item moves on, visible on getItemTimeline
 ```
@@ -326,7 +337,7 @@ stateDiagram-v2
 |---|---|---|---|
 | Spec or lane check fails at admission | 422 `admission`, `reasons` list | not shown (console does not admit) | no |
 | Same id, other content | 409 `different_item` (item), 409 `different` (entry) | no | no |
-| Workflow engine down at admission or answer | 503 `engine`; admission writes nothing | no | no |
+| Workflow engine down at admission or answer | 503 `engine`. Admission rolls back the item, links, spec and audit, but a new item's `item_pin`, committed on its own connection before the start ([`keep_pin`](../../../src/sortyard/api/handlers.py#L3746)), stays, so a retry pins the same. An answer that brought an input version has already committed it ([after-commit signal](../../../src/sortyard/api/handlers.py#L3091)); a retry writes no new version. An ordinary answer is rolled back | no | no |
 | Item's workflow gone when answering | 409 `no_workflow` | no | no |
 | Answer does not fit the question | 422 `answer` with `cause` and `answers` | no | no |
 | Role not granted the answer | 403 `decision_policy` with `roles` that may | no | no |

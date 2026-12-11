@@ -87,8 +87,7 @@ flowchart TD
         S14["14 Infrastructure integrations"]
     end
     S01 -->|"credential resolution"| S02
-    S01 -->|"harness adapter, job env"| S03
-    S01 -->|"usage sink"| S11
+    S01 -->|"job env assembly"| S03
     S01 -->|"admin role, audit"| S09
     S02 -->|"stage provider choice"| S01
     S02 -->|"job launch, witness record"| S03
@@ -126,10 +125,8 @@ flowchart TD
     S06 -->|"admission gate"| S08
     S06 -->|"acting identity"| S09
     S06 -->|"observer deployment"| S14
-    S07 -->|"connector secrets"| S02
     S07 -->|"App key Secret mount"| S14
-    S07 -->|"asks, item changes"| S08
-    S07 -->|"channel identities"| S09
+    S07 -->|"check caches, ledger"| S08
     S07 -->|"polling loop"| S06
     S08 -->|"durable item workflow"| S04
     S08 -->|"state table, policy"| S05
@@ -208,10 +205,15 @@ flowchart TD
         S10["10 Evidence and doctrine"]
         S14["14 Infrastructure integrations"]
     end
+    S01 -.->|"harness adapter"| S03
+    S01 -.->|"usage sink"| S11
     S04 -.->|"budget gate"| S11
     S06 -.->|"events in"| S07
     S06 -.->|"job definitions"| S12
     S06 -.->|"per-trigger budget"| S11
+    S07 -.->|"connector credential resolution"| S02
+    S07 -.->|"asks, item changes"| S08
+    S07 -.->|"channel identities"| S09
     S08 -.->|"ask delivery"| S07
     S11 -.->|"gateway usage"| S01
     S15 -.->|"definitions, views"| S12
@@ -244,8 +246,9 @@ flowchart TD
 | From | Depends on | Contract |
 |---|---|---|
 | [01 Model-provider gateway](01-model-provider-gateway.md) | [02 Credential manager](02-credential-manager.md) | credential resolution |
-| [01 Model-provider gateway](01-model-provider-gateway.md) | [03 Harness runner](03-harness-runner.md) | harness adapter, job env |
-| [01 Model-provider gateway](01-model-provider-gateway.md) | [11 Budget and capacity](11-budget-and-capacity.md) | usage sink |
+| [01 Model-provider gateway](01-model-provider-gateway.md) | [03 Harness runner](03-harness-runner.md) | job env assembly |
+| [01 Model-provider gateway](01-model-provider-gateway.md) | [03 Harness runner](03-harness-runner.md) | harness adapter (designed) |
+| [01 Model-provider gateway](01-model-provider-gateway.md) | [11 Budget and capacity](11-budget-and-capacity.md) | usage sink (designed) |
 | [01 Model-provider gateway](01-model-provider-gateway.md) | [09 Identity, policy and audit](09-identity-policy-audit.md) | admin role, audit |
 | [02 Credential manager](02-credential-manager.md) | [01 Model-provider gateway](01-model-provider-gateway.md) | stage provider choice |
 | [02 Credential manager](02-credential-manager.md) | [03 Harness runner](03-harness-runner.md) | job launch, witness record |
@@ -287,10 +290,11 @@ flowchart TD
 | [06 Triggers and event intake](06-triggers-and-event-intake.md) | [12 Definitions registry](12-definitions-registry.md) | job definitions (designed) |
 | [06 Triggers and event intake](06-triggers-and-event-intake.md) | [11 Budget and capacity](11-budget-and-capacity.md) | per-trigger budget (designed) |
 | [06 Triggers and event intake](06-triggers-and-event-intake.md) | [14 Infrastructure integrations](14-infrastructure-integrations.md) | observer deployment |
-| [07 Notifications and connectors](07-notifications-and-connectors.md) | [02 Credential manager](02-credential-manager.md) | connector secrets |
+| [07 Notifications and connectors](07-notifications-and-connectors.md) | [02 Credential manager](02-credential-manager.md) | connector credential resolution (designed) |
 | [07 Notifications and connectors](07-notifications-and-connectors.md) | [14 Infrastructure integrations](14-infrastructure-integrations.md) | App key Secret mount |
-| [07 Notifications and connectors](07-notifications-and-connectors.md) | [08 Task tracker](08-task-tracker.md) | asks, item changes |
-| [07 Notifications and connectors](07-notifications-and-connectors.md) | [09 Identity, policy and audit](09-identity-policy-audit.md) | channel identities |
+| [07 Notifications and connectors](07-notifications-and-connectors.md) | [08 Task tracker](08-task-tracker.md) | check caches, ledger |
+| [07 Notifications and connectors](07-notifications-and-connectors.md) | [08 Task tracker](08-task-tracker.md) | asks, item changes (designed) |
+| [07 Notifications and connectors](07-notifications-and-connectors.md) | [09 Identity, policy and audit](09-identity-policy-audit.md) | channel identities (designed) |
 | [07 Notifications and connectors](07-notifications-and-connectors.md) | [06 Triggers and event intake](06-triggers-and-event-intake.md) | polling loop |
 | [08 Task tracker](08-task-tracker.md) | [04 Job orchestrator](04-job-orchestrator.md) | durable item workflow |
 | [08 Task tracker](08-task-tracker.md) | [05 Workflow management](05-workflow-management.md) | state table, policy |
@@ -361,6 +365,9 @@ describe the code.
   no current code sets a credential seal. See [02](02-credential-manager.md).
 - [Doctrine](../doctrine.md), R5: a `capacity` result pushes nothing, so that Job's commits are
   not kept. See [02](02-credential-manager.md) and [11](11-budget-and-capacity.md).
+- [Component 10](../components/10-harness-provider-interface.md): says the run binding is
+  resolved but not enforced; the kernel passes the resolved run to the launcher, which makes no
+  Job it cannot give that run's credential. See [02](02-credential-manager.md).
 - [Component 1](../components/01-job-runner.md): `activeDeadlineSeconds` is what is left of the
   stay's limit when the owner is called, not the whole limit. See [03](03-harness-runner.md).
 - [Component 4](../components/04-synthetics.md) and [Operations](../operations.md): the red-main

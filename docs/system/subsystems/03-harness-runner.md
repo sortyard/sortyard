@@ -233,7 +233,10 @@ retries until every Job is collected and escalates once after 900 s
   ([`use_record`](../../../src/sortyard/lane/worker.py#L1607)); SORTYARD-285 (In Progress) closes the window
   between `exec` and the witness's write.
 - [R3](../doctrine.md#r3-fenced-writes): the Job runs on an immutable copy of the value it was chosen
-  on, and refuses to start if the seal changed ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)).
+  on, copied into its own Secret at launch ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)),
+  so a later rotation does not reach it. A choice made by an earlier release carries seal
+  fields instead, and its Job refuses to start if the seal changed
+  ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)).
 - [R4](../doctrine.md#r4-collect-before-delete): `release` is the only delete.
 - [R5](../doctrine.md#r5-work-is-never-discarded): exit 124 and stuck fixes are pushed; a
   force-stopped run is recorded lost ([`_report`](../../../src/sortyard/services/worker.py#L1798)).
@@ -252,11 +255,11 @@ verified**. The board column is the Plane board; the runner writes nothing there
 
 | Failure | API | Board |
 |---|---|---|
-| No command for the stage, or a provider template renders none | stay outcome `unrunnable`, `detail.finding` names the config key ([`_launch`](../../../src/sortyard/lane/worker.py#L1839)); listItemRuns | none |
+| No command for the stage, or a provider template renders none | stay outcome `unrunnable`; the stored `detail.finding` names the config key ([`_launch`](../../../src/sortyard/lane/worker.py#L1839)), but listItemRuns serves it as "withheld (not a form the CI adapter writes)" ([`_finding`](../../../src/sortyard/api/handlers.py#L1944)); where an operator reads the raw text: **Not verified** | none |
 | Stage run resolved to no usable credential | `unrunnable` with `detail.unresolved` {stage, step, why} ([`Unresolved`](../../../src/sortyard/lane/worker.py#L606)) | none |
 | Every credential of the stage out of capacity | `capacity` then a wait on need `model-capacity`; one escalation Event per lane and reset ([`record`](../../../src/sortyard/lane/runtime.py#L515)); how asks list it: **Not verified** | none |
 | Job ended with no readable result (failed pod, message cut) | `@ended` with `reason` naming exit statuses and size, "not JSON: cut short?"; stay ends at once by the table's default | none |
-| Credential rewritten between choice and pod start | failed result "the stored credential this Job was chosen on was written again or removed"; no `ran`, no use recorded | none |
+| Credential rewritten between choice and pod start, on a choice made by an earlier release (one that carries seal fields) | failed result "the stored credential this Job was chosen on was written again or removed" ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)); no `ran`, no use recorded. A current choice runs on its own immutable copy, so a rotation after selection does not fail it ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)) | none |
 | Agent killed after its grace | failed result "its work is lost: the credential guard did not run"; `timeout: true` | none |
 | Sentinel forged or missing | failed result "the agent-ended sentinel was not written by the worker's entry point" ([`_sealed`](../../../src/sortyard/services/worker.py#L1562)) | none |
 | Review whole result unreadable | `result-unreadable` (or `unanswered-after-fix` / `unrunnable` on older tables) with the cause; a person decides (the table routes it to a person; whether listProjectAsks lists it: **Not verified**) | none |
@@ -305,9 +308,12 @@ without a separate security review each. It is followed by SORTYARD-337 (provide
 subscription, API key, gateway; Backlog), which depends on it. No API operation, served or
 design, exists for harness adapters in `spec/openapi.json`.
 
-**Credential note.** A harness on a subscription credential (`byos/claude`, `byos/codex`) runs
-that subscription's own client in the Job, talking to the provider directly; the runner never
-puts that traffic through a proxy. Gateways are the API-key path ([model-provider
+**Credential note.** The owner's policy: a harness on a subscription credential (`byos/claude`,
+`byos/codex`) runs that subscription's own client in the Job, talking to the provider
+directly, never through a proxy. The runner does not enforce this: it runs the command the
+deployment's provider template renders ([`choice`](../../../src/sortyard/lane/worker.py#L1767)),
+and a template can pass endpoint settings to it. **Not verified** whether deployed templates
+comply. Gateways are the API-key path ([model-provider
 gateway](01-model-provider-gateway.md)). Whether a given use fits a provider's terms is for the
 owner: **Owner to confirm** against
 [Anthropic consumer terms](https://www.anthropic.com/legal/consumer-terms),

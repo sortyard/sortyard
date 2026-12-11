@@ -8,8 +8,12 @@ a self-hosted proxy), provider kinds and a harness compatibility map are not
 
 This subsystem answers "which model service does a stage's agent talk to, and through what".
 Today the answer is fixed: a stage runs on one of two providers, `claude` or `codex`, each
-tied to its own harness (Claude Code or Codex CLI) and to the vendor's own endpoint, with a
-subscription or the vendor's API key. The designed gateway adds a third kind of provider: a
+meant for its own harness (Claude Code or Codex CLI) and the vendor's own endpoint, with a
+subscription or the vendor's API key. That pairing is the owner's policy, not a check in code:
+the command and any endpoint setting come from the deployment's provider template, and
+nothing verifies them (see the gap under [What a gateway would
+change](#what-a-gateway-would-change-designed-where-it-would-plug-in)). **Not verified**
+whether deployed templates comply. The designed gateway adds a third kind of provider: a
 base URL plus an API key, so that any harness that can be pointed at a gateway reaches models
 through it, and usage for that traffic is measured in one place.
 
@@ -77,16 +81,20 @@ view Jobs). Defaults: build, fix and view on `claude`/`opus`; review on `codex` 
 
 ### Built: provider templates (deployment configuration, not API)
 
-| Key | Meaning |
-|---|---|
-| `argv` | the agent command; `{model}`, `{effort}`, `{stage}` replaced |
-| `secrets` | more variables the agent gets, read from Secrets |
-| `effort-flag` | the flag dropped with `{effort}` when no effort is set |
-| `env-from` | Secrets imported whole (dropped when a stored credential is chosen, R1) |
-| `credentials` | stored kinds it runs on, most preferred first; must be one of the four kinds |
-| `credential-paths` | where a file kind (`byos/codex`'s `auth.json`) is mounted |
+An operator sets these in Helm values under `kernel.worker.providers.<name>`; the chart
+translates them into the worker's TOML spellings
+([`_helpers.tpl`](../../../charts/sortyard/templates/_helpers.tpl#L184)).
 
-Example in the kernel's configuration help ([`kernel.py`](../../../src/sortyard/services/kernel.py#L60)). A stage whose
+| Helm value | Worker TOML key | Meaning |
+|---|---|---|
+| `argv` | `argv` | the agent command; `{model}`, `{effort}`, `{stage}` replaced |
+| `secrets` | `secrets` | more variables the agent gets, read from Secrets |
+| `effortFlag` | `effort-flag` | the flag dropped with `{effort}` when no effort is set |
+| `envFrom` | `env-from` | Secrets imported whole (dropped when a stored credential is chosen, R1) |
+| `credentials` | `credentials` | stored kinds it runs on, most preferred first; must be one of the four kinds |
+| `credentialPaths` | `credential-paths` | where a file kind (`byos/codex`'s `auth.json`) is mounted |
+
+Example, in the TOML form, in the kernel's configuration help ([`kernel.py`](../../../src/sortyard/services/kernel.py#L60)). A stage whose
 provider has no template runs `kernel.worker.agents.<stage>`.
 
 ### Designed: provider kinds and gateways

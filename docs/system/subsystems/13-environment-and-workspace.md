@@ -71,7 +71,7 @@ served but write a lane document store the kernel does not read: lanes come from
 | A stored credential to stand in for a lane secret, and its value by reference | [Credential manager](02-credential-manager.md): [`CredentialPool`](../../../src/sortyard/lane/worker.py#L571), [`chosen_value`](../../../src/sortyard/lane/worker.py#L2678) |
 | Repository-scoped git tokens and the remote | [Notifications and connectors](07-notifications-and-connectors.md): [`GitHub.token`](../../../src/sortyard/lane/github.py#L223) |
 | An image registry and a cluster that pulls by digest | [Infrastructure integrations](14-infrastructure-integrations.md); the estate worker image (SY-DEC-044, [Operations](../operations.md#the-worker-image)) |
-| Versioned, pinned definitions | [Definitions registry](12-definitions-registry.md): the dependency-set kind ([0023](../../../charts/sortyard/migrations/0023_dependency_sets.sql#L11), [`with_set`](../../../src/sortyard/kernel/capabilities.py#L513)) |
+| Versioned, pinned definitions | [Definitions registry](12-definitions-registry.md): the dependency-set key in every pin, which [`resolve`](../../../src/sortyard/definitions.py#L491) always fills with the lane-file default (0023's adoptable kind is earlier support; [`with_set`](../../../src/sortyard/kernel/capabilities.py#L513) has no caller outside tests) |
 
 ## Mechanics
 
@@ -83,7 +83,7 @@ served but write a lane document store the kernel does not read: lanes come from
 | `capability_gap_item` | [0004](../../../charts/sortyard/migrations/0004_lane_runtime.sql#L76) | which items wait on which gap |
 | `probe_result` | [0004](../../../charts/sortyard/migrations/0004_lane_runtime.sql#L88) | every probe result per dispatch and need; a retried step replaces it |
 | `item_spec.needs` | [0004](../../../charts/sortyard/migrations/0004_lane_runtime.sql#L11) | the needs the item listed at admission |
-| `workflow` kind `dependency-set` | [0023](../../../charts/sortyard/migrations/0023_dependency_sets.sql#L11) | a lane's defaults, repositories, secrets, services, check-limit as an adoptable definition; until one is adopted the lane file is the source |
+| `workflow` kind `dependency-set` | [0023](../../../charts/sortyard/migrations/0023_dependency_sets.sql#L11) | earlier support: 0023 widened the store's kind check so a lane's defaults, repositories, secrets, services and check-limit could be adopted as a definition. Today no row of this kind is written or read: adoption returns 422 ([`adopt_definition_version`](../../../src/sortyard/api/definitions.py#L118), [`LANE_FILE_ONLY`](../../../src/sortyard/definitions.py#L62)) and [`resolve`](../../../src/sortyard/definitions.py#L491) returns the default. The lane file is the only source |
 
 The workspace itself is not stored: `/work`, the state volume and scratch are `emptyDir`
 volumes that go with the pod. What survives a Job is the pushed branch `sortyard/<item>`, the
@@ -221,7 +221,8 @@ How the console renders these is **Not verified**; nothing is written to the Pla
 ## Built vs designed
 
 **Built:** lane files with one worker image, the need kinds and probes, probe Jobs, gap items,
-`missing-dependency`, the dependency-set kind (adoptable as data, lane file fallback), the
+`missing-dependency`, the dependency-set kind as a pinned key that always resolves to the lane
+file (adoption refused with 422; 0023's stored versions are earlier support, not read), the
 fixed sandbox shape, the workspace and brief as above.
 
 **Designed only:**
@@ -244,7 +245,7 @@ fixed sandbox shape, the workspace and brief as above.
 3. **Its follow-ups:** SORTYARD-304 `sy-item-layer-prior-attempts` (prior attempts and how each
    stopped; today a build gets no history and a replacement item gets nothing from the one it
    replaces), SORTYARD-305 `sy-project-agent-layer` (repo conventions), SORTYARD-306
-   `sy-brief-fidemra-lessons` (approved lessons within a context budget per job class). All Backlog.
+   (approved lessons within a context budget per job class). All Backlog.
 4. **Per-harness environments** (SORTYARD-336, Backlog; meta-harness
    `projects/sortyard/ROADMAP-2026-12-11-TRIGGERS-CONNECTORS-CONCIERGE.md`): each harness starts
    "with a brief and a layered workspace" and runs "in an environment per harness and job class,

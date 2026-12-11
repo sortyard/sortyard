@@ -2,7 +2,8 @@
 
 **Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [10. Harness provider interface](../components/10-harness-provider-interface.md).
 **State:** partial. Slots, fenced writes, sign-in, precedence, per-Job copies and use evidence
-are built; the run binding is resolved but not enforced, there is no console for personal
+are built, and the launcher runs a Job only on the credential its stage run resolved to;
+standing start authorization is not built (SORTYARD-318), there is no console for personal
 credentials or credential settings, and there is one credential workspace per installation.
 
 The credential manager holds the model credentials agents run on: subscriptions (`byos/*`) and
@@ -14,10 +15,16 @@ gives a value back through the API.
 It carries the owner's credential model: Sortyard gives **agentic access** to subscriptions,
 not shared use. A subscription is either the **org-level agent fleet's** (a workspace-shared
 credential) or **one user's** (a personal credential); both are first-class in the registry.
-A subscription credential stays bound to the client its terms allow: a `byos/claude` value is
-only ever given to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`, a `byos/codex` value only to Codex
-as its `auth.json`. Nothing here sends subscription traffic through a proxy or gateway; the
-gateway path is for API keys only ([01](01-model-provider-gateway.md)). Provider terms:
+The owner's policy is that a subscription credential stays bound to the client its terms allow
+(e.g. Claude Code talking to Anthropic directly) and never goes through a proxy such as
+LiteLLM; gateways are the API-key path only ([01](01-model-provider-gateway.md)). What code
+fixes is the form of delivery: a `byos/claude` value reaches the Job only as
+`CLAUDE_CODE_OAUTH_TOKEN`, a `byos/codex` value only as `auth.json`
+([`KINDS`](../../../src/sortyard/secrets/slots.py#L22)), and only for the matching provider
+([`STORE_KIND`](../../../src/sortyard/credential_precedence.py#L120)). Code does not enforce
+the client or the endpoint: the command is the deployment's provider template, which can also
+pass endpoint settings ([01, the gap](01-model-provider-gateway.md#what-a-gateway-would-change-designed-where-it-would-plug-in)).
+**Not verified** whether deployed templates comply. Provider terms:
 [Anthropic consumer terms](https://www.anthropic.com/legal/consumer-terms),
 [Anthropic commercial terms](https://www.anthropic.com/legal/commercial-terms),
 [OpenAI terms of use](https://openai.com/policies/terms-of-use/). **Owner to confirm** what
@@ -150,7 +157,7 @@ four after it) are (design, not served); their schema is about GitHub write cred
 |---|---|
 | A relational store with transactions, row locks and advisory locks | Postgres ([infrastructure](14-infrastructure-integrations.md)); every write takes the registry lock, then `credential:<slot>`, then the slot row ([`lock_for_write`](../../../src/sortyard/credential_precedence.py#L384)) |
 | Opaque immutable blob storage with labels and namespaced RBAC | Kubernetes Secrets in `sortyard-credentials` ([`credentials.yaml`](../../../charts/sortyard/templates/credentials.yaml#L38)); [infrastructure](14-infrastructure-integrations.md) |
-| Principals, workspace roles and a permission check | [`principals.can`](../../../src/sortyard/principals.py#L73) and the operation matrix: [identity, policy and audit](09-identity-policy-audit.md) |
+| Principals, workspace roles and a permission check | [`principals.can`](../../../src/sortyard/principals.py#L217) and the operation matrix: [identity, policy and audit](09-identity-policy-audit.md) |
 | An append-only two-party audit log | `store.record`: [identity, policy and audit](09-identity-policy-audit.md) |
 | A stage's provider | `provider_config` read by [`_provider`](../../../src/sortyard/credential_precedence.py#L1218): [model-provider gateway](01-model-provider-gateway.md) |
 | A Job launcher that copies one value into a Job-owned immutable Secret and builds the agent's environment by allow-list | [`KubeJobs.launch`](../../../src/sortyard/lane/jobs.py#L417), [`manifest`](../../../src/sortyard/lane/worker.py#L1095): [harness runner](03-harness-runner.md) |
@@ -332,7 +339,8 @@ exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortya
 | Codex issuer down | 503 `provider` | — | — |
 | A sign-in's token lands after a rotation or removal | flow `failed` with the refusal text on poll | Subscriptions shows failed | — |
 | Stage run resolves to nothing, or a pin it may not use | stay outcome `unrunnable`, `detail.unresolved` {stage, step, why}; `stage_run` on [listItemRuns](../../../spec/openapi.json#L17495) | item's runs | — |
-| Resolved credential removed or rotated since resolution | `unrunnable`, finding "not stored now, or no longer the run's... retry" ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)) | item's runs | — |
+| Resolved credential removed, revoked, re-registered or moved to another scope or owner before Job selection | `unrunnable`; the stored finding "not stored now, or no longer the run's... retry" ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)) is served withheld on listItemRuns ([`_finding`](../../../src/sortyard/api/handlers.py#L1944)); the pool checks the slot's current registry ownership and scope ([`credential`](../../../src/sortyard/services/credential_pool.py#L108)). A rotation in place is not a failure: the pool offers the rotated value | item's runs | — |
+| Credential rotated after Job selection | no failure: the Job runs on an immutable copy of the value object chosen, copied into its own Secret at launch ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)). Only a choice made by an earlier release, which carries seal fields, is refused at pod start when the value changed ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)) | item log | — |
 | Value object collected before the Job copied it | Job gets no copy; launcher raises `JobsError` ([`_credential_files`](../../../src/sortyard/lane/worker.py#L2027)) | **Not verified** how this surfaces | — |
 | Witness never acknowledges | the agent does not exec; push reports failure "the witness did not seal..." ([`_await_sealed`](../../../src/sortyard/services/worker.py#L1231)) | item log | — |
 | Credential with only the retired Claude login file | never chosen by the pool ([`_retired`](../../../src/sortyard/services/credential_pool.py#L163)) | listed as set | — |
@@ -348,8 +356,14 @@ witness and the `use` audit; Codex and Claude sign-in; subscription status.
 
 **Partial or open:**
 
-- The run binding is resolved, not enforced; standing start authorization is SORTYARD-318
-  (In Progress). Component 10 notes the enforcement PR is held deliberately.
+- Credential selection is enforced: the kernel wires the resolved run into the launcher
+  ([`resolved_run`](../../../src/sortyard/services/kernel.py#L432)), which requires that run's
+  credential and makes no Job when it cannot give it
+  ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)). Standing start authorization
+  (who may start a run on a credential at all) is separate work: SORTYARD-318 (In Progress).
+  [Component 10](../components/10-harness-provider-interface.md) still says the binding is
+  "resolved but not enforced" and that PR #339 is held deliberately; the code at `10397b99`
+  enforces the selection. **Not verified** what PR #339 holds beyond start authorization.
 - SORTYARD-285 `sy-use-evidence-exec-window` (In Progress on the board): the exec-window fix
   is merged in code (`_await_sealed`); [where we are](../where-we-are.md) says it is not installed.
 - One credential workspace per installation; a replica collides on the credentials namespace:

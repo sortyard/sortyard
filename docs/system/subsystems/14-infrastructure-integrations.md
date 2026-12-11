@@ -58,7 +58,7 @@ Outside:
 
 | Workload | Template | Notes |
 |---|---|---|
-| `sortyard-api` Deployment + Service | [`api.yaml`](../../../charts/sortyard/templates/api.yaml) | own ServiceAccount when the kubernetes credential store is used ([L238](../../../charts/sortyard/templates/api.yaml#L238)); Role: `get` on the four `sortyard-credential-<kind>` Secrets only ([L269](../../../charts/sortyard/templates/api.yaml#L269)) |
+| `sortyard-api` Deployment + Service | [`api.yaml`](../../../charts/sortyard/templates/api.yaml) | own ServiceAccount when the kubernetes credential store is used ([L238](../../../charts/sortyard/templates/api.yaml#L238)); Role: `get` on the four `sortyard-credential-<kind>` Secrets ([L269](../../../charts/sortyard/templates/api.yaml#L269)); with sign-in enabled (`kernel.signIn.image` set), also `get` and `patch` on the channel Secret `sortyard-sign-in-claude` ([L284](../../../charts/sortyard/templates/api.yaml#L284)) |
 | `sortyard-kernel` Deployment | [`kernel.yaml`](../../../charts/sortyard/templates/kernel.yaml#L122) | 1 replica, `Recreate`; init container `wait-engine`; token mounted only when Jobs run in this cluster ([L155](../../../charts/sortyard/templates/kernel.yaml#L155)) |
 | `sortyard-engine` Deployment + schema Job | [`engine.yaml`](../../../charts/sortyard/templates/engine.yaml#L327) | `engine.enabled`; history kept `7d` |
 | `sortyard-red-main` Deployment | [`red-main.yaml`](../../../charts/sortyard/templates/red-main.yaml#L43) | 1 replica; no service-account token |
@@ -77,6 +77,7 @@ flowchart LR
     KSA["kernel ServiceAccount"] -->|"jobs, pods, pods/log, configmaps, secrets"| WNS["worker namespace"]
     KSA -->|"secrets create get delete"| CNS["sortyard-credentials namespace"]
     ASA["api ServiceAccount"] -->|"get four credential Secrets by name"| WNS
+    ASA -->|"with sign-in: get patch channel Secret"| WNS
     ASA -->|"secrets create get delete"| CNS
     SSA["sign-in ServiceAccount"] -->|"get patch channel, patch staging"| WNS
     JOB["worker Job pod"] -.->|"no token mounted"| NONE["no API access"]
@@ -169,7 +170,7 @@ Only the kernel exports traces. The API, red-main and engine export none.
 | Pod gone before its log was read | `getItemLog` `incomplete: true`; `sortyard logs --follow` exits 3 | **Not verified** | no |
 | Log over 2 MiB per dispatch | `truncated`, one marker line last | as API | no |
 | Kubernetes API error | none; `JobsError` names request and status in the kernel log; the Job is kept for the next look | item stays in state | no |
-| Job hits `activeDeadlineSeconds` | worker outcome `timed-out` on the trace; the stay's limit and default apply | item moves on | no |
+| Job hits `activeDeadlineSeconds` | the Job fails; the observer ends the stay at once through `@ended` on the table's failure route ([`_observe`](../../../src/sortyard/lane/worker.py#L2162)), not at the stay's limit. `timed-out` is only the trace's classification ([`DEADLINE_REASON`](../../../src/sortyard/lane/traces.py#L55)) | item moves on | no |
 | Engine not answering at kernel start | `wait-engine` init container fails; pod restarts | API answers 503 `engine` on admission | no |
 | Chart misconfiguration | `helm` render fails with the named value | n/a | no |
 

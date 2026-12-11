@@ -179,9 +179,14 @@ sequenceDiagram
     P->>API: POST items/ID/requests answer and reason
     API->>DB: read stay, pinned table and policy
     API->>API: answer fits cause, policy grants role, grave floor
-    API->>DB: write input version if the answer brings one
-    API->>E: signal sortyard.item.input kind request
-    API->>DB: audit create item_request
+    alt the answer brings an input version
+        API->>DB: write input version, audit create item_request
+        API->>DB: commit
+        API->>E: signal sortyard.item.input kind request, after commit
+    else an ordinary answer
+        API->>E: signal sortyard.item.input kind request, inside the request transaction
+        API->>DB: audit create item_request, then commit
+    end
     API-->>P: 202 with request id
     E->>W: request delivered to the escalated stay
     W->>D: question with cause request
@@ -191,6 +196,11 @@ sequenceDiagram
     R->>DB: item row, run, event in one transaction
     W->>W: target state, or queue first if the slot was given back
 ```
+
+An answer that brings an input version is committed before the workflow hears of it, so the work
+it starts reads that version; any other answer is signalled before the request commits
+([`request_item_change` signal paths](../../../src/sortyard/api/handlers.py#L3091),
+[after-commit hook](../../../src/sortyard/api/routing.py#L237)).
 
 When the item had given its slot back (escalated, waiting, planning) and the answer sends it to
 work, the workflow goes to the queue first and holds the work in `then` until the scheduler
@@ -268,10 +278,14 @@ State table and ledger from SORTYARD-159 **Done** and SORTYARD-160 **Done**.
 - workflows as a DAG of phases with gates inside a job definition: SORTYARD-334 **Backlog** and
   meta-harness `projects/sortyard/ROADMAP-2026-12-11-TRIGGERS-CONNECTORS-CONCIERGE.md`.
 
-**Gaps against the vision:** one workflow, "change", for every item. A stop does not name its
-phase, workflow version and rule in one field, as meta-harness `projects/sortyard/FIX-CHECKLIST.md`
-class 2 asks; the event carries the table version on the transition and the question, but no
-workflow name. The state names `checking`, `reviewing` and `fixing` are guarded: a table may not
+**Gaps against the vision:** one workflow, "change", for every item. A stop already names most
+of what meta-harness `projects/sortyard/FIX-CHECKLIST.md` class 2 asks: [`getItem`](../../../spec/openapi.json#L16956)'s ([schema](../../../spec/openapi.json#L17167))
+`stop` ([`stop_of`](../../../src/sortyard/api/handlers.py#L2739), [returned fields](../../../src/sortyard/api/handlers.py#L2812))
+carries `phase` (the state it stopped from), `workflow.name`, `workflow.table` (the pinned
+state-table ref), `workflow.table_version`, `log`, and `fired` (cause, outcome, limit action,
+request answer, decision answer, who decided, need, and a held fix-diff review's counts), names
+only. What stays designed is the rule: `stop` does not name the table transition or
+decision-policy rule that produced it. The state names `checking`, `reviewing` and `fixing` are guarded: a table may not
 drop or re-own them ([`GUARDED`](../../../src/sortyard/definitions.py#L67)), so a second workflow without them cannot
 be adopted yet.
 

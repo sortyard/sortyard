@@ -227,7 +227,7 @@ weekly limit.
 |---|---|---|---|
 | A credential runs out | `capacity.state: exhausted` with `until` on listCredentials or listSubscriptions | "out of quota until ..." badge | — |
 | Every credential of the kinds is out | stay in `waiting` with `need: model-capacity`, `until`, `kinds` on listItemRuns; an ask on listProjectAsks after the escalation | asks list | — |
-| Exit 75 without a capacity line | failed result, no outcome; the stay's limit applies | item log | — |
+| Exit 75 without a capacity line | failed result ([no capacity line](../../../src/sortyard/services/worker.py#L665)); push exits 1 ([L2099](../../../src/sortyard/services/worker.py#L2099)), the Job fails, and the observer ends the stay at once through `@ended` on the table's failure route ([`_observe`](../../../src/sortyard/lane/worker.py#L2144)), not at the stay's limit | item log | — |
 | Reset not given or unreadable | `reset: null`, wait of 1 hour | — | — |
 | Failover budget spent (16) or under 120 s left | `capacity` outcome with `kinds`, item waits | — | — |
 | A run's resolved credential is out | item waits on `[kind]` even if other credentials are free | — | — |
