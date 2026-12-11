@@ -1,5 +1,9 @@
 # Sortyard
 
+> **Documentation:** start at [`docs/system/`](docs/system/README.md): what Sortyard is,
+> concepts, an item's life end to end, one page per platform component, the runner doctrine,
+> operations, the roadmap, where things stand live, and a decisions index.
+
 > **Governing scope: [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment).** Sortyard is
 > the workflow kernel plus the tracker view of company/HARNESS-V3.md, stored to Postgres only
 > (SY-DEC-004 no longer applies to the core), with a durable workflow engine behind one module.
