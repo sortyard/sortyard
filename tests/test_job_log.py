@@ -317,6 +317,45 @@ def test_a_failed_read_does_not_end_a_log_and_a_later_pass_ends_it_whole(api: Ap
 
 
 @requires_postgres
+def test_a_closed_complete_log_proves_its_job_was_collected_and_an_incomplete_one_does_not(
+    api: Api,
+) -> None:
+    """R4 (SORTYARD-282): `JobLogs.collected` is the proof a sweep reads of a Job a current
+    kernel cannot tell was collected (pre-gate, its pod gone). A log the collector ended complete
+    with the Job drained proves it; one it ended incomplete (the pod was gone before its last
+    lines were read), or never ended, or a Job not in it, does not."""
+    logs = JobLogs(connect(api))
+    with FakeCluster() as cluster:
+        job = launched(cluster, 1)
+        cluster.write(job, "agent", "done\n")
+        cluster.finish(job, '{"outcome":"built"}')
+        # Not proven while the log has not ended, however much was read.
+        collector(api, cluster, [STAY]).run_pass()
+        assert logs.collected(WS, SEEDED, 1, job) is False
+        collector(api, cluster, []).run_pass()  # the stay closed: the log ends whole, Job drained
+        with api.db() as conn:
+            read = read_log(conn, WS, SEEDED, 1)
+        assert read.complete and not read.incomplete
+        assert logs.collected(WS, SEEDED, 1, job) is True
+        # A Job that is not in this log's drained set is not proven by it.
+        assert logs.collected(WS, SEEDED, 1, "sy-some-other-1") is False
+        # A dispatch with no log row at all: no proof.
+        assert logs.collected(WS, SEEDED, 99, job) is False
+
+    with FakeCluster() as cluster:
+        job = launched(cluster, 2)
+        cluster.write(job, "agent", "one\n")
+        collector(api, cluster, [{**STAY, "dispatch": 2}]).run_pass()
+        cluster.write(job, "agent", "two, never read\n")
+        cluster.fail(job, gone=True)  # the pod is gone with its last lines unread
+        collector(api, cluster, []).run_pass()  # the stay closed: the log ends incomplete
+        with api.db() as conn:
+            assert read_log(conn, WS, SEEDED, 2).incomplete
+        # Incomplete is no proof of collection: the Job is kept, never deleted on it (R4).
+        assert logs.collected(WS, SEEDED, 2, job) is False
+
+
+@requires_postgres
 def test_reads_keep_each_line_once_end_at_the_cap_and_page(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:

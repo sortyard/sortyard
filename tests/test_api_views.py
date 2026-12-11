@@ -505,7 +505,9 @@ def _scoped_viewer(api: Api, project: str) -> str:
     rb["scope"] = {"kind": "project", "ref": project}
     api.insert("role_binding", rb)
     with api.db() as conn:
-        api.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+        api.tokens[name] = auth.issue_operator_token(
+            conn, rb["id"], on_behalf_of="test-operator"
+        ).token
     return name
 
 
@@ -757,7 +759,7 @@ def test_case_4_a_viewer_of_another_project_gets_its_refusal_not_p_s_data(api: A
     rb["scope"] = {"kind": "project", "ref": "proj-b"}
     api.insert("role_binding", rb)
     with api.db() as conn:
-        token = auth.issue_operator_token(conn, rb["id"]).token
+        token = auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
 
     got = api.call("GET", f"/v1/workspaces/{WS}/views/throughput", token=token)
     assert got.status == 200, got.body
@@ -880,7 +882,9 @@ def runs_api() -> Iterator[Api]:
             rb["scope"] = {"kind": "project", "ref": project}
             handle.insert("role_binding", rb)
             with handle.db() as conn:
-                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+                handle.tokens[name] = auth.issue_operator_token(
+                    conn, rb["id"], on_behalf_of="test-operator"
+                ).token
         yield handle
 
 
@@ -1038,7 +1042,9 @@ def chains_api() -> Iterator[Api]:
             rb["scope"] = {"kind": "project", "ref": project}
             handle.insert("role_binding", rb)
             with handle.db() as conn:
-                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+                handle.tokens[name] = auth.issue_operator_token(
+                    conn, rb["id"], on_behalf_of="test-operator"
+                ).token
         yield handle
 
 
@@ -1209,7 +1215,9 @@ def delivery_api() -> Iterator[Api]:
             rb["scope"] = {"kind": "project", "ref": project}
             handle.insert("role_binding", rb)
             with handle.db() as conn:
-                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+                handle.tokens[name] = auth.issue_operator_token(
+                    conn, rb["id"], on_behalf_of="test-operator"
+                ).token
         yield handle
 
 
@@ -1746,7 +1754,9 @@ def overview_api() -> Iterator[Api]:
             rb["scope"] = {"kind": "project", "ref": project}
             handle.insert("role_binding", rb)
             with handle.db() as conn:
-                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+                handle.tokens[name] = auth.issue_operator_token(
+                    conn, rb["id"], on_behalf_of="test-operator"
+                ).token
         yield handle
 
 
@@ -2170,7 +2180,9 @@ def requests_api() -> Iterator[Api]:
             rb["scope"] = {"kind": "project", "ref": project}
             handle.insert("role_binding", rb)
             with handle.db() as conn:
-                handle.tokens[name] = auth.issue_operator_token(conn, rb["id"]).token
+                handle.tokens[name] = auth.issue_operator_token(
+                    conn, rb["id"], on_behalf_of="test-operator"
+                ).token
         yield handle
 
 

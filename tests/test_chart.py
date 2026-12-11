@@ -1089,6 +1089,7 @@ WATCHED: dict[str, Any] = {
     "lane": "walwarden",
     "project": "proj-app",
     "roleBinding": "rb-red-main",
+    "onBehalfOf": "red-main-operator",
     "since": "2026-11-24T22:00:00Z",
 }
 RED_MAIN: dict[str, Any] = {
@@ -1145,10 +1146,11 @@ def test_red_main_enabled_renders_the_observer_and_nothing_else_new(tmp_path: pa
     observer, interval = red_main.build(started)  # the App key loads, the watch file parses
     assert interval == 60
     (watch,) = observer.watches
-    assert (watch.lane, watch.project, watch.role_binding) == (
+    assert (watch.lane, watch.project, watch.role_binding, watch.on_behalf_of) == (
         "walwarden",
         "proj-app",
         "rb-red-main",
+        "red-main-operator",
     )
     assert watch.repositories == tuple(
         sorted(load_lanes(started["SORTYARD_LANES_DIR"])["walwarden"].repositories)
@@ -1176,6 +1178,7 @@ def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_decl
             "lanes": [{**WATCHED, "since": "2026-11-24 22:00"}]
         },
         "redMain.lanes[].roleBinding is required": {"lanes": [{**WATCHED, "roleBinding": ""}]},
+        "redMain.lanes[].onBehalfOf is required": {"lanes": [{**WATCHED, "onBehalfOf": ""}]},
     }
     for message, over in refused.items():
         assert message in render_fails(*red_main_values(tmp_path, **over)), message
@@ -1528,8 +1531,9 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
 def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_namespace(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The API's Role: get, update and patch on the four credential Secrets, nothing else; the
-    Secrets are kept ordinary objects with no data; no admission policy is rendered."""
+    """The API's Role: get only on the four credential Secrets (they are read-only now; R3 — a
+    value is never modified in place, so no update or patch), nothing else; the Secrets are kept
+    ordinary objects with no data; no admission policy is rendered."""
     for namespace in ("", "lanes"):
         where = namespace or NAMESPACE
         over = {"workers": {"namespace": namespace}} if namespace else {}
@@ -1542,7 +1546,7 @@ def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_
             "apiGroups": [""],
             "resources": ["secrets"],
             "resourceNames": list(secret_names()),
-            "verbs": ["get", "update", "patch"],
+            "verbs": ["get"],
         }
         binding = on[("RoleBinding", "sy-sortyard-api")]
         assert binding["metadata"]["namespace"] == where
@@ -1816,8 +1820,9 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
 ) -> None:
     """With kernel.signIn.image: the channel Secret, the sign-in Job's service account whose
     Role reaches only the channel (get, patch) and the staging Secret (patch), the API's
-    Role on the channel too (and still no Job rights), and the kernel told the image and the
-    account. Without it: none of that."""
+    Role on the channel too (a rule of its own: get, patch) and get-only on the credential
+    Secrets (and still no Job rights), and the kernel told the image and the account. Without
+    it: none of that."""
     for namespace in ("", "lanes"):
         where = namespace or NAMESPACE
         over: dict[str, Any] = {"signIn": {"image": SIGN_IN_IMAGE}}
@@ -1858,9 +1863,22 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
         assert binding["subjects"] == [
             {"kind": "ServiceAccount", "name": "sy-sortyard-sign-in", "namespace": where}
         ]
-        (api_rule,) = on[("Role", "sy-sortyard-api")]["rules"]
-        assert api_rule["resources"] == ["secrets"]
-        assert api_rule["resourceNames"] == [*secret_names(), "sortyard-sign-in-claude"]
+        # The API's credential rule stays get-only on the four Secrets (never update or patch);
+        # the sign-in channel is a rule of its own with the one extra verb it needs, so no
+        # credential Secret ever shares the channel's patch right.
+        cred_rule, channel_rule = on[("Role", "sy-sortyard-api")]["rules"]
+        assert cred_rule == {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "resourceNames": list(secret_names()),
+            "verbs": ["get"],
+        }
+        assert channel_rule == {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "resourceNames": ["sortyard-sign-in-claude"],
+            "verbs": ["get", "patch"],
+        }
         api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
         assert api_env["SORTYARD_CLAUDE_SIGN_IN"]["value"] == "true"
         kernel_env = env_of(container_of(on[("Deployment", "sy-sortyard-kernel")], "kernel"))

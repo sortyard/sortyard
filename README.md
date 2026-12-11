@@ -1,5 +1,9 @@
 # Sortyard
 
+> **Documentation:** start at [`docs/system/`](docs/system/README.md): what Sortyard is,
+> concepts, an item's life end to end, one page per platform component, the runner doctrine,
+> operations, the roadmap, where things stand live, and a decisions index.
+
 > **Governing scope: [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment).** Sortyard is
 > the workflow kernel plus the tracker view of company/HARNESS-V3.md, stored to Postgres only
 > (SY-DEC-004 no longer applies to the core), with a durable workflow engine behind one module.
@@ -137,11 +141,17 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   Integrator; only operator accounts edit policies and lanes or answer decisions. A token is
   refused (422 `create_and_claim`) if it — together with the service account's other live
   tokens — would both create and claim tasks; the table refuses such a row too.
-- **Operators**: until OIDC sessions land, an operator credential is printed by
-  `sortyard-api --issue-operator-token <role-binding-id>` (admin/operator/viewer/filer bindings;
-  the binding's current role applies on every call), e.g.
-  `kubectl exec deployment/sortyard-api -- sortyard-api --issue-operator-token rb-admin`.
-  The binding comes from `sortyard-api --bootstrap` ([First operator](#first-operator)).
+- **Operators** (bootstrap and break-glass): until OIDC sessions land, an operator credential is
+  printed by `sortyard-api --issue-operator-token <role-binding-id> --on-behalf-of <human>`
+  (admin/operator/viewer/filer bindings; the binding's current role applies on every call), e.g.
+  `kubectl exec deployment/sortyard-api -- sortyard-api --issue-operator-token rb-admin
+  --on-behalf-of jo`. An operator token is a break-glass credential, so `--on-behalf-of`, naming
+  the accountable human the token is issued for, is **required** (SY-DEC-028 (4).3): one without
+  it is refused at issue. The token is flagged `break_glass`, so every AuditLog entry and ledger
+  Event of an action it takes carries both it and that human as `on_behalf_of`
+  (`sortyard auth whoami` prints the identity a caller authenticated as). A service account gets
+  its token from `issueServiceAccountToken` instead and takes no `--on-behalf-of`. The binding
+  comes from `sortyard-api --bootstrap` ([First operator](#first-operator)).
   A `filer` binding is for an agent that files ad-hoc work: its token creates backlog entries
   and reads backlog entries, items and timelines (in its project, if the binding is
   project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
@@ -192,8 +202,10 @@ scope = { kind = "workspace" } # or { kind = "project", ref = "proj-app" }
 ```sh
 # 1. Create what the file declares (FILE, or - for standard input; a Job can mount the file).
 kubectl exec -i deployment/sortyard-api -- sortyard-api --bootstrap - < bootstrap.toml
-# 2. A token for a declared binding.
-kubectl exec deployment/sortyard-api -- sortyard-api --issue-operator-token rb-first-admin
+# 2. A token for a declared binding. An operator token is a break-glass credential, so
+#    --on-behalf-of (the accountable human it is issued for) is required (SY-DEC-028 (4).3).
+kubectl exec deployment/sortyard-api -- \
+  sortyard-api --issue-operator-token rb-first-admin --on-behalf-of "First operator"
 ```
 
 What the command does:
@@ -378,12 +390,13 @@ item merges withdraws it as moot. The item is then built, reviewed and merged li
 
 It acts as an operator of the lane's project: give it an operator and a role binding scoped to
 that project (in the bootstrap file), and name the binding in the values. It issues itself
-short-lived tokens for that binding from the database.
+short-lived break-glass tokens for that binding from the database, each naming the accountable
+human `onBehalfOf` gives (SY-DEC-028 (4).3).
 
 ```sh
 helm upgrade sortyard charts/sortyard --reuse-values --set redMain.enabled=true \
   --set redMain.workspace=<workspace> \
-  --set-json 'redMain.lanes=[{"lane":"<lane>","project":"<project>","roleBinding":"<binding>","since":"<RFC 3339 time>"}]'
+  --set-json 'redMain.lanes=[{"lane":"<lane>","project":"<project>","roleBinding":"<binding>","onBehalfOf":"<human>","since":"<RFC 3339 time>"}]'
 kubectl logs -f deployment/sortyard-red-main
 ```
 

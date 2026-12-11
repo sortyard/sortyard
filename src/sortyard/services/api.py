@@ -23,9 +23,14 @@ cookie (sortyard.api.signin, on with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api -
 <workspace> --issuer URL --email ADDRESS`` (or ``--subject``) declares a workspace's first owner,
 who claims it by signing in; it prints an optional single-use claim code too.
 
-Operator credential (machines and break-glass): ``sortyard-api --issue-operator-token
-<role-binding-id>`` prints a bearer token for an admin/operator/viewer/filer RoleBinding. The
-binding, its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
+Operator credential (bootstrap and break-glass, SY-DEC-028 (4).3): ``sortyard-api
+--issue-operator-token <role-binding-id> --on-behalf-of HUMAN`` prints a bearer token for an
+admin/operator/viewer/filer RoleBinding. ``--on-behalf-of`` names the accountable human the token
+is issued for and is required: an operator token is a break-glass credential, so one without it is
+refused at issue, and the token is flagged ``break_glass`` (every AuditLog entry and ledger Event
+of an action it takes carries the flag). A service account gets its token from
+``issueServiceAccountToken`` instead and carries no ``--on-behalf-of``. The binding, its operator,
+the workspace and its projects come from ``sortyard-api --bootstrap FILE``
 (sortyard.api.bootstrap): it creates what a declaration file names and the database lacks.
 """
 
@@ -544,8 +549,12 @@ def claude_channel(environ: Mapping[str, str] = os.environ) -> ClaudeChannel | N
     return ApiChannel(client)
 
 
-def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
-    """Print a bearer token for an operator RoleBinding (the interim operator credential)."""
+def issue_operator_token(
+    config: Config, role_binding_id: str, ttl_seconds: int, on_behalf_of: str
+) -> int:
+    """Print a bearer token for an operator RoleBinding (the interim bootstrap/break-glass
+    credential). Every operator token names the accountable human it is issued for
+    (``--on-behalf-of``), required; the token is flagged break-glass (SY-DEC-028 (4).3)."""
     lifetime = min(ttl_seconds, config.token_ttl_seconds)
     if lifetime <= 0:
         print(
@@ -555,7 +564,9 @@ def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int)
         return 1
     try:
         with psycopg.connect(config.conninfo()) as conn:
-            issued = auth.issue_operator_token(conn, role_binding_id, lifetime)
+            issued = auth.issue_operator_token(
+                conn, role_binding_id, lifetime, on_behalf_of=on_behalf_of
+            )
     except (ValueError, psycopg.Error) as exc:
         print(f"sortyard-api: {exc}", file=sys.stderr)
         return 1
@@ -649,7 +660,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--issue-operator-token",
         metavar="ROLE_BINDING_ID",
         help="print a bearer token for an admin/operator/viewer/filer RoleBinding and exit "
-        "(the interim operator credential until OIDC sessions)",
+        "(the interim bootstrap/break-glass operator credential until OIDC sessions); needs "
+        "--on-behalf-of naming the accountable human",
+    )
+    parser.add_argument(
+        "--on-behalf-of",
+        default="",
+        metavar="HUMAN",
+        help="with --issue-operator-token: the accountable human the operator token is issued "
+        "for (SY-DEC-028 (4).3, required). An operator token is a break-glass credential; a "
+        "service account gets its token from issueServiceAccountToken and takes no --on-behalf-of",
     )
     parser.add_argument(
         "--ttl",
@@ -708,7 +728,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.issue_operator_token is not None:
         if not args.issue_operator_token:
             parser.error("--issue-operator-token needs a role binding id")
-        return issue_operator_token(Config.from_env(), args.issue_operator_token, args.ttl)
+        if not args.on_behalf_of:
+            parser.error(
+                "--issue-operator-token needs --on-behalf-of naming the accountable human (an "
+                "operator token is a break-glass credential, SY-DEC-028 (4).3)"
+            )
+        return issue_operator_token(
+            Config.from_env(), args.issue_operator_token, args.ttl, args.on_behalf_of
+        )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     try:
         secrets.resolve()  # an unknown SORTYARD_CREDENTIAL_STORE stops the service here

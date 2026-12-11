@@ -80,6 +80,9 @@ LANE_REPOSITORY=replica/app
 LANE_WORKSPACE=ws-replica-lane
 LANE_PROJECT=proj-replica
 LANE_BINDING=rb-replica
+# The accountable human the replica's break-glass operator tokens are issued for
+# (SY-DEC-028 (4).3): `--issue-operator-token` is refused without one.
+LANE_ON_BEHALF_OF=replica-operator
 
 # Tool: minimum supported version, the version CI and this script are tested with, install docs.
 KIND_MIN=0.20.0 KIND_TESTED=v0.25.0 KIND_URL=https://kind.sigs.k8s.io/docs/user/quick-start/#installation
@@ -548,7 +551,7 @@ bootstrap() {
 admit() {
     local out
     out=$(k exec -i "deployment/$RELEASE-api" -- python - "$1" "$LANE_REPOSITORY" "$LANE" \
-        "$LANE_WORKSPACE" "$LANE_PROJECT" "$LANE_BINDING" \
+        "$LANE_WORKSPACE" "$LANE_PROJECT" "$LANE_BINDING" "$LANE_ON_BEHALF_OF" \
         <"$ROOT/replica/admit.py" 2>&1) || die "the API did not admit item $1: $out"
 }
 
@@ -556,7 +559,7 @@ admit() {
 # the API pod; prints "200 <reply>", or fails.
 api_read() {
     local out
-    out=$(k exec -i "deployment/$RELEASE-api" -- python - "$1" "$LANE_BINDING" \
+    out=$(k exec -i "deployment/$RELEASE-api" -- python - "$1" "$LANE_BINDING" "$LANE_ON_BEHALF_OF" \
         <"$ROOT/replica/read.py" 2>&1) || die "the API did not answer GET $1: $out"
     printf '%s' "$out"
 }

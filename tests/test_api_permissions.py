@@ -355,7 +355,7 @@ def filer_token(api: Api, name: str, project: str | None = None) -> str:
         rb["scope"] = {"kind": "project", "ref": project}
     api.insert("role_binding", rb)
     with api.db() as conn:
-        return auth.issue_operator_token(conn, rb["id"]).token
+        return auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
 
 
 @requires_postgres

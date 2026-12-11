@@ -494,7 +494,9 @@ def running_api(
             for table, doc in seed_rows():
                 conn.execute(f"INSERT INTO sortyard.{table} (doc) VALUES (%s)", [Jsonb(doc)])
             tokens = {
-                role: auth.issue_operator_token(conn, rb["id"]).token
+                # An operator token is a break-glass credential and names the accountable human
+                # it is issued for (SY-DEC-028 (4).3): the harness names the test operator.
+                role: auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
                 for role, rb in OPERATOR_BINDINGS.items()
             }
         connect = functools.partial(psycopg.connect, conninfo)

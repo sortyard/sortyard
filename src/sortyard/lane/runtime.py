@@ -316,6 +316,7 @@ def build(
         drained=lambda tenant, item, dispatch, job, status=None: log_drained(
             tenant, item, dispatch, job, status
         ),
+        collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
     )
     merged = merged_states(table)
 
@@ -714,6 +715,17 @@ def build(
         if dispatch is None or status is None:
             return False  # its log cannot be found: kept, never deleted with its lines
         return collector.final_read(tenant, item, dispatch, job, status)
+
+    def log_collected(tenant: str, item: str, dispatch: int, job: str) -> bool:
+        """Whether the dispatch's kept log is positive evidence that an earlier kernel collected
+        the Job `job` whole already (ended complete, this Job drained: `JobLogs.collected`): the
+        one proof on which R4's rule deletes a Job a current kernel reads as never-final because
+        it was made before its pods were held until collected (no `COLLECT_FINALIZER`) and its
+        pod was garbage-collected. Without a collector (or before 0026) there is no kept log, so
+        no such Job can arise and none is proven collected: it is kept, never deleted."""
+        if collector is None:
+            return False
+        return JobLogs(connect).collected(tenant, item, dispatch, job)
 
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)

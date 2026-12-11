@@ -695,9 +695,9 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     script admits through the API's own door, which checks the item against its lanes."""
     module = load_module("replica_admit", REPLICA / "admit.py")
     script = SCRIPT.read_text()
-    workspace, project, binding = (
+    workspace, project, binding, on_behalf_of = (
         re.search(rf"^{name}=(\S+)$", script, re.MULTILINE).group(1)  # type: ignore[union-attr]
-        for name in ("LANE_WORKSPACE", "LANE_PROJECT", "LANE_BINDING")
+        for name in ("LANE_WORKSPACE", "LANE_PROJECT", "LANE_BINDING", "LANE_ON_BEHALF_OF")
     )
     database = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
     for name, value in {
@@ -720,7 +720,7 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
 
     def admit(item: str, lane: str = "example") -> int:
         code: int = module.main(
-            ["admit.py", item, "example/app", lane, workspace, project, binding]
+            ["admit.py", item, "example/app", lane, workspace, project, binding, on_behalf_of]
         )
         return code
 
@@ -747,11 +747,21 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     # replica/read.py reads through the same door, as the same operator: the item it admitted,
     # and a refusal for one that is not there.
     reader = load_module("replica_read", REPLICA / "read.py")
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding]) == 0
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding, on_behalf_of]
+        )
+        == 0
+    )
     status, reply = capsys.readouterr().out.split(" ", 1)
     assert status == "200" and json.loads(reply)["id"] == "replica-1-a"
     assert '"state": ' in reply  # the shape replica.sh's merged_via_api matches
-    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding]) == 1
+    assert (
+        reader.main(
+            ["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding, on_behalf_of]
+        )
+        == 1
+    )
     assert capsys.readouterr().out.startswith("404 ")
 
 

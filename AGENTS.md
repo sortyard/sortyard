@@ -311,8 +311,15 @@ Read these before you trust a green run.
 - People sign in to the console through the auth adapter (`src/sortyard/api/signin.py`,
   chart `kernel.auth`; README "Signing in to the console"), and the API takes their session
   cookie, but human operator tokens are still accepted everywhere until the session cutover
-  (SY-DEC-028 build entry 8), and operator tokens carry no `--on-behalf-of` attribution yet.
-  The way a deployment gets its first operator (`sortyard-api --bootstrap`) is interim too.
+  (SY-DEC-028 build entry 8). An operator token is now a bootstrap/break-glass credential
+  (SY-DEC-028 (1).6, build entry 6): `sortyard-api --issue-operator-token` and every internal
+  minter (red-main's `OperatorTokens`, `replica/admit.py` and `read.py`, the test harness) name
+  the accountable human the token is issued for (`--on-behalf-of`, required; refused at issue
+  without it), the token row is flagged `break_glass`, and every AuditLog entry and ledger Event
+  of an action it takes carries that human as `on_behalf_of` and the `break_glass` flag.
+  `sortyard auth whoami` prints the identity a caller authenticated as (for a signed-in person,
+  the issuer, subject and email first-owner redemption compares). The way a deployment gets its
+  first operator (`sortyard-api --bootstrap`) is interim too.
 - The replica runs with browser sign-in off: it has no fake identity provider (the OIDC
   adapter needs an https issuer, which a fake in the replica would have to serve with its own
   certificate). The full flow is tested in process against a real-HTTP local issuer
