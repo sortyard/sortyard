@@ -39,12 +39,17 @@ local CLI session still does better (context, steering mid-flight) is the
 5. **[Components](components/README.md)**: one page per platform component (1–18): what it
    owns, its surface, how it works today with code links, built versus vision, decisions and
    board entries. Read the ones you are about to touch.
-6. **[Doctrine](doctrine.md)**: the ten runner rules (R1–R10), what each guards and where the
+6. **[Subsystems](subsystems/README.md)**: fifteen deep dives, one per subsystem (model-provider
+   gateway, credentials, harness runner, orchestrator, workflows, triggers, connectors, task
+   tracker, identity, evidence, budget, definitions, environments, infrastructure, console):
+   boundary, the contracts each provides and depends on, mechanics, failure modes, built versus
+   designed, and what each could offer standing alone, with a dependency graph between them.
+7. **[Doctrine](doctrine.md)**: the ten runner rules (R1–R10), what each guards and where the
    code enforces it. Read before any change to Jobs, credentials, evidence or review text.
-7. **[Operations](operations.md)**: install, the follower and pins, canaries, the keepers,
+8. **[Operations](operations.md)**: install, the follower and pins, canaries, the keepers,
    and runbooks for common blockers.
-8. **[Roadmap](roadmap.md)**: the vision, what is done, what is next, linked to the board.
-9. **[Decisions index](decisions.md)**: where the history is, by component: why things are
+9. **[Roadmap](roadmap.md)**: the vision, what is done, what is next, linked to the board.
+10. **[Decisions index](decisions.md)**: where the history is, by component: why things are
    the way they are.
 
 ## Where the truth lives
