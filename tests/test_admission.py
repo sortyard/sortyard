@@ -1090,3 +1090,138 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
             assert admission.consistency_reasons({"runner": "platform", "cases": BOUNDED}) == []
 
     asyncio.run(scenario())
+
+
+NEEDS_LOCAL_AGENT = (
+    "needs-local-agent: an item that holds a doctrine rule (R1-R10) must carry runner"
+    " local-agent until the design workflow ships"
+)
+
+
+@requires_postgres
+def test_admission_refuses_a_platform_spec_that_holds_a_doctrine_rule() -> None:
+    """admission refuses a runner:platform spec whose holds names an R1-R10 rule with reason
+    needs-local-agent and writes no row, admits a platform spec that holds no rule, and never
+    refuses a non-platform spec for holding a rule
+
+    A caller files items over POST /items."""
+
+    async def scenario() -> None:
+        async with admitting() as (api, engine):
+            before = rows(api)
+            platform = {**SPEC, "runner": "platform", "cases": BOUNDED}
+            for holds in ("R2", ["R2", "R4"], "Holds: R2, R4", "R10", ["none", "R1"]):
+                reply = api.ws(
+                    "POST", "/items", "operator", body(spec={**platform, "holds": holds})
+                )
+                assert reply.status == 422, holds
+                assert reply.body["reasons"] == [NEEDS_LOCAL_AGENT], holds
+            # A leading `Holds:` line in the outcome declares the hold as well, with no
+            # `holds` field or with one that names none.
+            for outcome, declared in (
+                ("Holds: R2, R4\nthe widget counts to ten", None),
+                ("the widget counts to ten\nHolds: R10 - credential slots", None),
+                ("holds: R3 and R7", "none"),
+            ):
+                spec = {**platform, "outcome": outcome}
+                if declared is not None:
+                    spec["holds"] = declared
+                reply = api.ws("POST", "/items", "operator", body(spec=spec))
+                assert reply.status == 422, outcome
+                assert reply.body["reasons"] == [NEEDS_LOCAL_AGENT], outcome
+            # Refused: no item, item_spec or item_link row, and no workflow.
+            assert rows(api) == before and await unknown(engine, "ITEM-1")
+            # A platform spec that holds no rule admits.
+            # An identifier that only contains a rule's letters (R2D2, R10beta) is not one.
+            free: tuple[Any, ...] = (
+                None, "", [], "none", "Holds: none", "R11", ["X9"], "R2D2", ["R10beta"], "XR2",
+            )  # fmt: skip
+            for n, none in enumerate(free):
+                spec = dict(platform) if none is None else {**platform, "holds": none}
+                reply = api.ws("POST", "/items", "operator", body(f"FREE-{n}", spec=spec))
+                assert reply.status == 201, (none, reply.body)
+            # An outcome declaring no rule, or naming one only in prose, admits.
+            for n, outcome in enumerate(
+                (
+                    "Holds: none - no R1-R10 rule held\nthe widget counts to ten",
+                    "the widget counts to ten; it never touches R2 credentials",
+                    "Holds: R2D2\nthe widget counts to ten",
+                )
+            ):
+                spec = {**platform, "outcome": outcome}
+                reply = api.ws("POST", "/items", "operator", body(f"PROSE-{n}", spec=spec))
+                assert reply.status == 201, (outcome, reply.body)
+            # One rule, failing closed: only an explicit local-agent runner may hold a rule, so
+            # any other runner, a misspelt or differently cased platform runner, or none is
+            # refused; local-agent (in any case or spacing) admits.
+            others: tuple[dict[str, Any], ...] = (
+                {"runner": "canary"}, {"runner": "filer"}, {}, {"runner": "Platform"},
+                {"runner": " platform "}, {"runner": None}, {"runner": ["local-agent"]},
+            )  # fmt: skip
+            for n, extra in enumerate(others):
+                spec = {**SPEC, **extra, "holds": ["R1", "R2", "R10"]}
+                reply = api.ws("POST", "/items", "operator", body(f"OTHER-{n}", spec=spec))
+                assert reply.status == 422, (extra, reply.body)
+                assert NEEDS_LOCAL_AGENT in reply.body["reasons"], extra
+            for n, runner in enumerate(("local-agent", "Local-Agent", " local-agent ")):
+                spec = {**SPEC, "runner": runner, "holds": ["R1", "R2"], "outcome": "Holds: R2\nx"}
+                reply = api.ws("POST", "/items", "operator", body(f"LOCAL-{n}", spec=spec))
+                assert reply.status == 201, (runner, reply.body)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_needs_local_agent_comes_together_with_every_other_reason() -> None:
+    """the needs-local-agent reason is returned together with all other reasons and every
+    existing admission test passes unchanged"""
+
+    async def scenario() -> None:
+        async with admitting() as (api, _engine):
+            spec = {"runner": "platform", "holds": "Holds: R3", "feasibility": ["op:noSuchOp"]}
+            reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
+            assert rules(reply) == [
+                "infeasible-ref",
+                "needs-local-agent",
+                "no-acceptance-test",
+                "no-named-cases",
+                "no-out-of-scope",
+                "no-outcome",
+                "unresolved-link",
+            ]
+            assert NEEDS_LOCAL_AGENT in reply.body["reasons"]
+            # Direct callers get the same reason from the kernel.
+            assert admission.routing_reasons({"runner": "platform", "holds": "R5"}) == [
+                NEEDS_LOCAL_AGENT
+            ]
+            assert admission.routing_reasons({"runner": "local-agent", "holds": "R5"}) == []
+
+    asyncio.run(scenario())
+
+
+def test_a_hold_is_read_in_every_shape_it_can_be_declared() -> None:
+    """a doctrine hold is found however the spec declares it: nested in holds, as a mapping, in
+    a Markdown-formatted Holds line, or in a Holds line inside cases or any other text field; a
+    rule only mentioned in prose, or "Holds: none", declares none"""
+    held = (
+        {"holds": {"rules": ["R2"]}},
+        {"holds": {"R4": "credential slots"}},
+        {"holds": [["R7"]]},
+        {"outcome": "- **Holds:** R2, R4\nthe widget"},
+        {"outcome": "> Holds: R9"},
+        {"outcome": "## Holds: R10"},
+        {"cases": ["CASE 1. the widget", "Holds: R3"]},
+        {"notes": {"why": "Holds: R5"}},
+    )
+    for extra in held:
+        spec = {"runner": "platform", **extra}
+        assert admission.routing_reasons(spec) == [NEEDS_LOCAL_AGENT], extra
+        assert admission.routing_reasons({**spec, "runner": "local-agent"}) == [], extra
+    free = (
+        {"outcome": "it never touches R2 credentials"},
+        {"outcome": "Holds: none - no R1-R10 rule held"},
+        {"cases": ["CASE 1. see R2 for context"]},
+        {"holds": {"rule": "R11"}},
+    )
+    for extra in free:
+        assert admission.routing_reasons({"runner": "platform", **extra}) == [], extra
