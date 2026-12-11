@@ -149,8 +149,19 @@ build or does not pull anonymously. Read the newest run:
 gh run list -R noncelogic/estate-gitops -w worker-image.yml -L 5
 ```
 
-Fix the build or the package, then re-run the workflow for the commit (or let the next follower
-run dispatch it). The hold is rewritten on every follower run.
+Fix the build or the package, then **dispatch a new build yourself** with the same inputs and
+check that it succeeds:
+
+```bash
+gh workflow run worker-image.yml -R noncelogic/estate-gitops -f base=<the pin's sortyard image by digest> -f sortyard_commit=<the full sortyard commit>
+```
+
+The follower does not do this for you: it dispatches a build only when no run named
+`worker image for sortyard <commit> on <base>` exists, and when the newest such run has failed it
+reports that failure again. A new dispatch gets the same name and a higher run id, so it becomes
+the newest; it builds from estate `main` as it is now (re-running the old run would reuse the
+old workflow commit). Once it succeeds, the next follower run pins its image and lifts the
+hold.
 
 **A ghcr.io package is private.** The cluster pulls with no credential, so a new package must be
 public. GHCR has no API to change container visibility: an org admin sets it once in the

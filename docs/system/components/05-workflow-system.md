@@ -31,16 +31,22 @@ that runs any version of them.
 - **Pinned.** An item runs to its end on the table and policy versions it was admitted with,
   whatever is adopted later; older rules levels are replayed as the code held them.
 - **Decisions** ([`item_workflow`](../../../src/sortyard/kernel/item.py#L644)): the answer is the pinned policy's, else
-  the item's own default, else the table's. The item escalates when the same question gets the
-  same answer straight back, when the table has already answered that question once, when the
-  cause is in `not-by-table`, or when it is `always-person` (`no-progress`,
-  `output-unavailable`).
+  the item's own default, else the table's. A question the table has already answered once,
+  or a cause or outcome listed in `not-by-table`, may not fall back to the table's answer and
+  escalates. A cause listed in `always-person` (`no-progress`, `output-unavailable`) goes to a
+  person even when the policy has an answer.
 - **Fix rounds** are not counted (SY-DEC-034). The fix states carry history (20 entries of up to
-  1000 characters). The same work on the same head, or an unchanged head, is `no-progress`. A
-  recheck on the same failed head goes to a decision (#323).
-- **One review per item** (SY-DEC-024, SY-DEC-043): a later review verifies against the
-  recorded findings; grave findings block ([`_verified`](../../../src/sortyard/kernel/item.py#L307)). Commits no review
-  saw send the item back for a diff review before merge.
+  1000 characters). A fix that changes nothing answers `no-change` → decision. A recheck that
+  fails again on the same head goes to a decision with cause `no-progress` (#323). The table
+  format also has a general repeat-head guard (a state's `progress` entry), but the shipped
+  version 9 table sets it on no state, so it is not active today.
+- **One full review per item** (SY-DEC-024, SY-DEC-043). A later review reviews only the diff:
+  after a fix round it may only approve or hold on the earlier findings
+  ([`fix_diff_bounded`](../../../src/sortyard/lane/worker.py#L1283)); on commits after an
+  approval it gives an ordinary verdict. Commits no review saw send the item back for a diff
+  review before merge. The older verify round against recorded findings, where grave findings
+  block ([`_verified`](../../../src/sortyard/kernel/item.py#L307)), runs only for items pinned
+  to older tables.
 - **Grave findings:** closing a security or data-loss finding needs the admin role; an
   unsettled grave finding goes to a person.
 

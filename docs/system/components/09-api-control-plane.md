@@ -7,7 +7,7 @@ not yet served.
 
 The single front door for every action and every read, by people, agents and the console:
 routing, authentication, the role check, the workspace check, one transaction per request,
-two-party audit of every write, and the bootstrap and token CLI.
+two-party audit of writes, and the bootstrap and token CLI.
 
 ## Surface
 
@@ -42,8 +42,8 @@ two-party audit of every write, and the bootstrap and token CLI.
 4. **Role:** the caller's role must be in the operation's roles (403 `role`); the token's
    workspace must match (403).
 5. **Run** the handler inside one transaction with the caller's parties set.
-6. **Audit:** each write calls `store.record`, which writes one `audit_log` entry and one ledger
-   event naming the actor, on-behalf-of, acting identity and run, and `break_glass: true` for an
+6. **Audit:** writes call `store.record` (directly or through a helper), which writes one
+   `audit_log` entry and one ledger event naming the actor, on-behalf-of, acting identity and run, and `break_glass: true` for an
    operator token. A write with an empty party fails before writing. Four protected reads are
    audited too (`getItem`, `getItemLog`, `getView`, `listCredentials`); other reads are not.
 7. **Bootstrap** ([`api/bootstrap.py`](../../../src/sortyard/api/bootstrap.py)) applies a TOML declaration (workspace, projects,
@@ -62,15 +62,16 @@ call." Today:
 - the front door is real, but only 94 of 245 specified operations are served;
 - **the audit log and the event ledger cannot be read over the API**; read them with SQL in the
   Postgres pod;
-- audit covers writes and four reads, not every call. **Not verified:** that every one of the 45
-  served writes audits; Claude and Codex sign-in start and cancel do not appear to (only
-  completion does);
+- audit covers writes and four reads, not every call, and not every write: starting and
+  cancelling a Claude or Codex sign-in changes `sign_in_flow` with no audit entry (only the
+  completed sign-in's credential write is audited; [`api/subscriptions.py`](../../../src/sortyard/api/subscriptions.py#L285)).
+  **Not verified:** that every other one of the 45 served writes audits;
 - there is no job-definition or trigger surface (SORTYARD-334).
 
 ## Doctrine
 
 None of R1–R10 directly. The invariant "evidence and audit that can't be turned off" is held
-here: both parties on every write, append-only tables.
+here for audited writes: both parties named or the write fails, and append-only tables.
 
 ## Decisions and board
 

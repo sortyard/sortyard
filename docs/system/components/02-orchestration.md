@@ -65,7 +65,7 @@ polls every open stay for its outcome.
 ## Doctrine
 
 R4: a merged or withdrawn item's Jobs are collected before its end is recorded, with no give-up
-([`collect_all`](../../../src/sortyard/lane/runtime.py#L536)). R6: every owner call carries the stay's deadline.
+([`Launcher.collect_all`](../../../src/sortyard/lane/worker.py#L2397), called from the record step). R6: every owner call carries the stay's deadline.
 
 ## Decisions and board
 

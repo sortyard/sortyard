@@ -8,9 +8,18 @@ Regenerate the facts with:
 docs/system/where-we-are.sh
 ```
 
-The script is read-only (it prints no Secret contents) and needs `kubectl`/`helm` with the
-`pegasus-k3s-01` context, `gh`, and the Plane API key at `~/.config/conductor/plane-api-key`.
-Rewrite this page from its output at every handover.
+The script is read-only and never reads Secrets. It prints the Helm history, the follower's
+install status, the deployments, the lane worker images, the keeper and follower runs, unhealthy
+pods, the ledger counts (through `sy-throughput`, a lead tool, when it is on `PATH`), sortyard
+`main` and its pull requests, the estate pins, pin PRs, worker image builds and package
+visibility, and the board's totals and open entries. It needs `kubectl` and `helm` with the
+`pegasus-k3s-01` context, `gh`, and the Plane API key at `~/.config/conductor/plane-api-key`;
+a section it cannot read says "unavailable" and why. Its output carries titles and digests, so
+read it before pasting it anywhere public.
+
+The script regenerates every table on this page. The paragraph summary, "Blocked on whom" and
+any cause of a failure are written by hand from its output. Rewrite this page at every
+handover.
 
 ## In one paragraph
 
@@ -51,14 +60,22 @@ sortyard `main` is `c8cd61d4`, one pin ahead of Pegasus:
 | `c8cd61d4` | SY-DEC-044: the estate worker image is built for every worker-touching pin |
 
 The follower opened estate-gitops#340 for `c8cd61d`. Because `services/worker.py` changed, it
-dispatched `worker-image.yml`. The build now succeeds and pushes
-`ghcr.io/noncelogic/walwarden-worker`, then fails its last step, "Pulls with no credential",
-because the package is private (verified: `gh api /orgs/noncelogic/packages/container/walwarden-worker`
+dispatched `worker-image.yml` (run 48663051505), which failed while building. Estate fixes to
+the build followed (estate-gitops #341 to #344); the newest build (run 48680569837, from a push
+to estate `main`) now succeeds and pushes `ghcr.io/noncelogic/walwarden-worker`, then fails its
+last step, "Pulls with no credential", because the package is private (verified: `gh api /orgs/noncelogic/packages/container/walwarden-worker`
 answers `private`). The PR is titled `[hold: worker image]` and the follower will not merge it.
 
 **To unblock:** an admin of the `noncelogic` org sets the `walwarden-worker` package public
-(GitHub package settings; there is no API for it). Then re-run the worker image workflow for
-`c8cd61d` or let the next follower run dispatch it. The follower then has #340 reviewed,
+(GitHub package settings; there is no API for it). Then someone dispatches a new worker image
+build for `c8cd61d` and checks that it succeeds. The follower will not re-dispatch by itself: it
+finds its failed run for that commit (48663051505) and reports it again. The command:
+
+```bash
+gh workflow run worker-image.yml -R noncelogic/estate-gitops -f base=ghcr.io/sortyard/sortyard@sha256:e62b696656809d550d64ec654d4f9fca3b80da0888fd9a70fd18153abb19e481 -f sortyard_commit=c8cd61d4aa8ab3d677fccbb5db96d8ebda047686
+```
+ Once the run
+succeeds, the follower pins its image and has estate-gitops#340 reviewed,
 merges it and installs it. After the install, check that the first live R2 credential-use audit
 record appears.
 
@@ -68,8 +85,8 @@ record appears.
 |---|---|---|---|
 | SORTYARD-278 `sy-spec-check-consistency` | Todo (shortlist) | Half shipped in #325 (no named cases / no out-of-scope); the contradiction check is not built | a builder |
 | SORTYARD-280 `sy-route-risky-to-local` | In Review (shortlist) | PR sortyard#326 open, CI green, no review | a review, then merge |
-| SORTYARD-285 `sy-use-evidence-exec-window` | In Progress | #338 merged | the install (#340), then a live R2 proof |
-| SORTYARD-317 `sy-bootstrap-first-owner` | In Progress | #337 merged | the install (#340) |
+| SORTYARD-285 `sy-use-evidence-exec-window` | In Progress | #338 merged | the install (estate-gitops#340), then a live R2 proof |
+| SORTYARD-317 `sy-bootstrap-first-owner` | In Progress | #337 merged | the install (estate-gitops#340) |
 | SORTYARD-318 `sy-standing-start-authorization` | In Progress | PR sortyard#339, built and deliberately not merged | SORTYARD-307 and a live R2 proof; an owner call on whether a separate machine principal (SORTYARD-307) is still wanted after #337 |
 | SORTYARD-333 | Todo | Board notice: the board is the registry again (I125) | — |
 

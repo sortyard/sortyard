@@ -26,8 +26,9 @@ the phase-1 exit report. Canaries and the 4-hourly report live outside this repo
 
 ## How it works today
 
-- **Trace ids are derived**, never stored: the trace id is a hash of workspace and item; span ids
-  likewise ([`kernel/trace_ids.py`](../../../src/sortyard/kernel/trace_ids.py)).
+- **Trace ids are derived**: the trace id is a hash of workspace and item, span ids likewise,
+  so any component can compute them. The trace id is also kept on each Job log
+  (`job_log.trace_id`, migration 0027) so a log links to its trace ([`kernel/trace_ids.py`](../../../src/sortyard/kernel/trace_ids.py)).
 - **Exporter** ([`telemetry.py`](../../../src/sortyard/telemetry.py)): standard library only, OTLP/HTTP JSON, a bounded outbox of
   4096 spans sent in batches every 5 s; failed batches are requeued. Attributes are names,
   numbers and booleans only; a string is kept only if the redaction leaves it unchanged. No

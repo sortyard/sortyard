@@ -46,7 +46,10 @@ alias, an `envFrom` import or a template) beside the one resolved for its stage.
 import, every entry named for a model credential and every Secret reference to a known
 model-credential source; any other Secret passes only if [`label_check`](../../src/sortyard/lane/worker.py#L735)
 finds no `sortyard.io/credential` label on it. Then the one resolved credential is added, from
-the Job's own copy. Only `agent` gets lane Secrets; `clone` and `push` get the GitHub token,
+the Job's own copy. **This filtering applies only when a model credential is chosen** for the
+Job (a stage run's resolved one, or the pool's stored one). Without one, the lane's declared
+environment and imports are passed as declared: a compatibility path for lanes whose credentials
+are not stored. On Pegasus every lane's credentials are stored. Only `agent` gets lane Secrets; `clone` and `push` get the GitHub token,
 never a model credential.
 
 **Tests:** [`tests/test_credential_precedence_followup.py`](../../tests/test_credential_precedence_followup.py), `tests/test_lane_worker.py`.
@@ -61,7 +64,9 @@ kill.
 **Enforced:** a separate `witness` container holds the per-attempt start key and no token
 ([`witness`](../../src/sortyard/services/worker.py#L1397)). The agent's entry point hands over and waits for the
 witness's sealed acknowledgement **before** `exec`; the record is written durably; a failed
-`exec` is retracted ([`_hand_over`](../../src/sortyard/services/worker.py#L1186) and the functions after it; #338,
+`exec` is retracted. The design errs toward recording a use: if the process is killed after
+the acknowledgement and before `exec`, the record stays though the command never ran. A real
+use is never lost to a kill ([`_hand_over`](../../src/sortyard/services/worker.py#L1186) and the functions after it; #338,
 229df77d). The kernel accepts a use only from the witness's termination message, checked under
 the start key against the Job's slot, scope and name
 ([`use_record`](../../src/sortyard/lane/worker.py#L1607)), and writes one audit `use` entry per attempt
@@ -154,10 +159,12 @@ non-dumpable.
 | Enforcing AppArmor profile | **not held**: the estate applies a `sortyard-agent` profile that is unconfined plus `userns`, for Codex's sandbox |
 | `runAsUser`, seccomp profile, dropped capabilities in the pod spec | **not held** (not in the doctrine's list; the runtime capability check stands in) |
 | Security context on `clone`, `push`, `witness` | **none** (not in the doctrine's list) |
+| Credential files the agent's tools write, in memory | **not held**: the estate wrapper writes Codex's `auth.json` under the agent home in the workspace, a disk-backed emptyDir ([`lane/worker.py:1230`](../../src/sortyard/lane/worker.py#L1230)) |
 
 **The doctrine's R10 "Current" text is behind the code:** it still lists the read-only root
 filesystem, `runAsNonRoot` and the memory-backed key as not held; all three landed in #289
-after the text was written. Only AppArmor of its list is still open. The meta-harness text should
+after the text was written. Of its list, AppArmor and memory-backed storage for what
+credential-bearing tools write (the Codex `auth.json` above) are still open. The meta-harness text should
 be updated; until then reviews judge against the text.
 
 **Tests:** `tests/test_lane_worker.py`, [`tests/test_worker_entry.py`](../../tests/test_worker_entry.py),
@@ -214,6 +221,7 @@ finding dropped. Two of these are carried by code outside R1–R10:
 
 - **No secret leakage into logs:** one redaction ([`redaction.py`](../../src/sortyard/redaction.py)) masks every kept Job log,
   item read and trace attribute.
-- **Audit that can't be turned off:** every write names both parties or fails before writing
+- **Audit that can't be turned off:** every audited write names both parties or fails before
+  writing (sign-in start and cancel are not audited; see [9](components/09-api-control-plane.md))
   ([`store.parties`](../../src/sortyard/api/store.py)), and `audit_log` and `event` are append-only by database
   trigger ([`charts/sortyard/migrations/0001_domain_and_ledger.sql`](../../charts/sortyard/migrations/0001_domain_and_ledger.sql)).

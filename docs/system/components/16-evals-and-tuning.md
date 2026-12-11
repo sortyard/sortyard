@@ -18,7 +18,9 @@ better one as a new definition version.
 - **No runtime:** `sortyard-eval-runner` ([`services/eval_runner.py`](../../../src/sortyard/services/eval_runner.py)) is a stub that idles; no
   chart template deploys it. The eval schemas (`spec/eval.schema.json`,
   `spec/eval-run.schema.json`) and nine eval operations are in the spec, none served, and there
-  are no eval tables.
+  are no eval runtime tables in use (the first migration created `eval` and `eval_run`,
+  [`0001_domain_and_ledger.sql:252`](../../../charts/sortyard/migrations/0001_domain_and_ledger.sql#L252),
+  but nothing writes them).
 - **One measured change so far** was done by hand:
   [`red-run-policy.md`](../../decisions/red-run-policy.md) (SORTYARD-315, #336) counted red runs
   per command class to decide the fixer's whole-suite policy.

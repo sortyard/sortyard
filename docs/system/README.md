@@ -52,7 +52,7 @@ local CLI session still does better (context, steering mid-flight) is the
 | Question | Source of truth |
 |---|---|
 | What the code does | the code, then these pages (each names the commit it was checked against) |
-| What work is open and in what order | the Plane board SORTYARD (<https://plane.ts.noncelogic.com>, workspace `noncelogic`) |
+| What work is open and in what order | the Plane board SORTYARD (<https://plane.ts.noncelogic.com/noncelogic/projects/10d493fb-4cef-4ef1-ab70-a0aefca87d59/issues/>, workspace `noncelogic`) |
 | What runs live | the cluster (`pegasus-k3s-01`, namespace `sortyard`) and the estate repo `noncelogic/estate-gitops` |
 | Why something is as it is | [`DECISIONS.md`](../../DECISIONS.md) and [`docs/decisions/`](../decisions/) |
 | The API contract | [`spec/openapi.json`](../../spec/openapi.json) |

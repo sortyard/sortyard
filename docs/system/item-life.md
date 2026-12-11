@@ -6,12 +6,14 @@ defined in [Concepts](concepts.md). Checked against `c8cd61d4`; code paths are u
 `src/sortyard/` unless shown otherwise.
 
 ```
-ask ─▶ spec ─▶ admission ─▶ planning ─▶ admitted ─▶ building ─▶ checking ─▶ reviewing ─┬─▶ merging ─▶ merged
- (by hand)      (API)        (needs)     (queue)     (Job)       (CI)        (Job)      │      ▲
-                                                                                         ▼      │
-                                                    fixing ◀── findings / red      checking-after-fix
-                                                       │
-                    any stop ─▶ decision ─▶ (policy answers) or escalated ─▶ person answer
+ask ─▶ spec ─▶ admission ─▶ planning ─▶ admitted ─▶ building ─▶ checking ──green──▶ reviewing ──approved──▶ merging ─▶ merged
+                                                                 │    ▲                 │                     ▲
+                                                             red │    │ fixed           │ findings            │ green
+                                                                 ▼    │                 ▼                     │
+                                                            fixing-checks             fixing ──fixed──▶ checking-after-fix
+                                                                                        ▲                     │
+                                                                                        └─────────red─────────┘
+any stop ─▶ decision ─▶ answered by the policy, or escalated ─▶ person answer
 merged ─▶ follower pin PR ─▶ one review ─▶ merge ─▶ helm upgrade on Pegasus ─▶ smoke checks
 ```
 
@@ -39,10 +41,14 @@ does not exist (#321); for a platform spec, no named cases or no out-of-scope en
 unknown project, lane, base or risk tier; an undeclared need; a `blocked_by` that does not
 resolve. The same id with different content gets 409.
 
-If the spec passes, one transaction writes the item, its spec, its links, and its **item pin**
-of the current state table and decision policy ([`pin_for`](../../src/sortyard/api/handlers.py#L3666)), audits
-`create item` with both parties, and starts the item's engine workflow
-([`start_item`](../../src/sortyard/kernel/item.py#L170)). The workflow id is derived from workspace and item
+If the spec passes, the admission transaction writes the item, its spec and its links and
+audits `create item` with both parties. The **item pin** (the current state table and decision
+policy, resolved by [`pin_for`](../../src/sortyard/api/handlers.py#L3666)) is committed first
+on a connection of its own ([`keep_pin`](../../src/sortyard/api/handlers.py#L3746)), so that if
+the engine takes the start but the answer is lost, a retry pins the same versions. Then, still
+inside the admission transaction, the item's engine workflow is started
+([`start_item`](../../src/sortyard/kernel/item.py#L170)); an engine that refuses the start
+leaves no item behind. The workflow id is derived from workspace and item
 ([`workflow_id`](../../src/sortyard/kernel/item.py#L108)); the engine refuses a second start.
 
 ## 3. Planning
@@ -68,8 +74,9 @@ The grant is a row in `item_slot`, written under a lane lock. The ledger records
 [`Launcher.observe`](../../src/sortyard/lane/worker.py#L2096). **Components:** [1 Job runner](components/01-job-runner.md),
 [3 Runtime harness](components/03-runtime-harness.md), [10 Providers](components/10-harness-provider-interface.md).
 
-1. The kernel resolves exactly one model credential for the stage ([R1](doctrine.md#r1-one-credential-one-place)),
-   builds the brief ([`brief`](../../src/sortyard/lane/worker.py#L864)) and the Job manifest
+1. The kernel resolves the stage's model credential; when one is chosen (always, on a lane
+   whose credentials are stored, as on Pegasus) it is the only one the agent gets
+   ([R1](doctrine.md#r1-one-credential-one-place)). It builds the brief ([`brief`](../../src/sortyard/lane/worker.py#L864)) and the Job manifest
    ([`manifest`](../../src/sortyard/lane/worker.py#L1095)), and creates the Job, its brief ConfigMap, its token
    Secret and its own copy of the credential.
 2. `clone` checks out the item's branch (continuing earlier pushed work, SY-DEC-037) or the
@@ -93,30 +100,43 @@ its limit still pushes its commits and the next build continues them
 **Component:** [17 Connectors](components/17-connectors-and-events.md).
 
 The observer polls the pull request's checks. Green → `reviewing`. Red → `fixing-checks`
-(with the failed checks' output read for the fix brief). Red because the base is red →
+(with the failed checks' output read for the fix brief); a fixed `fixing-checks` goes back to
+`checking`, so the first review sees green CI. Red because the base is red →
 `waiting-on-base`. GitHub Actions itself down → `waiting-on-ci`.
 
 ## 7. Review
 
 **State:** `reviewing`. **Owner:** `reviewer` (the same launcher, review mode; on Pegasus the
-estate agent runs Codex). The review answers approved → `merging`, or findings → `fixing`.
+estate agent runs Codex). The review answers approved → `merging`, or findings → `fixing`. A later review of the same
+item reviews only the diff since the last one: after a fix round it may only approve or hold on
+the earlier findings ([`fix_diff_bounded`](../../src/sortyard/lane/worker.py#L1283)); commits
+after an approval get an ordinary verdict, which may raise new findings.
 The review's whole result is recovered from the termination message or the kept log, or the
 item goes to a person ([R9](doctrine.md#r9-no-finding-is-dropped)). Each finding may name the
 doctrine rule it breaks.
 
 ## 8. Fix rounds
 
-**States:** `fixing` (review findings) or `fixing-checks` (red CI), then `checking-after-fix`.
-**Owner:** `executor`.
+**States:** `fixing` (review findings), then `checking-after-fix`; or `fixing-checks` (red CI
+before the first review), then `checking`. **Owners:** `executor` for the fix stays,
+`ci-adapter` for the checking stays.
 
 The fix brief carries the findings as data ([R8](doctrine.md#r8-findings-are-data)), the
 failed check output, and the history of earlier rounds (up to 20 entries; SY-DEC-034), and says
 to stop when the acceptance tests pass (#322). The fixer answers each finding; it may answer
-`stuck`. Fixed → `checking-after-fix` → green → `merging`.
+`stuck`. Fixed → `checking-after-fix` → green → `merging`; red → `fixing` again.
 
-Rounds are not counted. They stop on evidence: the same work on the same head, or an unchanged
-head, is `no-progress` → decision ([`item_workflow`](../../src/sortyard/kernel/item.py#L644)); a recheck with no new
-head goes to a decision, not another fix round (#323).
+Rounds are not counted (SY-DEC-034). They stop on evidence, by separate paths:
+
+- a fix that changes nothing answers `no-change` → decision;
+- the fixer's `stuck`, an `unresolved` finding or an `unrelated-failure` → decision;
+- a recheck with no new head that fails again → decision with cause `no-progress`, not another
+  fix round (#323; [`item_workflow`](../../src/sortyard/kernel/item.py#L1130));
+- the stay's limit → decision.
+
+The table format also has a general repeat-head guard (a state's `progress` entry: the same work
+on the same head is `no-progress`), but the shipped version 9 table sets it on no state, so it
+is not active today.
 
 ## 9. Stops, decisions and person answers
 
@@ -124,8 +144,10 @@ head goes to a decision, not another fix round (#323).
 [8 RPC](components/08-rpc.md), [13 Policy](components/13-policy-and-identity.md).
 
 When the table needs a choice, the item goes to `decision` with a cause. The pinned decision
-policy answers by rule if it can; a repeat of the same question, a cause listed as
-`not-by-table`, or one that is `always-person` escalates. `escalated` gives back the slot, shows
+policy answers by rule if it can, else the item's own default, else the table's. A question the
+table already answered once, or a cause listed as `not-by-table`, may not fall back to the
+table's answer and escalates; a cause listed as `always-person` (`no-progress`,
+`output-unavailable`) goes to a person even when the policy has an answer. `escalated` gives back the slot, shows
 in `listProjectAsks`, and withdraws by default after 24 hours.
 
 A person answers with `requestItemChange`
@@ -140,10 +162,13 @@ running agent.
 
 **State:** `merging`. **Owner:** `merge-adapter`, [`MergeAdapter`](../../src/sortyard/lane/github.py#L1000).
 
-The adapter merges only the commit that was reviewed and confirmed. Commits no review saw send
+The adapter merges the commit that was reviewed, or that commit with only GitHub-made merges
+of the base branch on top (a moved base does not need another review;
+[`MergeAdapter._reviewed`](../../src/sortyard/lane/github.py#L1053)). Commits no review saw send
 the item back to `reviewing` for a diff review; a conflict sends it to `fixing`. On `merged`
-the record step collects every remaining Job before recording the end
-([`collect_all`](../../src/sortyard/lane/runtime.py#L536)), and the ledger records lifecycle `merged`.
+the record step collects every remaining Job before recording the end (its call to
+[`Launcher.collect_all`](../../src/sortyard/lane/worker.py#L2397)), and the ledger records
+lifecycle `merged`.
 **The item's workflow ends here.**
 
 ## 11. After the merge: pin, install, verification

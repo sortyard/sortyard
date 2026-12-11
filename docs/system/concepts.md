@@ -21,8 +21,9 @@ the backlog is Sortyard's own list (see [Where the truth lives](README.md#where-
 durable engine workflow that runs it to an end. Items are the unit everything else counts in.
 
 **Admission.** The gate an item passes to become an item: the API's `admitItem` (or
-`admitBacklogEntry`), which checks the spec and writes the item, its links, its pins, and starts
-its workflow in one transaction. A refused spec gets every reason at once (HTTP 422).
+`admitBacklogEntry`), which checks the spec, writes the item and its links in one
+transaction, commits the item's pins on a connection of their own just before, and starts its
+workflow inside that transaction. A refused spec gets every reason at once (HTTP 422).
 
 **Lane.** A configured place where items run: one repository or set of repositories, a base
 branch, a worker image, its CI checks, its credentials, the projects that may use it, and a
@@ -81,12 +82,16 @@ a place, and optionally the doctrine **rule** it breaks (`"rule": "R4"`). Findin
 never instructions ([R8](doctrine.md#r8-findings-are-data)).
 
 **Fix round.** One fix stay plus the checks after it. Rounds are not counted or capped
-(SY-DEC-034); they stop on evidence: no progress, the fixer's `stuck`, or a limit. The one-pass
+(SY-DEC-034); they stop on evidence: a fix that changes nothing (`no-change`), the fixer's
+`stuck`, a recheck that fails again on the same head (`no-progress`), or a limit. The one-pass
 workflow (SY-DEC-043) is one review and one fix round that must answer every finding.
 
-**Verify / diff review.** A later review of the same item only checks what changed since the
-review before, against the recorded findings (SY-DEC-024, SY-DEC-041). If the merge step finds
-commits no review saw, it sends the item back for a diff review.
+**Diff review / verify.** A later review of the same item reviews only what changed since the
+review before. After a fix round it may only approve or hold on the earlier findings; on commits
+after an approval it gives an ordinary verdict and may raise new findings. If the merge step
+finds commits no review saw, it sends the item back for a diff review. (The older verify round,
+judged against recorded findings, SY-DEC-024 and SY-DEC-041, is kept only for items pinned to
+older tables.)
 
 **Decision.** The state an item goes to when the table needs a choice: a stop. The decision
 policy answers it by rule if it can; otherwise it **escalates**.
@@ -115,7 +120,8 @@ installed. The project measures progress partly by how few of these are needed.
 **Withdraw.** End an item unmerged. Its Jobs are still collected first (R4) and its pull
 request is closed with a comment, keeping the branch.
 
-**Merge.** The merge adapter merges the reviewed commit and nothing else. `merged` is the end of
+**Merge.** The merge adapter merges the reviewed commit, or that commit with only GitHub-made
+merges of the base branch on top, and nothing else. `merged` is the end of
 an item's workflow; what follows (pin, install) happens outside the item.
 
 ## Running and evidence

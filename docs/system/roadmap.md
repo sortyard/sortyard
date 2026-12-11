@@ -1,7 +1,8 @@
 # Roadmap
 
 As of 2026-12-11. The board is the task list of record: the Plane board **SORTYARD**
-(<https://plane.ts.noncelogic.com>, workspace `noncelogic`). This page is the map; the board
+(<https://plane.ts.noncelogic.com/noncelogic/projects/10d493fb-4cef-4ef1-ab70-a0aefca87d59/issues/>,
+workspace `noncelogic`). This page is the map; the board
 holds the state of each entry. Regenerate the open-entry list with
 [`where-we-are.sh`](where-we-are.sh).
 
