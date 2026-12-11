@@ -124,8 +124,10 @@ SORTYARD-334 to 340. None is admitted, and none jumps the shortlist. Their order
    (SORTYARD-339). The inbox builds on today's asks and can start any time: typed asks
    (choice, blocker, document review, prototype review, guided change review, approval), each
    pinned to the version of its material; answers drafted, then sent as one audited
-   `requestItemChange`, with delivered and picked-up shown on the thread; and asks an agent can
-   post without stopping, answered into its next Job. Views become versioned definitions
+   `requestItemChange`. The thread shows *delivered* when the workflow accepts the signal and
+   *picked up* when the item's next Job starts with the answer. An agent may also post an ask
+   without stopping; its answer is supplied only as input to the item's next Job, never into
+   the running agent. Views become versioned definitions
    people fork; one concierge on every console screen and in chat channels, acting only
    through the API under its own principal.
 
