@@ -95,7 +95,7 @@ to the component pages.
 | [8 RPC](components/08-rpc.md) | SORTYARD-301 `sy-rpc-steer-in-flight` |
 | [9 API control plane](components/09-api-control-plane.md) | SORTYARD-334 `sy-job-definitions-triggers` (with 2, 5, 17, 18) |
 | [10 Harness provider interface](components/10-harness-provider-interface.md) | SORTYARD-337 `sy-provider-kinds` |
-| [11 User interface](components/11-user-interface.md) | SORTYARD-339 `sy-concierge`; SORTYARD-302 `sy-concierge-routine-stops`; SORTYARD-338 `sy-user-views`; SORTYARD-313 `sy-console-usage`; SORTYARD-329 `sy-console-notify-settings` |
+| [11 User interface](components/11-user-interface.md) | SORTYARD-339 `sy-concierge`; SORTYARD-340 `sy-asks-inbox`; SORTYARD-302 `sy-concierge-routine-stops`; SORTYARD-338 `sy-user-views`; SORTYARD-313 `sy-console-usage`; SORTYARD-329 `sy-console-notify-settings` |
 | [12 Planner](components/12-planner.md) | SORTYARD-283 `sy-spec-stage` |
 | [13 Policy and identity](components/13-policy-and-identity.md) | SORTYARD-307 `sy-automation-principal`; SORTYARD-318 `sy-standing-start-authorization` (In Progress, PR #339 open); SORTYARD-319 `sy-session-cutover`; SORTYARD-312 `sy-usage-identity` |
 | [14 Environment provisioning](components/14-environment-provisioning.md) | SORTYARD-294 `sy-environments-per-job-class`; SORTYARD-286 `sy-replica-credential-namespace` |
@@ -108,8 +108,8 @@ to the component pages.
 ## The 2026-12-11 roadmap additions
 
 Owner direction of 2026-12-11 (meta-harness
-`ROADMAP-2026-12-11-TRIGGERS-CONNECTORS-CONCIERGE.md`) adds six `local-agent` `later` entries,
-SORTYARD-334 to 339. None is admitted, and none jumps the shortlist. Their order:
+`ROADMAP-2026-12-11-TRIGGERS-CONNECTORS-CONCIERGE.md`) adds seven `local-agent` `later` entries,
+SORTYARD-334 to 340. None is admitted, and none jumps the shortlist. Their order:
 
 1. **Job definitions and triggers** (SORTYARD-334) with the **connector registry**
    (SORTYARD-335), designed together, since connectors feed triggers. One path to running
@@ -120,9 +120,14 @@ SORTYARD-334 to 339. None is admitted, and none jumps the shortlist. Their order
 2. **Harness adapters** (SORTYARD-336), then **provider kinds** (SORTYARD-337): any harness
    plugs in through one contract that carries the doctrine; providers are subscriptions, API
    keys or gateway endpoints, with a harness compatibility map.
-3. **User views** (SORTYARD-338), then **the concierge** (SORTYARD-339): views become
-   versioned definitions people fork; one concierge on every console screen and in chat
-   channels, acting only through the API under its own principal.
+3. **The asks inbox** (SORTYARD-340), **user views** (SORTYARD-338), then **the concierge**
+   (SORTYARD-339). The inbox builds on today's asks and can start any time: typed asks
+   (choice, blocker, document review, prototype review, guided change review, approval), each
+   pinned to the version of its material; answers drafted, then sent as one audited
+   `requestItemChange`, with delivered and picked-up shown on the thread; and asks an agent can
+   post without stopping, answered into its next Job. Views become versioned definitions
+   people fork; one concierge on every console screen and in chat channels, acting only
+   through the API under its own principal.
 
 ## Where today's problems land
 

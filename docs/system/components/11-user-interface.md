@@ -57,6 +57,9 @@ Built: the console with built-in views, settings and sign-in. Not built:
   client with a role). Designs: routine stops by rule
   ([`concierge-routine-stops.md`](../../decisions/concierge-routine-stops.md), SORTYARD-302) and
   the concierge on every surface (SORTYARD-339);
+- **the asks inbox** (typed asks with their own renderers, draft-and-send answers, pinned
+  material, delivered and picked-up receipts; SORTYARD-340). Today an open question is one
+  shape, listed by `listProjectAsks` and answered with `requestItemChange`;
 - **user-defined views** (fork a built-in, build a dashboard; SORTYARD-338);
 - usage and budget views (SORTYARD-313) and notification settings (SORTYARD-329);
 - the vision notes the console's design waits on requirements (owner intent I115).
@@ -71,4 +74,4 @@ the UI.
 
 - SY-DEC-023, SY-DEC-028, SY-DEC-030, SY-DEC-033, SY-DEC-036, SY-DEC-042 (destructive actions
   only in the console).
-- Board: SORTYARD-338, SORTYARD-339, SORTYARD-302, SORTYARD-313, SORTYARD-329.
+- Board: SORTYARD-338, SORTYARD-339, SORTYARD-340, SORTYARD-302, SORTYARD-313, SORTYARD-329.
