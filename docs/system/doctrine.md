@@ -2,7 +2,8 @@
 
 The runner doctrine is the small set of rules that hold whatever else is tuned: how agent Jobs
 run, how credentials are handled, and how evidence and review text are kept. This page says
-what each rule guards against and where the code enforces it. Checked against `c8cd61d4`.
+what each rule guards against and where the code enforces it. Checked against `682891c3`
+(2026-12-12).
 
 **The text of record** is meta-harness `projects/sortyard/RUNNER-DOCTRINE.md`. This page
 summarises it; where they differ, the meta-harness text is the rule and this page is the map.
@@ -27,7 +28,7 @@ The doctrine is not a file in this repo, and the kernel does not fetch it.
    meta-harness `main` moves.
 2. The estate's `install.sh` passes it to the chart as `kernel.worker.doctrine` (`--set-file`).
    The chart default is empty, so a stock install's briefs carry no doctrine
-   ([`charts/sortyard/values.yaml:292`](../../charts/sortyard/values.yaml#L292)).
+   ([`charts/sortyard/values.yaml:295`](../../charts/sortyard/values.yaml#L295)).
 3. The kernel takes it as worker config, at most 32,000 bytes
    ([`DOCTRINE_LIMIT`](../../src/sortyard/services/kernel.py#L150)), and [`brief()`](../../src/sortyard/lane/worker.py#L864) appends it
    to every build, fix and review brief, after a preamble saying the rules are criteria and the
@@ -87,9 +88,17 @@ the same transaction ([`write`](../../src/sortyard/secrets/revision.py#L169),
 ([`issue`](../../src/sortyard/secrets/revision.py#L126)). A delete leaves a tombstone, and a database trigger refuses
 deletes and non-increasing revisions
 ([`charts/sortyard/migrations/0032_credential_slot_pointer.sql`](../../charts/sortyard/migrations/0032_credential_slot_pointer.sql)). Each value is its own new,
-never-modified Secret, labelled `sortyard.io/credential` ([`secrets/kubernetes.py`](../../src/sortyard/secrets/kubernetes.py)). A Job gets
-an immutable copy and refuses to run if its seal does not match
-([`_check_seal`](../../src/sortyard/services/worker.py#L315)).
+never-modified Secret, labelled `sortyard.io/credential` ([`secrets/kubernetes.py`](../../src/sortyard/secrets/kubernetes.py)). At
+launch the launcher copies the very value object the credential was chosen on into the Job's
+own immutable Secret ([`credential_secret`](../../src/sortyard/lane/worker.py#L2694),
+[`manifest()`](../../src/sortyard/lane/worker.py#L1095)), so a rotation after selection cannot change what a
+running Job holds. That copy is what holds R3 for Jobs today. Before selection, the pool offers a
+run's slot only while the registry still holds it as the run's (same workspace, scope and owner;
+not revoked), under the registry's lock, and then offers the slot's current value
+([`credential`](../../src/sortyard/services/credential_pool.py#L108)). The seal check
+([`_check_seal`](../../src/sortyard/services/worker.py#L315)) still runs, but only for a choice that
+carries a seal, which only a choice made by an earlier release does: current offers carry none
+([`_offer`](../../src/sortyard/services/credential_pool.py#L182)).
 
 **Tests:** [`tests/test_credential_precedence_followup.py`](../../tests/test_credential_precedence_followup.py), `tests/test_secret_store.py`,
 `tests/fences.py`. **Status:** held.
@@ -120,13 +129,17 @@ credentials being pushed in commits nobody checked.
 
 **Enforced (Current):** [`_report`](../../src/sortyard/services/worker.py#L1798) pushes the work of a normal end, a
 build stopped at its limit (exit 124; SY-DEC-037) and a stuck fix. A force-stopped build or fix
-is recorded as lost ("the credential guard did not run"). The credential check is the estate
+is recorded as lost ("the credential guard did not run"). **A capacity stop is not covered:**
+when the agent exits 75 with a capacity line, `_report` pushes nothing and reports the head the
+Job started from ([`_capacity`](../../src/sortyard/services/worker.py#L655)), so commits the agent made
+before the stop are not kept; the failover Job reruns the dispatch on another credential. The credential check is the estate
 agent's own guard, in the agent's workspace; Sortyard has no scanner of its own.
 
 **Target, not shipped:** the check runs outside the agent's reach (with R10), and clean
 force-stopped work is saved.
 
-**Tests:** [`tests/test_worker_entry.py`](../../tests/test_worker_entry.py).
+**Tests:** [`tests/test_worker_entry.py`](../../tests/test_worker_entry.py). **Status:** held as *Current* except on the
+capacity path above.
 
 ### R6. Real time
 
@@ -151,7 +164,7 @@ tools root-owned ([`Dockerfile:37`](../../Dockerfile#L37)). Before running the c
 capabilities ([`_privileged`](../../src/sortyard/services/worker.py#L879)) and sets no-new-privileges and
 non-dumpable.
 
-| R10 requirement | At `c8cd61d4` |
+| R10 requirement | At `682891c3` |
 |---|---|
 | Non-root agent | held (image `USER 10001`, `runAsNonRoot`) |
 | Read-only root filesystem | held, agent container only (#289, 3fce67e4) |
