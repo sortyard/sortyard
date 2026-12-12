@@ -44,7 +44,9 @@ CREATE TABLE IF NOT EXISTS sortyard.schema_migration (
 );
 SQL
 
-pending=
+# Every file is checked first; the pending ones become psql arguments, in order: the file, then
+# its bookkeeping row (quoted words, so DIR may hold any path). One psql runs them all.
+set --
 count=0
 for file in "$dir"/[0-9][0-9][0-9][0-9]_*.sql; do
     if [ ! -e "$file" ]; then
@@ -52,7 +54,15 @@ for file in "$dir"/[0-9][0-9][0-9][0-9]_*.sql; do
         exit 1
     fi
     version=$(basename "$file" .sql)
-    sum=$(sha256sum "$file" | cut -d ' ' -f 1)
+    digest=$(sha256sum "$file")
+    sum=${digest%% *}
+    case "$sum" in
+        *[!0-9a-f]*|"") echo "migrate: no sha256 for $version" >&2; exit 1 ;;
+    esac
+    if [ "${#sum}" -ne 64 ]; then
+        echo "migrate: no sha256 for $version" >&2
+        exit 1
+    fi
     recorded=$(echo "SELECT sha256 FROM sortyard.schema_migration WHERE version = :'version';" |
         run_psql -tA -v version="$version")
     if [ -n "$recorded" ]; then
@@ -64,18 +74,16 @@ for file in "$dir"/[0-9][0-9][0-9][0-9]_*.sql; do
         echo "migrate: $version already applied"
         continue
     fi
-    case "$version$sum" in *[!0-9a-z_]*) echo "migrate: unexpected name $version" >&2; exit 1 ;; esac
-    pending="$pending $file:$version:$sum"
+    case "$version" in
+        *[!0-9a-z_]*) echo "migrate: unexpected migration name $version" >&2; exit 1 ;;
+    esac
+    echo "migrate: applying $version"
+    set -- "$@" -f "$file" \
+        -c "INSERT INTO sortyard.schema_migration (version, sha256) VALUES ('$version', '$sum');"
     count=$((count + 1))
 done
 if [ "$count" -gt 0 ]; then
-    for entry in $pending; do rest=${entry#*:}; echo "migrate: applying ${rest%%:*}"; done
-    # One psql, one transaction: each file, then its bookkeeping row, in order. (DIR's path holds
-    # no space or colon: the chart's is /migrations.)
-    for entry in $pending; do
-        file=${entry%%:*}; rest=${entry#*:}; version=${rest%%:*}; sum=${rest#*:}
-        printf '\\i %s\n' "$file"
-        printf "INSERT INTO sortyard.schema_migration (version, sha256) VALUES ('%s', '%s');\n" "$version" "$sum"
-    done | run_psql --single-transaction -f -
+    # --single-transaction wraps every -f and -c: the pending set lands entirely or not at all.
+    run_psql --single-transaction "$@"
 fi
 echo "migrate: done ($count applied)"

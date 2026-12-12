@@ -247,7 +247,11 @@ def test_migrations_run_as_a_hook_job_on_install_and_upgrade() -> None:
     cm_hooks = cm["metadata"]["annotations"]
     assert set(cm_hooks["helm.sh/hook"].split(",")) == {"post-install", "pre-upgrade"}
     assert int(cm_hooks["helm.sh/hook-weight"]) < int(annotations["helm.sh/hook-weight"])
-    assert "before-hook-creation" in cm_hooks["helm.sh/hook-delete-policy"]
+    # Its own name, never a regular release resource, and removed once the Job has run.
+    assert set(cm_hooks["helm.sh/hook-delete-policy"].split(",")) == {
+        "before-hook-creation",
+        "hook-succeeded",
+    }
     pod = job["spec"]["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
     (container,) = pod["containers"]
@@ -265,12 +269,12 @@ def test_migrations_run_as_a_hook_job_on_install_and_upgrade() -> None:
     (mount,) = container["volumeMounts"]
     assert mount["mountPath"] == "/migrations"
     (volume,) = pod["volumes"]
-    assert volume["configMap"]["name"] == "sy-sortyard-migrations"
+    assert volume["configMap"]["name"] == "sy-sortyard-migrations-hook"
 
 
 def test_the_job_ships_every_migration_verbatim() -> None:
     (cm,) = by_kind(render(), "ConfigMap")
-    assert cm["metadata"]["name"] == "sy-sortyard-migrations"
+    assert cm["metadata"]["name"] == "sy-sortyard-migrations-hook"
     files = {p.name: p.read_text() for p in MIGRATIONS.iterdir()}
     assert "migrate.sh" in files
     assert any(name.endswith(".sql") for name in files)
@@ -593,7 +597,7 @@ def test_engine_enabled_false_renders_the_same_manifests_as_before() -> None:
     # engine's in them: the same objects, the same API settings.
     docs = [doc for doc in load_all(default) if doc]
     assert sorted((d["kind"], d["metadata"]["name"]) for d in docs) == [
-        ("ConfigMap", "sy-sortyard-migrations"),
+        ("ConfigMap", "sy-sortyard-migrations-hook"),
         ("Deployment", "sy-sortyard-api"),
         ("Job", "sy-sortyard-migrate"),
         ("Secret", "sy-sortyard-postgres"),

@@ -259,7 +259,7 @@ def test_the_pending_migrations_land_together_or_not_at_all(
     """Every pending migration runs in one transaction: when a later one fails, an earlier one
     of the same run is not left applied (0033 alone, before the 0034 that makes it safe for the
     release before, is never the schema)."""
-    pending = tmp_path / "migrations"
+    pending = tmp_path / "pending: migrations"  # DIR may hold any path: a space, a colon
     shutil.copytree(MIGRATIONS, pending)
     (pending / "9998_first.sql").write_text("CREATE TABLE sortyard.first_of_two (x int);\n")
     (pending / "9999_second.sql").write_text("SELECT 1/0;\n")
