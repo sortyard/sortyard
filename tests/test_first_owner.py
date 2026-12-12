@@ -49,6 +49,37 @@ def api() -> Iterator[Api]:
     yield from running_api()
 
 
+# --- the release before 0033 still runs ----------------------------------------------------
+
+
+def test_the_release_before_0033_can_still_write_an_operator_token(api: Api) -> None:
+    """During a rolling update, and after a rollback, the previous release (6a41661) still writes
+    operator tokens with neither on_behalf_of nor break_glass: its exact INSERT is accepted, and
+    the row reads as the reserved legacy operator (0034: the rule stays in the API)."""
+    import secrets
+
+    from psycopg.types.json import Jsonb
+
+    from sortyard.api import permissions
+
+    with api.db() as conn:
+        row = conn.execute("SELECT doc FROM sortyard.role_binding WHERE id = %s", ["rb-operator"]).fetchone()
+        assert row is not None
+        workspace_id, principal_doc, role = row[0]["workspace_id"], row[0]["principal"], row[0]["role"]
+        token = auth.TOKEN_PREFIX + secrets.token_urlsafe(32)
+        # 6a41661's issue_operator_token, verbatim: no on_behalf_of, no break_glass.
+        conn.execute(
+            "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id, role_binding_id,"
+            " principal, role, capabilities, project_id, stage_run_id, issued_by, expires_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() + interval '1 hour')",
+            [store.new_id("tok"), auth.hash_token(token), workspace_id, "rb-operator",
+             Jsonb(principal_doc), role, sorted(permissions.capabilities(role)), None, None, None],
+        )
+        principal = auth.authenticate(conn, token)
+        assert principal is not None and principal.on_behalf_of is None and principal.break_glass is False
+        assert auth.on_behalf_of(conn, principal) == dict(store.LEGACY_OPERATOR)
+
+
 # --- case 1: --on-behalf-of is required ---------------------------------------------------
 
 
