@@ -90,12 +90,12 @@ deletes and non-increasing revisions
 ([`charts/sortyard/migrations/0032_credential_slot_pointer.sql`](../../charts/sortyard/migrations/0032_credential_slot_pointer.sql)). Each value is its own new,
 never-modified Secret, labelled `sortyard.io/credential` ([`secrets/kubernetes.py`](../../src/sortyard/secrets/kubernetes.py)). At
 launch the launcher copies the very value object the credential was chosen on into the Job's
-own immutable Secret ([`credential_secret`](../../src/sortyard/lane/worker.py#L2694),
+own immutable Secret ([created at launch](../../src/sortyard/lane/jobs.py#L455),
 [`manifest()`](../../src/sortyard/lane/worker.py#L1095)), so a rotation after selection cannot change what a
 running Job holds. That copy is what holds R3 for Jobs today. Before selection, the pool offers a
 run's slot only while the registry still holds it as the run's (same workspace, scope and owner;
-not revoked), under the registry's lock, and then offers the slot's current value
-([`credential`](../../src/sortyard/services/credential_pool.py#L108)). The seal check
+not revoked), under the registry's lock, and then offers a reference to the slot's current value
+object, never the value ([`credential`](../../src/sortyard/services/credential_pool.py#L108)). The seal check
 ([`_check_seal`](../../src/sortyard/services/worker.py#L315)) still runs, but only for a choice that
 carries a seal, which only a choice made by an earlier release does: current offers carry none
 ([`_offer`](../../src/sortyard/services/credential_pool.py#L182)).
@@ -128,18 +128,23 @@ does not depend on the item's state and never gives up on a timer.
 credentials being pushed in commits nobody checked.
 
 **Enforced (Current):** [`_report`](../../src/sortyard/services/worker.py#L1798) pushes the work of a normal end, a
-build stopped at its limit (exit 124; SY-DEC-037) and a stuck fix. A force-stopped build or fix
+build or fix stopped at its limit (exit 124; SY-DEC-037) and a stuck fix. A force-stopped build or fix
 is recorded as lost ("the credential guard did not run"). **A capacity stop is not covered:**
 when the agent exits 75 with a capacity line, `_report` pushes nothing and reports the head the
 Job started from ([`_capacity`](../../src/sortyard/services/worker.py#L655)), so commits the agent made
-before the stop are not kept; the failover Job reruns the dispatch on another credential. The credential check is the estate
+before the stop are not kept. A rerun is not guaranteed: a Job on a bound run's resolved
+credential waits for that credential, and an unbound one fails over to another credential only if
+one is usable, failovers remain and enough of the stay is left
+([`_failover`](../../src/sortyard/lane/worker.py#L2473)). **Nor is a missing dependency:** a build or fix
+that exits 0 with a valid `missing-dependency` answer pushes nothing and reports the start head
+while the item waits for the need ([`_report`](../../src/sortyard/services/worker.py#L1824)). The credential check is the estate
 agent's own guard, in the agent's workspace; Sortyard has no scanner of its own.
 
 **Target, not shipped:** the check runs outside the agent's reach (with R10), and clean
 force-stopped work is saved.
 
 **Tests:** [`tests/test_worker_entry.py`](../../tests/test_worker_entry.py). **Status:** held as *Current* except on the
-capacity path above.
+capacity and missing-dependency paths above.
 
 ### R6. Real time
 

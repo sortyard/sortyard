@@ -53,7 +53,7 @@ credential reaches the Job, and the evidence that it was used.
 - **Fenced writes (R3)** in [`secrets/revision.py`](../../../src/sortyard/secrets/revision.py): one monotonic revision per slot; a write
   with any other revision is refused; a delete leaves a tombstone.
 - **Into the Job (R1, R3):** at launch the Job gets its own immutable copy of the value object
-  the credential was chosen on ([`credential_secret`](../../../src/sortyard/lane/worker.py#L2694)), so a
+  the credential was chosen on ([created immutable](../../../src/sortyard/lane/jobs.py#L455)), so a
   later rotation does not change it; the agent's environment is built in one place and drops
   every other model-credential source. The seal check
   ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)) applies only to choices made by an
@@ -72,8 +72,10 @@ its resolved credential. Not built:
 - no budget awareness ([15](15-budget-and-capacity.md));
 - providers are two vendors, each tied to one harness; no gateway endpoints and no
   harness-to-provider compatibility map (SORTYARD-337 `sy-provider-kinds`);
-- every run bound: stays with no bound run still run on the pool's choice. Requiring a bound
-  run, and standing start authorization, are PR #339, deliberately not merged (SORTYARD-318).
+- every run bound: stays with no bound run still run on the pool's choice. Binding every run is
+  the intended policy. PR #339 (SORTYARD-318, deliberately not merged) adds standing start
+  authorization, a per-run `enforced` flag and an opt-in scheduler gate for unattended starts,
+  both off by default, so legacy unbound runs keep running as today.
 
 Stale text elsewhere: SY-DEC-031 says Jobs read `sortyard-credential-<kind>` by reference and
 never copy it; under R3 they get an immutable copy. Migration 0009's header says workers do not

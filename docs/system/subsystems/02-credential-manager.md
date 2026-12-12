@@ -361,8 +361,10 @@ witness and the `use` audit; Codex and Claude sign-in; subscription status.
   credential and makes no Job when it cannot give it
   ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)). Standing start authorization
   (who may start a run on a credential at all) is separate work: SORTYARD-318 (In Progress).
-  PR #339 (held deliberately) adds standing start authorization and requires every run to be
-  bound; on main a stay with no bound run still runs on the pool's choice
+  Binding every run is the intended policy; PR #339 (held deliberately) adds standing start
+  authorization, a per-run `enforced` flag and an opt-in scheduler gate for unattended starts,
+  both off by default, so legacy unbound runs keep running. On main a stay with no bound run
+  still runs on the pool's choice
   ([component 10](../components/10-harness-provider-interface.md)).
 - SORTYARD-285 `sy-use-evidence-exec-window` (In Progress on the board): the exec-window fix
   is merged in code (`_await_sealed`); [where we are](../where-we-are.md) says it is not installed.
