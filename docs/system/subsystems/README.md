@@ -361,13 +361,6 @@ describe the code.
   new dispatch, and only a resumed stay keeps its dispatch. See [04](04-job-orchestrator.md).
 - [Concepts](../concepts.md), *Lane*: lanes are files for the kernel, but the older lane
   document API (`listLanes` … `deleteLane`) is still served. See [08](08-task-tracker.md).
-- [Doctrine](../doctrine.md), R3: the per-Job immutable credential copy is what holds R3 today;
-  no current code sets a credential seal. See [02](02-credential-manager.md).
-- [Doctrine](../doctrine.md), R5: a `capacity` result pushes nothing, so that Job's commits are
-  not kept. See [02](02-credential-manager.md) and [11](11-budget-and-capacity.md).
-- [Component 10](../components/10-harness-provider-interface.md): says the run binding is
-  resolved but not enforced; the kernel passes the resolved run to the launcher, which makes no
-  Job it cannot give that run's credential. See [02](02-credential-manager.md).
 - [Component 1](../components/01-job-runner.md): `activeDeadlineSeconds` is what is left of the
   stay's limit when the owner is called, not the whole limit. See [03](03-harness-runner.md).
 - [Component 4](../components/04-synthetics.md) and [Operations](../operations.md): the red-main

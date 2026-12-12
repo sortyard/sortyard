@@ -1,6 +1,9 @@
 # 10. Harness provider interface
 
-**Checked against:** sortyard `c8cd61d4` (2026-12-10). **State:** partial.
+**Checked against:** sortyard `682891c3` (2026-12-12). **State:** partial. Deep dives:
+[credential manager](../subsystems/02-credential-manager.md),
+[model-provider gateway](../subsystems/01-model-provider-gateway.md),
+[budget and capacity](../subsystems/11-budget-and-capacity.md).
 
 ## What it owns
 
@@ -37,14 +40,25 @@ credential reaches the Job, and the evidence that it was used.
   personal, else workspace, else none. An unusable pin never falls through; it stops the run with
   a reason. Runs are bound to the principal they act for; the kernel's pool offers unbound runs a
   slot, revision and scope, never a value ([`services/credential_pool.py`](../../../src/sortyard/services/credential_pool.py)).
+- **Binding enforced for bound runs:** the kernel hands each stay's resolved run to the launcher
+  ([`resolved_run`](../../../src/sortyard/services/kernel.py#L432)), and the launcher makes a Job only on
+  that run's credential ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)). A run resolved to none
+  or to a pin it may not use, a credential no longer stored or no longer the run's, a kind the
+  stage's provider template does not run on, or a deployment with no credential pool makes no
+  Job; a run whose credential is out of capacity waits for it and never moves to another. A stay
+  with no bound run (no principal took the action) still runs on the pool's choice.
 - **Sign-in:** Codex by device code over HTTP ([`services/codex_auth.py`](../../../src/sortyard/services/codex_auth.py)); Claude by
   `claude setup-token` in a terminal Job ([`services/claude_signin.py`](../../../src/sortyard/services/claude_signin.py), started by the kernel's
   [`services/sign_in_launcher.py`](../../../src/sortyard/services/sign_in_launcher.py)), staged and stored by compare-and-set.
 - **Fenced writes (R3)** in [`secrets/revision.py`](../../../src/sortyard/secrets/revision.py): one monotonic revision per slot; a write
   with any other revision is refused; a delete leaves a tombstone.
-- **Into the Job (R1):** the Job gets its own immutable copy of the chosen value and refuses to
-  run if the seal does not match; the agent's environment is built in one place and drops every
-  other model-credential source.
+- **Into the Job (R1, R3):** at launch the Job gets its own immutable copy of the value object
+  the credential was chosen on ([created immutable](../../../src/sortyard/lane/jobs.py#L455)), so a
+  later rotation does not change it; the agent's environment is built in one place and drops
+  every other model-credential source. The seal check
+  ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)) applies only to choices made by an
+  earlier release: current offers carry no seal
+  ([`_offer`](../../../src/sortyard/services/credential_pool.py#L182)).
 - **Use evidence (R2):** the witness seals the use before the agent starts; the kernel records
   one audit `use` per attempt ([`record_credential_use`](../../../src/sortyard/credential_precedence.py#L1451)).
 - **Rotation:** on Pegasus the Codex keeper CronJob rotates the review login
@@ -52,13 +66,16 @@ credential reaches the Job, and the evidence that it was used.
 
 ## Built versus vision
 
-Built: slots, fencing, sign-in, precedence, use evidence. Not built:
+Built: slots, fencing, sign-in, precedence, use evidence, and a bound run's Job running only on
+its resolved credential. Not built:
 
 - no budget awareness ([15](15-budget-and-capacity.md));
 - providers are two vendors, each tied to one harness; no gateway endpoints and no
   harness-to-provider compatibility map (SORTYARD-337 `sy-provider-kinds`);
-- the run binding is resolved but not enforced; enforcement and standing start authorization
-  are PR #339, deliberately not merged (SORTYARD-318).
+- every run bound: stays with no bound run still run on the pool's choice. Binding every run is
+  the intended policy. PR #339 (SORTYARD-318, deliberately not merged) adds standing start
+  authorization, a per-run `enforced` flag and an opt-in scheduler gate for unattended starts,
+  both off by default, so legacy unbound runs keep running as today.
 
 Stale text elsewhere: SY-DEC-031 says Jobs read `sortyard-credential-<kind>` by reference and
 never copy it; under R3 they get an immutable copy. Migration 0009's header says workers do not
