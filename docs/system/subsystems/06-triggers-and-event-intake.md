@@ -68,7 +68,7 @@ Outside:
 |---|---|
 | A durable workflow engine that starts a workflow once per id and delivers signals even with no worker running | [job orchestrator](04-job-orchestrator.md): [`Engine.start`](../../../src/sortyard/engine/_temporal.py#L360), [`Engine.signal`](../../../src/sortyard/engine/_temporal.py#L378). There is no schedule call in the engine port. |
 | An admission gate that checks a spec, pins definitions and starts the item in one transaction | [task tracker](08-task-tracker.md): [`admit`](../../../src/sortyard/api/handlers.py#L3793), [`kernel/admission.py`](../../../src/sortyard/kernel/admission.py#L393) |
-| A projection of open stays | [task tracker](08-task-tracker.md): [`Items.open_stays`](../../../src/sortyard/kernel/store.py#L263) |
+| A projection of open stays | [task tracker](08-task-tracker.md): [`Items.open_stays`](../../../src/sortyard/kernel/store.py#L264) |
 | Per-owner "look" functions that read outside systems | [notifications and connectors](07-notifications-and-connectors.md): `CiAdapter`, `MergeAdapter` ([`lane/github.py`](../../../src/sortyard/lane/github.py#L730)), wired in [`lane/runtime.py`](../../../src/sortyard/lane/runtime.py#L211) |
 | GitHub reads of default-branch workflow runs, per App | [notifications and connectors](07-notifications-and-connectors.md): `ActionsGitHub` ([`red_main.py`](../../../src/sortyard/services/red_main.py#L146)), [`Apps`](../../../src/sortyard/services/github_apps.py#L76) |
 | A short-lived, break-glass operator identity naming an accountable human | [identity, policy and audit](09-identity-policy-audit.md): [`OperatorTokens`](../../../src/sortyard/services/red_main.py#L596) over `auth.issue_operator_token` |

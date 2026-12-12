@@ -50,7 +50,7 @@ Outside:
 | **Need check** | A need the lane does not declare is refused; in-worker needs are declared by naming them. | [`Lane.declares`](../../../src/sortyard/kernel/capabilities.py#L262), [`Lane.check`](../../../src/sortyard/kernel/capabilities.py#L268), [`IN_WORKER`](../../../src/sortyard/kernel/capabilities.py#L50) |
 | **Probes** | Every need is exercised before a build: `repository` (GitHub), `secret` (metadata only, or a stored credential standing in), `service` (HTTP GET under 500), `worker-image` (every container would run the lane's digest), `runner-pool`, and one probe Job for all in-worker needs. | [`probes`](../../../src/sortyard/lane/worker.py#L2605), [`runner_pool_probe`](../../../src/sortyard/services/kernel.py#L316), [`Preflight._batched`](../../../src/sortyard/kernel/preflight.py#L275) |
 | **Probe Job** | Runs `sortyard-worker probe` in the agent's image and environment (lane secrets, the build's provider secrets and stored credential, by reference, made optional), no token, no init container, 300 s deadline, a TTL, no finalizer. Reports only whether a program is on `PATH`, a variable is set, a path is readable. | [`probe_manifest`](../../../src/sortyard/lane/worker.py#L2705), [`PROBE_DEADLINE`](../../../src/sortyard/lane/worker.py#L2664) |
-| **Gap item** | A failed need opens (or links to) one capability-gap item per lane and need, for the lane's resolver; the item waits; closing it sends every linked item back to planning. | [`GapRegistry`](../../../src/sortyard/kernel/preflight.py#L163), [`PgGapRegistry`](../../../src/sortyard/kernel/store.py#L445) |
+| **Gap item** | A failed need opens (or links to) one capability-gap item per lane and need, for the lane's resolver; the item waits; closing it sends every linked item back to planning. | [`GapRegistry`](../../../src/sortyard/kernel/preflight.py#L163), [`PgGapRegistry`](../../../src/sortyard/kernel/store.py#L446) |
 | **Need found during work** | A build or fix may end with `missing-dependency` naming a need; nothing is pushed and the item waits on a gap item for it. | [`MISSING_RULE`](../../../src/sortyard/lane/worker.py#L142), [`_report`](../../../src/sortyard/services/worker.py#L1798) |
 | **Workspace** | A clean clone of the item's branch per Job: continuing pushed work for a build, the branch head for a fix, the reviewed commit detached for a review; git identity set; no hard links to the bare clone. | [`clone`](../../../src/sortyard/services/worker.py#L675) |
 | **Job context** | The brief: item, repository, branches, deadline rule, spec, filed finding, doctrine, steps, person direction, scope, findings, check output, round history, review instructions; then what earlier rounds changed. | [`brief`](../../../src/sortyard/lane/worker.py#L864), [`_continued`](../../../src/sortyard/services/worker.py#L747), [`_changes`](../../../src/sortyard/services/worker.py#L786) |
@@ -172,7 +172,7 @@ flowchart TD
     BC -->|push with lease| O
 ```
 
-The brief is built from the item's latest inputs ([`Items.spec`](../../../src/sortyard/kernel/store.py#L246)
+The brief is built from the item's latest inputs ([`Items.spec`](../../../src/sortyard/kernel/store.py#L247)
 reads the latest `item_input` version), so an amended spec reaches the next Job. A fix sees the
 round history only on tables that send it (fixing and fixing-checks); a build sees earlier work
 only through the branch it continues. When the brief would exceed the ConfigMap's 1 MiB, check
