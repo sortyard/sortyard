@@ -1,18 +1,31 @@
 {{- /*
 Schema migrations (design §4: "upgrades = chart version bumps with DB migrations as Jobs").
 The SQL files and their runner ship in this ConfigMap, byte for byte from migrations/; the Job
-runs them with the Postgres image's psql after every install and upgrade. Helm waits for the
-Job; its previous run is replaced when the next one starts, so its logs stay readable until then.
+runs them with the Postgres image's psql. On an upgrade they run BEFORE the new pods roll out
+(pre-upgrade), so a new pod never serves against the schema of the release before; the pods of
+that release keep serving on the new schema meanwhile, which every migration must allow (expand,
+then contract). On a fresh install there is no database before the release's own resources, so
+they run after them (post-install). The ConfigMap is a hook too, under its own name
+(-migrations-hook, never a regular release resource), created just before the Job (weight -10)
+so the Job mounts this release's files, and removed once it has run. A pre-upgrade Job uses the
+incoming database settings before Helm applies the incoming resources: the database it names,
+and its password Secret, must exist before the upgrade (switching from an external Postgres to
+the bundled one takes two upgrades). Helm waits for the Job;
+its previous run is replaced when the next one starts, so its logs stay readable until then.
 */ -}}
 {{- $fullname := include "sortyard.fullname" . }}
 {{- $selector := dict "root" . "component" "migrate" }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $fullname }}-migrations
+  name: {{ $fullname }}-migrations-hook
   labels:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 data:
   {{- (.Files.Glob "migrations/*").AsConfig | nindent 2 }}
 ---
@@ -24,7 +37,8 @@ metadata:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
   annotations:
-    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
@@ -79,4 +93,4 @@ spec:
       volumes:
         - name: migrations
           configMap:
-            name: {{ $fullname }}-migrations
+            name: {{ $fullname }}-migrations-hook
