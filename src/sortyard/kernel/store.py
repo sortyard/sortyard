@@ -66,9 +66,10 @@ def pins_ready(conn: Conn) -> bool:
     """Whether the database holds what items pin (migration 0021: `sortyard.item_pin` and
     item_spec's `definitions`, `merged_states` and `decision_policy`, made in one transaction).
 
-    An upgrade starts the new pods before its migration Job runs (a post-upgrade hook), so for
-    that while the code reads and writes as the release before did. Once seen, it is kept: a
-    migration is never undone."""
+    The chart runs migrations before an upgrade's new pods (a pre-upgrade hook); a database that
+    has not run them yet (an install that ran them after its pods, as the chart once did) is still
+    read and written as the release before did. Once seen, it is kept: a migration is never
+    undone."""
     global _PINS_READY
     if not _PINS_READY:
         row = conn.execute("SELECT to_regclass('sortyard.item_pin') IS NOT NULL").fetchone()

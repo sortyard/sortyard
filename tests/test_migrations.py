@@ -253,6 +253,33 @@ def test_a_failing_migration_leaves_no_trace(migrated_db: Database, tmp_path: pa
 
 
 @requires_postgres
+def test_the_pending_migrations_land_together_or_not_at_all(
+    migrated_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """Every pending migration runs in one transaction: when a later one fails, an earlier one
+    of the same run is not left applied (0033 alone, before the 0034 that makes it safe for the
+    release before, is never the schema)."""
+    pending = tmp_path / "pending: migrations"  # DIR may hold any path: a space, a colon
+    shutil.copytree(MIGRATIONS, pending)
+    (pending / "9998_first.sql").write_text("CREATE TABLE sortyard.first_of_two (x int);\n")
+    (pending / "9999_second.sql").write_text("SELECT 1/0;\n")
+    proc = migrated_db.migrate(pending)
+    assert proc.returncode != 0
+    assert migrated_db.value("SELECT to_regclass('sortyard.first_of_two') IS NULL") == "t"
+    assert (
+        migrated_db.value(
+            "SELECT count(*) FROM sortyard.schema_migration WHERE version LIKE '999%'"
+        )
+        == "0"
+    )
+    (pending / "9999_second.sql").write_text("SELECT 1;\n")
+    proc = migrated_db.migrate(pending)
+    assert proc.returncode == 0, proc.stderr
+    assert "applying 9998_first" in proc.stdout and "applying 9999_second" in proc.stdout
+    assert migrated_db.value("SELECT to_regclass('sortyard.first_of_two') IS NOT NULL") == "t"
+
+
+@requires_postgres
 def test_every_section_3_example_round_trips_through_postgres(migrated_db: Database) -> None:
     # One session for every example (a psql process per statement was most of the time).
     with psycopg.connect(dbname=migrated_db.name, autocommit=True) as conn:

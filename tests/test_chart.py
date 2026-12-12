@@ -234,12 +234,24 @@ MIGRATIONS = CHART / "migrations"
 
 
 def test_migrations_run_as_a_hook_job_on_install_and_upgrade() -> None:
+    """On an upgrade the migrations run before the new pods roll out (pre-upgrade), from this
+    release's ConfigMap (a hook created just before the Job); on a fresh install, after the
+    release's resources (post-install: the database is one of them)."""
     docs = render()
     (job,) = by_kind(docs, "Job")
     assert job["metadata"]["name"] == "sy-sortyard-migrate"
     annotations = job["metadata"]["annotations"]
-    assert set(annotations["helm.sh/hook"].split(",")) == {"post-install", "post-upgrade"}
+    assert set(annotations["helm.sh/hook"].split(",")) == {"post-install", "pre-upgrade"}
     assert "before-hook-creation" in annotations["helm.sh/hook-delete-policy"]
+    (cm,) = by_kind(docs, "ConfigMap")
+    cm_hooks = cm["metadata"]["annotations"]
+    assert set(cm_hooks["helm.sh/hook"].split(",")) == {"post-install", "pre-upgrade"}
+    assert int(cm_hooks["helm.sh/hook-weight"]) < int(annotations["helm.sh/hook-weight"])
+    # Its own name, never a regular release resource, and removed once the Job has run.
+    assert set(cm_hooks["helm.sh/hook-delete-policy"].split(",")) == {
+        "before-hook-creation",
+        "hook-succeeded",
+    }
     pod = job["spec"]["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
     (container,) = pod["containers"]
@@ -257,12 +269,12 @@ def test_migrations_run_as_a_hook_job_on_install_and_upgrade() -> None:
     (mount,) = container["volumeMounts"]
     assert mount["mountPath"] == "/migrations"
     (volume,) = pod["volumes"]
-    assert volume["configMap"]["name"] == "sy-sortyard-migrations"
+    assert volume["configMap"]["name"] == "sy-sortyard-migrations-hook"
 
 
 def test_the_job_ships_every_migration_verbatim() -> None:
     (cm,) = by_kind(render(), "ConfigMap")
-    assert cm["metadata"]["name"] == "sy-sortyard-migrations"
+    assert cm["metadata"]["name"] == "sy-sortyard-migrations-hook"
     files = {p.name: p.read_text() for p in MIGRATIONS.iterdir()}
     assert "migrate.sh" in files
     assert any(name.endswith(".sql") for name in files)
@@ -585,7 +597,7 @@ def test_engine_enabled_false_renders_the_same_manifests_as_before() -> None:
     # engine's in them: the same objects, the same API settings.
     docs = [doc for doc in load_all(default) if doc]
     assert sorted((d["kind"], d["metadata"]["name"]) for d in docs) == [
-        ("ConfigMap", "sy-sortyard-migrations"),
+        ("ConfigMap", "sy-sortyard-migrations-hook"),
         ("Deployment", "sy-sortyard-api"),
         ("Job", "sy-sortyard-migrate"),
         ("Secret", "sy-sortyard-postgres"),
