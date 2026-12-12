@@ -1,0 +1,14 @@
+-- 0034 — the operator-token rule stays in the API until no release that predates it can run
+-- (expand, then contract).
+--
+-- 0033 added `operator_token_names_a_human`: a human-role token names its human and is
+-- break-glass. NOT VALID spares rows written before it, but PostgreSQL checks the rule on every
+-- new or updated row. The release before 0033 writes operator and filer tokens with neither
+-- column, so while it still runs (a rolling update) or runs again (a rollback to it), it could not
+-- mint the red-main operator's token or renew a filer's: the migration broke the previous release.
+--
+-- The rule itself is unchanged: `auth.issue_operator_token` refuses a token with no
+-- `--on-behalf-of` before any row is written, and a row with no `on_behalf_of` is read as the
+-- reserved `legacy_operator`. The database check comes back in a later migration, once every
+-- release a rollback can reach writes both columns.
+ALTER TABLE sortyard.api_token DROP CONSTRAINT IF EXISTS operator_token_names_a_human;

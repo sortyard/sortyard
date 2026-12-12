@@ -253,20 +253,13 @@ def test_case_4b_an_operator_token_with_no_named_human_still_records_legacy_oper
         )
         if p.member(conn, WS, "op-operator") is None:
             p.add_member(conn, WS, "op-operator", "member", actor={"kind": "system", "id": "boot"})
-        # An operator token row as it read before the column existed: no on_behalf_of, not
-        # break-glass. The constraint added NOT VALID is dropped for this one insert and restored,
-        # so the row stands exactly as a pre-migration row would.
+        # An operator token row as the release before 0033 writes it: no on_behalf_of, not
+        # break-glass (0034 keeps the database from refusing it, so that release can still run).
         token = auth.issue_operator_token(conn, "rb-operator", on_behalf_of="test-operator").token
-        conn.execute("ALTER TABLE sortyard.api_token DROP CONSTRAINT operator_token_names_a_human")
         conn.execute(
             "UPDATE sortyard.api_token SET on_behalf_of = NULL, break_glass = false"
             " WHERE token_sha256 = %s",
             [auth.hash_token(token)],
-        )
-        conn.execute(
-            "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human CHECK ("
-            " (role IN ('admin', 'operator', 'viewer', 'filer'))"
-            " = (on_behalf_of IS NOT NULL AND break_glass)) NOT VALID"
         )
         # The token's authenticated caller names the legacy operator, not an empty party.
         principal = auth.authenticate(conn, token)
