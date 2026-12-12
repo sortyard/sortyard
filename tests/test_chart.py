@@ -234,12 +234,20 @@ MIGRATIONS = CHART / "migrations"
 
 
 def test_migrations_run_as_a_hook_job_on_install_and_upgrade() -> None:
+    """On an upgrade the migrations run before the new pods roll out (pre-upgrade), from this
+    release's ConfigMap (a hook created just before the Job); on a fresh install, after the
+    release's resources (post-install: the database is one of them)."""
     docs = render()
     (job,) = by_kind(docs, "Job")
     assert job["metadata"]["name"] == "sy-sortyard-migrate"
     annotations = job["metadata"]["annotations"]
-    assert set(annotations["helm.sh/hook"].split(",")) == {"post-install", "post-upgrade"}
+    assert set(annotations["helm.sh/hook"].split(",")) == {"post-install", "pre-upgrade"}
     assert "before-hook-creation" in annotations["helm.sh/hook-delete-policy"]
+    (cm,) = by_kind(docs, "ConfigMap")
+    cm_hooks = cm["metadata"]["annotations"]
+    assert set(cm_hooks["helm.sh/hook"].split(",")) == {"post-install", "pre-upgrade"}
+    assert int(cm_hooks["helm.sh/hook-weight"]) < int(annotations["helm.sh/hook-weight"])
+    assert "before-hook-creation" in cm_hooks["helm.sh/hook-delete-policy"]
     pod = job["spec"]["template"]["spec"]
     assert pod["restartPolicy"] == "Never"
     (container,) = pod["containers"]

@@ -6,10 +6,12 @@
 # Connection: the standard libpq variables PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD.
 # Needs only sh, psql and sha256sum, so it runs in the stock Postgres image.
 #
-# Applies DIR/NNNN_*.sql in order. Each file runs in one transaction together with the row
-# recording it in sortyard.schema_migration, so a migration lands entirely or not at all. A
-# recorded migration is skipped, and refused if its file has changed since (sha256): released
-# migrations are immutable; change the schema with a new file. On a fresh install the Job
+# Applies DIR/NNNN_*.sql in order. Every pending file runs in ONE transaction together with the
+# rows recording them in sortyard.schema_migration, so the pending set lands entirely or not at
+# all: a release never leaves the schema between two of its migrations (an earlier one that only
+# a later one makes safe for the release before, 0033 then 0034, say). A recorded migration is
+# skipped, and refused if its file has changed since (sha256): released migrations are
+# immutable; change the schema with a new file. Every file is checked before anything is applied. On a fresh install the Job
 # starts alongside Postgres, so it first waits up to SORTYARD_MIGRATE_WAIT_SECONDS (default
 # 300) for the database to accept connections.
 set -eu
@@ -42,7 +44,8 @@ CREATE TABLE IF NOT EXISTS sortyard.schema_migration (
 );
 SQL
 
-applied=0
+pending=
+count=0
 for file in "$dir"/[0-9][0-9][0-9][0-9]_*.sql; do
     if [ ! -e "$file" ]; then
         echo "migrate: no migrations in $dir" >&2
@@ -61,9 +64,18 @@ for file in "$dir"/[0-9][0-9][0-9][0-9]_*.sql; do
         echo "migrate: $version already applied"
         continue
     fi
-    echo "migrate: applying $version"
-    echo "INSERT INTO sortyard.schema_migration (version, sha256) VALUES (:'version', :'sha256');" |
-        run_psql --single-transaction -v version="$version" -v sha256="$sum" -f "$file" -f -
-    applied=$((applied + 1))
+    case "$version$sum" in *[!0-9a-z_]*) echo "migrate: unexpected name $version" >&2; exit 1 ;; esac
+    pending="$pending $file:$version:$sum"
+    count=$((count + 1))
 done
-echo "migrate: done ($applied applied)"
+if [ "$count" -gt 0 ]; then
+    for entry in $pending; do rest=${entry#*:}; echo "migrate: applying ${rest%%:*}"; done
+    # One psql, one transaction: each file, then its bookkeeping row, in order. (DIR's path holds
+    # no space or colon: the chart's is /migrations.)
+    for entry in $pending; do
+        file=${entry%%:*}; rest=${entry#*:}; version=${rest%%:*}; sum=${rest#*:}
+        printf '\\i %s\n' "$file"
+        printf "INSERT INTO sortyard.schema_migration (version, sha256) VALUES ('%s', '%s');\n" "$version" "$sum"
+    done | run_psql --single-transaction -f -
+fi
+echo "migrate: done ($count applied)"
