@@ -72,6 +72,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
+from sortyard.kernel import drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
@@ -945,6 +946,23 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         elif not repeated:
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
+                while drain.is_held(reply):
+                    # An operator drain holds the dispatch (sortyard.kernel.drain): the stay
+                    # waits for resume, then asks its owner again, its deadline moved on by the
+                    # time held, so the limit does not count it. Only a held reply leads here,
+                    # and no release before the drain gave one, so earlier items replay alike.
+                    held_at = ctx.now()
+                    with suppress(TimeoutError):
+                        await ctx.wait_signal(drain.RESUME_SIGNAL, timeout=drain.LOOK_AGAIN)
+                    if deadline is not None:
+                        deadline += ctx.now() - held_at
+                        left = deadline - ctx.now()
+                        call = {
+                            **call,
+                            "limit_seconds": left.total_seconds(),
+                            "deadline": deadline.isoformat(),
+                        }
+                    reply = await ctx.step(OWNER_STEP, call, limit=left)
             except (LimitPassed, StepFailed) as error:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:

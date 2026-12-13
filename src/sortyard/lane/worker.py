@@ -81,9 +81,9 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Any, Protocol
 
+from sortyard.kernel import drain, trace_ids
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
-from sortyard.kernel import trace_ids
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,
@@ -1675,8 +1675,13 @@ class Launcher:
         full_log: FullLog | None = None,
         drained: Callable[..., bool] | None = None,
         collected: Collected | None = None,
+        paused: Callable[[str], bool] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Whether an operator drain is in force in the workspace (sortyard.kernel.drain): no new
+        # Job is made while it is; the dispatch is answered held, and its stay waits. None: no
+        # drain is read (no kernel behind the launcher).
+        self._paused = paused
         # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
         # that credential and no other, or is not made (SY-DEC-028 (3)). None: no run is bound,
         # and a Job runs on the pool's choice.
@@ -1844,6 +1849,10 @@ class Launcher:
         # hold a live token outside that sweep. The workflow has moved on: no outcome is read.
         if self._closed(tenant, item, dispatch):
             return None
+        if self._paused is not None and self._paused(tenant) and not self._jobs.get(name):
+            # An operator drain is in force: no new Job. The stay waits, held, until resume; a
+            # Job this dispatch made already runs on, and is observed and collected as usual.
+            return drain.held()
         work, mint = self._mint(tenant, item, state)
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
@@ -2503,6 +2512,10 @@ class Launcher:
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         if self._closed(tenant, item, int(stay["dispatch"])):
             return None  # a closed stay's dispatch makes no Job (and mints no token)
+        if self._paused is not None and self._paused(tenant):
+            # An operator drain: no new Job, not even in place on another credential. The item
+            # waits on model capacity, as when no other credential is usable.
+            return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}
         if "history" in kept:

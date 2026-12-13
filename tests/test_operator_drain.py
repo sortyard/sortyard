@@ -1,0 +1,439 @@
+"""Acceptance (sy-operator-drain): an operator drain stops new worker Jobs until resume.
+
+An operator starts a drain through the API with a reason (startDrain). From then on the kernel
+makes no new worker Job in the workspace: Jobs already running finish and are collected, items
+whose next stage would dispatch wait in their state (not failed, withdrawn or charged the
+drained time against their stage limit), and getDrain says whether the workspace is quiet,
+naming the Jobs that are not. Resume (resumeDrain) is a separate call with a reason; nothing
+else ends a drain, not a restart nor an install. Both are audited with who, when and why, and
+refused without a reason or to a role the decision policy does not grant.
+
+Through the API, the real kernel service (its dispatch path, `sortyard.services.kernel.serve`)
+and the strict cluster fake (tests/runtime_harness.py).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import time
+import tomllib
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import psycopg.conninfo
+import pytest
+
+from sortyard.kernel import policy, states
+from sortyard.lane.jobs import BRIEF_KEY
+from tests.api_harness import WS, Api, running_api
+from tests.pg import Database, requires_postgres
+from tests.runtime_harness import Service, World, world
+
+REASON = "a worker pin installs in a quiet window"
+PASSES = 6  # passes of the observer that would dispatch a held stage, were it not held
+
+
+def _start(w: World, role: str = "operator", reason: str | None = REASON) -> Any:
+    return w.api.ws("POST", "/drain", role, {} if reason is None else {"reason": reason})
+
+
+def _resume(w: World, role: str = "operator", reason: str | None = "the install is done") -> Any:
+    return w.api.ws("POST", "/drain/resume", role, {} if reason is None else {"reason": reason})
+
+
+def _drain(w: World) -> dict[str, Any]:
+    reply = w.api.ws("GET", "/drain", "viewer")
+    assert reply.status == 200, reply.body
+    return dict(reply.body)
+
+
+def _modes(w: World) -> dict[str, str]:
+    """Each worker Job the cluster holds, by name: the mode its brief names."""
+    found = {}
+    for name in w.cluster.names("job"):
+        data = (
+            w.cluster.get("configmap", name).get("data")
+            if name in w.cluster.names("configmap")
+            else None
+        )
+        if data and BRIEF_KEY in data:
+            found[name] = str(json.loads(data[BRIEF_KEY]).get("mode"))
+    return found
+
+
+def _jobs_of(w: World, mode: str) -> list[str]:
+    return [name for name, of in _modes(w).items() if of == mode]
+
+
+async def _turns(
+    w: World, service: Service, done: Callable[[], bool], what: str, deadline: float = 120.0
+) -> None:
+    """Observer passes, log-collector passes and turns of the outside world until `done`."""
+    until = time.monotonic() + deadline
+    while not done():
+        assert time.monotonic() < until, f"timed out waiting for {what}; states: {w.states()}"
+        await service.run_pass()
+        await service.collect_pass()
+        await w.turn()
+
+
+async def _passes(w: World, service: Service, n: int = PASSES) -> None:
+    for _ in range(n):
+        await service.run_pass()
+        await service.collect_pass()
+        await w.turn()
+
+
+def _state(w: World, item: str = "ITEM-1") -> str | None:
+    return w.states().get(item)
+
+
+def _admit(w: World, item: str = "ITEM-1") -> None:
+    reply = w.admit(item, needs=["secret:MODEL_API_KEY"])
+    assert reply.status == 201, reply.body
+
+
+def _no_failure(path: list[str]) -> None:
+    for bad in ("decision", "escalated", "withdrawn", "waiting"):
+        assert bad not in path, path
+
+
+async def _held_review(w: World, service: Service) -> str:
+    """ITEM-1 built while a drain is started over its running build: the build Job's name, once
+    the item waits in reviewing with its build collected."""
+    _admit(w)
+    w.held.add("ITEM-1:build")  # the build Job runs on, not ended
+    await _turns(w, service, lambda: bool(_jobs_of(w, "build")), "the build Job")
+    (build,) = _jobs_of(w, "build")
+    started = _start(w)
+    assert started.status == 201, started.body
+    assert started.body["drained"] is True and started.body["reason"] == REASON
+    w.held.discard("ITEM-1:build")
+    await _turns(w, service, lambda: _state(w) == "reviewing", "ITEM-1 to reviewing")
+    return build
+
+
+@requires_postgres
+def test_case_1_a_drain_lets_the_running_job_finish_and_dispatches_nothing_new(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1. A drain started while an item is building: its running Job finishes and is
+    collected, its next stage does not dispatch, and no worker Job is made until resume."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            service = Service(w)
+            try:
+                build = await _held_review(w, service)
+                made = set(w.cluster.names("job"))
+                await _passes(w, service)
+                assert _state(w) == "reviewing"
+                assert set(w.cluster.names("job")) <= made, "a Job was made during the drain"
+                assert _jobs_of(w, "review") == []
+                # The build was collected: its outcome taken (the item moved on) and its log
+                # kept to its end; the workspace is quiet.
+                drain = _drain(w)
+                assert drain["drained"] is True and drain["quiet"] is True, drain
+                assert build not in {j["job"] for j in drain["jobs"]}
+                resumed = _resume(w)
+                assert resumed.status == 200, resumed.body
+                await _turns(w, service, lambda: bool(_jobs_of(w, "review")), "the review Job")
+                await _turns(w, service, lambda: _state(w) == "merged", "ITEM-1 merged")
+            finally:
+                await service.kill()
+            _no_failure(w.path("ITEM-1"))
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_2_the_drain_read_is_quiet_only_once_no_job_is_active_or_collecting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2. The read reports not quiet while a worker Job is active or collecting, naming
+    it, and quiet once none is."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            service = Service(w)
+            try:
+                quiet = _drain(w)
+                assert quiet["drained"] is False, quiet
+                _admit(w)
+                w.held.add("ITEM-1:build")
+                await _turns(w, service, lambda: bool(_jobs_of(w, "build")), "the build Job")
+                (build,) = _jobs_of(w, "build")
+                assert _start(w).status == 201
+                # Not looked at since the drain started: not quiet yet.
+                assert _drain(w)["quiet"] is False
+                await _passes(w, service, 2)
+                drain = _drain(w)
+                assert drain["quiet"] is False, drain
+                assert {"job": build, "item": "ITEM-1", "state": "active"} in drain["jobs"]
+                # The build ends: until the kernel has looked again, taken its outcome and kept
+                # its log to its end, the read still names it.
+                w.held.discard("ITEM-1:build")
+                await w.turn()
+                drain = _drain(w)
+                assert drain["quiet"] is False, drain
+                assert [j["job"] for j in drain["jobs"]] == [build], drain
+                await _turns(w, service, lambda: _drain(w)["quiet"] is True, "a quiet workspace")
+                assert _drain(w)["jobs"] == []
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+def _short_review_table() -> str:
+    """The shipped table with a reviewing limit of 20 seconds."""
+    text = states.shipped_text()
+    block = text.index("[states.reviewing]")
+    at = text.index('limit = "30m"', block)
+    return text[:at] + 'limit = "20s"' + text[at + len('limit = "30m"') :]
+
+
+@requires_postgres
+def test_case_3_a_held_item_is_not_failed_nor_charged_the_drained_time(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3. An item held by the drain past its stage limit is neither failed, withdrawn nor
+    timed out; after resume it dispatches the stage it was waiting for."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=_short_review_table()) as w:
+            service = Service(w)
+            try:
+                await _held_review(w, service)
+                held_from = time.monotonic()
+                while time.monotonic() - held_from < 40:  # twice the reviewing limit, drained
+                    await _passes(w, service, 1)
+                    await asyncio.sleep(1)
+                assert _state(w) == "reviewing"
+                assert _jobs_of(w, "review") == []
+                assert _drain(w)["drained"] is True  # no limit ends a drain either
+                assert _resume(w).status == 200
+                await _turns(w, service, lambda: bool(_jobs_of(w, "review")), "the review Job")
+                await _turns(w, service, lambda: _state(w) == "merged", "ITEM-1 merged")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            _no_failure(path)
+            assert path.count("reviewing") == 1, path  # no retry: the limit did not pass
+
+    asyncio.run(scenario())
+
+
+def _first_dispatched(w: World, items: list[str]) -> list[str]:
+    """The items in the order they left the queue (their first transition out of admitted)."""
+    with w.connect() as conn:
+        rows = conn.execute(
+            "SELECT object_id FROM sortyard.event WHERE workspace_id = %s"
+            " AND object_id = ANY(%s) AND doc -> 'transition' ->> 'from' = 'admitted'"
+            " ORDER BY seq",
+            (WS, items),
+        ).fetchall()
+    seen: list[str] = []
+    for (item,) in rows:
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def _install(w: World) -> None:
+    """An install's migration Job, run again on the database (as an upgrade runs it)."""
+    name = str(psycopg.conninfo.conninfo_to_dict(w.api.conninfo)["dbname"])
+    done = Database(name).migrate()
+    assert done.returncode == 0, done.stderr
+
+
+@requires_postgres
+def test_case_4_resume_dispatches_waiting_items_in_order_and_only_resume_ends_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4. Resume, with a reason, makes waiting items dispatch again in their usual order
+    (the queue's: ITEM-A, admitted first, then ITEM-B); a restart and an install leave the
+    drain in place, as does every stage limit passing meanwhile (it has none of its own)."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            service = Service(w)
+            try:
+                # The lane's two slots are taken by two items building; two more wait queued.
+                for item in ("ITEM-C", "ITEM-D"):
+                    w.held.add(f"{item}:build")
+                    _admit(w, item)
+                await _turns(w, service, lambda: len(_jobs_of(w, "build")) == 2, "two builds")
+                _admit(w, "ITEM-A")
+                _admit(w, "ITEM-B")
+                queued = {"ITEM-A": "admitted", "ITEM-B": "admitted"}
+                await _turns(w, service, lambda: queued.items() <= w.states().items(), "two queued")
+                assert _start(w).status == 201
+                w.held.clear()
+                await _turns(
+                    w,
+                    service,
+                    lambda: {w.states()[i] for i in ("ITEM-C", "ITEM-D")} == {"reviewing"},
+                    "both builds collected",
+                )
+                await service.kill()
+                _install(w)
+                service = Service(w)
+                await _passes(w, service)
+                assert _drain(w)["drained"] is True
+                assert _jobs_of(w, "review") == [] and len(_jobs_of(w, "build")) <= 2
+                assert queued.items() <= w.states().items()
+                refused = _resume(w, reason=None)
+                assert refused.status == 422, refused.body
+                assert _drain(w)["drained"] is True
+                assert _resume(w).status == 200
+                assert _drain(w)["drained"] is False
+                await _turns(
+                    w,
+                    service,
+                    lambda: set(w.states().values()) == {"merged"},
+                    "every item merged",
+                    deadline=200.0,
+                )
+            finally:
+                await service.kill()
+            assert _first_dispatched(w, ["ITEM-A", "ITEM-B"]) == ["ITEM-A", "ITEM-B"]
+            for item in ("ITEM-A", "ITEM-B", "ITEM-C", "ITEM-D"):
+                _no_failure(w.path(item))
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_5_a_drain_outlives_a_kernel_restart_and_an_install(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 5. A drain started, then the kernel restarted on a newly installed release (its
+    migrations run again, as a worker pin install does): still in force, and no worker Job is
+    made until resume."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            service = Service(w)
+            try:
+                await _held_review(w, service)
+                made = set(w.cluster.names("job"))
+                await service.kill()
+                _install(w)
+                service = Service(w)  # the new release's kernel
+                await _passes(w, service)
+                drain = _drain(w)
+                assert drain["drained"] is True and drain["reason"] == REASON, drain
+                assert set(w.cluster.names("job")) <= made
+                assert _state(w) == "reviewing"
+                assert _resume(w).status == 200
+                await _turns(w, service, lambda: bool(_jobs_of(w, "review")), "the review Job")
+            finally:
+                await service.kill()
+            _no_failure(w.path("ITEM-1"))
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_7_an_item_admitted_during_a_drain_waits_until_resume(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 7. Admitting an item during a drain succeeds; it waits, dispatching nothing, until
+    resume."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            assert _start(w).status == 201
+            _admit(w)
+            service = Service(w)
+            try:
+                await _passes(w, service)
+                assert _state(w) == "planning"  # its first stage, whose probes are Jobs: held
+                assert w.cluster.names("job") == []
+                assert _resume(w).status == 200
+                await _turns(w, service, lambda: bool(_jobs_of(w, "build")), "the build Job")
+            finally:
+                await service.kill()
+            _no_failure(w.path("ITEM-1"))
+
+    asyncio.run(scenario())
+
+
+# --- CASE 6: audited, and refused without a reason or a granted role -----------------------
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def _audit(api: Api) -> list[dict[str, Any]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+            " AND doc -> 'object' ->> 'kind' = 'drain' ORDER BY recorded_at, doc ->> 'ts'",
+            (WS,),
+        ).fetchall()
+    return [dict(row[0]) for row in rows]
+
+
+def _without_drain_rules_for(role: str) -> str:
+    rules = [
+        r
+        for r in tomllib.loads(policy.shipped_text())["rules"]
+        if not (r.get("cause") == "drain" and r.get("role") == role)
+    ]
+    lines = ["version = 1"]
+    for rule in rules:
+        lines += ["", "[[rules]]", *(f"{k} = {json.dumps(v)}" for k, v in rule.items())]
+    return "\n".join(lines) + "\n"
+
+
+@requires_postgres
+def test_case_6_start_and_resume_are_audited_and_refused_without_reason_or_grant(
+    api: Api,
+) -> None:
+    """CASE 6. Start and resume appear in the audit with who, when and why; one without a
+    reason, or by a role the decision policy does not grant, is refused, naming the cause."""
+    bare = api.ws("POST", "/drain", "operator", {})
+    assert bare.status == 422, bare.body
+    assert "reason" in json.dumps(bare.body)
+    blank = api.ws("POST", "/drain", "operator", {"reason": "  "})
+    assert blank.status == 422, blank.body
+    viewer = api.ws("POST", "/drain", "viewer", {"reason": REASON})
+    assert viewer.status == 403, viewer.body
+    assert _audit(api) == []
+
+    started = api.ws("POST", "/drain", "operator", {"reason": REASON})
+    assert started.status == 201, started.body
+    again = api.ws("POST", "/drain", "operator", {"reason": REASON})
+    assert again.status == 409, again.body
+    resumed = api.ws("POST", "/drain/resume", "operator", {"reason": "the install is done"})
+    assert resumed.status == 200, resumed.body
+    (start, resume) = _audit(api)
+    assert start["action"] == "start" and resume["action"] == "resume"
+    assert start["reason"] == REASON and resume["reason"] == "the install is done"
+    for entry in (start, resume):
+        assert entry["ts"] and entry["object"] == {"kind": "drain", "id": WS}
+        assert json.dumps(entry).count("operator") >= 1, entry  # who: the operator's actor
+
+    # A policy that does not grant an operator the drain: refused, naming the policy and role.
+    adopted = api.ws(
+        "POST",
+        "/definitions/decision-policy/versions",
+        "admin",
+        {"text": _without_drain_rules_for("operator"), "reason": "drains are an admin's"},
+    )
+    assert adopted.status == 201, adopted.body
+    refused = api.ws("POST", "/drain", "operator", {"reason": REASON})
+    assert refused.status == 403, refused.body
+    assert refused.body["reason_code"] == "decision_policy", refused.body
+    assert refused.body["roles"] == ["admin"], refused.body
+    assert "start-drain" in refused.body["detail"] and "operator" in refused.body["detail"]
+    assert api.ws("POST", "/drain", "admin", {"reason": REASON}).status == 201
+    refused = api.ws("POST", "/drain/resume", "operator", {"reason": "done"})
+    assert refused.status == 403 and refused.body["reason_code"] == "decision_policy"
+    assert len(_audit(api)) == 3

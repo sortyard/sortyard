@@ -74,7 +74,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import asks
+from sortyard.kernel import asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
@@ -128,7 +128,7 @@ from sortyard.lane.github import (
     observe_external_merge,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
-from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
+from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -202,6 +202,8 @@ class Runtime:
     exporter: TraceExporter | None = None
     #: Closes the open pull request a withdrawn item left, with the reason (12-08 trial).
     closer: PullCloser | None = None
+    #: Whether each drained workspace is quiet (sy-operator-drain), once per observer pass.
+    watch: drain.Watch | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -209,7 +211,8 @@ class Runtime:
         )
 
     def observer(self, engine: Engine) -> Observer:
-        return Observer(engine, self.items.open_stays, self.looks)
+        tick = None if self.watch is None else self.watch.run_pass
+        return Observer(engine, self.items.open_stays, self.looks, tick=tick)
 
 
 #: The items an item is blocked by that have not merged (the planner's prerequisites).
@@ -270,6 +273,8 @@ def build(
     `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
     the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
     items, gaps = Items(connect), PgGapRegistry(connect)
+    # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
+    paused = drain.in_force(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
         return lanes[spec.lane]  # the lane file: a dependency set's only source (audit S2)
@@ -317,6 +322,7 @@ def build(
             tenant, item, dispatch, job, status
         ),
         collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
+        paused=paused,
     )
     merged = merged_states(table)
 
@@ -414,6 +420,8 @@ def build(
             waited = {k: detail[k] for k in ("head", "base_head") if k in detail}
             return {"outcome": "operational", "detail": {BASE_GREEN: waited}}
         if detail.get("need") != DEPENDENCY:
+            if paused(str(stay["tenant"])):  # its probes are Jobs: none while drained
+                return drain.held() if dispatched else None
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
@@ -439,7 +447,8 @@ def build(
         return observe_external_merge(github, target(tenant, item), branch_of(item), head, checked)
 
     looks: dict[str, Look] = {
-        SCHEDULER_OWNER: scheduler,
+        # No slot is granted while drained: queued items keep their places (their usual order).
+        SCHEDULER_OWNER: drain.waiting(scheduler, paused),
         NEED_OWNER: waiting,
         # A worker Job's outcome is given only once the Job has ended (JOB_ENDED): one the
         # item's table does not take for the state then ends the stay as a failure.
@@ -452,9 +461,10 @@ def build(
         PERSON_OWNER: manual_merge,
     }
     owners: dict[str, Owner] = {
-        SCHEDULER_OWNER: scheduler,
-        **preflight.owners(),
-        CHECKER_OWNER: preflight.check,
+        SCHEDULER_OWNER: drain.waiting(scheduler, paused),
+        # The planner's probes are Jobs: held while drained.
+        **{name: drain.holding(owner, paused) for name, owner in preflight.owners().items()},
+        CHECKER_OWNER: drain.holding(preflight.check, paused),
         # The owner's dispatch too, so a linked gap does not end the CI wait; with its action.
         NEED_OWNER: lambda stay: waiting(stay, dispatched=True),
         **launcher.owners(),
@@ -727,5 +737,31 @@ def build(
             return False
         return JobLogs(connect).collected(tenant, item, dispatch, job)
 
+    def job_state(tenant: str, item: str, name: str) -> str | None:
+        """A Job of the item as a drain's look reads it: active (not ended), collecting (ended,
+        and its outcome not taken yet, or its log not read to its end), or None (done, gone)."""
+        status = jobs.status(name)
+        if status is None:
+            return None
+        if status.phase == RUNNING:
+            return "active"
+        labels = (jobs.get(name) or {}).get("metadata", {}).get("labels") or {}
+        number = str(labels.get(DISPATCH_LABEL, ""))
+        dispatch = int(number) if number.isdigit() else None
+        if dispatch is not None and items.stay_open(tenant, item, dispatch):
+            return "collecting"
+        if collector is not None and not log_drained(
+            tenant, item, dispatch, name, jobs.results(name)
+        ):
+            return "collecting"
+        return None
+
+    watch = drain.Watch(
+        connect,
+        lambda tenant, item: jobs.earlier(worker.item_label(tenant, item), 2**31),
+        job_state,
+    )
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
-    return Runtime(owners, looks, decide, record, items, gaps, table, collector, exporter, closer)
+    return Runtime(
+        owners, looks, decide, record, items, gaps, table, collector, exporter, closer, watch
+    )
