@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.engine import Engine, WorkflowNotFound
+from sortyard.kernel import drain
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Lane, Need
 from sortyard.kernel.item import UNKNOWN_NEED as UNKNOWN_NEED
 from sortyard.kernel.item import Owner, Payload, send_outcome, workflow_id
@@ -266,6 +267,8 @@ class Preflight:
             result = (
                 probe(need, lane, tenant) if isinstance(probe, ForTenant) else probe(need, lane)
             )
+        except drain.Drained:
+            raise  # no probe Job while drained: the dispatch is held, not failed
         except Exception as error:
             return ProbeResult(False, f"the probe raised {type(error).__name__}: {error}")
         if not isinstance(result, ProbeResult) or not isinstance(result.passed, bool):
@@ -289,6 +292,8 @@ class Preflight:
         for probe, needs in groups.values():
             try:
                 found = getattr(probe, MANY)(list(needs.values()), lane, key)
+            except drain.Drained:
+                raise  # no probe Job while drained: the dispatch is held, not failed
             except Exception as error:
                 why = f"the probe raised {type(error).__name__}: {error}"
                 results.update(dict.fromkeys(needs, ProbeResult(False, why)))
