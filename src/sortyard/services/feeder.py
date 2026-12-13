@@ -13,6 +13,12 @@ A lane not listed is never fed: feeding is off by default.
 An entry is ready when:
 
 - it is open, in the fed project, and names the fed lane;
+- its spec says `runner = "platform"` (`sortyard.kernel.admission.PLATFORM_RUNNER`, the runner
+  whose specs admission holds to named cases and an out-of-scope list): work specified well
+  enough for the queue to build unattended. An entry with no runner, or `runner =
+  "local-agent"` (design, security, credentials, installs: work a person or a local agent
+  does), is never admitted by the feeder.
+  The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`);
 - every entry or item it is blocked by is an item in a merged state (its pinned table's, else
   the shipped table's), so an entry never takes a slot only to wait;
 - it was not refused before as it stands now (below);
@@ -84,6 +90,7 @@ from typing import Any
 import psycopg
 
 from sortyard.kernel import scheduler
+from sortyard.kernel.admission import PLATFORM_RUNNER
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import pins_ready
@@ -126,7 +133,7 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         " LEFT JOIN sortyard.backlog_admit_refusal AS r"
         "   ON (r.workspace_id, r.entry_id) = (e.workspace_id, e.id)"
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
-        "   AND e.state = 'open'"
+        "   AND e.state = 'open' AND e.spec ->> 'runner' = %(runner)s"
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
         "        OR r.refused_at < now() - %(retry)s)" + ("" if take_filed else _FILED) + ""
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
@@ -283,6 +290,7 @@ class Feeder:
         params = {
             **values,
             "merged": merged,
+            "runner": PLATFORM_RUNNER,
             "retry": RETRY_AFTER,
             "limit": free + LOOK_AHEAD,
         }

@@ -8,6 +8,7 @@ the public API (admitBacklogEntry) with the feeder's own break-glass operator to
 - a slot freed by a merge is filled on the next pass, and a blocker's merge readies its entry;
 - a refused entry is recorded with the API's reasons and not tried again until it changes;
 - a lane that is not fed is never fed;
+- only an entry whose spec says runner = "platform" is admitted: none, or "local-agent", never;
 - an entry a filer created is taken only by a lane that says take-filed;
 - a withdrawn blocker never readies its entry; a refusal stands six hours for an unchanged one;
 - an answer about the feeder's own binding (403) is not kept as the entry's refusal;
@@ -38,6 +39,9 @@ LANE = capabilities.load(capabilities.example_text())  # slots = 2
 SPEC: dict[str, Any] = {
     "outcome": "the lane feeds itself",
     "acceptance": [{"test": "tests/test_feeder.py", "name": "it is fed"}],
+    "runner": "platform",
+    # A platform spec is bounded (admission's consistency check): named cases, an out of scope.
+    "cases": ["CASE 1. The lane is fed.", "OUT OF SCOPE: anything else."],
 }
 FILE = f"""version = 1
 [[lanes]]
@@ -53,7 +57,9 @@ def api() -> Iterator[Api]:
     yield from running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts()))
 
 
-def entry(api: Api, eid: str, rank: float, **fields: Any) -> None:
+def entry(
+    api: Api, eid: str, rank: float, spec: dict[str, Any] | None = None, **fields: Any
+) -> None:
     columns = {"lane": LANE.name, "repository": "example/app", "blocked_by": [], **fields}
     with api.db() as conn:
         conn.execute(
@@ -64,7 +70,7 @@ def entry(api: Api, eid: str, rank: float, **fields: Any) -> None:
                 WS,
                 eid,
                 f"Entry {eid}",
-                Jsonb(SPEC),
+                Jsonb(SPEC if spec is None else spec),
                 columns["lane"],
                 columns["repository"],
                 columns["blocked_by"],
@@ -242,3 +248,21 @@ def test_an_item_waiting_on_an_unmerged_blocker_does_not_stop_the_feeding(api: A
     enter(ledger, "fd-head", 1, "admitted", now)
     enter(ledger, "fd-tail", 1, "admitted", now)
     assert [a.entry for a in make(api).run_once()] == ["fd-next"]
+
+
+@requires_postgres
+def test_only_an_entry_for_the_platform_runner_is_admitted(api: Api) -> None:
+    local = {**SPEC, "runner": "local-agent"}
+    unflagged = {k: v for k, v in SPEC.items() if k != "runner"}
+    entry(api, "fd-local", 1.0, spec=local)
+    entry(api, "fd-unflagged", 2.0, spec=unflagged)
+    fed = make(api)
+    assert fed.run_once() == [], "no runner, or local-agent: never fed"
+    assert states(api, "fd-local", "fd-unflagged") == {
+        "fd-local": "open",
+        "fd-unflagged": "open",
+    }
+    # Tagged through the API (updateBacklogEntry), it is taken on the next pass.
+    tagged = api.ws("PATCH", "/backlog/fd-unflagged", "operator", {"spec": SPEC})
+    assert tagged.status == 200, tagged.body
+    assert [a.entry for a in fed.run_once()] == ["fd-unflagged"]

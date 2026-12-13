@@ -404,7 +404,7 @@ kubectl logs -f deployment/sortyard-red-main
 
 `sortyard-feeder` keeps a lane busy without anyone there (owner intent I127). For each lane
 listed in `feeder.lanes` it counts the lane's items that have not ended and, while that is under
-the lane's `slots`, admits the project's next ready open backlog entry through the API
+the lane's `slots`, admits the project's next ready open backlog entry whose spec says `runner: platform` through the API
 (`admitBacklogEntry`): rank order, every entry it waits on merged first. A refused admission is
 kept in `sortyard.backlog_admit_refusal` with the API's reasons, and the entry is tried again
 only once it changes (or after six hours). An entry a filer created (a principal whose
