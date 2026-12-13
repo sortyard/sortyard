@@ -293,10 +293,12 @@ PLATFORM_RUNNER = "platform"
 def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
     entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
-    states nothing out of scope (no `cases` entry containing `OUT OF SCOPE`). A spec with any
+    states nothing out of scope (no `cases` entry, other than a `CASE`, containing `OUT OF
+    SCOPE`). A spec with any
     other runner, or none, gives none. A `CASE` entry that contains a term an `OUT OF SCOPE`
-    entry quotes in backticks (`like_this`) contradicts it (case-contradicts-scope), one
-    reason per case and term; free text outside backticks is not compared."""
+    entry quotes in backticks (`like_this`), as a whole term (not inside a longer identifier),
+    contradicts it (case-contradicts-scope), one reason per case and term; free text outside
+    the scope entries' backticks is not compared."""
     if spec.get("runner") != PLATFORM_RUNNER:
         return []
     cases = spec.get("cases")
@@ -307,24 +309,24 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
             "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
             " with no finite list of cases, like D2) is refused"
         )
-    if not any("OUT OF SCOPE" in entry for entry in entries):
+    scope = [entry for entry in entries if _is_scope(entry)]
+    if not scope:
         reasons.append(
             "no-out-of-scope: a platform spec must state what it will not do"
             " (an OUT OF SCOPE entry)"
         )
     excluded: list[str] = []
-    for entry in entries:
-        if "OUT OF SCOPE" in entry:
-            for term in _QUOTED.findall(entry):
-                if term.strip() and term not in excluded:
-                    excluded.append(term)
+    for entry in scope:
+        for term in _QUOTED.findall(entry):
+            if term.strip() and term not in excluded:
+                excluded.append(term)
     for entry in entries:
         if not entry.startswith("CASE"):
             continue
         number = _CASE_NUMBER.match(entry)
         case = f"CASE {number.group(1)}" if number else entry.split(".")[0].strip()
         for term in excluded:
-            if term in entry:
+            if _whole_term(term).search(entry):
                 reasons.append(
                     f"case-contradicts-scope: {case} contains `{term}`, which an OUT OF SCOPE"
                     " entry excludes"
@@ -335,6 +337,21 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
 #: A backtick-quoted term of an OUT OF SCOPE entry, and the number of a CASE entry.
 _QUOTED = re.compile(r"`([^`]+)`")
 _CASE_NUMBER = re.compile(r"CASE\s*([0-9A-Za-z]+)")
+
+
+def _is_scope(entry: str) -> bool:
+    """An out-of-scope entry: one stating `OUT OF SCOPE` that is not itself a case. A `CASE`
+    entry that mentions the heading (say, one about rendering it) supplies no exclusions."""
+    return "OUT OF SCOPE" in entry and not entry.startswith("CASE")
+
+
+def _whole_term(term: str) -> re.Pattern[str]:
+    """The excluded term as a whole, quoted or bare: not part of a longer identifier, so
+    `getItem` does not match `getItemLog`. A term edge that is itself a word character must
+    not touch another word character in the case."""
+    before = r"(?<!\w)" if re.match(r"\w", term) else ""
+    after = r"(?!\w)" if re.search(r"\w$", term) else ""
+    return re.compile(before + re.escape(term) + after)
 
 
 def check(

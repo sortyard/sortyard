@@ -81,6 +81,11 @@ def test_case_1_a_case_quoting_an_excluded_term_is_refused(api: Api) -> None:
     assert len(found) == 1, reply.body
     assert "CASE 2" in found[0] and "getItemLog" in found[0]
     assert item_rows(api) == before
+    # The whole term is found bare, quoted, or at the end of a sentence; one reason per term.
+    for iid, wording in (("CON-1b", "`getItemLog`"), ("CON-1c", "(getItemLog).")):
+        cases = ["CASE 1. The console lists items.", f"CASE 2. It calls {wording}", SCOPE]
+        found = contradictions(api.ws("POST", "/items", "operator", item(iid, platform(cases))))
+        assert len(found) == 1 and "CASE 2" in found[0] and "getItemLog" in found[0], found
     assert api.ws("GET", "/items/CON-1", "viewer").status == 404
     assert not [s for s in STARTS.started if s[1] == "CON-1"]
 
@@ -98,6 +103,27 @@ def test_case_3_unquoted_scope_and_other_runners_are_not_checked(api: Api) -> No
         "OUT OF SCOPE (not findings of this item): getItemLog; the console.",
     ]
     reply = api.ws("POST", "/items", "operator", item("CON-3", platform(unquoted)))
+    assert reply.status == 201, reply.body
+    # A CASE that mentions the OUT OF SCOPE heading is not a scope entry: its quoted terms
+    # exclude nothing, and it does not stand in for a missing scope entry.
+    heading = [
+        "CASE 1. `renderScope` prints the OUT OF SCOPE heading of `getItemLog`.",
+        "CASE 2. The console reads each item's log through getItemLog.",
+        "OUT OF SCOPE (not findings of this item): the console.",
+    ]
+    reply = api.ws("POST", "/items", "operator", item("CON-6", platform(heading)))
+    assert reply.status == 201, reply.body
+    only_cases = ["CASE 1. `renderScope` prints the OUT OF SCOPE heading of `getItemLog`."]
+    reply = api.ws("POST", "/items", "operator", item("CON-7", platform(only_cases)))
+    assert reply.status == 422 and any(
+        r.startswith("no-out-of-scope:") for r in reply.body["reasons"]
+    ), reply.body
+    # An excluded term matches as a whole, never inside a longer identifier.
+    partial = [
+        "CASE 1. The console reads each item's log through `getItemLog` and getItemLogs.",
+        "OUT OF SCOPE (not findings of this item): the `getItem` operation.",
+    ]
+    reply = api.ws("POST", "/items", "operator", item("CON-8", platform(partial)))
     assert reply.status == 201, reply.body
     for iid, runner in (("CON-4", {"runner": "local-agent"}), ("CON-5", {})):
         spec = {**BASE, "cases": CONTRADICTING, **runner}
