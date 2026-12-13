@@ -197,7 +197,7 @@ sequenceDiagram
 ### The observer
 
 One pass reads every open stay (`queue`, `work`, `need` kinds, [`OPEN_KINDS`](../../../src/sortyard/kernel/store.py#L33);
-[`open_stays`](../../../src/sortyard/kernel/store.py#L263)) in admission order, calls the owner's look in a
+[`open_stays`](../../../src/sortyard/kernel/store.py#L264)) in admission order, calls the owner's look in a
 thread, and signals any outcome with the stay's dispatch ([`Observer.look`](../../../src/sortyard/kernel/observer.py#L38)).
 It keeps no state; one item's failure is logged and the pass goes on. Interval 15 s
 (`SORTYARD_OBSERVER_INTERVAL_SECONDS`, [`values.yaml`](../../../charts/sortyard/values.yaml#L240)). Each look is

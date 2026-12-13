@@ -39,14 +39,14 @@ Outside:
 | **Trace id on reads** | `getItem` and `getItemLog` return `trace_id`; the worker prints `trace_id=… span_id=…` in its log. | [`getItem`](../../../spec/openapi.json#L16956) ([handler](../../../src/sortyard/api/handlers.py#L2716)), [`getItemLog`](../../../src/sortyard/api/handlers.py#L1809), [`worker.py`](../../../src/sortyard/services/worker.py#L2063) |
 | **Safe span attributes** | An attribute is a name, a number or a flag. A string that is not a short name, or that the redaction would change, is left out. Prompts, findings, log text and tokens cannot reach the collector. | [`attribute`](../../../src/sortyard/telemetry.py#L74) |
 | **Non-blocking export** | A bounded outbox (4096 spans) flushed every 5 s in batches of 256; a failed batch is requeued; only a full outbox drops (oldest first, counted). No redirect followed. | [`Tracer`](../../../src/sortyard/telemetry.py#L153), [`flush`](../../../src/sortyard/telemetry.py#L229), [`_export`](../../../src/sortyard/telemetry.py#L281) |
-| **Kept, masked Job log** | Each dispatch's container lines, masked once as a block, kept in order with container and print time, capped at 2 MiB with a marker line; ends `complete` or `incomplete`. | [`LogCollector`](../../../src/sortyard/lane/joblog.py#L165), [`LOG_CAP`](../../../src/sortyard/kernel/store.py#L544); [`getItemLog`](../../../spec/openapi.json#L18276) ([handler](../../../src/sortyard/api/handlers.py#L1780)); CLI [`sortyard logs`](../../../src/sortyard/services/cli.py) |
+| **Kept, masked Job log** | Each dispatch's container lines, masked once as a block, kept in order with container and print time, capped at 2 MiB with a marker line; ends `complete` or `incomplete`. | [`LogCollector`](../../../src/sortyard/lane/joblog.py#L165), [`LOG_CAP`](../../../src/sortyard/kernel/store.py#L545); [`getItemLog`](../../../spec/openapi.json#L18276) ([handler](../../../src/sortyard/api/handlers.py#L1780)); CLI [`sortyard logs`](../../../src/sortyard/services/cli.py) |
 
 ## Abstractions it depends on
 
 | Contract | Provider today |
 |---|---|
 | A Kubernetes API reachable in-cluster (service-account token) or remote (server, token, CA) | the cluster; [`KubeJobs.in_cluster`](../../../src/sortyard/lane/jobs.py#L337); chart `kernel.workers.sameCluster` / `clusterSecret` ([`values.yaml`](../../../charts/sortyard/values.yaml#L318)) |
-| Postgres for log lines, trace rows and the item projection | chart StatefulSet ([`postgres.yaml`](../../../charts/sortyard/templates/postgres.yaml#L21)) or external; schema from the migration Job ([`migrations.yaml`](../../../charts/sortyard/templates/migrations.yaml#L20), a post-install and post-upgrade hook) |
+| Postgres for log lines, trace rows and the item projection | chart StatefulSet ([`postgres.yaml`](../../../charts/sortyard/templates/postgres.yaml#L21)) or external; schema from the migration Job ([`migrations.yaml`](../../../charts/sortyard/templates/migrations.yaml#L33), a post-install and pre-upgrade hook, so an upgrade's schema lands before its new pods) |
 | A durable workflow engine | [job orchestrator](04-job-orchestrator.md): Temporal `temporalio/server:1.32.2` pinned by digest ([`values.yaml`](../../../charts/sortyard/values.yaml#L108)), Deployment and schema Job in [`engine.yaml`](../../../charts/sortyard/templates/engine.yaml#L193) |
 | An OTLP/HTTP collector that accepts JSON | SigNoz on the estate, through a tailnet proxy (`observability.otlpProxy`). **Not verified** that it receives spans today. |
 | One redaction function | [evidence and doctrine](10-evidence-and-doctrine.md): [`masked`](../../../src/sortyard/redaction.py#L79) |
@@ -63,7 +63,7 @@ Outside:
 | `sortyard-engine` Deployment + schema Job | [`engine.yaml`](../../../charts/sortyard/templates/engine.yaml#L327) | `engine.enabled`; history kept `7d` |
 | `sortyard-red-main` Deployment | [`red-main.yaml`](../../../charts/sortyard/templates/red-main.yaml#L43) | 1 replica; no service-account token |
 | `sortyard-postgres` StatefulSet | [`postgres.yaml`](../../../charts/sortyard/templates/postgres.yaml#L21) | `postgres.enabled` |
-| migration Job | [`migrations.yaml`](../../../charts/sortyard/templates/migrations.yaml#L20) | applies `charts/sortyard/migrations/*.sql` |
+| migration Job | [`migrations.yaml`](../../../charts/sortyard/templates/migrations.yaml#L33) | applies `charts/sortyard/migrations/*.sql`, every pending file in one transaction ([`migrate.sh`](../../../charts/sortyard/migrations/migrate.sh#L86)) |
 | sign-in channel and staging Secrets, sign-in ServiceAccount and Role | [`api.yaml`](../../../charts/sortyard/templates/api.yaml#L348) | `kernel.signIn.image` set; get/patch on the channel, patch on staging |
 | worker Jobs `sy-<item>-<n>` | created at run time by the kernel | not in the chart |
 

@@ -218,8 +218,8 @@ weekly limit.
   (6).2), as use evidence is; it is evidence for owners, not a security control.
 - [R5](../doctrine.md#r5-work-is-never-discarded): **not held on this path.** A `capacity` result pushes nothing and reports the
   head the agent started from ([`_report`](../../../src/sortyard/services/worker.py#L1809)); commits the agent made in that
-  Job are not pushed. SY-DEC-017 accepts the rebuild cost; the doctrine page does not list this
-  exception.
+  Job are not pushed. SY-DEC-017 accepts the rebuild cost; the [doctrine page](../doctrine.md#r5-work-is-never-discarded)
+  lists this exception.
 
 ## Failure modes and how they show
 
