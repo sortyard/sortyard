@@ -1,0 +1,9 @@
+# /etc/codex/requirements.toml of the worker image: the system requirements layer the Codex CLI
+# (0.172.0) reads at every start (codex-rs config/src/loader/mod.rs, "system
+# /etc/codex/requirements.toml (Unix)"), which no flag, user or project config can loosen.
+# The commands Codex runs in its read-only sandbox may read every file but these: the login
+# estate-agent writes for the review run (`$SORTYARD_WORKDIR/agent-home/codex-home-*/auth.json`,
+# the Job's workspace being /work). estate-agent refuses to start Codex when this file does not
+# deny its login's path (sortyard-worker/README.md, "The review's sandbox").
+[permissions.filesystem]
+deny_read = ["/work/agent-home/codex-home-*/auth.json"]

@@ -111,6 +111,12 @@ jobs:
       # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
       - name: Test
         run: pytest tests -n auto --durations=50
+      # The agent worker (worker/): its command, sandbox and CI services, run for real against
+      # strict stand-ins; the in-image tests run in publish.yml on the built image.
+      # The Postgres 16 lifecycle tests skip here (the runner has no Postgres 16); they run, and
+      # must, inside the built image below.
+      - name: Agent worker tests
+        run: SORTYARD_SRC="$PWD" pytest worker/tests -n auto -rs
       # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
       # on the old code proves nothing. A pull request that touches code adds or changes a test
       # file, and at least one fails when run against the base commit (with the change's test
@@ -165,3 +171,30 @@ jobs:
           asset=$(grep -o 'assets/[^"]*\.hash-[^"]*\.js' /tmp/sortyard-console.html | head -n 1)
           test -n "$asset"
           test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/console/$asset")" = 200
+      # The agent worker (worker/) on the image just built, and its in-image tests: the agent in
+      # a container shaped like the Job, and the CI services helper as the image's user. They
+      # fail here, not skip: ESTATE_WORKER_TEST_IMAGE names the image (publish.yml pushes the
+      # same build for main).
+      - name: Agent worker image build and in-image tests
+        env:
+          ESTATE_WORKER_TEST_IMAGE: ghcr.io/sortyard/sortyard:ci-worker
+        run: |
+          docker build --build-arg BASE=ghcr.io/sortyard/sortyard:ci -t "$ESTATE_WORKER_TEST_IMAGE" worker
+          # The tests mount this checkout's agent and sandbox over the image's: the installed
+          # commands a lane runs are these same files, byte for byte.
+          for pair in agent.py:estate-agent sandbox.py:estate-sandbox ci_services.py:estate-ci-services; do
+            want=$(sha256sum "worker/${pair%%:*}" | cut -d' ' -f1)
+            got=$(docker run --rm --entrypoint sha256sum "$ESTATE_WORKER_TEST_IMAGE" "/usr/local/bin/${pair#*:}" | cut -d' ' -f1)
+            test "$want" = "$got" || { echo "::error::/usr/local/bin/${pair#*:} is not worker/${pair%%:*}"; exit 1; }
+          done
+          SORTYARD_SRC="$PWD" pytest -q -rs -p no:cacheprovider \
+            "worker/tests/test_worker_agent.py::JobShapedContainer" \
+            "worker/tests/test_worker_agent.py::CiServicesInTheImage"
+          # The CI services helper's own tests (concurrent starts, a taken port, the cleanup when
+          # the agent exits) inside the image, on its Postgres 16 and helm, as the image's user;
+          # they fail rather than skip there.
+          docker run --rm -v "$PWD":/src:ro -w /src --tmpfs /tmp:exec -e HOME=/tmp \
+            -e ESTATE_CI_SERVICES_REQUIRED=1 -e SORTYARD_SRC=/src --entrypoint sh "$ESTATE_WORKER_TEST_IMAGE" -c \
+            'python3 -m pip install -q --target /tmp/pytest pytest &&
+             PYTHONPATH=/tmp/pytest python3 -m pytest -q -rs -p no:cacheprovider worker/tests/test_worker_agent.py \
+               -k "CiServices and not InTheImage and not CiServicesImage"'
