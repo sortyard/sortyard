@@ -278,6 +278,37 @@ STOP_WHEN_DONE = {
 }
 
 
+# The repository's local checks (sy-builder-ci-parity): CI caught type errors in test files
+# three times on 12-08 and 12-09, each costing a fix round. A lane's repository entry may name
+# the lint, format and type checks its CI runs (`local-checks`); the build and fix briefs list
+# them and make them part of done. A repository that names none gets the brief as it was.
+_ACCEPTANCE_PASS = "the spec's acceptance tests pass"
+
+
+def _quoted_checks(checks: Sequence[str]) -> str:
+    return ", ".join(f"`{check}`" for check in checks)
+
+
+def local_checks_rule(checks: Sequence[str]) -> str:
+    """The brief's line listing the repository's local checks, in their order."""
+    return (
+        "The repository's local checks, which its CI also runs: run each of them here, in "
+        "this order, and make every one pass before you commit: " + _quoted_checks(checks) + "."
+    )
+
+
+def stop_when_done(mode: str, checks: Sequence[str]) -> str:
+    """The build's or fix's done rule; with local checks, done also means every one passes."""
+    rule = STOP_WHEN_DONE[mode]
+    if not checks:
+        return rule
+    return rule.replace(
+        _ACCEPTANCE_PASS,
+        "the spec's acceptance tests and every local check (" + _quoted_checks(checks) + ") pass",
+        1,
+    )
+
+
 # The runner doctrine (the lead, 12-08 3:05 PM ET): standing rules, numbered R1..Rn, lifted
 # out of one-off answers to held reviews. Every build, fix and review is given them; the spec's
 # "Holds:" line names those the item must hold; a review names the rule a finding breaks, so
@@ -908,7 +939,11 @@ def brief(
     if mode in (BUILD, FIX):  # I123: the evidence is CI; the worker proves nothing itself
         steps = BUILD_STEPS if mode == BUILD else FIX_STEPS
         lines.append(_named_steps(mode, own) if own else steps)
-        lines.append(STOP_WHEN_DONE[mode])
+        declared = work.lane.repositories.get(work.repository)
+        local = declared.local_checks if declared is not None else ()
+        if local:
+            lines.append(local_checks_rule(local))
+        lines.append(stop_when_done(mode, local))
     if mode in (BUILD, FIX) and MISSING in takes:  # G3: a need found only during the work
         made["missing"] = True
         lines.append(MISSING_RULE)

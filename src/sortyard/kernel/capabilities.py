@@ -97,7 +97,7 @@ _TOP_KEYS = frozenset(
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
-    "repositories": frozenset({"name", "workflow-files", "checks", "proof"}),
+    "repositories": frozenset({"name", "workflow-files", "checks", "proof", "local-checks"}),
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
@@ -190,6 +190,10 @@ class Repository:
     #: The commands that prove a change works (T1), which the worker, not the model, runs in the
     #: sandbox on the commit it pushes; None when the repository declares none.
     proof: Proof | None = None
+    #: The commands the build and fix briefs ask the agent to run before it commits, in order:
+    #: the lint, format and type checks the repository's CI runs (sy-builder-ci-parity). Empty
+    #: when it declares none, and then the briefs are as they were.
+    local_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,8 +236,16 @@ def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
             why = f"proof seconds is a whole number from 1 to {PROOF_MAX_SECONDS}"
             raise _fail("malformed-file", lane, f"{where}: {why}")
         proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
+    local = entry.get("local-checks", [])
+    given = local if isinstance(local, list) else [None]
+    if not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in given):
+        raise _fail("malformed-file", lane, f"{where}: local-checks is a list of commands")
     return Repository(
-        entry["name"], workflow_files, None if checks is None else tuple(checks), proof
+        entry["name"],
+        workflow_files,
+        None if checks is None else tuple(checks),
+        proof,
+        tuple(c.strip() for c in local),
     )
 
 
@@ -566,6 +578,8 @@ def set_text(lane: Lane) -> str:
             lines.append("workflow-files = true")
         if repository.checks is not None:
             lines.append(f"checks = {strings(repository.checks)}")
+        if repository.local_checks:
+            lines.append(f"local-checks = {strings(repository.local_checks)}")
     for section, names in (("secrets", lane.secrets), ("services", lane.services)):
         for name in names:
             lines += ["", f"[[{section}]]", f"name = {_quoted(name)}"]
