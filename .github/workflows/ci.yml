@@ -113,20 +113,9 @@ jobs:
         run: pytest tests -n auto --durations=50
       # The agent worker (worker/): its command, sandbox and CI services, run for real against
       # strict stand-ins; the in-image tests run in publish.yml on the built image.
-      # Its CI services helper starts a real Postgres 16 server (the image carries 16; the runner
-      # does not), so the server is installed here and those tests fail rather than skip.
-      - name: Postgres 16 for the agent worker's CI services tests
-        run: |
-          sudo mkdir -p /etc/postgresql-common
-          echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.conf
-          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d
-          sudo chmod 0755 /usr/sbin/policy-rc.d
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends postgresql-16
-          /usr/lib/postgresql/16/bin/postgres --version
+      # The Postgres 16 lifecycle tests skip here (the runner has no Postgres 16); they run, and
+      # must, inside the built image below.
       - name: Agent worker tests
-        env:
-          ESTATE_CI_SERVICES_REQUIRED: "1"
         run: SORTYARD_SRC="$PWD" pytest worker/tests -n auto -rs
       # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
       # on the old code proves nothing. A pull request that touches code adds or changes a test
@@ -201,3 +190,11 @@ jobs:
           SORTYARD_SRC="$PWD" pytest -q -rs -p no:cacheprovider \
             "worker/tests/test_worker_agent.py::JobShapedContainer" \
             "worker/tests/test_worker_agent.py::CiServicesInTheImage"
+          # The CI services helper's own tests (concurrent starts, a taken port, the cleanup when
+          # the agent exits) inside the image, on its Postgres 16 and helm, as the image's user;
+          # they fail rather than skip there.
+          docker run --rm -v "$PWD":/src:ro -w /src --tmpfs /tmp:exec -e HOME=/tmp \
+            -e ESTATE_CI_SERVICES_REQUIRED=1 -e SORTYARD_SRC=/src --entrypoint sh "$ESTATE_WORKER_TEST_IMAGE" -c \
+            'python3 -m pip install -q --target /tmp/pytest pytest &&
+             PYTHONPATH=/tmp/pytest python3 -m pytest -q -rs -p no:cacheprovider worker/tests/test_worker_agent.py \
+               -k "CiServices and not InTheImage and not CiServicesImage"'
