@@ -7,21 +7,27 @@ kernel or API restart and an install, and has no time limit.
 
 While it is in force the kernel makes no new worker Job in the workspace:
 
+- every worker Job create (the launcher's, a capacity failover's, a probe's) holds `gate`: the
+  drain is read under its lock, held shared until the create is done, and startDrain takes it
+  exclusively, so no Job lands after a start returned. A refused create raises `Drained`;
 - the launcher answers a dispatch that has no Job yet `held()` (`sortyard.lane.worker`), and a
-  capacity failover makes no Job in place on another credential;
+  capacity failover is held in its stage, its replacement made by a look after resume;
 - the planner's probe Jobs are not launched: its owners answer held too;
-- the scheduler grants no slot, so queued items keep their places and are granted in their
-  usual order after resume.
+- the scheduler grants no slot, and its ranking leaves the workspace's items out, so another
+  workspace on the lane takes a free slot; queued items keep their places and are granted in
+  their usual order after resume.
 
 A held stay is not failed, withdrawn or timed out: the item workflow (`sortyard.kernel.item`)
 waits for the resume signal (`RESUME_SIGNAL`, sent by resumeDrain to the workspace's items, or
-`LOOK_AGAIN` passing), asks its owner again, and moves the stay's deadline on by the time it was
-held, so its limit does not count the drained time. Jobs already running finish, and are
-observed, collected and audited as usual.
+`LOOK_AGAIN` passing), asks its owner again with no limit armed, and moves the stay's deadline on
+by all the time it was held, so its limit does not count the drained time. The moved deadline is
+saved on the run (`extend`). Jobs already running finish, and are observed, collected and
+audited as usual.
 
 `Watch` is the kernel's look at a drain in force, once per observer pass: whether the workspace
 is quiet (no worker Job active and none still being collected), and which Jobs are not, written
-on the drain's row for the API's read (getDrain).
+on the drain's row for the API's read (getDrain). It reads only: a Job counts as collected once
+the collector, after its final audit, marked it drained on its kept log.
 """
 
 from __future__ import annotations
