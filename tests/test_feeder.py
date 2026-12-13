@@ -225,3 +225,20 @@ def test_an_answer_about_the_feeders_own_binding_is_not_the_entrys_refusal(api: 
         kept = conn.execute("SELECT count(*) FROM sortyard.backlog_admit_refusal").fetchone()
     assert kept == (0,)
     assert [a.entry for a in make(api).run_once()] == ["fd-viewer"]
+
+
+@requires_postgres
+def test_an_item_waiting_on_an_unmerged_blocker_does_not_stop_the_feeding(api: Api) -> None:
+    """The lane's two slots: one item queued and ready, one admitted by hand that waits on it.
+    The waiting one holds no slot (the scheduler would not grant it one), so one is left."""
+    entry(api, "fd-head", 1.0)
+    entry(api, "fd-tail", 2.0, blocked_by=["fd-head"])
+    entry(api, "fd-next", 3.0)
+    for eid in ("fd-head", "fd-tail"):
+        admitted = api.ws("POST", f"/backlog/{eid}/admit", "operator", {})
+        assert admitted.status == 201, admitted.body
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    now = datetime.now(UTC)
+    enter(ledger, "fd-head", 1, "admitted", now)
+    enter(ledger, "fd-tail", 1, "admitted", now)
+    assert [a.entry for a in make(api).run_once()] == ["fd-next"]

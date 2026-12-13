@@ -1,12 +1,13 @@
 """sortyard-feeder: a lane that opts in admits its next backlog entry whenever it has room.
 
 Owner intent I127: no person has to be there for work to start. A lane listed in the feeder
-file is fed. On each pass, for each fed lane, the feeder counts the lane's items that have not
-ended (`sortyard.item` by `item_spec.lane`, state kind not `terminal`: queued, in work, waiting
-or just admitted), in every workspace, as the scheduler counts slots. While that count is
-under the lane's `slots` (its capability file), it admits the lane's next ready open backlog
-entry through the API (`admitBacklogEntry`), so every admission check applies and the
-admission is in the audit log under the lane's operator token.
+file is fed. On each pass, for each fed lane, the feeder counts the lane's free slots as the
+scheduler sees them (`sortyard.kernel.scheduler`, every workspace): the lane's `slots` (its
+capability file) less the slots held by items that have not ended, less the queued items ready
+to take one. An item blocked by one that has not merged holds no slot, so it does not stop the
+feeding. While a slot is left, it admits the lane's next ready open backlog entry through the
+API (`admitBacklogEntry`), so every admission check applies and the admission is in the audit
+log under the lane's operator token.
 A lane not listed is never fed: feeding is off by default.
 
 An entry is ready when:
@@ -82,6 +83,7 @@ from typing import Any
 
 import psycopg
 
+from sortyard.kernel import scheduler
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import pins_ready
@@ -97,14 +99,6 @@ LOOK_AHEAD = 20
 #: Answers about the feeder's own token or binding, not the entry: never kept as a refusal.
 LANE_FAILURES = frozenset({401, 403, 407, 429})
 
-# The lane's items that have not ended, in every workspace: a lane's slots are shared by all
-# of them, as the scheduler's are (sortyard.kernel.scheduler). An item waiting on a need or a
-# decision holds its slot until it ends, so it counts.
-_ACTIVE = (
-    "SELECT count(*) FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
-    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE s.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
-)
 # Two feeders (a pod replaced by hand while the old one runs) never feed one lane at once.
 _LOCK = "SELECT pg_try_advisory_lock(hashtext(%s))"
 _UNLOCK = "SELECT pg_advisory_unlock(hashtext(%s))"
@@ -278,14 +272,17 @@ class Feeder:
 
     def _feed(self, conn: psycopg.Connection[Any], fed: Fed) -> list[Admitted]:
         values = {"ws": self.workspace, "lane": fed.lane.name, "project": fed.project}
-        row = conn.execute(_ACTIVE, values).fetchone()
-        free = fed.lane.slots - int(row[0] if row else 0)
+        # The scheduler's own view (sortyard.kernel.scheduler): the slots no item that has not
+        # ended holds, less the queued items already ready to take them. An item blocked by one
+        # that has not merged holds no slot and takes none, so it does not stop the feeding.
+        merged = merged_states()
+        free = scheduler.free_slots(conn, fed.lane) - len(scheduler.ranking(conn, fed.lane, merged))
         if free <= 0:
             return []
         query = _ready(pins_ready(conn), fed.take_filed)
         params = {
             **values,
-            "merged": merged_states(),
+            "merged": merged,
             "retry": RETRY_AFTER,
             "limit": free + LOOK_AHEAD,
         }
