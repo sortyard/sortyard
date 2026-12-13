@@ -96,6 +96,13 @@ _OPERATIONS = [
     ),
     # A project's throughput (owner intent I96), computed from its item runs on each call.
     _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
+    # Hand actions per merged item (FIX-CHECKLIST class 6), the exit report's count.
+    _op(
+        "getProjectHandActions",
+        "GET",
+        "/projects/{project_id}/hand-actions",
+        "admin operator viewer conductor",
+    ),
     _op(
         "getItemTimeline",
         "GET",

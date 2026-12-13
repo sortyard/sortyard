@@ -58,6 +58,10 @@
   "getPrioritizationPolicy": [],
   "getPrioritizationPolicyVersion": [],
   "getProject": [],
+  "getProjectHandActions": [
+   "since",
+   "until"
+  ],
   "getProjectQueue": [],
   "getProviderConfig": [],
   "getRepo": [],

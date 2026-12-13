@@ -117,8 +117,42 @@ def _hand_of(entry: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         "action": f"{entry.get('action')} {obj.get('kind')}",
         "by": actor.get("id"),
         "reason": entry.get("reason"),
+        "id": obj.get("id"),
     }
     return str(item), shown
+
+
+def hands_of(
+    transitions: Sequence[Mapping[str, Any]], operator_acts: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Each hand on one item, in time order: the one definition of a hand, shared by this
+    report and the API's getProjectHandActions, so the two never disagree.
+
+    A request is one hand where it is put (a transition whose cause is `request` or that
+    carries one); the decision that answers it is the same hand. An audit entry of a request
+    the ledger already carries (same id) is that hand too. Any other act of a person on the
+    item after admission (an audit entry, a transition by a person) is one hand each."""
+    found: list[dict[str, Any]] = []
+    requests: set[str] = set()
+    for move in transitions:
+        facts = move.get("_facts") or {}
+        request = facts.get("request")
+        if facts.get("cause") == "request" or request is not None:
+            rid = request.get("id") if isinstance(request, Mapping) else None
+            if rid:
+                requests.add(str(rid))
+            found.append({"ts": move["ts"], "kind": "request", "id": rid})
+        elif move["operator"] and not move["requested"]:
+            found.append({"ts": move["ts"], "kind": "operator", "id": None})
+    for act in operator_acts:
+        if act.get("action") == "create item_request":
+            if act.get("id") in requests:
+                continue
+            found.append({"ts": act["ts"], "kind": "request", "id": act.get("id")})
+        else:
+            found.append({"ts": act["ts"], "kind": "operator", "id": act.get("id")})
+    found.sort(key=lambda hand: _moment(str(hand["ts"])))
+    return found
 
 
 def _moment(value: str) -> datetime:
@@ -154,6 +188,13 @@ def report(
         if not since <= ended_at < until:
             continue
         transitions = [_transition(doc) for _, doc in history]
+        hands_on = hands_of(
+            [
+                {**move, "_facts": doc.get("facts") or {}}
+                for move, (_, doc) in zip(transitions, history, strict=True)
+            ],
+            hands[item],
+        )
         requested = any(move["requested"] for move in transitions)
         operator = bool(hands[item]) or any(move["operator"] for move in transitions)
         merged = transitions[-1]["lifecycle"] == "merged"
@@ -169,6 +210,7 @@ def report(
                 "hands_off": merged and not requested and not operator,
                 "transitions": transitions,
                 "operator_acts": hands[item],
+                "hands": hands_on,
                 "fix_diff": next(
                     (move["fix_diff"] for move in reversed(transitions) if move["fix_diff"]), None
                 ),
@@ -190,7 +232,41 @@ def report(
         "until": until.isoformat(),
         "items": ended,
         "still_open": still_open,
+        "hand_count": sum(len(entry["hands"]) for entry in ended),
         "longest_hands_off_run": {"length": len(best), "items": best},
+    }
+
+
+def hand_actions(
+    conn: Conn, workspace: str, project: str, since: datetime, until: datetime
+) -> dict[str, Any]:
+    """Hand actions per item that ended in [since, until) and the totals, read through
+    `report`: merged items, hands (on every item that ended in the window, merged or not) and
+    hands per merged item."""
+    found = report(conn, workspace, project, since, until)
+    items = [
+        {
+            "item_id": entry["item"],
+            "state": entry["state"],
+            "merged": entry["merged"],
+            "ended_at": entry["ended_at"],
+            "hand_count": len(entry["hands"]),
+            "hands": [{"ts": hand["ts"], "kind": hand["kind"]} for hand in entry["hands"]],
+        }
+        for entry in found["items"]
+    ]
+    merged = sum(1 for item in items if item["merged"])
+    total = found["hand_count"]
+    return {
+        "project_id": project,
+        "since": found["since"],
+        "until": found["until"],
+        "items": items,
+        "totals": {
+            "merged": merged,
+            "hands": total,
+            "hands_per_merged_item": round(total / merged, 4) if merged else None,
+        },
     }
 
 
@@ -243,7 +319,7 @@ def render(found: Mapping[str, Any]) -> str:
     lines += [
         f"merged: {len(merged)}; hands-off: {sum(e['hands_off'] for e in merged)};"
         f" ended without merging: {len(found['items']) - len(merged)};"
-        f" still open: {found['still_open']}",
+        f" still open: {found['still_open']}; hands: {found.get('hand_count', 0)}",
         f"longest run of merged items with no request and no operator action: {run['length']}"
         + (f" ({', '.join(run['items'])})" if run["items"] else ""),
     ]
