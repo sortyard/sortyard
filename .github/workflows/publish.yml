@@ -1,8 +1,12 @@
-# Publishes Sortyard's two images for every commit on main, and on demand, to the GitHub
+# Publishes Sortyard's images for every commit on main, and on demand, to the GitHub
 # Container Registry of the repository's owner:
 #
 #   ghcr.io/<owner>/sortyard:<full commit sha>                 the repository Dockerfile
+#   ghcr.io/<owner>/sortyard:worker-<full commit sha>          worker/ (the agent worker) on it
 #   ghcr.io/<owner>/sortyard-replica-worker:<full commit sha>  replica/worker on that image
+#
+# The agent worker is a tag of the sortyard package itself, so it is exactly as public as the
+# Sortyard image: no second package, and nothing for an admin to set.
 #
 # A deployment names an image by the digest this job reports, never by a tag (charts/sortyard:
 # image.digest). The replica worker image is the worker of the replica's scripted lane: the
@@ -43,11 +47,13 @@ jobs:
     runs-on: ubuntu-latest
     # What limits a run to main.
     environment: publish
-    timeout-minutes: 20
+    # The agent worker's toolchain layer (Node, the locked CLIs, Postgres 16) takes most of it.
+    timeout-minutes: 40
     outputs:
       image: ${{ steps.published.outputs.image }}
       digest: ${{ steps.published.outputs.digest }}
       worker: ${{ steps.worker.outputs.worker }}
+      agent_worker: ${{ steps.agent_worker.outputs.agent_worker }}
       commit: ${{ steps.published.outputs.commit }}
     env:
       REGISTRY: ghcr.io
@@ -55,6 +61,7 @@ jobs:
       TAGGED: ghcr.io/${{ github.repository_owner }}/sortyard:${{ github.sha }}
       WORKER_REPOSITORY: ghcr.io/${{ github.repository_owner }}/sortyard-replica-worker
       WORKER_TAGGED: ghcr.io/${{ github.repository_owner }}/sortyard-replica-worker:${{ github.sha }}
+      AGENT_WORKER_TAGGED: ghcr.io/${{ github.repository_owner }}/sortyard:worker-${{ github.sha }}
       SOURCE: https://github.com/${{ github.repository }}
       COMMIT: ${{ github.sha }}
     steps:
@@ -136,14 +143,41 @@ jobs:
           docker image rm "$WORKER_TAGGED"
           DOCKER_CONFIG=$(mktemp -d) docker pull "$WORKER_REPOSITORY@$digest"
           echo "worker=$WORKER_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+      # The agent worker (worker/), on the pulled image by digest. ci.yml built the same
+      # directory on the pull request's image and ran its in-image tests there.
+      - name: Agent worker image, on the pulled image by digest
+        env:
+          IMAGE: ${{ steps.published.outputs.image }}
+          DIGEST: ${{ steps.published.outputs.digest }}
+        run: |
+          docker build --build-arg "BASE=$IMAGE" \
+            --label "org.opencontainers.image.base.digest=$DIGEST" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.opencontainers.image.source=$SOURCE" -t "$AGENT_WORKER_TAGGED" worker
+      - name: Agent worker push, and pull by digest with no credential
+        id: agent_worker
+        run: |
+          docker push "$AGENT_WORKER_TAGGED"
+          digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$AGENT_WORKER_TAGGED")
+          digest=$(printf '%s\n' "$digests" |
+            awk -v p="$REPOSITORY@" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }')
+          if ! printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
+            echo "::error::no sha256 digest found for the pushed agent worker image"
+            exit 1
+          fi
+          docker image rm "$AGENT_WORKER_TAGGED"
+          DOCKER_CONFIG=$(mktemp -d) docker pull "$REPOSITORY@$digest"
+          echo "agent_worker=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
       - name: Summary
         env:
           IMAGE: ${{ steps.published.outputs.image }}
           WORKER: ${{ steps.worker.outputs.worker }}
+          AGENT_WORKER: ${{ steps.agent_worker.outputs.agent_worker }}
         run: |
           {
             echo "image=$IMAGE"
             echo "worker=$WORKER"
+            echo "agent_worker=$AGENT_WORKER"
             echo "commit=$COMMIT"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Registry logout

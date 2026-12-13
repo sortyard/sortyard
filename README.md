@@ -419,6 +419,11 @@ the same image), and give the agent's command line in `kernel.worker.agents`. Th
 in the item's clone with the brief on standard input, and never holds the GitHub token.
 `replica/worker/` is a complete example with a scripted agent.
 
+Sortyard publishes a ready agent worker too: [`worker/`](worker/README.md) (Claude Code builds
+and fixes, Codex reviews, every command the agent starts runs in a sandbox it cannot leave, and
+a Postgres 16 helper reproduces CI), as `ghcr.io/sortyard/sortyard:worker-<full commit sha>`.
+Its agent commands are `estate-agent build`, `estate-agent fix` and `estate-agent review`.
+
 To let the dashboard's provider configuration (`getProviderConfig`, Settings › Providers) pick
 the agent, give a command template per provider in `kernel.worker.providers`:
 
@@ -639,7 +644,9 @@ every commit on `main` (and on demand, on `main`) and pushes it to the GitHub Co
 as `ghcr.io/sortyard/sortyard:<full commit sha>`. It then builds the replica worker image
 (`replica/worker/`) on that image, pulled by digest, and pushes it as
 `ghcr.io/sortyard/sortyard-replica-worker:<full commit sha>`: the worker of the install smoke
-test's scripted lane ([`docs/install.md`](docs/install.md)). It pushes with the job's own
+test's scripted lane ([`docs/install.md`](docs/install.md)). Last it builds the agent worker
+(`worker/`) on the same image and pushes it as `ghcr.io/sortyard/sortyard:worker-<full commit
+sha>`, a tag of the same public package, and pulls it back by digest with no credential. It pushes with the job's own
 `GITHUB_TOKEN` (`packages: write`), so no registry credential is stored anywhere. The job names
 the environment `publish`, whose deployment branches are limited to `main`, refuses any other
 ref, and never runs for a pull request. After the push it pulls the image by digest with no
@@ -666,6 +673,7 @@ the render. With `image.digest` empty the chart names the image by tag, as befor
 | `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). Its first stage builds the console bundle from `console/`. |
 | `console/` | The console source (React, TypeScript, Tailwind; Vitest). `npm run build` writes the bundle to `src/sortyard/console/static/`, which git ignores. |
 | `spec/` | Phase 0: the §3 JSON Schemas and the OpenAPI spec, with their tests. |
+| `worker/` | The agent worker image: the agent command (Claude Code, Codex), its sandbox and the CI services helper, with their tests ([`worker/README.md`](worker/README.md)). |
 | `replica/` | The one-command local replica: `replica.sh` (kind + this chart + fake outside providers), its kind config, values overrides, fakes, its lane file, its bootstrap declaration (`bootstrap.toml`) and its worker image (`replica/worker/`). |
 | `tests/` | Tests for the package, chart, CI, replica, this quickstart and `AGENTS.md`. |
 | `docs/findings/` | Friction found while building the repo's own foundations, filed as findings ([`contributor-foundation.md`](docs/findings/contributor-foundation.md)). |

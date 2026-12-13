@@ -1,8 +1,9 @@
 """Acceptance: the images are published from main only, by commit, to the owner's ghcr.io.
 
 `publish.yml` builds the repository Dockerfile and pushes it to the GitHub Container Registry
-of the repository's owner, then builds the replica worker image (replica/worker) on the pushed
-image by digest and pushes that too (the on-prem install, docs/install.md: every image an
+of the repository's owner, then builds the replica worker image (replica/worker) and the agent
+worker image (worker/, a `worker-<commit>` tag of the same package) on the pushed image by
+digest and pushes those too (the on-prem install, docs/install.md: every image an
 install needs is public and no registry credential is stored). It pushes with the job's own
 GITHUB_TOKEN, so these tests hold what keeps that safe: it never runs for a pull request, the
 token can read the repository and write packages and nothing else, the job names the
@@ -45,14 +46,18 @@ WORKER_TAGGED = f"{WORKER_REPOSITORY}:{COMMIT}"
 WORKER_DIGEST = "sha256:" + "fedcba9876543210" * 4
 WORKER_BY_DIGEST = f"{WORKER_REPOSITORY}@{WORKER_DIGEST}"
 TAGGED = f"{REPOSITORY}:{COMMIT}"
+AGENT_WORKER_TAGGED = f"{REPOSITORY}:worker-{COMMIT}"
+AGENT_WORKER_DIGEST = "sha256:" + "13579bdf02468ace" * 4
+AGENT_WORKER_BY_DIGEST = f"{REPOSITORY}@{AGENT_WORKER_DIGEST}"
 DIGEST = "sha256:" + "0123456789abcdef" * 4
 BY_DIGEST = f"{REPOSITORY}@{DIGEST}"
 SECRETS = {"GITHUB_TOKEN": PASSWORD}
 
 # The stand-in docker: records its arguments, the configuration directory it was given (and, for
 # a login, its standard input), prints for `image inspect NAME` the repo digests it is told to
-# that a daemon would list for NAME (NAME's own repository's, and any of another registry),
-# and fails the one subcommand it is told to.
+# that a daemon would list for NAME (NAME's own repository's, and any of another registry), or,
+# when NAME is one FAKE_TAG_DIGESTS names exactly, the digest given for it (two tags of one
+# repository are two images), and fails the one subcommand it is told to.
 FAKE_DOCKER = """#!{python}
 import json, os, sys
 argv = sys.argv[1:]
@@ -63,10 +68,17 @@ with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps(call) + "\\n")
 if argv[:2] == ["image", "inspect"]:
     inspected = argv[-1].rsplit(":", 1)[0]
+    exact = dict(
+        line.split(" ", 1) for line in os.environ.get("FAKE_TAG_DIGESTS", "").splitlines()
+    )
     for line in os.environ.get("FAKE_REPO_DIGESTS", "").splitlines(keepends=True):
         repository = line.split("@", 1)[0]
-        if repository == inspected or not repository.startswith("ghcr.io/"):
+        if not repository.startswith("ghcr.io/"):
             sys.stdout.write(line)
+        elif repository == inspected and argv[-1] not in exact:
+            sys.stdout.write(line)
+    if argv[-1] in exact:
+        sys.stdout.write(exact[argv[-1]] + "\\n")
 sys.exit(1 if argv[:1] == [os.environ.get("FAKE_DOCKER_FAILS", "")] else 0)
 """
 
@@ -206,7 +218,8 @@ def the_step(done: list[tuple[dict[str, Any], Run]], *first: str) -> tuple[dict[
 GOOD = {
     "FAKE_REPO_DIGESTS": (
         f"other.test/sortyard/sortyard@sha256:{'f' * 64}\n{BY_DIGEST}\n{WORKER_BY_DIGEST}\n"
-    )
+    ),
+    "FAKE_TAG_DIGESTS": f"{AGENT_WORKER_TAGGED} {AGENT_WORKER_BY_DIGEST}\n",
 }
 
 
@@ -268,6 +281,8 @@ def test_values_reach_a_script_through_its_environment_only() -> None:
     owner = "ghcr.io/${{ github.repository_owner }}"
     assert env["REPOSITORY"] == f"{owner}/sortyard"
     assert env["WORKER_REPOSITORY"] == f"{owner}/sortyard-replica-worker"
+    # The agent worker is a tag of the sortyard package itself: as public as the image is.
+    assert env["AGENT_WORKER_TAGGED"] == f"{owner}/sortyard:worker-${{{{ github.sha }}}}"
 
 
 def test_the_token_reaches_the_settings_check_and_the_login_and_no_other_step(
@@ -310,7 +325,7 @@ def test_the_settings_check_stops_the_job_before_anything_else(runner: Runner) -
     assert other.code != 0 and "::error::" in other.said and not other.calls
 
 
-def test_the_whole_job_builds_and_pushes_two_images_each_tagged_with_the_commit(
+def test_the_whole_job_builds_and_pushes_three_images_each_tagged_with_the_commit(
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
@@ -318,8 +333,8 @@ def test_the_whole_job_builds_and_pushes_two_images_each_tagged_with_the_commit(
     calls = [call for _, ran in done for call in ran.calls]
     order = [call["argv"][0] for call in calls]
     builds = [call["argv"] for call in calls if call["argv"][0] == "build"]
-    assert len(builds) == 2
-    first, worker = builds
+    assert len(builds) == 3
+    first, worker, agent = builds
 
     def tags(build: list[str]) -> list[str]:
         return [build[i + 1] for i, word in enumerate(build) if word in ("-t", "--tag")]
@@ -331,13 +346,20 @@ def test_the_whole_job_builds_and_pushes_two_images_each_tagged_with_the_commit(
     assert worker[-1] == "replica/worker" and not {"-f", "--file", "--push"} & set(worker)
     assert worker[worker.index("--build-arg") + 1] == f"BASE={BY_DIGEST}"
     assert tags(worker) == [WORKER_TAGGED]
+    # The agent worker (worker/), on the same image by digest, labelled with that digest and
+    # the commit, under the commit's worker tag of the sortyard package.
+    assert agent[-1] == "worker" and not {"-f", "--file", "--push"} & set(agent)
+    assert agent[agent.index("--build-arg") + 1] == f"BASE={BY_DIGEST}"
+    assert f"org.opencontainers.image.base.digest={DIGEST}" in agent
+    assert f"org.opencontainers.image.revision={COMMIT}" in agent
+    assert tags(agent) == [AGENT_WORKER_TAGGED]
     source = f"org.opencontainers.image.source=https://github.com/{OWNER}/sortyard"
     for build in builds:
         assert not [w for w in build if w.startswith(("--file=", "-f=", "--tag=", "-t="))]
         assert source in build
-    # Two pushes, of those names, and no other way of putting an image in a registry.
+    # Three pushes, of those names, and no other way of putting an image in a registry.
     pushes = [call["argv"] for call in calls if "push" in call["argv"]]
-    assert pushes == [["push", TAGGED], ["push", WORKER_TAGGED]]
+    assert pushes == [["push", TAGGED], ["push", WORKER_TAGGED], ["push", AGENT_WORKER_TAGGED]]
     assert not {"tag", "buildx", "manifest", "import", "load", "commit"} & set(order)
     assert not [call for call in calls if "--push" in call["argv"] or "imagetools" in call["argv"]]
     assert set(order) == {"build", "login", "push", "image", "pull", "run", "logout"}
@@ -380,20 +402,24 @@ def test_the_digests_are_the_pushed_images_and_the_job_fails_when_there_is_none(
         "digest": DIGEST,
         "commit": COMMIT,
         "worker": WORKER_BY_DIGEST,
+        "agent_worker": AGENT_WORKER_BY_DIGEST,
     }
     declared = {name: runner.value(text) for name, text in job()["outputs"].items()}
     assert declared == {
         "image": BY_DIGEST,
         "digest": DIGEST,
         "worker": WORKER_BY_DIGEST,
+        "agent_worker": AGENT_WORKER_BY_DIGEST,
         "commit": COMMIT,
     }
     assert runner.summary.read_text().splitlines() == [
         f"image={BY_DIGEST}",
         f"worker={WORKER_BY_DIGEST}",
+        f"agent_worker={AGENT_WORKER_BY_DIGEST}",
         f"commit={COMMIT}",
     ]
     (worker_step,) = [s for s in steps() if s.get("id") == "worker"]
+    (agent_step,) = [s for s in steps() if s.get("id") == "agent_worker"]
 
     for none in (
         "",
@@ -402,7 +428,7 @@ def test_the_digests_are_the_pushed_images_and_the_job_fails_when_there_is_none(
         f"{REPOSITORY}@sha512:{'0' * 128}\n",
         f"{REPOSITORY}:{COMMIT}\n",  # a tag
     ):
-        for checked in (step, worker_step):
+        for checked in (step, worker_step, agent_step):
             runner.output.write_text("")
             failed = runner.run(checked, FAKE_REPO_DIGESTS=none)
             assert failed.code != 0 and "::error::" in failed.said, none
@@ -432,6 +458,14 @@ def test_the_pushed_image_is_pulled_by_its_digest_with_no_local_copy_and_smoke_t
     assert order.index(["image", "rm", WORKER_TAGGED]) < order.index(["pull", WORKER_BY_DIGEST])
     (worker_pull,) = [c for c in worker.calls if c["argv"][0] == "pull"]
     assert worker_pull["config"] and worker_pull["config"] != str(runner.tmp / ".docker")
+    # And the agent worker: removed, then pulled by its own digest with no credential.
+    (agent,) = [r for s, r in done if s.get("id") == "agent_worker"]
+    order = [c["argv"] for c in agent.calls]
+    assert order.index(["image", "rm", AGENT_WORKER_TAGGED]) < order.index(
+        ["pull", AGENT_WORKER_BY_DIGEST]
+    )
+    (agent_pull,) = [c for c in agent.calls if c["argv"][0] == "pull"]
+    assert agent_pull["config"] and agent_pull["config"] != str(runner.tmp / ".docker")
     smokes = calls[2:]
     assert ["run", "--rm", BY_DIGEST, "sortyard-api", "--help"] in smokes
     assert ["run", "--rm", BY_DIGEST, "sh", "-c", "sortyard-kernel; test $? -eq 2"] in smokes

@@ -1,0 +1,384 @@
+{
+  "what": "Review answers and what the Sortyard worker entry point makes of each: `_verdict(answer, head)` with head = forty zeros. `result` is its return value; `error` is the WorkerError message (a failed result, never an approval). Recorded by running that function; test_worker_agent.py replays it against the same function whenever SORTYARD_SRC names a sortyard checkout.",
+  "source": {
+    "repository": "sortyard/sortyard",
+    "file": "src/sortyard/services/worker.py",
+    "function": "_verdict",
+    "commit": "e1b9f506f22690f29ff528dbc74e83ddd5b35ae1"
+  },
+  "brief_source": {
+    "repository": "sortyard/sortyard",
+    "file": "src/sortyard/lane/worker.py",
+    "function": "brief",
+    "commit": "e1b9f506f22690f29ff528dbc74e83ddd5b35ae1"
+  },
+  "cases": [
+    {
+      "name": "approve alone",
+      "answer": "{\"verdict\":\"approve\"}",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve after prose",
+      "answer": "I read the diff against the spec.\nAll acceptance lines hold.\n{\"verdict\":\"approve\"}",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve with trailing blank lines",
+      "answer": "Fine.\n{\"verdict\":\"approve\"}\n\n  \n",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve with spaces inside",
+      "answer": "ok\n  {\"verdict\": \"approve\"}  ",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve with an empty findings list",
+      "answer": "ok\n{\"verdict\":\"approve\",\"findings\":[]}",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "findings with one finding",
+      "answer": "Problems.\n{\"verdict\":\"findings\",\"findings\":[{\"key\":\"Missing test\",\"text\":\"src/a.py has no test for the empty case\"}]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "finding": "missing-test",
+        "findings": [
+          {
+            "key": "missing-test",
+            "text": "src/a.py has no test for the empty case"
+          }
+        ]
+      }
+    },
+    {
+      "name": "findings with two findings",
+      "answer": "x\n{\"verdict\":\"findings\",\"findings\":[{\"key\":\"a-b\",\"text\":\"one\"},{\"key\":\"c\",\"text\":\"two\"}]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "finding": "a-b",
+        "findings": [
+          {
+            "key": "a-b",
+            "text": "one"
+          },
+          {
+            "key": "c",
+            "text": "two"
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty answer",
+      "answer": "",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "prose only",
+      "answer": "Looks good to me, I approve this change.",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "verdict followed by prose",
+      "answer": "{\"verdict\":\"approve\"}\nThat is my verdict.",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "verdict in a code fence",
+      "answer": "Review done.\n```json\n{\"verdict\":\"approve\"}\n```",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "verdict spread over lines",
+      "answer": "Done.\n{\n  \"verdict\": \"approve\"\n}",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "a JSON list",
+      "answer": "[{\"verdict\":\"approve\"}]",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "a JSON string",
+      "answer": "\"approve\"",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "unknown verdict",
+      "answer": "{\"verdict\":\"lgtm\"}",
+      "error": "the review verdict is neither approve nor findings with a finding"
+    },
+    {
+      "name": "approve that carries findings",
+      "answer": "{\"verdict\":\"approve\",\"findings\":[{\"key\":\"a\",\"text\":\"b\"}]}",
+      "error": "the review verdict is neither approve nor findings with a finding"
+    },
+    {
+      "name": "findings with no list",
+      "answer": "{\"verdict\":\"findings\"}",
+      "error": "the review verdict is neither approve nor findings with a finding"
+    },
+    {
+      "name": "findings with an empty list",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[]}",
+      "error": "the review verdict is neither approve nor findings with a finding"
+    },
+    {
+      "name": "finding with no key",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[{\"text\":\"b\"}]}",
+      "error": "a review finding has no key or no text"
+    },
+    {
+      "name": "finding with a key of punctuation",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[{\"key\":\"!!!\",\"text\":\"b\"}]}",
+      "error": "a review finding has no key or no text"
+    },
+    {
+      "name": "finding with blank text",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[{\"key\":\"a\",\"text\":\"  \"}]}",
+      "error": "a review finding has no key or no text"
+    },
+    {
+      "name": "finding that is a string",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[\"broken\"]}",
+      "error": "a review finding has no key or no text"
+    },
+    {
+      "name": "two objects on the last line",
+      "answer": "{\"verdict\":\"approve\"} {\"verdict\":\"approve\"}",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "approve with what was checked and run",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"the widget counts to ten\"],\"evidence\":[\"pytest -q: 3 passed\"]}",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "approve with lists after prose",
+      "answer": "I ran the tests.\n{\"verdict\":\"approve\",\"checked\":[\"no regression in the counter\"],\"evidence\":[\"pytest tests/test_widget.py: 1 passed\"]}",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "approve with lists and trailing blank lines",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"spec line 1\"],\"evidence\":[\"ruff check: clean\"]}\n\n  \n",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "approve with no evidence",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"the spec\"]}",
+      "error": "the review approves with no evidence: it is not an approval"
+    },
+    {
+      "name": "approve with no checked",
+      "answer": "{\"verdict\":\"approve\",\"evidence\":[\"pytest: passed\"]}",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve with an empty checked list",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[],\"evidence\":[\"pytest: passed\"]}",
+      "error": "the review approves with no checked: it is not an approval"
+    },
+    {
+      "name": "approve with a blank evidence entry",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"the spec\"],\"evidence\":[\"  \"]}",
+      "error": "the review approves with an empty evidence: not an approval"
+    },
+    {
+      "name": "approve with evidence that is not text",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"the spec\"],\"evidence\":[7]}",
+      "error": "the review approves with an empty evidence: not an approval"
+    },
+    {
+      "name": "approve with checked that is a string",
+      "answer": "{\"verdict\":\"approve\",\"checked\":\"the spec\",\"evidence\":[\"pytest: passed\"]}",
+      "error": "the review approves with no checked: it is not an approval"
+    }
+  ],
+  "verify_what": "Verify-round answers and what the worker entry point makes of each: `_verdict(answer, head, recorded)` with head = forty zeros and recorded = `verify_recorded` (sortyard SY-DEC-024). `result` or `error` as above; `agent_error`, where present, is where estate-agent holds the answer to more than the worker does (fixed only true or false, a new finding's kind one the brief names): it refuses what the worker would misread.",
+  "verify_source": {
+    "repository": "sortyard/sortyard",
+    "file": "src/sortyard/services/worker.py",
+    "function": "_verdict",
+    "commit": "ce19318c02aca663ce847309dbc3f33e9e622c58"
+  },
+  "verify_recorded": [
+    "off-by-one",
+    "missing-test"
+  ],
+  "verify_cases": [
+    {
+      "name": "both fixed",
+      "answer": "Checked both.\n{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "11",
+        "new": [],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "one not fixed",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":false},\"new\":[],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "10",
+        "new": [],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "a recorded key left out",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true},\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "10",
+        "new": [],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "new ordinary finding",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[{\"key\":\"Typo in README\",\"text\":\"README.md:3 says teh\",\"kind\":\"other\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "11",
+        "new": [
+          {
+            "key": "typo-in-readme",
+            "text": "README.md:3 says teh"
+          }
+        ],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "new security finding",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[{\"key\":\"token-logged\",\"text\":\"app.py:9 logs the token\",\"kind\":\"security\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "11",
+        "new": [
+          {
+            "key": "token-logged",
+            "text": "app.py:9 logs the token",
+            "kind": "security"
+          }
+        ],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "new finding reusing a recorded key",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":false,\"missing-test\":true},\"new\":[{\"key\":\"off-by-one\",\"text\":\"another one at b.py:4\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "01",
+        "new": [
+          {
+            "key": "off-by-one-2",
+            "text": "another one at b.py:4"
+          }
+        ],
+        "noticed_dropped": 0
+      }
+    },
+    {
+      "name": "approve in a verify round",
+      "answer": "{\"verdict\":\"approve\",\"checked\":[\"x\"],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "error": "the verify answer is not a verify verdict with what is fixed"
+    },
+    {
+      "name": "findings in a verify round",
+      "answer": "{\"verdict\":\"findings\",\"findings\":[{\"key\":\"a\",\"text\":\"b\"}]}",
+      "error": "the verify answer is not a verify verdict with what is fixed"
+    },
+    {
+      "name": "verify without fixed",
+      "answer": "{\"verdict\":\"verify\",\"new\":[],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "error": "the verify answer is not a verify verdict with what is fixed"
+    },
+    {
+      "name": "fixed is a list",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":[\"off-by-one\"],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "error": "the verify answer is not a verify verdict with what is fixed"
+    },
+    {
+      "name": "new is not a list",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{},\"new\":{\"key\":\"a\"},\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "error": "the verify answer's new findings are not a list"
+    },
+    {
+      "name": "no evidence",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[]}",
+      "error": "the review approves with no evidence: it is not an approval"
+    },
+    {
+      "name": "empty evidence",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true},\"evidence\":[]}",
+      "error": "the review approves with no evidence: it is not an approval"
+    },
+    {
+      "name": "blank evidence entry",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true},\"evidence\":[\" \"]}",
+      "error": "the review approves with an empty evidence: not an approval"
+    },
+    {
+      "name": "new finding without text",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{},\"new\":[{\"key\":\"a\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "error": "a review finding has no key or no text"
+    },
+    {
+      "name": "no JSON line",
+      "answer": "All fixed.",
+      "error": "the review answer does not end with a JSON object"
+    },
+    {
+      "name": "fixed as text",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":\"yes\",\"missing-test\":true},\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "findings",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "01",
+        "new": [],
+        "noticed_dropped": 0
+      },
+      "agent_error": "the verify answer's fixed holds something other than true or false"
+    },
+    {
+      "name": "an unnamed kind",
+      "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[{\"key\":\"slow\",\"text\":\"b.py is slow\",\"kind\":\"performance\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
+      "result": {
+        "outcome": "approved",
+        "head": "0000000000000000000000000000000000000000",
+        "fixed": "11",
+        "new": [
+          {
+            "key": "slow",
+            "text": "b.py is slow"
+          }
+        ],
+        "noticed_dropped": 0
+      },
+      "agent_error": "a new finding's kind is not security, data-loss or other"
+    }
+  ]
+}
