@@ -480,3 +480,23 @@ def test_the_pushed_image_is_pulled_by_its_digest_with_no_local_copy_and_smoke_t
     assert runner.summary.read_text() == ""
     assert len([c for _, r in again for c in r.docker("build")]) == 1
     assert again[-1][1].docker("logout") == [["logout", REGISTRY]], "logged out all the same"
+
+
+def test_a_pull_whose_empty_configuration_cannot_be_made_fails_and_pulls_nothing(
+    runner: Runner,
+) -> None:
+    """An empty DOCKER_CONFIG would be docker's logged-in default: when the empty configuration
+    cannot be made, the step fails before any pull, so no authenticated pull is reported as an
+    anonymous one."""
+    runner.run_all(**GOOD)
+    fake = runner.bin / "mktemp"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    pulling = [s for s in scripts() if "docker pull" in s["run"]]
+    assert len(pulling) == 3
+    for step in pulling:
+        runner.output.write_text("")
+        ran = runner.run(step, **GOOD)
+        assert ran.code != 0, step.get("name")
+        assert not ran.docker("pull"), step.get("name")
+        assert runner.output.read_text() == "", step.get("name")

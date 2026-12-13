@@ -113,7 +113,20 @@ jobs:
         run: pytest tests -n auto --durations=50
       # The agent worker (worker/): its command, sandbox and CI services, run for real against
       # strict stand-ins; the in-image tests run in publish.yml on the built image.
+      # Its CI services helper starts a real Postgres 16 server (the image carries 16; the runner
+      # does not), so the server is installed here and those tests fail rather than skip.
+      - name: Postgres 16 for the agent worker's CI services tests
+        run: |
+          sudo mkdir -p /etc/postgresql-common
+          echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d
+          sudo chmod 0755 /usr/sbin/policy-rc.d
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends postgresql-16
+          /usr/lib/postgresql/16/bin/postgres --version
       - name: Agent worker tests
+        env:
+          ESTATE_CI_SERVICES_REQUIRED: "1"
         run: SORTYARD_SRC="$PWD" pytest worker/tests -n auto -rs
       # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
       # on the old code proves nothing. A pull request that touches code adds or changes a test
@@ -178,6 +191,13 @@ jobs:
           ESTATE_WORKER_TEST_IMAGE: ghcr.io/sortyard/sortyard:ci-worker
         run: |
           docker build --build-arg BASE=ghcr.io/sortyard/sortyard:ci -t "$ESTATE_WORKER_TEST_IMAGE" worker
+          # The tests mount this checkout's agent and sandbox over the image's: the installed
+          # commands a lane runs are these same files, byte for byte.
+          for pair in agent.py:estate-agent sandbox.py:estate-sandbox ci_services.py:estate-ci-services; do
+            want=$(sha256sum "worker/${pair%%:*}" | cut -d' ' -f1)
+            got=$(docker run --rm --entrypoint sha256sum "$ESTATE_WORKER_TEST_IMAGE" "/usr/local/bin/${pair#*:}" | cut -d' ' -f1)
+            test "$want" = "$got" || { echo "::error::/usr/local/bin/${pair#*:} is not worker/${pair%%:*}"; exit 1; }
+          done
           SORTYARD_SRC="$PWD" pytest -q -rs -p no:cacheprovider \
             "worker/tests/test_worker_agent.py::JobShapedContainer" \
             "worker/tests/test_worker_agent.py::CiServicesInTheImage"

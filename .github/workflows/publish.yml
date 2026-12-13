@@ -120,7 +120,10 @@ jobs:
           # Nothing local is left to answer for the registry: the pull is of what was pushed, and
           # with no credential (an empty configuration), as an install pulls it.
           docker image rm "$TAGGED"
-          DOCKER_CONFIG=$(mktemp -d) docker pull "$IMAGE"
+          # The empty configuration is made first, on its own: an empty DOCKER_CONFIG would be
+          # the logged-in default, and the pull would not be anonymous.
+          empty=$(mktemp -d)
+          DOCKER_CONFIG="$empty" docker pull "$IMAGE"
           docker run --rm "$IMAGE" sortyard-api --help
           # With no configuration the kernel names what is missing and exits 2 (as in ci.yml).
           docker run --rm "$IMAGE" sh -c 'sortyard-kernel; test $? -eq 2'
@@ -141,7 +144,8 @@ jobs:
           fi
           # The worker too is pulled back by its digest with no credential.
           docker image rm "$WORKER_TAGGED"
-          DOCKER_CONFIG=$(mktemp -d) docker pull "$WORKER_REPOSITORY@$digest"
+          empty=$(mktemp -d)
+          DOCKER_CONFIG="$empty" docker pull "$WORKER_REPOSITORY@$digest"
           echo "worker=$WORKER_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
       # The agent worker (worker/), on the pulled image by digest. ci.yml built the same
       # directory on the pull request's image and ran its in-image tests there.
@@ -166,7 +170,8 @@ jobs:
             exit 1
           fi
           docker image rm "$AGENT_WORKER_TAGGED"
-          DOCKER_CONFIG=$(mktemp -d) docker pull "$REPOSITORY@$digest"
+          empty=$(mktemp -d)
+          DOCKER_CONFIG="$empty" docker pull "$REPOSITORY@$digest"
           echo "agent_worker=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
       - name: Summary
         env:
