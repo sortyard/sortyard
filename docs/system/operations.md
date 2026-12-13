@@ -22,6 +22,7 @@ Namespace `sortyard` on kube context `pegasus-k3s-01`:
 | `sortyard-kernel` | Deployment | The kernel: engine worker plus observer ([orchestration](components/02-orchestration.md)) |
 | `sortyard-engine` | Deployment | Temporal server (`temporalio/server:1.32.2`) on the same Postgres |
 | `sortyard-red-main` | Deployment | The red-main observer ([synthetics](components/04-synthetics.md)) |
+| `sortyard-feeder` | Deployment | Admits a fed lane's next backlog entry when it has a free slot (I127) |
 | `sortyard-postgres` | StatefulSet | Postgres 16, schema `sortyard` |
 | `sortyard-tailnet`, `sortyard-api-tailnet` | Deployments | Tailscale nodes; the API is reachable on the tailnet |
 | `sortyard-follower` | CronJob, `*/15 * * * *` | Follows sortyard main and installs it (below) |

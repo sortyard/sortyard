@@ -1,0 +1,124 @@
+{{- if .Values.feeder.enabled }}
+{{- /*
+The feeder (owner intent I127): `sortyard-feeder`. A lane listed in feeder.lanes admits its next
+ready backlog entry, by rank, whenever it has a free slot, through the API (admitBacklogEntry).
+It is a client of the API, not part of the kernel: it needs the kernel's lane capability files
+(each lane's slots), the API Service, and the database to count the lane's items, read the
+backlog, keep its refusals and issue itself a short-lived operator token for each fed lane's role
+binding. A lane not listed is not fed.
+*/ -}}
+{{- $f := .Values.feeder }}
+{{- if not .Values.kernel.enabled }}
+{{- fail "feeder.enabled=true requires kernel.enabled=true: the feeder admits items the kernel builds, on the kernel's lanes" }}
+{{- end }}
+{{- $name := printf "%s-feeder" (include "sortyard.fullname" .) }}
+{{- $selector := dict "root" . "component" "feeder" }}
+{{- $workspace := required "feeder.workspace is required when feeder.enabled=true: the workspace whose backlog feeds the lanes" $f.workspace }}
+{{- if not $f.lanes }}
+{{- fail "feeder.lanes is required when feeder.enabled=true: at least one fed lane" }}
+{{- end }}
+{{- $file := "version = 1\n" }}
+{{- range $f.lanes }}
+{{- if not (hasKey $.Values.kernel.lanes (required "feeder.lanes[].lane is required" .lane)) }}
+{{- fail (printf "feeder.lanes: lane %q is not one of kernel.lanes" .lane) }}
+{{- end }}
+{{- $file = printf "%s\n[[lanes]]\nlane = %s\nproject = %s\nrole-binding = %s\non-behalf-of = %s\n" $file (toJson .lane) (toJson (required "feeder.lanes[].project is required" .project)) (toJson (required "feeder.lanes[].roleBinding is required: an operator role binding to the project" .roleBinding)) (toJson (required "feeder.lanes[].onBehalfOf is required: the accountable human the lane's operator token is issued for (SY-DEC-028 (4).3)" .onBehalfOf)) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: feeder
+data:
+  feeder.toml: {{ toJson $file }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: feeder
+spec:
+  # One replica, Recreate: two feeders could each see the same free slot and both admit.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sortyard.selector" $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sortyard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: feeder
+      annotations:
+        # The files are read once, at start: a change to them starts a new pod.
+        checksum/files: {{ list $file (include "sortyard.lanes.data" . | trim) | join "\n" | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: feeder
+          image: {{ include "sortyard.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sortyard-feeder"]
+          env:
+            - name: SORTYARD_FEEDER_CONFIG
+              value: /etc/sortyard/feeder/feeder.toml
+            - name: SORTYARD_LANES_DIR
+              value: /etc/sortyard/lanes
+            - name: SORTYARD_API_URL
+              value: {{ printf "http://%s-api:%v" (include "sortyard.fullname" .) .Values.api.service.port | quote }}
+            - name: SORTYARD_WORKSPACE
+              value: {{ $workspace | quote }}
+            - name: SORTYARD_FEEDER_INTERVAL_SECONDS
+              value: {{ $f.intervalSeconds | quote }}
+            - name: SORTYARD_DATABASE_HOST
+              value: {{ include "sortyard.postgres.host" . | quote }}
+            - name: SORTYARD_DATABASE_PORT
+              value: {{ include "sortyard.postgres.port" . | quote }}
+            - name: SORTYARD_DATABASE_NAME
+              value: {{ .Values.postgres.database | quote }}
+            - name: SORTYARD_DATABASE_USER
+              value: {{ .Values.postgres.auth.username | quote }}
+            - name: SORTYARD_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sortyard.kernel.database.secretName" . }}
+                  key: password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $f.resources | nindent 12 }}
+          volumeMounts:
+            - name: feeder
+              mountPath: /etc/sortyard/feeder
+              readOnly: true
+            - name: lanes
+              mountPath: /etc/sortyard/lanes
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: feeder
+          configMap:
+            name: {{ $name }}
+        - name: lanes
+          configMap:
+            name: {{ include "sortyard.lanes.fullname" . }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

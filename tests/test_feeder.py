@@ -1,0 +1,172 @@
+"""Acceptance: `sortyard-feeder`, lanes that admit their next backlog entry by themselves (I127).
+
+Against the real API service in-process (tests/api_harness.py) on a migrated database, through
+the public API (admitBacklogEntry) with the feeder's own break-glass operator token:
+
+- a fed lane fills its free slots from the project's open entries in rank order, and stops at
+  its `slots`; an entry blocked by an item that has not merged is passed over;
+- a slot freed by a merge is filled on the next pass, and a blocker's merge readies its entry;
+- a refused entry is recorded with the API's reasons and not tried again until it changes;
+- a lane that is not fed is never fed;
+- the admission's audit entry names the feeder's accountable human.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from sortyard.api import handlers
+from sortyard.kernel import capabilities
+from sortyard.kernel.ledger import Ledger
+from sortyard.services import feeder
+from sortyard.services.red_main import OperatorTokens
+from tests.api_harness import WS, Api, FakeStarts, running_api
+from tests.pg import requires_postgres
+from tests.test_tracker_view import enter
+
+LANE = capabilities.load(capabilities.example_text())  # slots = 2
+SPEC: dict[str, Any] = {
+    "outcome": "the lane feeds itself",
+    "acceptance": [{"test": "tests/test_feeder.py", "name": "it is fed"}],
+}
+FILE = f"""version = 1
+[[lanes]]
+lane = "{LANE.name}"
+project = "proj-b"
+role-binding = "rb-operator"
+on-behalf-of = "feeder-human"
+"""
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts()))
+
+
+def entry(api: Api, eid: str, rank: float, **fields: Any) -> None:
+    columns = {"lane": LANE.name, "repository": "example/app", "blocked_by": [], **fields}
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec,"
+            " lane, repository, blocked_by, rank, source, created_hash)"
+            " VALUES (%s, %s, 'proj-b', %s, %s, %s, %s, %s, %s, 'native', 'seeded')",
+            [
+                WS,
+                eid,
+                f"Entry {eid}",
+                Jsonb(SPEC),
+                columns["lane"],
+                columns["repository"],
+                columns["blocked_by"],
+                rank,
+            ],
+        )
+
+
+def make(api: Api, text: str = FILE) -> feeder.Feeder:
+    fed = feeder.load_fed(text, {LANE.name: LANE})
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(api.conninfo, autocommit=True)
+
+    apis = {
+        f.lane.name: feeder.BacklogApi(
+            api.base, WS, OperatorTokens(connect, f.role_binding, f.on_behalf_of)
+        )
+        for f in fed
+    }
+    return feeder.Feeder(connect, WS, apis, fed)
+
+
+def states(api: Api, *ids: str) -> dict[str, str]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT id, state FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = ANY(%s)",
+            [WS, list(ids)],
+        ).fetchall()
+    return dict(rows)
+
+
+def merge(api: Api, item: str) -> None:
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    now = datetime.now(UTC)
+    enter(ledger, item, 1, "admitted", now)
+    enter(ledger, item, 2, "merged", now)
+
+
+@requires_postgres
+def test_a_fed_lane_fills_its_slots_in_rank_order_and_refills_after_a_merge(api: Api) -> None:
+    entry(api, "fd-blocked", 1.0, blocked_by=["fd-first"])  # top, but waits on an unmerged one
+    entry(api, "fd-first", 2.0)
+    entry(api, "fd-second", 3.0)
+    entry(api, "fd-third", 4.0)
+    fed = make(api)
+    done = fed.run_once()
+    assert [(a.entry, a.status) for a in done] == [("fd-first", 201), ("fd-second", 201)]
+    assert states(api, "fd-blocked", "fd-third") == {"fd-blocked": "open", "fd-third": "open"}
+    assert fed.run_once() == [], "two slots, two items not ended: nothing more"
+    merge(api, "fd-first")
+    # fd-blocked's blocker has merged and it ranks first: it takes the freed slot.
+    assert [a.entry for a in fed.run_once()] == ["fd-blocked"]
+    merge(api, "fd-second")
+    assert [a.entry for a in fed.run_once()] == ["fd-third"]
+    with api.db() as conn:
+        doc = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'item'"
+            " AND doc -> 'object' ->> 'id' = 'fd-third' AND action = 'create'"
+        ).fetchone()
+    assert doc is not None
+    assert "feeder-human" in str(doc[0].get("on_behalf_of")), doc[0]
+
+
+@requires_postgres
+def test_a_refusal_is_recorded_and_not_retried_until_the_entry_changes(api: Api) -> None:
+    entry(api, "fd-bad", 1.0, repository="example/undeclared")
+    entry(api, "fd-good", 2.0)
+    fed = make(api)
+    done = fed.run_once()
+    assert [(a.entry, a.status) for a in done] == [("fd-bad", 422), ("fd-good", 201)]
+    assert done[0].reason, "the API's reasons are kept"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT status, reason FROM sortyard.backlog_admit_refusal WHERE entry_id = 'fd-bad'"
+        ).fetchone()
+    assert row is not None and row[0] == 422 and row[1] == done[0].reason
+    assert fed.run_once() == [], "a slot is free, but the refused entry has not changed"
+    # The entry is corrected through the API: it is tried again, and admitted.
+    fixed = api.ws("PATCH", "/backlog/fd-bad", "operator", {"repository": "example/app"})
+    assert fixed.status == 200, fixed.body
+    assert [(a.entry, a.status) for a in fed.run_once()] == [("fd-bad", 201)]
+
+
+@requires_postgres
+def test_a_lane_that_is_not_fed_is_never_fed(api: Api) -> None:
+    entry(api, "fd-alone", 1.0)
+    assert make(api, "version = 1\nlanes = []\n").run_once() == []
+    assert states(api, "fd-alone") == {"fd-alone": "open"}
+
+
+def test_the_feeder_file_is_read_whole() -> None:
+    lanes = {LANE.name: LANE}
+    assert [f.lane.name for f in feeder.load_fed(FILE, lanes)] == [LANE.name]
+    for bad in (
+        "version = 2\nlanes = []\n",
+        FILE.replace('lane = "example"', 'lane = "nowhere"'),
+        FILE + FILE.split("\n", 1)[1],  # the same lane twice
+        FILE.replace('on-behalf-of = "feeder-human"\n', ""),
+        FILE + 'extra = "x"\n',
+    ):
+        with pytest.raises(ValueError):
+            feeder.load_fed(bad, lanes)
+
+
+def test_build_names_what_is_missing() -> None:
+    with pytest.raises(ValueError, match="SORTYARD_FEEDER_CONFIG"):
+        feeder.build({})
