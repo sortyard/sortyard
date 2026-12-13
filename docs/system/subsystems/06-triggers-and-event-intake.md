@@ -103,6 +103,7 @@ All are polls. The kernel service starts its loops in [`serve`](../../../src/sor
 | withdrawn | `sortyard-kernel` | withdrawn items | closes their open pull request ([`PullCloser`](../../../src/sortyard/lane/withdrawn.py#L105)) |
 | job-logs, traces | `sortyard-kernel` | Job pods, trace rows | kept logs, spans ([infrastructure](14-infrastructure-integrations.md)) |
 | red-main | `sortyard-red-main` | default-branch workflow runs | `admitItem`, `requestItemChange` |
+| feeder | `sortyard-feeder` | a fed lane with a free slot (I127) | `admitBacklogEntry` |
 
 The red-main pass interval is `SORTYARD_RED_MAIN_INTERVAL_SECONDS`, default 60 in code
 ([`build`](../../../src/sortyard/services/red_main.py#L643)) and chart ([`redMain.intervalSeconds`](../../../charts/sortyard/values.yaml#L353)). The estate's value (operations says every 30 s) is **Not verified** here.

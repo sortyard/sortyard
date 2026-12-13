@@ -25,7 +25,7 @@ from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, manifest
 from sortyard.secrets.kubernetes import KubernetesCredentialStore, namespace_of
 from sortyard.secrets.slots import secret_names
-from sortyard.services import kernel, red_main
+from sortyard.services import feeder, kernel, red_main
 from sortyard.services.api import load_lanes
 from tests import pg
 from tests.chart_mounts import as_started, container_of, named
@@ -1194,6 +1194,89 @@ def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_decl
     }
     for message, over in refused.items():
         assert message in render_fails(*red_main_values(tmp_path, **over)), message
+
+
+FED: dict[str, Any] = {
+    "lane": "walwarden",
+    "project": "proj-app",
+    "roleBinding": "rb-feeder",
+    "onBehalfOf": "feeder-human",
+}
+FEEDER: dict[str, Any] = {"enabled": True, "workspace": "ws-estate", "lanes": [FED]}
+
+
+def feeder_values(tmp_path: pathlib.Path, **over: Any) -> tuple[str, ...]:
+    """A render with the kernel and the feeder on, `over` laid on feeder."""
+    args = kernel_values(tmp_path)
+    values = yaml.safe_load(pathlib.Path(args[-1]).read_text())
+    values["feeder"] = merged(FEEDER, over)
+    path = tmp_path / f"feeder-{len(list(tmp_path.glob('feeder-*')))}.yaml"
+    path.write_text(yaml.safe_dump(values))
+    return (*args[:-1], str(path))
+
+
+def test_feeder_enabled_renders_the_feeder_and_nothing_else_new(tmp_path: pathlib.Path) -> None:
+    """feeder.enabled renders the feeder's Deployment and its file, and changes nothing else;
+    the service starts on what the Deployment gives it. Off (the default), nothing of it."""
+    docs = render(*feeder_values(tmp_path))
+    on, kernel_only = keyed(docs), keyed(render(*kernel_values(tmp_path)))
+    assert set(on) - set(kernel_only) == {
+        ("Deployment", "sy-sortyard-feeder"),
+        ("ConfigMap", "sy-sortyard-feeder"),
+    }
+    assert all(on[key] == kernel_only[key] for key in kernel_only)
+    deploy = on[("Deployment", "sy-sortyard-feeder")]
+    assert deploy["spec"]["replicas"] == 1 and deploy["spec"]["strategy"] == {"type": "Recreate"}
+    pod = deploy["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False and "serviceAccountName" not in pod
+    assert pod["enableServiceLinks"] is False
+    made = container_of(deploy, "feeder")
+    assert made["command"] == ["sortyard-feeder"]
+    assert made["image"] == container_of(on[("Deployment", "sy-sortyard-api")], "api")["image"]
+    assert made["securityContext"]["readOnlyRootFilesystem"] is True
+    env = env_of(made)
+    api = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    for name in (n for n in api if n.startswith("SORTYARD_DATABASE_")):
+        assert env[name] == api[name], name
+    secrets = {"sy-sortyard-postgres": {"password": "a-database-password"}}
+    started = as_started(docs, deploy, "feeder", tmp_path, secrets)
+    assert set(feeder.REQUIRED) <= set(started)
+    built, interval = feeder.build({**started, "SORTYARD_API_PORT": "tcp://10.0.100.229:8080"})
+    assert interval == 60
+    (fed,) = built.fed
+    assert (fed.lane.name, fed.project, fed.role_binding, fed.on_behalf_of) == (
+        "walwarden",
+        "proj-app",
+        "rb-feeder",
+        "feeder-human",
+    )
+    assert fed.take_filed is False
+    taking = render(*feeder_values(tmp_path, lanes=[{**FED, "takeFiled": True}]))
+    (config,) = [
+        d
+        for d in taking
+        if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "sy-sortyard-feeder"
+    ]
+    assert "take-filed = true" in config["data"]["feeder.toml"]
+    assert not [d for d in render(*kernel_values(tmp_path)) if "feeder" in d["metadata"]["name"]]
+
+
+def test_feeder_needs_the_kernel_a_workspace_and_lanes_the_kernel_declares(
+    tmp_path: pathlib.Path,
+) -> None:
+    assert "requires kernel.enabled=true" in render_fails(
+        *RELEASE, *ENGINE, "--set", "feeder.enabled=true", "--set", "feeder.workspace=ws"
+    )
+    refused: dict[str, dict[str, Any]] = {
+        "feeder.workspace is required": {"workspace": ""},
+        "feeder.lanes is required": {"lanes": []},
+        'lane "nowhere" is not one of kernel.lanes': {"lanes": [{**FED, "lane": "nowhere"}]},
+        "feeder.lanes[].roleBinding is required": {"lanes": [{**FED, "roleBinding": ""}]},
+        "feeder.lanes[].onBehalfOf is required": {"lanes": [{**FED, "onBehalfOf": ""}]},
+        'lane "walwarden" is listed twice': {"lanes": [FED, {**FED, "project": "other"}]},
+    }
+    for message, over in refused.items():
+        assert message in render_fails(*feeder_values(tmp_path, **over)), message
 
 
 APPS_DIR = "/var/run/sortyard/github-apps/"
