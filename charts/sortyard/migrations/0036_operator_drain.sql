@@ -1,4 +1,4 @@
--- 0035: the operator drain (sy-operator-drain). An operator stops the kernel dispatching worker
+-- 0036: the operator drain (sy-operator-drain). An operator stops the kernel dispatching worker
 -- Jobs in a workspace, with a reason, to reach a quiet window (an install); resume is a separate,
 -- explicit call. Starting and resuming are written to the audit log by the API.
 --

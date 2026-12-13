@@ -400,6 +400,27 @@ helm upgrade sortyard charts/sortyard --reuse-values --set redMain.enabled=true 
 kubectl logs -f deployment/sortyard-red-main
 ```
 
+### Feeder
+
+`sortyard-feeder` keeps a lane busy without anyone there (owner intent I127). For each lane
+listed in `feeder.lanes` it counts the lane's items that have not ended and, while that is under
+the lane's `slots`, admits the project's next ready open backlog entry whose spec says `runner: platform` through the API
+(`admitBacklogEntry`): rank order, every entry it waits on merged first. A refused admission is
+kept in `sortyard.backlog_admit_refusal` with the API's reasons, and the entry is tried again
+only once it changes (or after six hours). An entry a filer created (a principal whose
+binding has the role filer) is not taken unless the lane says `takeFiled: true`: a filer may
+file work but not start it. A lane not listed is never fed.
+
+It acts as an operator of the lane's project, as the red-main observer does: a role binding
+scoped to that project, and `onBehalfOf`, the accountable human its tokens name.
+
+```sh
+helm upgrade sortyard charts/sortyard --reuse-values --set feeder.enabled=true \
+  --set feeder.workspace=<workspace> \
+  --set-json 'feeder.lanes=[{"lane":"<lane>","project":"<project>","roleBinding":"<binding>","onBehalfOf":"<human>"}]'
+kubectl logs -f deployment/sortyard-feeder
+```
+
 ### Worker image
 
 A worker Job runs three containers of the lane's worker image (`sortyard-worker clone`,

@@ -45,7 +45,8 @@ FIRST = ["installation", "workspace"]
 # pull request a withdrawn item left open, closed with the reason (migration 0028), and model
 # credentials, their settings per stage and item, and run bindings (migration 0029), and each
 # credential slot's write revision and value pointer, and the values written (migration
-# 0032).
+# 0032), and why the feeder is not admitting a backlog entry (migration 0035),
+# and the operator drain (migration 0036).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -86,6 +87,7 @@ INFRASTRUCTURE = {
     "model_credential",
     "credential_setting",
     "run_binding",
+    "backlog_admit_refusal",
     "drain",
 }
 

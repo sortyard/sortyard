@@ -1,7 +1,7 @@
 """The operator drain (sy-operator-drain): no new worker Job in a workspace until resume.
 
 An operator starts a drain through the API with a reason (startDrain), which writes the
-workspace's row of `sortyard.drain` (migration 0035) and an audit entry; resume (resumeDrain),
+workspace's row of `sortyard.drain` (migration 0036) and an audit entry; resume (resumeDrain),
 also with a reason, deletes the row and writes another. Nothing else ends it: the row outlives a
 kernel or API restart and an install, and has no time limit.
 
@@ -57,7 +57,7 @@ _IN_FORCE = "SELECT 1 FROM sortyard.drain WHERE workspace_id = %s"
 LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
 _SHARED = "SELECT pg_advisory_xact_lock_shared(hashtext(%s))"
 _READY = "SELECT to_regclass('sortyard.drain') IS NOT NULL"
-#: A run's deadline moved on by the time its stay was held (`extend`; migration 0035).
+#: A run's deadline moved on by the time its stay was held (`extend`; migration 0036).
 _MOVED = "SELECT sortyard.drain_moved_deadline(%s, %s, %s, %s)"
 #: The key of an owner's call that says its stay was held by a drain (its deadline moved on).
 MOVED = "drained_seconds"
