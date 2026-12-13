@@ -30,6 +30,7 @@ from sortyard.lane.jobs import BRIEF_KEY
 from tests.api_harness import WS, Api, running_api
 from tests.pg import Database, requires_postgres
 from tests.runtime_harness import Service, World, world
+from tests.worker_harness import DIGEST
 
 REASON = "a worker pin installs in a quiet window"
 PASSES = 6  # passes of the observer that would dispatch a held stage, were it not held
@@ -93,6 +94,16 @@ def _state(w: World, item: str = "ITEM-1") -> str | None:
 def _admit(w: World, item: str = "ITEM-1") -> None:
     reply = w.admit(item, needs=["secret:MODEL_API_KEY"])
     assert reply.status == 201, reply.body
+
+
+def _log_drained(w: World, item: str = "ITEM-1") -> set[str]:
+    """The Jobs of the item the log collector read to their end, after auditing them."""
+    with w.connect() as conn:
+        rows = conn.execute(
+            "SELECT drained FROM sortyard.job_log WHERE workspace_id = %s AND item_id = %s",
+            (WS, item),
+        ).fetchall()
+    return {str(job) for (drained,) in rows for job in drained}
 
 
 def _no_failure(path: list[str]) -> None:
@@ -172,15 +183,23 @@ def test_case_2_the_drain_read_is_quiet_only_once_no_job_is_active_or_collecting
                 drain = _drain(w)
                 assert drain["quiet"] is False, drain
                 assert {"job": build, "item": "ITEM-1", "state": "active"} in drain["jobs"]
-                # The build ends: until the kernel has looked again, taken its outcome and kept
-                # its log to its end, the read still names it.
+                # The build ends: the kernel looks (observer passes, no collector pass yet) and
+                # names it collecting, still not quiet. The look reads only: it marks nothing
+                # of the Job collected (its log is not drained by it), so the collector still
+                # audits its final results and reads its log to its end (R4).
                 w.held.discard("ITEM-1:build")
-                await w.turn()
+                until = time.monotonic() + 120
+                while not any(j["state"] == "collecting" for j in _drain(w)["jobs"]):
+                    assert time.monotonic() < until, _drain(w)
+                    await w.turn()
+                    await service.run_pass()
                 drain = _drain(w)
                 assert drain["quiet"] is False, drain
-                assert [j["job"] for j in drain["jobs"]] == [build], drain
+                assert drain["jobs"] == [{"job": build, "item": "ITEM-1", "state": "collecting"}]
+                assert build not in _log_drained(w), "the drain's look marked the Job collected"
                 await _turns(w, service, lambda: _drain(w)["quiet"] is True, "a quiet workspace")
                 assert _drain(w)["jobs"] == []
+                assert build in _log_drained(w)  # audited and read to its end, then quiet
             finally:
                 await service.kill()
 
@@ -306,6 +325,25 @@ def test_case_4_resume_dispatches_waiting_items_in_order_and_only_resume_ends_it
     asyncio.run(scenario())
 
 
+NEW_DIGEST = "sha256:" + "d4" * 32
+
+
+def _new_release(w: World, tmp_path: pathlib.Path) -> None:
+    """A worker pin install: the lane's images pinned to a new digest (the worker image is the
+    CI image), and the install's migration Job run on the database. The kernel started after it
+    runs the new release."""
+    lane = tmp_path / "lanes" / "walwarden.toml"
+    text = lane.read_text()
+    assert text.count(DIGEST) == 2, text
+    lane.write_text(text.replace(DIGEST, NEW_DIGEST))
+    _install(w)
+
+
+def _images(w: World, name: str) -> set[str]:
+    pod = w.cluster.get("job", name)["spec"]["template"]["spec"]
+    return {c["image"] for c in [*pod.get("initContainers", []), *pod["containers"]]}
+
+
 @requires_postgres
 def test_case_5_a_drain_outlives_a_kernel_restart_and_an_install(
     tmp_path: pathlib.Path,
@@ -318,10 +356,11 @@ def test_case_5_a_drain_outlives_a_kernel_restart_and_an_install(
         async with world(tmp_path, adopted=None) as w:
             service = Service(w)
             try:
-                await _held_review(w, service)
+                build = await _held_review(w, service)
+                assert any(DIGEST in image for image in _images(w, build))
                 made = set(w.cluster.names("job"))
                 await service.kill()
-                _install(w)
+                _new_release(w, tmp_path)
                 service = Service(w)  # the new release's kernel
                 await _passes(w, service)
                 drain = _drain(w)
@@ -330,6 +369,10 @@ def test_case_5_a_drain_outlives_a_kernel_restart_and_an_install(
                 assert _state(w) == "reviewing"
                 assert _resume(w).status == 200
                 await _turns(w, service, lambda: bool(_jobs_of(w, "review")), "the review Job")
+                # The Job made after resume is the new release's: its pinned worker image.
+                (review,) = _jobs_of(w, "review")
+                images = _images(w, review)
+                assert any(NEW_DIGEST in image for image in images), images
             finally:
                 await service.kill()
             _no_failure(w.path("ITEM-1"))
@@ -380,6 +423,14 @@ def _audit(api: Api) -> list[dict[str, Any]]:
     return [dict(row[0]) for row in rows]
 
 
+def _validate_audit(entry: dict[str, Any]) -> None:
+    """The entry's action is one the audit contract names (spec/audit-log.schema.json)."""
+    schema = json.loads(
+        (pathlib.Path(__file__).parent.parent / "spec/audit-log.schema.json").read_text()
+    )
+    assert entry["action"] in schema["properties"]["action"]["enum"], entry
+
+
 def _without_drain_rules_for(role: str) -> str:
     rules = [
         r
@@ -411,14 +462,18 @@ def test_case_6_start_and_resume_are_audited_and_refused_without_reason_or_grant
     assert started.status == 201, started.body
     again = api.ws("POST", "/drain", "operator", {"reason": REASON})
     assert again.status == 409, again.body
-    resumed = api.ws("POST", "/drain/resume", "operator", {"reason": "the install is done"})
+    # Resumed by another principal than the one that started it: each entry names its own.
+    resumed = api.ws("POST", "/drain/resume", "admin", {"reason": "the install is done"})
     assert resumed.status == 200, resumed.body
     (start, resume) = _audit(api)
-    assert start["action"] == "start" and resume["action"] == "resume"
     assert start["reason"] == REASON and resume["reason"] == "the install is done"
+    assert start["action"] == "create" and resume["action"] == "delete"  # the audit contract's
     for entry in (start, resume):
         assert entry["ts"] and entry["object"] == {"kind": "drain", "id": WS}
-        assert json.dumps(entry).count("operator") >= 1, entry  # who: the operator's actor
+        _validate_audit(entry)
+    # Who: each entry's own actor, the principal that made the call.
+    assert start["actor"]["id"] == "op-operator", start
+    assert resume["actor"]["id"] == "op-admin", resume
 
     # A policy that does not grant an operator the drain: refused, naming the policy and role.
     adopted = api.ws(

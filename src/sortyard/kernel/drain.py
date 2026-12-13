@@ -27,7 +27,8 @@ on the drain's row for the API's read (getDrain).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
 from typing import Any
 
@@ -44,12 +45,67 @@ RESUME_SIGNAL = "sortyard.item.resume"
 LOOK_AGAIN = timedelta(seconds=30)
 
 _IN_FORCE = "SELECT 1 FROM sortyard.drain WHERE workspace_id = %s"
+#: The lock startDrain takes (exclusive, for its transaction) and every Job creation in the
+#: workspace takes shared around its read of the drain and its create (`gate`): a start that has
+#: returned is a dispatch boundary, no create that read "not drained" can land after it.
+LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+_SHARED = "SELECT pg_advisory_xact_lock_shared(hashtext(%s))"
+_READY = "SELECT to_regclass('sortyard.drain') IS NOT NULL"
+#: A run's deadline moved on by the time its stay was held (`extend`; migration 0035).
+_MOVED = "SELECT sortyard.drain_moved_deadline(%s, %s, %s, %s)"
+#: The key of an owner's call that says its stay was held by a drain (its deadline moved on).
+MOVED = "drained_seconds"
 _ALL = "SELECT workspace_id, started_at FROM sortyard.drain"
 _ITEMS = "SELECT id FROM sortyard.item WHERE workspace_id = %s ORDER BY id"
 _LOOKED = (
     "UPDATE sortyard.drain SET quiet = %s, jobs = %s, checked_at = now()"
     " WHERE workspace_id = %s AND started_at = %s"
 )
+
+
+def lock_key(tenant: str) -> str:
+    return f"drain:{tenant}"
+
+
+class Drained(Exception):
+    """A drain is in force in the workspace: no new worker Job is made there."""
+
+    def __init__(self, tenant: str) -> None:
+        super().__init__(f"an operator drain is in force in {tenant}: no new worker Job")
+        self.tenant = tenant
+
+
+#: Held around a worker Job's creation in a workspace (tenant): raises `Drained` when a drain
+#: is in force there, else holds the drain's lock shared until the block (the create) is done.
+Gate = Callable[[str], AbstractContextManager[None]]
+
+
+def gate(connect: Callable[[], Any]) -> Gate:
+    """The `Gate` of the database `connect` opens: the read of the drain and the create it
+    guards are one step against startDrain, which takes the same lock exclusively before it
+    writes the drain. A database without the table (before its migration) has no drain."""
+
+    @contextmanager
+    def creating(tenant: str) -> Iterator[None]:
+        with connect() as conn:
+            if conn.execute(_READY).fetchone()[0]:
+                conn.execute(_SHARED, (lock_key(tenant),))
+                if conn.execute(_IN_FORCE, (tenant,)).fetchone() is not None:
+                    raise Drained(tenant)
+            yield  # the lock is held until this transaction ends, after the create
+
+    return creating
+
+
+def extend(connect: Callable[[], Any], call: Mapping[str, Any]) -> None:
+    """Save a held stay's moved deadline on its open run (the runs API and the observer read
+    it there), when the workflow's call says the stay was held (`MOVED`)."""
+    if not call.get(MOVED) or not call.get("deadline") or call.get("dispatch") is None:
+        return
+    with connect() as conn:
+        conn.execute(
+            _MOVED, (call["tenant"], call["item"], int(call["dispatch"]), call["deadline"])
+        )
 
 
 def held() -> dict[str, Any]:
@@ -81,7 +137,10 @@ def holding(owner: Callable[[Any], Any], drained: Callable[[str], bool]) -> Call
     def held_owner(call: Mapping[str, Any]) -> Any:
         if drained(str(call["tenant"])):
             return held()
-        return owner(call)
+        try:
+            return owner(call)
+        except Drained:  # a drain started since the read: the Job it would make is refused
+            return held()
 
     return held_owner
 

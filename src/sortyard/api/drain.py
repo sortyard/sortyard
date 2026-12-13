@@ -109,7 +109,9 @@ def get_drain(req: Request) -> Reply:
 def start_drain(req: Request) -> Reply:
     reason = _reason(req)
     _granted(req, START)
-    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"drain:{req.workspace_id}",))
+    # Taken exclusively until commit: a Job creation that read no drain (`drain.gate`, shared)
+    # has landed before this goes on, and one after it reads the drain.
+    req.conn.execute(drain.LOCK, (drain.lock_key(req.workspace_id),))
     before = _read(req)
     if before["drained"]:
         raise conflict(
@@ -123,8 +125,9 @@ def start_drain(req: Request) -> Reply:
         (req.workspace_id, Jsonb(by), reason),
     )
     after = _read(req)
+    # The drain is created and, on resume, deleted: the audit contract's actions for it.
     _audit(
-        req, "start", None, {k: after[k] for k in ("started_at", "started_by", "reason")}, reason
+        req, "create", None, {k: after[k] for k in ("started_at", "started_by", "reason")}, reason
     )
     return Reply(201, after)
 
@@ -133,13 +136,15 @@ def start_drain(req: Request) -> Reply:
 def resume_drain(req: Request) -> Reply:
     reason = _reason(req)
     _granted(req, RESUME)
-    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"drain:{req.workspace_id}",))
+    # Taken exclusively until commit: a Job creation that read no drain (`drain.gate`, shared)
+    # has landed before this goes on, and one after it reads the drain.
+    req.conn.execute(drain.LOCK, (drain.lock_key(req.workspace_id),))
     before = _read(req)
     if not before["drained"]:
         raise conflict("no drain is in force in the workspace", "not_drained")
     req.conn.execute("DELETE FROM sortyard.drain WHERE workspace_id = %s", (req.workspace_id,))
     kept = {k: before[k] for k in ("started_at", "started_by", "reason")}
-    _audit(req, "resume", kept, None, reason)
+    _audit(req, "delete", kept, None, reason)
     items = [str(r[0]) for r in req.conn.execute(_OPEN_ITEMS, (req.workspace_id,)).fetchall()]
     signal_item, workspace = req.signal_item, req.workspace_id
 

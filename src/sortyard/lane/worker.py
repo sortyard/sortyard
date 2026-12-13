@@ -75,7 +75,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -1675,13 +1675,15 @@ class Launcher:
         full_log: FullLog | None = None,
         drained: Callable[..., bool] | None = None,
         collected: Collected | None = None,
-        paused: Callable[[str], bool] | None = None,
+        gate: drain.Gate | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        # Whether an operator drain is in force in the workspace (sortyard.kernel.drain): no new
-        # Job is made while it is; the dispatch is answered held, and its stay waits. None: no
-        # drain is read (no kernel behind the launcher).
-        self._paused = paused
+        # Held around every Job this launcher makes (sortyard.kernel.drain): it refuses the
+        # create while an operator drain is in force in the workspace, and holds the drain's
+        # lock shared until the create is done, so no Job lands after a drain's start returned.
+        # A refused dispatch is answered held, and its stay waits. None: no drain is read (no
+        # kernel behind the launcher).
+        self._gate = gate
         # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
         # that credential and no other, or is not made (SY-DEC-028 (3)). None: no run is bound,
         # and a Job runs on the pool's choice.
@@ -1849,7 +1851,7 @@ class Launcher:
         # hold a live token outside that sweep. The workflow has moved on: no outcome is read.
         if self._closed(tenant, item, dispatch):
             return None
-        if self._paused is not None and self._paused(tenant) and not self._jobs.get(name):
+        if not self._may_create(tenant, name):
             # An operator drain is in force: no new Job. The stay waits, held, until resume; a
             # Job this dispatch made already runs on, and is observed and collected as usual.
             return drain.held()
@@ -1880,9 +1882,28 @@ class Launcher:
             # capacity failover deletes the brief's secret before it reads anything back,
             # so the history a fix has already seen travels with the choice or not at all.
             chosen = {**chosen, "history": list(call["history"])}
-        self._start(call, name, chosen, work, mint)
+        try:
+            self._start(call, name, chosen, work, mint)
+        except drain.Drained:  # a drain started since the look above: held all the same
+            return drain.held()
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
+
+    def _creating(self, tenant: str, name: str) -> AbstractContextManager[None]:
+        """Held around the create of the Job `name` (`drain.Gate`): raises `drain.Drained` while
+        a drain is in force in the workspace, unless the Job is there already (made before)."""
+        if self._gate is None or self._jobs.get(name):
+            return nullcontext()
+        return self._gate(tenant)
+
+    def _may_create(self, tenant: str, name: str) -> bool:
+        """Whether the Job `name` may be made now (no drain in force, or it is there), read
+        before any work towards it; its create is checked again under the gate (`_start`)."""
+        try:
+            with self._creating(tenant, name):
+                return True
+        except drain.Drained:
+            return False
 
     def _on_run(
         self, tenant: str, item: str, state: str, dispatch: int, name: str
@@ -2020,13 +2041,14 @@ class Launcher:
                 }
             return json.dumps(given)
 
-        self._jobs.launch(
-            job,
-            brief=text,
-            token=mint,
-            stamp=str(int(self._clock())),
-            credential=self._credential_files,
-        )
+        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
+            self._jobs.launch(
+                job,
+                brief=text,
+                token=mint,
+                stamp=str(int(self._clock())),
+                credential=self._credential_files,
+            )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
@@ -2512,15 +2534,18 @@ class Launcher:
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         if self._closed(tenant, item, int(stay["dispatch"])):
             return None  # a closed stay's dispatch makes no Job (and mints no token)
-        if self._paused is not None and self._paused(tenant):
-            # An operator drain: no new Job, not even in place on another credential. The item
-            # waits on model capacity, as when no other credential is usable.
-            return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
+        replacement = f"{first}-f{handed + 1}"
+        if not self._may_create(tenant, replacement):
+            # An operator drain: no new Job, not even in place on another credential. The
+            # replacement is held in this stage, its stay open with no outcome: a look after
+            # resume makes it (this Job still reads as out of capacity then).
+            return None
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}
         if "history" in kept:
             call["history"] = kept["history"]  # the rounds the first Job's brief carried
-        self._start(call, f"{first}-f{handed + 1}", {**kept, "credential": nxt}, work, mint)
+        with suppress(drain.Drained):  # a drain started since: held as above
+            self._start(call, replacement, {**kept, "credential": nxt}, work, mint)
         return None
 
 
@@ -2623,6 +2648,7 @@ def probes(
     get: Callable[[str, float], int] = _http_status,
     timeout: float = 5.0,
     choose: Callable[[str], Mapping[str, Any] | None] | None = None,
+    gate: drain.Gate | None = None,
 ) -> dict[str, Probe]:
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
@@ -2664,7 +2690,9 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    in_worker = WorkerProbe(jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None))
+    in_worker = WorkerProbe(
+        jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None), gate=gate
+    )
     return {
         SECRET: ForTenant(secret),
         SERVICE: service,
@@ -2788,11 +2816,15 @@ class WorkerProbe:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         fetch: Callable[[str], Mapping[str, bytes]] | None = None,
+        gate: drain.Gate | None = None,
     ) -> None:
         self._jobs, self._config, self._choose = jobs, config, choose
         # Reads the value a stored credential was chosen on, copied into the probe's own
         # Secret at launch (`chosen_value`).
         self._fetch = fetch
+        # Held around the probe Job's create (sortyard.kernel.drain): `drain.Drained` while a
+        # drain is in force in the item's workspace, raised to the planner's owner (held).
+        self._gate = gate
         self._wait, self._interval, self._sleep, self._clock = wait, interval, sleep, clock
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
@@ -2827,14 +2859,20 @@ class WorkerProbe:
         def failed(why: str) -> dict[Need, ProbeResult]:
             return {need: ProbeResult(False, why) for need in needs}
 
+        gated = (
+            self._gate(tenant)
+            if self._gate is not None and tenant and not self._jobs.get(name)
+            else nullcontext()
+        )
         try:
-            self._jobs.launch(
-                job,
-                brief=json.dumps(made),
-                token=lambda: "",
-                stamp=datetime.now(UTC).isoformat(),
-                credential=lambda held: chosen_value(self._fetch, held),
-            )
+            with gated:  # raises drain.Drained: no probe Job while a drain is in force
+                self._jobs.launch(
+                    job,
+                    brief=json.dumps(made),
+                    token=lambda: "",
+                    stamp=datetime.now(UTC).isoformat(),
+                    credential=lambda held: chosen_value(self._fetch, held),
+                )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")
         until = self._clock() + self._wait

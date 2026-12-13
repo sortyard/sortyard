@@ -275,6 +275,10 @@ def build(
     items, gaps = Items(connect), PgGapRegistry(connect)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
+    # Held around every worker Job's create (the launcher's and the planner's probes): refused
+    # while a drain is in force, and serialized with startDrain, so a start that returned is
+    # the dispatch boundary.
+    gate = drain.gate(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
         return lanes[spec.lane]  # the lane file: a dependency set's only source (audit S2)
@@ -322,7 +326,7 @@ def build(
             tenant, item, dispatch, job, status
         ),
         collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
-        paused=paused,
+        gate=gate,
     )
     merged = merged_states(table)
 
@@ -342,7 +346,11 @@ def build(
         probes={
             REPOSITORY: RepositoryProbe(github),
             **worker_probes(
-                jobs, config, credentials, choose=lambda tenant: launcher.choice(tenant, BUILD)
+                jobs,
+                config,
+                credentials,
+                choose=lambda tenant: launcher.choice(tenant, BUILD),
+                gate=gate,
             ),
             **probes,
         },
@@ -422,7 +430,10 @@ def build(
         if detail.get("need") != DEPENDENCY:
             if paused(str(stay["tenant"])):  # its probes are Jobs: none while drained
                 return drain.held() if dispatched else None
-            return preflight.wait(stay if dispatched else {**stay, "action": None})
+            try:
+                return preflight.wait(stay if dispatched else {**stay, "action": None})
+            except drain.Drained:  # a drain started since the read: its probe Job not made
+                return drain.held() if dispatched else None
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
     def collecting(look: Look) -> Look:
@@ -472,6 +483,19 @@ def build(
         MERGE_OWNER: looks[MERGE_OWNER],
         PERSON_OWNER: lambda call: None,
     }
+
+    def moving(owner: Owner) -> Owner:
+        """`owner`, its call's deadline saved on the stay's run first when the stay was held by
+        a drain (`drain.extend`): what the runs API shows and the observer reads is the moved
+        deadline of the dispatch the owner makes."""
+
+        def moved(call: Payload) -> Any:
+            drain.extend(connect, call)
+            return owner(call)
+
+        return moved
+
+    owners = {name: moving(owner) for name, owner in owners.items()}
     ledger = Ledger(connect)
 
     def bound(tenant: str, item: str, transition: Payload) -> Payload:
@@ -739,7 +763,8 @@ def build(
 
     def job_state(tenant: str, item: str, name: str) -> str | None:
         """A Job of the item as a drain's look reads it: active (not ended), collecting (ended,
-        and its outcome not taken yet, or its log not read to its end), or None (done, gone)."""
+        and its outcome not taken yet, or not yet audited and its log read to its end by the
+        collector), or None (done, gone). It reads only: it collects nothing."""
         status = jobs.status(name)
         if status is None:
             return None
@@ -750,8 +775,11 @@ def build(
         dispatch = int(number) if number.isdigit() else None
         if dispatch is not None and items.stay_open(tenant, item, dispatch):
             return "collecting"
-        if collector is not None and not log_drained(
-            tenant, item, dispatch, name, jobs.results(name)
+        # Collected only on the evidence the collector (or a sweep) writes once the Job's final
+        # push, report and use were audited and its log read to its end (`drained` on its kept
+        # log): read, never written, here, so this look takes no part in collection (R4).
+        if collector is not None and (
+            dispatch is None or name not in JobLogs(connect).state(tenant, item, dispatch).drained
         ):
             return "collecting"
         return None
