@@ -150,6 +150,9 @@ def test_case_3_no_local_checks_renders_todays_briefs_byte_for_byte() -> None:
         '[["ruff"]]',
         "true",
         '{ cmd = "ruff check ." }',
+        '["ruff check .\\nmypy src"]',
+        '["ruff check .\\r"]',
+        '["ruff check .\\u0000"]',
     ],
 )
 def test_case_4_malformed_local_checks_is_refused_at_lane_load(value: str) -> None:
@@ -157,3 +160,39 @@ def test_case_4_malformed_local_checks_is_refused_at_lane_load(value: str) -> No
         load(lane_text(f"local-checks = {value}"))
     assert refused.value.rule == "malformed-file"
     assert "local-checks" in str(refused.value)
+
+
+def _spans(line: str) -> list[str]:
+    """The Markdown code spans in `line`, read back as a reader does (CommonMark)."""
+    import re
+
+    found = []
+    for match in re.finditer(r"(`+)(.+?)(?<!`)\1(?!`)", line):
+        inner = match.group(2)
+        if inner[:1] == inner[-1:] == " " and inner.strip(" "):
+            inner = inner[1:-1]
+        found.append(inner)
+    return found
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'test "x " = x\\ ',
+        "  ruff check .",
+        "echo `date` && test -n ``",
+        "`which ruff` check .",
+        " echo a ",
+        "ruff\tcheck .",
+    ],
+)
+def test_case_1_2_each_command_reaches_both_briefs_exactly_as_declared(command: str) -> None:
+    from sortyard.kernel.capabilities import _quoted
+
+    text = lane_text(f'local-checks = [{_quoted(command)}, "mypy src tests"]')
+    assert load(text).repositories["walwarden/app"].local_checks == (command, "mypy src tests")
+    for brief in briefs(text):
+        listed = next(line for line in brief.splitlines() if "local checks" in line)
+        done = next(line for line in brief.splitlines() if line.startswith("Done means"))
+        assert _spans(listed)[-2:] == [command, "mypy src tests"]
+        assert command in _spans(done)

@@ -212,6 +212,17 @@ PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
 PROOF_KINDS = ("tests", "system")
 
 
+def _local_check(command: object) -> bool:
+    """A local check is kept exactly as declared, so the brief hands the agent the command the
+    lane names: it must be non-blank and one line (no control character but a tab), because the
+    brief carries it inline and a line break or NUL could not reach the agent unchanged."""
+    return (
+        isinstance(command, str)
+        and bool(command.strip())
+        and not any((ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F for c in command)
+    )
+
+
 def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
     """One `[[repositories]]` entry of a lane file (or a dependency set) as a `Repository`."""
     workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
@@ -238,14 +249,15 @@ def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
         proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
     local = entry.get("local-checks", [])
     given = local if isinstance(local, list) else [None]
-    if not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in given):
-        raise _fail("malformed-file", lane, f"{where}: local-checks is a list of commands")
+    if not all(_local_check(c) for c in given):
+        why = "local-checks is a list of commands, each one non-blank line"
+        raise _fail("malformed-file", lane, f"{where}: {why}")
     return Repository(
         entry["name"],
         workflow_files,
         None if checks is None else tuple(checks),
         proof,
-        tuple(c.strip() for c in local),
+        tuple(local),
     )
 
 

@@ -285,8 +285,20 @@ STOP_WHEN_DONE = {
 _ACCEPTANCE_PASS = "the spec's acceptance tests pass"
 
 
+def code_span(command: str) -> str:
+    """`command` as a Markdown code span that reads back as exactly `command`: its fence is one
+    backtick longer than the longest run of backticks inside it, and it is padded with a space
+    on each side when it starts or ends with a backtick or both starts and ends with a space
+    (the one space a reader strips from each side)."""
+    runs = [len(run) for run in re.findall(r"`+", command)]
+    fence = "`" * (max(runs, default=0) + 1)
+    pad = command[:1] == "`" or command[-1:] == "`" or (command[:1] == command[-1:] == " ")
+    inner = f" {command} " if pad else command
+    return fence + inner + fence
+
+
 def _quoted_checks(checks: Sequence[str]) -> str:
-    return ", ".join(f"`{check}`" for check in checks)
+    return ", ".join(code_span(check) for check in checks)
 
 
 def local_checks_rule(checks: Sequence[str]) -> str:
