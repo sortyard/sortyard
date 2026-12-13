@@ -1250,6 +1250,14 @@ def test_feeder_enabled_renders_the_feeder_and_nothing_else_new(tmp_path: pathli
         "rb-feeder",
         "feeder-human",
     )
+    assert fed.take_filed is False
+    taking = render(*feeder_values(tmp_path, lanes=[{**FED, "takeFiled": True}]))
+    (config,) = [
+        d
+        for d in taking
+        if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "sy-sortyard-feeder"
+    ]
+    assert "take-filed = true" in config["data"]["feeder.toml"]
     assert not [d for d in render(*kernel_values(tmp_path)) if "feeder" in d["metadata"]["name"]]
 
 
@@ -1265,6 +1273,7 @@ def test_feeder_needs_the_kernel_a_workspace_and_lanes_the_kernel_declares(
         'lane "nowhere" is not one of kernel.lanes': {"lanes": [{**FED, "lane": "nowhere"}]},
         "feeder.lanes[].roleBinding is required": {"lanes": [{**FED, "roleBinding": ""}]},
         "feeder.lanes[].onBehalfOf is required": {"lanes": [{**FED, "onBehalfOf": ""}]},
+        'lane "walwarden" is listed twice': {"lanes": [FED, {**FED, "project": "other"}]},
     }
     for message, over in refused.items():
         assert message in render_fails(*feeder_values(tmp_path, **over)), message

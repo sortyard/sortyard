@@ -8,6 +8,9 @@ the public API (admitBacklogEntry) with the feeder's own break-glass operator to
 - a slot freed by a merge is filled on the next pass, and a blocker's merge readies its entry;
 - a refused entry is recorded with the API's reasons and not tried again until it changes;
 - a lane that is not fed is never fed;
+- an entry a filer created is taken only by a lane that says take-filed;
+- a withdrawn blocker never readies its entry; a refusal stands six hours for an unchanged one;
+- an answer about the feeder's own binding (403) is not kept as the entry's refusal;
 - the admission's audit entry names the feeder's accountable human.
 """
 
@@ -71,6 +74,7 @@ def entry(api: Api, eid: str, rank: float, **fields: Any) -> None:
 
 
 def make(api: Api, text: str = FILE) -> feeder.Feeder:
+    """A feeder on the API's database, from a feeder file."""
     fed = feeder.load_fed(text, {LANE.name: LANE})
 
     def connect() -> psycopg.Connection[Any]:
@@ -162,6 +166,7 @@ def test_the_feeder_file_is_read_whole() -> None:
         FILE + FILE.split("\n", 1)[1],  # the same lane twice
         FILE.replace('on-behalf-of = "feeder-human"\n', ""),
         FILE + 'extra = "x"\n',
+        FILE + 'take-filed = "yes"\n',
     ):
         with pytest.raises(ValueError):
             feeder.load_fed(bad, lanes)
@@ -170,3 +175,53 @@ def test_the_feeder_file_is_read_whole() -> None:
 def test_build_names_what_is_missing() -> None:
     with pytest.raises(ValueError, match="SORTYARD_FEEDER_CONFIG"):
         feeder.build({})
+
+
+@requires_postgres
+def test_an_entry_a_filer_created_is_taken_only_where_the_lane_says_so(api: Api) -> None:
+    body = {
+        "id": "fd-filed",
+        "project_id": "proj-b",
+        "title": "Filed by an outside agent",
+        "spec": SPEC,
+        "lane": LANE.name,
+        "repository": "example/app",
+    }
+    filed = api.ws("POST", "/backlog", "filer", body)
+    assert filed.status == 201, filed.body
+    assert make(api).run_once() == [], "a filer may file work, not start it"
+    assert states(api, "fd-filed") == {"fd-filed": "open"}
+    taking = make(api, FILE + "take-filed = true\n")
+    assert [(a.entry, a.status) for a in taking.run_once()] == [("fd-filed", 201)]
+
+
+@requires_postgres
+def test_a_withdrawn_blocker_never_readies_and_a_refusal_stands_six_hours(api: Api) -> None:
+    entry(api, "fd-gone", 1.0)
+    entry(api, "fd-waits", 2.0, blocked_by=["fd-gone"])
+    entry(api, "fd-bad6", 3.0, repository="example/undeclared")
+    fed = make(api)
+    assert [a.entry for a in fed.run_once()] == ["fd-gone", "fd-bad6"]
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    now = datetime.now(UTC)
+    enter(ledger, "fd-gone", 1, "admitted", now)
+    enter(ledger, "fd-gone", 2, "withdrawn", now)
+    assert fed.run_once() == [], "withdrawn is not merged; the refusal stands"
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.backlog_admit_refusal SET refused_at = now() - interval '7 hours'"
+            " WHERE entry_id = 'fd-bad6'"
+        )
+    assert [(a.entry, a.status) for a in fed.run_once()] == [("fd-bad6", 422)]
+    assert states(api, "fd-waits") == {"fd-waits": "open"}
+
+
+@requires_postgres
+def test_an_answer_about_the_feeders_own_binding_is_not_the_entrys_refusal(api: Api) -> None:
+    entry(api, "fd-viewer", 1.0)
+    viewer = make(api, FILE.replace("rb-operator", "rb-viewer"))
+    assert viewer.run_once() == []
+    with api.db() as conn:
+        kept = conn.execute("SELECT count(*) FROM sortyard.backlog_admit_refusal").fetchone()
+    assert kept == (0,)
+    assert [a.entry for a in make(api).run_once()] == ["fd-viewer"]

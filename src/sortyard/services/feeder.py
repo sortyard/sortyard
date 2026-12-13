@@ -3,9 +3,10 @@
 Owner intent I127: no person has to be there for work to start. A lane listed in the feeder
 file is fed. On each pass, for each fed lane, the feeder counts the lane's items that have not
 ended (`sortyard.item` by `item_spec.lane`, state kind not `terminal`: queued, in work, waiting
-or just admitted). While that count is under the lane's `slots` (its capability file), it
-admits the lane's next ready open backlog entry through the API (`admitBacklogEntry`), so every
-admission check applies and the admission is in the audit log under the lane's operator token.
+or just admitted), in every workspace, as the scheduler counts slots. While that count is
+under the lane's `slots` (its capability file), it admits the lane's next ready open backlog
+entry through the API (`admitBacklogEntry`), so every admission check applies and the
+admission is in the audit log under the lane's operator token.
 A lane not listed is never fed: feeding is off by default.
 
 An entry is ready when:
@@ -13,18 +14,24 @@ An entry is ready when:
 - it is open, in the fed project, and names the fed lane;
 - every entry or item it is blocked by is an item in a merged state (its pinned table's, else
   the shipped table's), so an entry never takes a slot only to wait;
-- it was not refused before as it stands now (below).
+- it was not refused before as it stands now (below);
+- it was not created by a filer (a principal whose binding has the role filer), unless the lane
+  says `take-filed = true`: a filer may file work but not start it, so the feeder does not start
+  it for them unless the deployment chooses so.
 
 Entries are taken in rank order (smaller first), then oldest first.
 
 **A refusal is remembered, not retried every pass.** An admission the API refuses (4xx) is
 recorded in `sortyard.backlog_admit_refusal` with the status, the API's reason and the entry's
-`updated_at` at the time, and the feeder goes on to the next entry. The entry is tried again
-once it changes (any write to it moves `updated_at`: an edit, a rank move) or after
-`RETRY_AFTER` (a refusal can depend on more than the entry: a blocker, a lane file). The table
-is where reports and the console read why an entry is not being picked up. An API that does
-not answer, or answers 5xx, ends that lane's pass without recording anything: the next pass
-tries again.
+`updated_at` at the time, and the feeder goes on to the next entry. Only an answer about the
+entry is kept: a redirect (never followed: the token stays with the API), 5xx, or an answer
+about the feeder's own token or binding (401, 403, 407, 429) ends that lane's pass and keeps
+nothing. The entry is tried again once it changes (any write to it moves `updated_at`: an
+edit, a rank move) or after `RETRY_AFTER` (a refusal can depend on more than the entry: a
+blocker, a lane file). The table is where reports and the console read why an entry is not
+being picked up. An API that does not answer ends that lane's pass the same way. One feeder
+feeds a lane at a time (a session advisory lock per lane), and a lane whose pass fails does
+not stop the others.
 
 Where it sits: like `sortyard-red-main` (SY-DEC-014), outside the counted kernel packages, a
 client of the API. It reads the database for counts and candidates, writes only its refusal
@@ -50,11 +57,13 @@ The feeder file:
   project = "sortyard"             # the project whose backlog entries feed it
   role-binding = "rb-feeder"       # an operator binding to that project
   on-behalf-of = "lead"            # the accountable human its tokens name
+  take-filed = false               # optional: take entries a filer created too
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import pathlib
@@ -62,7 +71,9 @@ import signal
 import sys
 import threading
 import tomllib
+import urllib.error
 import urllib.parse
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -83,16 +94,32 @@ log = logging.getLogger("sortyard.feeder")
 RETRY_AFTER = timedelta(hours=6)
 #: The most entries one lane's pass looks at past its free slots (refusals included).
 LOOK_AHEAD = 20
+#: Answers about the feeder's own token or binding, not the entry: never kept as a refusal.
+LANE_FAILURES = frozenset({401, 403, 407, 429})
 
+# The lane's items that have not ended, in every workspace: a lane's slots are shared by all
+# of them, as the scheduler's are (sortyard.kernel.scheduler). An item waiting on a need or a
+# decision holds its slot until it ends, so it counts.
 _ACTIVE = (
     "SELECT count(*) FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
     "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE i.workspace_id = %(ws)s AND s.lane = %(lane)s"
-    "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+    " WHERE s.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
+)
+# Two feeders (a pod replaced by hand while the old one runs) never feed one lane at once.
+_LOCK = "SELECT pg_try_advisory_lock(hashtext(%s))"
+_UNLOCK = "SELECT pg_advisory_unlock(hashtext(%s))"
+# An entry created through the API by a principal whose binding in the workspace has the role
+# filer (an outside agent that may file work but not start it).
+_FILED = (
+    " AND NOT EXISTS (SELECT 1 FROM sortyard.event AS ev JOIN sortyard.role_binding AS rb"
+    "   ON rb.workspace_id = ev.workspace_id AND rb.role = 'filer'"
+    "  AND rb.doc -> 'principal' = ev.doc -> 'actor'"
+    " WHERE ev.workspace_id = e.workspace_id AND ev.object_kind = 'backlog_entry'"
+    "   AND ev.object_id = e.id AND ev.transition = 'create')"
 )
 
 
-def _ready(pinned: bool) -> str:
+def _ready(pinned: bool, take_filed: bool) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
     spec_join = (
         " LEFT JOIN sortyard.item_spec AS bs"
@@ -107,7 +134,7 @@ def _ready(pinned: bool) -> str:
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
         "   AND e.state = 'open'"
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
-        "        OR r.refused_at < now() - %(retry)s)"
+        "        OR r.refused_at < now() - %(retry)s)" + ("" if take_filed else _FILED) + ""
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
         "                   WHERE NOT EXISTS (SELECT 1 FROM sortyard.item AS b" + spec_join + ""
         "                                     WHERE b.workspace_id = e.workspace_id"
@@ -135,6 +162,9 @@ class Fed:
     project: str
     role_binding: str
     on_behalf_of: str
+    #: Whether entries a filer created are taken too. A filer may file work but not start it,
+    #: so by default the feeder does not start it for them either.
+    take_filed: bool = False
 
 
 def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
@@ -147,16 +177,21 @@ def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
     keys = ("lane", "project", "role-binding", "on-behalf-of")
     fed: list[Fed] = []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != set(keys):
-            raise ValueError(f"a fed lane has exactly the keys {list(keys)}: {entry!r}")
+        if not isinstance(entry, dict) or not set(keys) <= set(entry) <= {*keys, "take-filed"}:
+            raise ValueError(f"a fed lane has the keys {list(keys)} (and take-filed): {entry!r}")
         if not all(isinstance(entry[key], str) and entry[key] for key in keys):
             raise ValueError(f"a fed lane's keys are non-empty strings: {entry!r}")
+        take_filed = entry.get("take-filed", False)
+        if not isinstance(take_filed, bool):
+            raise ValueError(f"take-filed is true or false: {entry!r}")
         lane = lanes.get(entry["lane"])
         if lane is None:
             raise ValueError(f"no lane capability file for lane {entry['lane']!r}")
         if any(f.lane.name == lane.name for f in fed):
             raise ValueError(f"lane {lane.name!r} is fed twice")
-        fed.append(Fed(lane, entry["project"], entry["role-binding"], entry["on-behalf-of"]))
+        fed.append(
+            Fed(lane, entry["project"], entry["role-binding"], entry["on-behalf-of"], take_filed)
+        )
     return fed
 
 
@@ -168,12 +203,44 @@ class Admitted:
     reason: str = ""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is answered as it came: the token is never sent to where it points."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 class BacklogApi(KernelApi):
     """The backlog operation the feeder calls (spec/openapi.json, admitBacklogEntry)."""
 
     def admit_entry(self, entry: str) -> tuple[int, Any]:
-        """201 admitted (200: it was already); anything else as answered."""
-        return self._call("POST", f"/backlog/{urllib.parse.quote(entry, safe='')}/admit", {})
+        """201 admitted (200: it was already); anything else as answered, with the API's whole
+        problem body (its `reasons` included). A redirect is not followed."""
+        request = urllib.request.Request(
+            f"{self._base}/backlog/{urllib.parse.quote(entry, safe='')}/admit",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self._token()}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with _OPENER.open(request, timeout=self._timeout) as reply:
+                return reply.status, json.loads(reply.read() or b"null")
+        except urllib.error.HTTPError as error:
+            with error:
+                try:
+                    body = json.loads(error.read())
+                except ValueError:
+                    body = None
+            return error.code, body
+        except (OSError, ValueError) as error:
+            raise ApiError(0, "POST", "/backlog/.../admit", type(error).__name__) from None
 
 
 class Feeder:
@@ -187,26 +254,42 @@ class Feeder:
         self.connect, self.workspace, self.apis, self.fed = connect, workspace, apis, fed
 
     def run_once(self) -> list[Admitted]:
+        """One pass over every fed lane. A lane that fails (its token cannot be issued, the
+        database is gone) is logged and the next lane is still fed."""
         done: list[Admitted] = []
         for lane in self.fed:
-            done.extend(self.feed(lane))
+            try:
+                done.extend(self.feed(lane))
+            except (psycopg.Error, ValueError, OSError) as error:
+                log.warning("lane %s: pass failed: %s", lane.lane.name, error)
         return done
 
     def feed(self, fed: Fed) -> list[Admitted]:
-        values = {"ws": self.workspace, "lane": fed.lane.name, "project": fed.project}
+        key = f"sortyard-feeder:{fed.lane.name}"
         with self.connect() as conn:
-            row = conn.execute(_ACTIVE, values).fetchone()
-            free = fed.lane.slots - int(row[0] if row else 0)
-            if free <= 0:
+            row = conn.execute(_LOCK, (key,)).fetchone()
+            if not (row and row[0]):
+                log.info("lane %s: another feeder is feeding it", fed.lane.name)
                 return []
-            query = _ready(pins_ready(conn))
-            params = {
-                **values,
-                "merged": merged_states(),
-                "retry": RETRY_AFTER,
-                "limit": free + LOOK_AHEAD,
-            }
-            candidates = conn.execute(query, params).fetchall()
+            try:
+                return self._feed(conn, fed)
+            finally:
+                conn.execute(_UNLOCK, (key,))
+
+    def _feed(self, conn: psycopg.Connection[Any], fed: Fed) -> list[Admitted]:
+        values = {"ws": self.workspace, "lane": fed.lane.name, "project": fed.project}
+        row = conn.execute(_ACTIVE, values).fetchone()
+        free = fed.lane.slots - int(row[0] if row else 0)
+        if free <= 0:
+            return []
+        query = _ready(pins_ready(conn), fed.take_filed)
+        params = {
+            **values,
+            "merged": merged_states(),
+            "retry": RETRY_AFTER,
+            "limit": free + LOOK_AHEAD,
+        }
+        candidates = conn.execute(query, params).fetchall()
         done: list[Admitted] = []
         api = self.apis[fed.lane.name]
         for entry, updated in candidates:
@@ -222,22 +305,23 @@ class Feeder:
                 done.append(Admitted(fed.lane.name, entry, status))
                 log.info("lane %s: admitted %s", fed.lane.name, entry)
                 continue
-            if status >= 500 or status in (401, 429):
+            if not 400 <= status < 500 or status in LANE_FAILURES:
+                # Not about this entry (a redirect, the API down, the lane's own token or
+                # binding refused, too many requests): nothing is kept, the next pass tries again.
                 why = "lane %s: the API answered %d; trying again next pass"
                 log.warning(why, fed.lane.name, status)
                 break
             reason = _reason(reply)
-            with self.connect() as conn:
-                conn.execute(
-                    _REFUSED,
-                    {
-                        "ws": self.workspace,
-                        "entry": entry,
-                        "updated": updated,
-                        "status": status,
-                        "reason": reason,
-                    },
-                )
+            conn.execute(
+                _REFUSED,
+                {
+                    "ws": self.workspace,
+                    "entry": entry,
+                    "updated": updated,
+                    "status": status,
+                    "reason": reason,
+                },
+            )
             done.append(Admitted(fed.lane.name, entry, status, reason))
             log.info("lane %s: %s refused (%d): %s", fed.lane.name, entry, status, reason)
         return done

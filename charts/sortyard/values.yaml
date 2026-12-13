@@ -361,6 +361,7 @@ feeder:
   #     project: sortyard
   #     roleBinding: rb-sortyard-feeder
   #     onBehalfOf: lead
+  #     takeFiled: false   # optional: also take entries a filer (role filer) created
   lanes: []
   resources:
     requests:
