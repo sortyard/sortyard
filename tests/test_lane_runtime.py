@@ -1565,6 +1565,8 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
 
     gaps = InMemoryGapRegistry()
     monkeypatch.setattr(runtime, "PgGapRegistry", lambda connect: gaps)
+    # No operator drain: the mocked database would read one in force (sy-operator-drain).
+    monkeypatch.setattr(runtime.drain, "in_force", lambda connect: lambda tenant: False)
     declared = SimpleNamespace(workflow_files=False, checks=None)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
     spec = SimpleNamespace(

@@ -283,6 +283,8 @@ BODIES: dict[str, Any] = {
         },
     },
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
+    "startDrain": {"reason": "the contract test drains"},
+    "resumeDrain": {"reason": "the contract test resumes"},
     "amendItem": {"priority": 5, "reason": "the contract test amends"},
     "createBacklogEntry": {
         "id": "bl-contract",
@@ -455,6 +457,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getItemFindings", "viewer", 200),
     ("getItemLog", "filer", 200),
     ("requestItemChange", "operator", 202),
+    ("getDrain", "viewer", 200),
+    ("startDrain", "operator", 201),
+    ("resumeDrain", "admin", 200),
     ("admitItem", "grooming-agent", 201),
     ("amendItem", "operator", 200),
     ("createBacklogEntry", "grooming-agent", 201),
