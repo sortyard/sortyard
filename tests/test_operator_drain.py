@@ -17,14 +17,19 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from typing import Any
 
+import psycopg
 import psycopg.conninfo
 import pytest
 
+from sortyard.kernel import drain as drain_kernel
 from sortyard.kernel import policy, states
 from sortyard.lane.jobs import BRIEF_KEY
 from tests.api_harness import WS, Api, running_api
@@ -235,6 +240,14 @@ def test_case_3_a_held_item_is_not_failed_nor_charged_the_drained_time(
                 assert _drain(w)["drained"] is True  # no limit ends a drain either
                 assert _resume(w).status == 200
                 await _turns(w, service, lambda: bool(_jobs_of(w, "review")), "the review Job")
+                # The stay's deadline, as the runs API shows it (and the observer reads it), is
+                # moved on by the time held: past the 20 s limit counted from its entry.
+                reply = w.api.ws("GET", "/items/ITEM-1/runs", "viewer")
+                assert reply.status == 200, reply.body
+                review = [r for r in reply.body["items"] if r["state"] == "reviewing"][-1]
+                entered = datetime.fromisoformat(review["entered_at"])
+                deadline = datetime.fromisoformat(review["deadline"])
+                assert deadline - entered > timedelta(seconds=40), review
                 await _turns(w, service, lambda: _state(w) == "merged", "ITEM-1 merged")
             finally:
                 await service.kill()
@@ -492,3 +505,100 @@ def test_case_6_start_and_resume_are_audited_and_refused_without_reason_or_grant
     refused = api.ws("POST", "/drain/resume", "operator", {"reason": "done"})
     assert refused.status == 403 and refused.body["reason_code"] == "decision_policy"
     assert len(_audit(api)) == 3
+
+
+# --- CASE 1: a start that returned is the dispatch boundary ----------------------------------
+
+
+@requires_postgres
+def test_case_1_a_start_waits_for_a_job_create_in_flight_and_none_lands_after_it(
+    api: Api,
+) -> None:
+    """A worker Job create that read no drain (the kernel's gate, held around every launch,
+    failover and probe create) finishes before startDrain returns; every create after it is
+    refused. So no Job lands after a start's 201, nor after the read has said quiet."""
+    gate = drain_kernel.gate(lambda: psycopg.connect(api.conninfo))
+    creating, release = threading.Event(), threading.Event()
+    landed: list[str] = []
+
+    def create() -> None:
+        with gate(WS):  # read: no drain; the Job's create runs under it
+            creating.set()
+            release.wait(10)
+            landed.append("job")
+
+    with ThreadPoolExecutor(2) as pool:
+        made = pool.submit(create)
+        assert creating.wait(10)
+        start = pool.submit(_start_with, api)
+        time.sleep(1.0)
+        assert not start.done(), "the start returned while a create that read no drain ran"
+        release.set()
+        made.result(10)
+        reply = start.result(10)
+    assert reply.status == 201, reply.body
+    assert landed == ["job"]
+    with pytest.raises(drain_kernel.Drained), gate(WS):
+        landed.append("after the start")  # pragma: no cover - refused
+    assert landed == ["job"]
+    assert api.ws("POST", "/drain/resume", "operator", {"reason": "done"}).status == 200
+    with gate(WS):  # after resume a Job may be made again
+        pass
+
+
+def _start_with(api: Api) -> Any:
+    return api.ws("POST", "/drain", "operator", {"reason": REASON})
+
+
+# --- the scheduler: a drained workspace does not head a shared lane's ranking ----------------
+
+
+@pytest.fixture
+def kernel_connect() -> Iterator[Any]:
+    from tests.kernel_db import database
+
+    yield from database()
+
+
+@requires_postgres
+def test_case_4_a_drained_workspace_does_not_hold_a_shared_lanes_slot(
+    kernel_connect: Any,
+) -> None:
+    """Two workspaces share a lane of one slot. The drained one's item was queued first, yet
+    the other's item takes the free slot; after resume the drained item keeps its place and is
+    granted the next slot."""
+    from dataclasses import replace
+
+    from sortyard.kernel.scheduler import Scheduler
+    from tests.api_harness import OTHER_WS
+    from tests.kernel_db import admitted, enter
+    from tests.worker_harness import LANE
+
+    one = replace(LANE, slots=1)
+    lanes = {one.name: one}
+    for tenant, item in ((WS, "OURS"), (OTHER_WS, "THEIRS")):
+        admitted(kernel_connect, lanes, item, lane=one.name, tenant=tenant)
+        enter(kernel_connect, item, "admitted", tenant=tenant)
+    scheduler = Scheduler(kernel_connect, lanes)
+
+    def ask(tenant: str, item: str) -> bool:
+        call = {"tenant": tenant, "item": item, "state": "admitted", "dispatch": 1}
+        return scheduler(call) is not None
+
+    with kernel_connect() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.drain (workspace_id, started_by, reason) VALUES (%s, %s, %s)",
+            (WS, '{"kind": "operator", "id": "op-operator"}', REASON),
+        )
+    assert ask(OTHER_WS, "THEIRS"), "the drained workspace's item held the lane's slot"
+    with kernel_connect() as conn:
+        conn.execute("DELETE FROM sortyard.drain WHERE workspace_id = %s", (WS,))
+        position = conn.execute(
+            "SELECT position FROM sortyard.item WHERE workspace_id = %s AND id = 'OURS'", (WS,)
+        ).fetchone()
+        conn.execute(
+            "DELETE FROM sortyard.item_slot WHERE workspace_id = %s AND item_id = 'THEIRS'",
+            (OTHER_WS,),
+        )
+    assert position is not None
+    assert ask(WS, "OURS")  # after resume, its place kept: granted the free slot
