@@ -23600,18 +23600,12 @@
             "operatorSession": [
               "viewer"
             ]
-          },
-          {
-            "serviceAccountToken": [
-              "conductor"
-            ]
           }
         ],
         "x-sortyard-roles": [
           "admin",
           "operator",
-          "viewer",
-          "conductor"
+          "viewer"
         ]
       },
       "post": {

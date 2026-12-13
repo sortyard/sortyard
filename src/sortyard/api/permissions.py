@@ -133,7 +133,7 @@ _OPERATIONS = [
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
     # The operator drain (sy-operator-drain): no new worker Job until resume. Who may start and
     # resume it is the decision policy's (cause drain) as well; any reader sees whether it is quiet.
-    _op("getDrain", "GET", "/drain", "admin operator viewer conductor"),
+    _op("getDrain", "GET", "/drain", "admin operator viewer"),
     _op("startDrain", "POST", "/drain", "admin operator"),
     _op("resumeDrain", "POST", "/drain/resume", "admin operator"),
     # A queued item's inputs amended in place (P5, migration 0022).

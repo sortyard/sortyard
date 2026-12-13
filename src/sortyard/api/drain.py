@@ -56,7 +56,13 @@ def _granted(req: Request, answer: str) -> None:
     `answer` for a drain, naming the roles it does."""
     resolved = definitions.resolve(req.conn, req.workspace_id, definitions.DECISION_POLICY, None)
     policy = definitions.policy_of(resolved)
-    asked: dict[str, Any] = {"state": None, "cause": CAUSE, "outcome": None, "action": None, "request": {}}
+    asked: dict[str, Any] = {
+        "state": None,
+        "cause": CAUSE,
+        "outcome": None,
+        "action": None,
+        "request": {},
+    }
     role = req.principal.role
     if policies.grants(policy, asked, answer, role):
         return
