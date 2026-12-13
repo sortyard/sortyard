@@ -345,6 +345,31 @@ kernel:
 # by one triage item admitted through the API; a later red run is recorded on it as evidence,
 # and a green run before it merges withdraws it as moot. It needs kernel.enabled. Only the lanes
 # listed here are watched.
+feeder:
+  # Lanes that admit their next ready backlog entry, by rank, whenever they have a free slot
+  # (sortyard-feeder, owner intent I127). Off unless enabled, and only for the lanes listed.
+  enabled: false
+  # The workspace whose backlog feeds the lanes. Required.
+  workspace: ""
+  # Seconds between two passes.
+  intervalSeconds: 60
+  # The fed lanes. Each names a lane of kernel.lanes, the project whose open entries feed it, a
+  # role binding with the role operator to that project (the feeder issues itself short-lived
+  # break-glass tokens for it from the database), and `onBehalfOf`, the accountable human those
+  # tokens name (SY-DEC-028 (4).3).
+  #   - lane: sortyard
+  #     project: sortyard
+  #     roleBinding: rb-sortyard-feeder
+  #     onBehalfOf: lead
+  #     takeFiled: false   # optional: also take entries a filer (role filer) created
+  lanes: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
 redMain:
   enabled: false
   # The workspace the triage items are admitted in. Required.
