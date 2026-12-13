@@ -138,6 +138,11 @@ _OPERATIONS = [
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
+    # The operator drain (sy-operator-drain): no new worker Job until resume. Who may start and
+    # resume it is the decision policy's (cause drain) as well; any reader sees whether it is quiet.
+    _op("getDrain", "GET", "/drain", "admin operator viewer"),
+    _op("startDrain", "POST", "/drain", "admin operator"),
+    _op("resumeDrain", "POST", "/drain/resume", "admin operator"),
     # A queued item's inputs amended in place (P5, migration 0022).
     _op("amendItem", "POST", "/items/{item_id}/inputs", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.

@@ -19,6 +19,7 @@
    "project_id"
   ],
   "getDeploymentConfig": [],
+  "getDrain": [],
   "getEffectiveDefinition": [
    "project_id"
   ],

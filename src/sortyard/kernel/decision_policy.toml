@@ -297,3 +297,41 @@ role = "admin"
 via = "answers"
 answer = "waive"
 reverse = "Send the item a decision request with a different answer; a waived finding is on the item's record."
+
+# The operator drain (sy-operator-drain): who may start and resume it. startDrain and
+# resumeDrain ask this policy (cause `drain`, the answer `start-drain` or `resume-drain`) and
+# refuse a role no rule grants, naming the roles that are. No item's question has this cause, so
+# these rules answer no item's decision. A policy that replaces this one must carry them, or no
+# one can drain the workspace.
+
+[[rules]]
+cause = "drain"
+request = "start-drain"
+role = "operator"
+via = "answers"
+answer = "start-drain"
+reverse = "Resume the drain (resumeDrain), with a reason."
+
+[[rules]]
+cause = "drain"
+request = "resume-drain"
+role = "operator"
+via = "answers"
+answer = "resume-drain"
+reverse = "Start a drain again (startDrain), with a reason."
+
+[[rules]]
+cause = "drain"
+request = "start-drain"
+role = "admin"
+via = "answers"
+answer = "start-drain"
+reverse = "Resume the drain (resumeDrain), with a reason."
+
+[[rules]]
+cause = "drain"
+request = "resume-drain"
+role = "admin"
+via = "answers"
+answer = "resume-drain"
+reverse = "Start a drain again (startDrain), with a reason."

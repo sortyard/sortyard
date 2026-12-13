@@ -31,9 +31,16 @@ Look = Callable[[Payload], Payload | None]
 
 class Observer:
     def __init__(
-        self, engine: Engine, stays: Callable[[], list[dict[str, Any]]], looks: Mapping[str, Look]
+        self,
+        engine: Engine,
+        stays: Callable[[], list[dict[str, Any]]],
+        looks: Mapping[str, Look],
+        tick: Callable[[], None] | None = None,
     ) -> None:
         self._engine, self._stays, self._looks = engine, stays, dict(looks)
+        # Run once at the end of each pass (a drain's look, sortyard.kernel.drain); its failure
+        # is logged and stops nothing.
+        self._tick = tick
 
     async def look(self, stay: Payload) -> str | None:
         """Ask the stay's owner for an outcome and send it on; the outcome sent, if any."""
@@ -70,6 +77,11 @@ class Observer:
                     type(error).__name__,
                     error,
                 )
+        if self._tick is not None:
+            try:
+                await asyncio.to_thread(self._tick)
+            except Exception as error:
+                log.warning("the pass's tick failed: %s: %s", type(error).__name__, error)
         return sent
 
     async def run(
