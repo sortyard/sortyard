@@ -46,7 +46,8 @@ table, and issues itself a short-lived break-glass operator token for each fed l
 binding, naming the accountable human the feeder file gives (SY-DEC-028 (4).3).
 
 Configuration (environment and mounted files). A required setting that is missing exits with
-status 2 and names it.
+status 2 and names it, and so does a fed lane whose role binding is not an operator binding in
+the workspace (the pod restarts, so its rollout fails where a person looks).
 
   SORTYARD_FEEDER_CONFIG            required  the feeder file (TOML, below)
   SORTYARD_LANES_DIR                required  the lane capability files (*.toml), as the API's
@@ -254,6 +255,21 @@ class Feeder:
     ) -> None:
         self.connect, self.workspace, self.apis, self.fed = connect, workspace, apis, fed
 
+    def missing_bindings(self) -> list[str]:
+        """The fed lanes' role bindings that are not in the workspace as operator bindings to the
+        fed project (estate-gitops#389 review): a feeder without its binding cannot issue its
+        token, so it would admit nothing while its pod looks healthy."""
+        query = (
+            "SELECT 1 FROM sortyard.role_binding WHERE workspace_id = %s AND id = %s"
+            " AND role = 'operator'"
+        )
+        with self.connect() as conn:
+            return [
+                f"{fed.role_binding} (lane {fed.lane.name})"
+                for fed in self.fed
+                if conn.execute(query, (self.workspace, fed.role_binding)).fetchone() is None
+            ]
+
     def run_once(self) -> list[Admitted]:
         """One pass over every fed lane. A lane that fails (its token cannot be issued, the
         database is gone) is logged and the next lane is still fed."""
@@ -399,6 +415,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    try:
+        missing = feeder.missing_bindings()
+    except psycopg.Error as error:
+        print(f"sortyard-feeder: the database: {error}", file=sys.stderr)
+        return 2
+    if missing:
+        # Exit, so the pod restarts and its rollout fails where a person looks, rather than a
+        # feeder that looks healthy and feeds nothing. Apply the lane's bootstrap file first.
+        print(
+            "sortyard-feeder: no operator role binding in the workspace for: " + ", ".join(missing),
+            file=sys.stderr,
+        )
+        return 2
     log.info("feeding lanes %s", [f.lane.name for f in feeder.fed])
     while not stop.is_set():
         try:

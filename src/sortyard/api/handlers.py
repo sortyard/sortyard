@@ -3896,11 +3896,12 @@ BACKLOG_STATES = ("open", "admitted", "dropped")
 RANK_STEP = 1024.0
 RANK_MIN_GAP = 1e-6
 _BACKLOG_OPTIONAL = ("lane", "repository", "base", "risk_tier")
-_BACKLOG_EDITABLE = {"title", "spec", "blocked_by", *_BACKLOG_OPTIONAL}
+_BACKLOG_EDITABLE = {"title", "spec", "blocked_by", "needs", *_BACKLOG_OPTIONAL}
 #: An entry, and for an admitted one its item's id and current state (sortyard.item).
 _BACKLOG_ROW = (
     "SELECT b.id, b.project_id, b.title, b.spec, b.lane, b.repository, b.base, b.risk_tier,"
-    "       b.blocked_by, b.rank, b.state, b.drop_reason, b.source, b.created_at, b.updated_at,"
+    "       b.blocked_by, b.needs, b.rank, b.state, b.drop_reason, b.source,"
+    "       b.created_at, b.updated_at,"
     "       CASE WHEN b.state = 'admitted' THEN b.id END AS item_id,"
     "       i.state AS item_state, i.state_kind AS item_state_kind"
     " FROM sortyard.backlog_entry AS b LEFT JOIN sortyard.item AS i"
@@ -3930,6 +3931,11 @@ def backlog_fields(body: Doc) -> Doc:
         for each in value:
             store.check_id(each, "blocked_by must be a list of ids")
         fields["blocked_by"] = sorted(set(value))
+    if "needs" in body:
+        value = body["needs"]
+        if not (isinstance(value, list) and all(isinstance(each, str) and each for each in value)):
+            raise unprocessable("needs must be a list of non-empty strings")
+        fields["needs"] = list(dict.fromkeys(value))  # as declared, without repeats
     return fields
 
 
@@ -3953,6 +3959,7 @@ def entry_doc(row: Mapping[str, Any]) -> Doc:
     return {
         **row,
         "blocked_by": list(row["blocked_by"]),
+        "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
     }
@@ -4109,7 +4116,12 @@ def create_backlog_entry(req: Request) -> Reply:
             "project_scope",
         )
     in_project_scope(req.principal, project_id)
-    created_hash = store.content_hash({"id": entry_id, **asked})
+    needs = asked.pop("needs", [])
+    # Needs are hashed only when there are some, so a create from before entries kept them
+    # (the same body, no needs) still compares equal to the entry it made.
+    created_hash = store.content_hash(
+        {"id": entry_id, **asked, **({"needs": needs} if needs else {})}
+    )
     if not store.exists(req.conn, "project", req.workspace_id, project_id):
         raise unprocessable(f"no project {project_id!r} in this workspace", "unknown_ref")
     backlog_lock(req, project_id)
@@ -4137,8 +4149,8 @@ def create_backlog_entry(req: Request) -> Reply:
     rank, renumbered = place(req, project_id, entry_id, ("to", "bottom"))
     inserted = req.conn.execute(
         "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
-        " repository, base, risk_tier, blocked_by, rank, source, created_hash)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " repository, base, risk_tier, blocked_by, needs, rank, source, created_hash)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT DO NOTHING RETURNING id",
         (
             req.workspace_id,
@@ -4148,6 +4160,7 @@ def create_backlog_entry(req: Request) -> Reply:
             Jsonb(asked["spec"]),
             *(asked[key] for key in _BACKLOG_OPTIONAL),
             asked["blocked_by"],
+            needs,
             rank,
             asked["source"],
             created_hash,
@@ -4248,7 +4261,10 @@ def admit_backlog_entry(req: Request) -> Reply:
     if entry["state"] == "admitted":
         return Reply(200, {"item": admitted_item(req, entry["id"]), "entry": entry})
     fields = ("id", "project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
-    asked = {**{key: entry[key] for key in fields}, "blocked_by": entry["blocked_by"], **body}
+    # The entry's declared needs, unless the body names others: an admission with no body (the
+    # feeder's, a person's plain admit) starts the item the entry describes, needs included.
+    kept = {"blocked_by": entry["blocked_by"], "needs": entry["needs"]}
+    asked = {**{key: entry[key] for key in fields}, **kept, **body}
     text, lists, spec = admission_request({k: v for k, v in asked.items() if v is not None})
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.

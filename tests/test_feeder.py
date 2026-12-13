@@ -266,3 +266,48 @@ def test_only_an_entry_for_the_platform_runner_is_admitted(api: Api) -> None:
     tagged = api.ws("PATCH", "/backlog/fd-unflagged", "operator", {"spec": SPEC})
     assert tagged.status == 200, tagged.body
     assert [a.entry for a in fed.run_once()] == ["fd-unflagged"]
+
+
+def needs_of(api: Api, item: str) -> list[str]:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT needs FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+            [WS, item],
+        ).fetchone()
+    assert row is not None, f"no item {item}"
+    return list(row[0])
+
+
+@requires_postgres
+def test_an_entry_the_feeder_admits_lists_the_needs_the_entry_declares(api: Api) -> None:
+    """estate-gitops#389 review: the feeder admits with no body, so the entry's own declared
+    needs must reach the item and the lane's capability check, as a person's admission with
+    `needs` in its body does."""
+    body = {
+        "id": "fd-needs",
+        "project_id": "proj-b",
+        "title": "Needs a service",
+        "spec": SPEC,
+        "lane": LANE.name,
+        "repository": "example/app",
+        "needs": ["service:cluster-api"],
+    }
+    created = api.ws("POST", "/backlog", "operator", body)
+    assert created.status == 201, created.body
+    assert created.body["needs"] == ["service:cluster-api"]
+    assert [a.entry for a in make(api).run_once()] == ["fd-needs"]
+    assert "service:cluster-api" in needs_of(api, "fd-needs")
+
+
+@requires_postgres
+def test_a_feeder_whose_binding_is_missing_says_so_and_exits(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """estate-gitops#389 review: a fed lane's role binding that was never bootstrapped stops the
+    feeder at its start (exit 2, naming it), so its pod restarts where a person looks."""
+    fed = make(api, FILE.replace("rb-operator", "rb-never-bootstrapped"))
+    assert fed.missing_bindings() == [f"rb-never-bootstrapped (lane {LANE.name})"]
+    assert make(api).missing_bindings() == []
+    monkeypatch.setattr(feeder, "build", lambda env: (fed, 60.0))
+    assert feeder.main(["--once"]) == 2
+    assert "rb-never-bootstrapped" in capsys.readouterr().err
