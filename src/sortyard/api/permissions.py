@@ -96,6 +96,8 @@ _OPERATIONS = [
     ),
     # A project's throughput (owner intent I96), computed from its item runs on each call.
     _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
+    # Merges per busy lane-hour per lane (I119), computed from the ledger on each call.
+    _op("getLaneRate", "GET", "/lane-rate", "admin operator viewer conductor"),
     # Hand actions per merged item (FIX-CHECKLIST class 6), the exit report's count.
     _op(
         "getProjectHandActions",

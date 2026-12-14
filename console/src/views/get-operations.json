@@ -12,6 +12,7 @@
  "getItemThroughput": "/v1/workspaces/{workspace_id}/item-throughput",
  "getItemTimeline": "/v1/workspaces/{workspace_id}/items/{item_id}/timeline",
  "getLane": "/v1/workspaces/{workspace_id}/lanes/{lane_id}",
+ "getLaneRate": "/v1/workspaces/{workspace_id}/lane-rate",
  "getPickupPreview": "/v1/workspaces/{workspace_id}/pickup-preview",
  "getPolicy": "/v1/workspaces/{workspace_id}/policies/{policy_id}",
  "getPolicyVersion": "/v1/workspaces/{workspace_id}/policies/{policy_id}/versions/{version}",

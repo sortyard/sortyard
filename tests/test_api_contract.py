@@ -261,6 +261,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
     if op_id == "getItemThroughput":
         path += "?project_id=proj-a&days=3"
+    if op_id == "getLaneRate":
+        path += "?since=2026-01-01T00:00:00Z&until=2026-01-02T00:00:00Z"
     if op_id == "getProjectHandActions":
         path += "?since=2026-12-07T00:00:00Z"
     body: Any = BODIES.get(op_id)
@@ -452,6 +454,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getPickupPreview", "viewer", 200),
     ("listItems", "viewer", 200),
     ("getItemThroughput", "conductor", 200),
+    ("getLaneRate", "viewer", 200),
     ("getProjectHandActions", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
