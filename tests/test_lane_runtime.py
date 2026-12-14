@@ -396,7 +396,7 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
         return w.api.ws("POST", f"/items/{item}/requests", role, body)
 
     def decided(w: World, item: str) -> list[tuple[str, str]]:
-        found = [event["facts"]["decision"] for event in w.timeline(item)]
+        found = [event["facts"].get("decision") for event in w.timeline(item)]
         return [(d["answer"], d["source"]) for d in found if d]
 
     async def scenario() -> None:
@@ -541,7 +541,8 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             assert read["A"]["detail"]["left_open"]["pull_state"] == "none"
             # Neither is recorded as merged: no transition of theirs has that lifecycle kind.
             for item in "AB":
-                kinds = [event["facts"]["lifecycle"]["kind"] for event in w.timeline(item)]
+                moves = [e for e in w.timeline(item) if e["transition"]["name"] != "admit"]
+                kinds = [event["facts"]["lifecycle"]["kind"] for event in moves]
                 assert "merged" not in kinds and kinds[-1] is None
                 assert w.path(item)[-2:] == ["decision", "withdrawn"]
             # No stay of theirs is open for the observer; D, blocked by A, is still queued,
@@ -865,7 +866,11 @@ def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_
             assert event["facts"]["need"] == "model-capacity"
             assert (event["facts"]["lane"], event["facts"]["reset"]) == ("walwarden", reset)
             for item in ("A", "B"):
-                moves = [e for e in w.timeline(item) if e["transition"]["name"] != "escalation"]
+                moves = [
+                    e
+                    for e in w.timeline(item)
+                    if e["transition"]["name"] not in ("escalation", "admit")
+                ]
                 path = [e["transition"]["to"] for e in moves]
                 assert path[:4] == ["admitted", "preflight", "building", "waiting"]
                 assert path[-6:] == HAPPY[1:] and "decision" not in path
@@ -1012,7 +1017,9 @@ def test_an_escalated_item_gives_its_slot_back_and_an_answer_waits_for_one(
                 await drive(w, service, lambda: w.states()["E"] != "admitted", "E dispatched")
             finally:
                 await service.kill()
-            moves = [e for e in w.timeline("E") if e["transition"]["name"] != "escalation"]
+            moves = [
+                e for e in w.timeline("E") if e["transition"]["name"] not in ("escalation", "admit")
+            ]
             path = [e["transition"]["to"] for e in moves]
             after = path[path.index("escalated") + 1 :]
             assert after[:3] == ["decision", "admitted", "checking"]
