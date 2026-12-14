@@ -177,6 +177,28 @@ def operator_disabled(conn: Conn, workspace_id: str, principal: Doc) -> bool:
     return operator is not None and operator.get("state") != "active"
 
 
+def admission_binding_problem(
+    conn: Conn, workspace_id: str, role_binding_id: str, project_id: str
+) -> str | None:
+    """Why an operator token of this binding could not admit a backlog entry of `project_id`
+    (admitBacklogEntry: admin or operator, in the project's scope), or None when it could. Reads
+    only: the checks `issue_operator_token` and the route make, without issuing a token."""
+    binding = _binding(conn, role_binding_id, workspace_id)
+    if binding is None:
+        return f"{role_binding_id}: no such role binding in the workspace"
+    role = binding.get("role")
+    if role not in ("admin", "operator"):
+        return f"{role_binding_id}: role {role!r} cannot admit (admin or operator)"
+    if unnamed_project(binding):
+        return f"{role_binding_id}: scoped to a project but names none"
+    scope = binding.get("scope") or {}
+    if scope.get("kind") == "project" and scope.get("ref") != project_id:
+        return f"{role_binding_id}: scoped to project {scope.get('ref')!r}, not {project_id!r}"
+    if operator_disabled(conn, workspace_id, binding.get("principal") or {}):
+        return f"{role_binding_id}: its operator is disabled"
+    return None
+
+
 def on_behalf_of_party(on_behalf_of: str) -> Doc:
     """The ``on_behalf_of`` party a ``--on-behalf-of`` names: the accountable human, by the name
     the operator passes. It is not a session principal (an operator token is not a session), so

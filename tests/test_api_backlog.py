@@ -601,3 +601,35 @@ def test_a_create_from_before_entries_kept_needs_still_compares_equal(api: Api) 
     assert api.ws("POST", "/backlog", "operator", {**body, "needs": []}).status == 200
     other = api.ws("POST", "/backlog", "operator", {**body, "needs": ["service:cluster-api"]})
     assert other.status == 409 and other.body["reason_code"] == "different", other.body
+
+
+@requires_postgres
+def test_an_entry_from_before_0037_is_re_filed_as_the_same_body(api: Api) -> None:
+    """Migration 0037 gave entries made before it an empty `needs`; their stored hash is the one
+    the release before computed (no `needs` key), so the same body filed again answers 200."""
+    from sortyard.api import store
+
+    body = entry("nd-legacy", lane="example")
+    asked = {
+        "project_id": "proj-a",
+        "source": "native",
+        "blocked_by": [],
+        "lane": "example",
+        "repository": None,
+        "base": None,
+        "risk_tier": None,
+        "title": body["title"],
+        "spec": body["spec"],
+    }
+    legacy_hash = store.content_hash({"id": "nd-legacy", **asked})
+    with api.db() as conn:  # as the release before 0037 inserted it: no needs column named
+        conn.execute(
+            "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
+            " repository, base, risk_tier, blocked_by, rank, source, created_hash)"
+            " VALUES (%s, 'nd-legacy', 'proj-a', %s, %s, 'example', NULL, NULL, NULL, '{}',"
+            " 99999, 'native', %s)",
+            [WS, body["title"], psycopg.types.json.Jsonb(body["spec"]), legacy_hash],
+        )
+    again = api.ws("POST", "/backlog", "operator", body)
+    assert again.status == 200, again.body
+    assert again.body["needs"] == []
