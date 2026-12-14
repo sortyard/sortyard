@@ -9,7 +9,7 @@ Sortyard and is published with it.
 
 | File | What it is |
 |---|---|
-| `Dockerfile` | `ARG BASE` (the published Sortyard image, by digest), one layer with the toolchain, the Claude Code CLI (build, fix) and the Codex CLI (review), then the agent command as `/usr/local/bin/estate-agent`. Runs as uid 10001. No credential in any layer. |
+| `Dockerfile` | `ARG BASE` (the published Sortyard image, by digest), one layer with the toolchain, the Claude Code CLI (build, fix) and the Codex CLI (review), Chromium's system libraries (no browser: a repository's own `playwright install` downloads that as uid 10001; test `BrowserInTheImage`), then the agent command as `/usr/local/bin/estate-agent`. Runs as uid 10001. No credential in any layer. |
 | `tools/package.json`, `tools/package-lock.json` | Claude Code, Codex (with its linux-x64 binary package) and pnpm at exact versions, with the integrity hash of every package. The image installs them with `npm ci`, which refuses a package that does not match its hash. |
 | `agent.py` | The agent command. Standard library Python, plus `AttestedOutput` of the Sortyard worker entry point (in the base image), through which it reads Claude Code's and Codex's answers. |
 | `sandbox.py` | `/usr/local/bin/estate-sandbox`: every command Claude Code starts runs through it, in a sandbox the agent processes are outside of (below, "Sandbox"). Standard library Python. |
@@ -418,10 +418,11 @@ Left out, and why:
 - **Postgres 17 or 18.** The image carries Postgres 16 for sortyard/sortyard's CI (above, "CI's
   services"). walwarden's `test:integration` lanes and `Dockerfile.worker` name other versions;
   they are not wired to estate-ci-services.
-- **Chromium and Playwright's system libraries.** walwarden's browser lanes
-  (`test:browser:*`, `browser:*`) need them; the behavioural lane (`npm test`) uses happy-dom.
-  The legacy image `mh-worker:node24-chromium` carried Chromium; this one does not (several
-  hundred MB, and a browser run inside a build Job is the lane's CI's work).
+- **A browser binary.** The image carries Chromium's system libraries (Playwright's Debian 13
+  `install-deps chromium` list), so a repository's own `playwright install` (no root) downloads a
+  headless Chromium that launches as uid 10001, directly and under estate-sandbox
+  (`BrowserInTheImage`). The browser itself is not in the image (several hundred MB); the
+  legacy image `mh-worker:node24-chromium` carried one.
 - **turbo, typescript, vitest, tsx, nx.** Development dependencies of the repositories,
   installed by `pnpm install` / `npm ci` in the clone.
 - **gh.** The agent container holds no GitHub token.
@@ -478,8 +479,9 @@ The lane's own commands in the image, as uid 10001 with a read-only root and `/t
   root, so `/tmp` is the container's own writable layer today. The agent command does not need
   it. The Walwarden test runners do (above): if the cluster ever enforces a read-only root, the
   manifest needs an `emptyDir` at `/tmp`.
-- **Tests that need Docker or a browser** do not run in the agent container (above); a
-  Postgres 16 one does, through estate-ci-services.
+- **Tests that need Docker** do not run in the agent container (above); a Postgres 16 one
+  does, through estate-ci-services, and a headless-browser one does once the repository has
+  downloaded its browser.
 - **The scoped-signal path of the sandbox is proven only where the kernel has Landlock ABI 6.**
   The test machine and the node (both Linux 6.8, ABI 4) run the PID-namespace path, with the
   `/proc` gap above. `estate-sandbox --check` proves on every run, on the node itself, that a
