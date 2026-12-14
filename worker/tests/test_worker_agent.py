@@ -1669,9 +1669,7 @@ class ReviewRefused(Case):
         self.assertEqual(reason, f"{opening} seen with *** and *** and ***")
         # Long words are cut to the tail, after the scrub.
         long = f"{opening} {{old}} " + "x" * 600
-        done = self.run_agent(
-            "review", "refresh-fail", FAKE_CLAUDE_ANSWER=long, FAKE_CODEX_NEW=new
-        )
+        done = self.run_agent("review", "refresh-fail", FAKE_CLAUDE_ANSWER=long, FAKE_CODEX_NEW=new)
         self.assertEqual(done.returncode, agent.REFUSED_STATUS, done.stderr)
         self.assertEqual(refused_line(done), "x" * agent.TAIL)
 
