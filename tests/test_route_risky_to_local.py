@@ -89,6 +89,14 @@ def test_case_1_a_spec_holding_a_rule_is_refused_naming_it(api: Api) -> None:
     assert len(found) == 1 and "R4" in found[0], found
     two = refused(api.ws("POST", "/items", "operator", item("RL-1b", platform(holds=["R1", "R4"]))))
     assert len(two) == 2 and "R1" in two[0] and "R4" in two[1], two
+    # One reason per distinct rule, however often the holds list and the CASE entries repeat it.
+    again = platform(["CASE 1. Holds: R4, R4", "CASE 2. It keeps R4."], holds=["R4", "R4, R4"])
+    once = refused(api.ws("POST", "/items", "operator", item("RL-1c", again)))
+    assert len(once) == 1 and "R4" in once[0], once
+    cited = refused(
+        api.ws("POST", "/items", "operator", item("RL-1d", platform(["CASE 1. R4, R4"])))
+    )
+    assert len(cited) == 1 and "R4" in cited[0], cited
     assert item_rows(api) == before
     assert api.ws("GET", "/items/RL-1", "viewer").status == 404
     assert not [s for s in STARTS.started if s[1] in ("RL-1", "RL-1b")]
@@ -111,8 +119,21 @@ def test_case_2_a_spec_touching_a_risky_area_is_refused_naming_it(api: Api) -> N
 def test_case_3_a_case_citing_a_rule_as_a_whole_token_is_refused(api: Api) -> None:
     found = refused(api.ws("POST", "/items", "operator", item("RL-3", CITES)))
     assert len(found) == 2 and "R2" in found[0] and "R10" in found[1], found
-    lookalike = platform(["CASE 1. It reads R11, R1x and XR2 and the R4beta field."])
+    lookalike = platform(
+        [
+            "CASE 1. It reads R11, R1x and XR2 and the R4beta field.",
+            "CASE 2. It reads R4\u03b2, \u03b2R2, R3\u0663, R5\u0301 and R6_x.",
+        ]
+    )
     reply = api.ws("POST", "/items", "operator", item("RL-3b", lookalike))
+    assert reply.status == 201, reply.body
+    # Only CASE entries, holds and touches are read: a Holds: line anywhere else is not.
+    elsewhere = platform(
+        ["Holds: R4", "CASE 1. The worker keeps its log."],
+        outcome="the worker keeps its evidence\nHolds: R4",
+        notes={"text": "Holds: R1, R2"},
+    )
+    reply = api.ws("POST", "/items", "operator", item("RL-3c", elsewhere))
     assert reply.status == 201, reply.body
 
 

@@ -31,6 +31,7 @@ import ast
 import functools
 import json
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import resources
@@ -317,8 +318,28 @@ def takes_asks(table: StateTable | None) -> bool:
 DESIGNER_OWNER, DESIGN_REVIEWER_OWNER = "designer", "design-reviewer"
 
 #: A doctrine rule token, R1 through R10 (RUNNER-DOCTRINE), as a spec names it: a complete
-#: token, so neither "R2D2", "R10beta", "XR2" nor "R11" names a rule.
-_DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9_])R(?:10|[1-9])(?![A-Za-z0-9_])")
+#: token, so neither "R2D2", "R10beta", "R4\u03b2", "XR2" nor "R11" names a rule. The bounds are
+#: Unicode word characters (any script's letters and digits, `_`); `_rules_in` also refuses a
+#: combining mark on either side, which `\w` does not match.
+_DOCTRINE_RULE = re.compile(r"(?<!\w)R(?:10|[1-9])(?!\w)")
+
+
+def _identifier_char(char: str) -> bool:
+    """Whether `char` continues an identifier: a letter, digit or combining mark of any script,
+    or `_`."""
+    return char == "_" or unicodedata.category(char)[0] in "LMN"
+
+
+def _rules_in(text: str) -> list[str]:
+    """Every doctrine rule `text` names as a complete token, in order (repeats kept)."""
+    return [
+        match.group()
+        for match in _DOCTRINE_RULE.finditer(text)
+        if not (match.start() and _identifier_char(text[match.start() - 1]))
+        and not (match.end() < len(text) and _identifier_char(text[match.end()]))
+    ]
+
+
 #: A `Holds:` line and the rule list it begins with ("Holds: R2, R4 - why"), wherever it starts a
 #: line of any text in the spec (the doctrine puts it next to the cases), with any Markdown list,
 #: quote, heading or emphasis marks around the word ("- **Holds:** R2"), and code marks around a
@@ -346,7 +367,9 @@ def held_rules(holds: Any) -> list[str]:
     ("R2", "R2, R4", a `Holds: R2, R4` line), a list, a mapping or any nesting of them."""
     found: list[str] = []
     for value in _strings(holds):
-        found += [rule for rule in _DOCTRINE_RULE.findall(value) if rule not in found]
+        for rule in _rules_in(value):
+            if rule not in found:
+                found.append(rule)
     return found
 
 
@@ -394,12 +417,12 @@ def _case_rules(spec: Mapping[str, Any]) -> list[str]:
 
 def local_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[str]:
     """Every reason a `runner: "platform"` spec is one only a local agent runs (SORTYARD-280):
-    one `needs-local-agent` reason per doctrine rule it holds (its `holds`, a `Holds:` line, or
-    a rule a `CASE` entry cites) and per risky area its `touches` list names, and one
-    `bad-touches` reason per area there that is not one of `RISKY_AREAS`. Under a table that
-    routes risky items into the design workflow (`designs_risky`, SY-DEC-046) they are designed
-    before any build instead, so only `bad-touches` applies there. A spec with any other runner,
-    or none, gives none."""
+    one `needs-local-agent` reason per distinct doctrine rule its `holds` list names or a `CASE`
+    entry cites as a whole token (no other text of the spec is read) and per risky area its
+    `touches` list names, and one `bad-touches` reason per area there that is not one of
+    `RISKY_AREAS`. Under a table that routes risky items into the design workflow
+    (`designs_risky`, SY-DEC-046) they are designed before any build instead, so only
+    `bad-touches` applies there. A spec with any other runner, or none, gives none."""
     if spec.get("runner") != PLATFORM_RUNNER:
         return []
     touches = spec.get("touches")
@@ -417,8 +440,7 @@ def local_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[str
             )
     if designs_risky(table):
         return reasons
-    rules = declared_holds(spec)
-    rules += [rule for rule in _case_rules(spec) if rule not in rules]
+    rules = list(dict.fromkeys(held_rules(spec.get("holds")) + _case_rules(spec)))
     reasons += [
         f"needs-local-agent: the spec holds doctrine rule {rule}; a platform runner is not given"
         f" it (give it runner {LOCAL_RUNNER})"
