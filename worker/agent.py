@@ -5,7 +5,7 @@ The Sortyard worker entry point (`sortyard-worker agent`, sortyard/sortyard
 src/sortyard/services/worker.py) runs this in the item's clone with the brief text on standard
 input, with no GitHub token:
 
-    estate-agent build|fix|review|spec [--limit SECONDS] [--model MODEL]
+    estate-agent build|fix|review|spec|design|design-review [--limit SECONDS] [--model MODEL]
 
 build, fix   Claude Code works on the brief. Whatever it left uncommitted is committed on the
              checked-out branch; nothing is pushed (the worker's `push` container does that).
@@ -35,6 +35,12 @@ spec         The spec stage (sortyard SY-DEC-045): Codex, as for review (read-on
              record. Its last line must be {"spec":{"outcome":..,"cases":[..],"acceptance":[..]}}
              or {"needs-spec":"<why>"}; anything else, or a moved HEAD or changed tracked file,
              exits non-zero. The worker's kernel holds the spec to admission's checks.
+design       The design workflow (sortyard SY-DEC-046): Codex, as for review (read-only, I74),
+design-review gets the brief with the clone at the base. design answers with the risky item's
+             design, {"design":{"rule":..,"place":..,"covers":[..],"doctrine":[..],
+             "unchanged":[..]}} or {"needs-direction":"<why>"}; design-review with
+             {"design-review":"approved"|"revise"|"to-doctrine",..}. Anything else, or a moved
+             HEAD or changed tracked file, exits non-zero. The kernel judges the answer.
 
 In build and fix Claude Code loads only its user settings (from the agent home), none from the
 repository, and no MCP server: those are programs Claude Code would start itself. Every command
@@ -1710,10 +1716,23 @@ def review(brief: str, auth: str, limit: float) -> int:
     return 0
 
 
-def spec(brief: str, auth: str, limit: float) -> int:
+#: The last line each read-only mode answers with, as its prompt states it (SY-DEC-045, 046).
+ANSWER_LINES = {
+    "spec": '{"spec":{"outcome":"...","cases":["CASE 1. ...","OUT OF SCOPE: ..."],'
+    '"acceptance":[{"test":"...","name":"..."}]}} or {"needs-spec":"<why>"}',
+    "design": '{"design":{"rule":"...","place":"...","covers":["..."],"doctrine":["R1"],'
+    '"unchanged":["..."]}} or {"needs-direction":"<why>"}',
+    "design-review": '{"design-review":"approved","checked":["..."]} or '
+    '{"design-review":"revise","reason":"..."} or '
+    '{"design-review":"to-doctrine","rule":"...","reason":"..."}',
+}
+
+
+def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     """Run Codex on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
     answers with the item's spec of record, or why the ask needs a person; read-only, like a
-    review (I74)."""
+    review (I74). The design workflow's two modes (SY-DEC-046) run the same way, each with its
+    own answer (`ANSWER_LINES`)."""
     head = git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("status", "--porcelain", "--untracked-files=no")
     prompt = "\n".join(
@@ -1724,9 +1743,7 @@ def spec(brief: str, auth: str, limit: float) -> int:
             "You may read any file and run the tests. Do not edit, create or delete files, "
             "do not commit, and do not check out anything else.",
             "The LAST line of your answer must be exactly one JSON object on one line, with no "
-            'code fence and nothing after it: {"spec":{"outcome":"...","cases":["CASE 1. ...",'
-            '"OUT OF SCOPE: ..."],"acceptance":[{"test":"...","name":"..."}]}} '
-            'or {"needs-spec":"<why>"}.',
+            f"code fence and nothing after it: {ANSWER_LINES[mode]}.",
             "",
         ]
     )
@@ -1737,8 +1754,8 @@ def spec(brief: str, auth: str, limit: float) -> int:
         git("rev-parse", "--verify", "HEAD^{commit}") != head
         or git("status", "--porcelain", "--untracked-files=no") != tracked
     ):
-        raise AgentError("the spec writer changed the repository; its answer is not used")
-    if reason := spec_error(answer):
+        raise AgentError(f"the {mode} agent changed the repository; its answer is not used")
+    if reason := (spec_error(answer) if mode == "spec" else design_error(mode, answer)):
         print(answer, file=sys.stderr, flush=True)
         raise AgentError(reason)
     print(answer, flush=True)
@@ -1758,6 +1775,27 @@ def spec_error(answer: str) -> str:
         return ""
     if not isinstance(said.get("spec"), dict):
         return 'the spec answer is neither {"spec": {..}} nor {"needs-spec": "<why>"}'
+    return ""
+
+
+def design_error(mode: str, answer: str) -> str:
+    """Why the worker would not read a design (or design review) answer from `answer`; "" when
+    it would (SY-DEC-046)."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        return f"the {mode} answer does not end with a JSON object"
+    if mode == "design-review":
+        if said.get("design-review") in ("approved", "revise", "to-doctrine"):
+            return ""
+        return 'the design review answer names no "design-review" verdict'
+    if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
+        return ""
+    if not isinstance(said.get("design"), dict):
+        return 'the design answer is neither {"design": {..}} nor {"needs-direction": "<why>"}'
     return ""
 
 
@@ -1798,11 +1836,16 @@ def worker_seconds() -> int | None:
     return seconds if os.environ.get(WORKER_LIMIT_ENV, "").strip() == str(seconds) else None
 
 
+#: The modes that read and answer on Codex, committing nothing: the review, the spec stage
+#: (SY-DEC-045) and the design workflow's two (SY-DEC-046).
+READ_ONLY = ("review", "spec", "design", "design-review")
+
+
 def worker_limit(given: int, mode: str) -> float:
     """Claude Code's (or Codex's) limit from the seconds the worker gives the agent: for a build
     or a fix COMMIT_MARGIN fewer (half of a figure too short for that), so its work is committed
     before the worker stops this command; a review commits nothing, and has them all."""
-    return float(given) if mode in ("review", "spec") else max(given - COMMIT_MARGIN, given / 2)
+    return float(given) if mode in READ_ONLY else max(given - COMMIT_MARGIN, given / 2)
 
 
 # A stop (SIGTERM, SIGINT) is raised as `Stopped` while Claude Code runs; once it has ended (its
@@ -1822,7 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # a locale that cannot print a character
     parser = argparse.ArgumentParser(prog="estate-agent", description=__doc__.split("\n\n")[0])
-    parser.add_argument("mode", choices=("build", "fix", "review", "spec"))
+    parser.add_argument("mode", choices=("build", "fix", "review", *READ_ONLY[1:]))
     parser.add_argument("--limit", type=seconds, default=None, help="seconds Claude Code may run")
     parser.add_argument("--model", default=os.environ.get("ESTATE_AGENT_MODEL", ""))
     given = list(sys.argv[1:] if argv is None else argv)
@@ -1848,8 +1891,9 @@ def main(argv: list[str] | None = None) -> int:
         # Claude model): it is refused, not run on Codex in that template's name, so a Codex quota
         # error never marks a stored Claude subscription out of quota (SY-DEC-031). Reviews run
         # on Codex at their fixed model (I74), from `agents.review`, which names none.
-        # The spec stage reads and answers as a review does: on Codex only (SY-DEC-045, I74).
-        codex = args.mode in ("review", "spec")
+        # The spec stage and the design workflow read and answer as a review does: on Codex
+        # only (SY-DEC-045, SY-DEC-046, I74).
+        codex = args.mode in READ_ONLY
         if codex and any(a == "--model" or a.startswith("--model=") for a in given):
             raise AgentError(
                 f"{args.mode} runs on Codex only (I74): set the review stage to codex in"
@@ -1864,8 +1908,8 @@ def main(argv: list[str] | None = None) -> int:
             raise AgentError("no brief on standard input")
         if args.mode == "review":
             return review(brief, auth, args.limit)
-        if args.mode == "spec":
-            return spec(brief, auth, args.limit)
+        if args.mode in READ_ONLY:
+            return spec(brief, auth, args.limit, args.mode)
         return work(args.mode, brief, args.model, args.limit)
     except AgentError as error:
         print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)

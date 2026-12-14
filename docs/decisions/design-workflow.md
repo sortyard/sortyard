@@ -1,6 +1,8 @@
 # Design: the design workflow (SORTYARD-284, `sy-workflow-design`)
 
-- **Status:** design of record for review (design-first ticket; local-agent, I120).
+- **Status:** built (SY-DEC-046): the change table with `designing` and `design-review` before the
+  build, adopted per project (`follow: "design-stage"`); routing by the declared holds at the
+  designer. DECISIONS.md SY-DEC-046 records where the build differs from this design.
 - **Component:** PLATFORM-VISION #5, Workflow system. Today: "one workflow ('change') only."
 - **Source:** FIX-CHECKLIST Class 2 — a named "design" workflow (design → design review against
   doctrine → change); security/credential/evidence items routed to it by rule; a design is "one

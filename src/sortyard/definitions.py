@@ -45,7 +45,7 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import MODES, SPEC_OWNER
+from sortyard.lane.worker import DESIGN_OWNERS, MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
@@ -102,7 +102,16 @@ FOLLOW_DEFAULT = "default"
 #: `states.spec_stage_text`): a project whose asks get a spec of record before any build, on
 #: the shipped table as the running release ships it, so it never drifts from the default.
 FOLLOW_SPEC_STAGE = "spec-stage"
-FOLLOWS = (FOLLOW_DEFAULT, FOLLOW_SPEC_STAGE)
+#: Or, for a state table, the image's default with the design workflow (SY-DEC-046,
+#: `states.design_stage_text`): a project whose risky items get a design and a design review
+#: before any build, on the shipped table as the running release ships it.
+FOLLOW_DESIGN_STAGE = "design-stage"
+FOLLOWS = (FOLLOW_DEFAULT, FOLLOW_SPEC_STAGE, FOLLOW_DESIGN_STAGE)
+#: The follow values only a state table takes, and the table each gives from the default's text.
+TABLE_FOLLOWS = {
+    FOLLOW_SPEC_STAGE: states.spec_stage_text,
+    FOLLOW_DESIGN_STAGE: states.design_stage_text,
+}
 #: The kinds a scope can follow the default of: the table and the policy. The image's dependency
 #: set is no set at all (the lane's file), which no stored text says to an earlier release.
 FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
@@ -313,8 +322,11 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # The spec stage's writer (SY-DEC-045): every lane runtime registers it, for a project table
     # with a spec stage (`states.spec_stage_text`); the shipped table has none.
     workers.add(SPEC_OWNER)
+    # The design workflow's designer and design reviewer (SY-DEC-046), likewise, for a project
+    # table with the design workflow (`states.design_stage_text`).
+    workers.update(DESIGN_OWNERS.values())
     decider = next(s.owner for s in image.states.values() if s.decision)
-    owner_of = {"review": "reviewer", "spec": SPEC_OWNER}
+    owner_of = {"review": "reviewer", "spec": SPEC_OWNER, **DESIGN_OWNERS}
     modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
@@ -435,11 +447,11 @@ def definition_id(kind: str, workspace: str, project: str | None) -> str:
 
 def followed(kind: str, follow: str) -> Definition:
     """What a version that follows `follow` resolves to now: the image's default, or (a state
-    table only) the image's default with the spec stage."""
+    table only) the image's default with the spec stage or the design workflow."""
     now = default(kind)
-    if follow != FOLLOW_SPEC_STAGE:
+    if follow not in TABLE_FOLLOWS:
         return now
-    text = states.spec_stage_text(now.text)
+    text = TABLE_FOLLOWS[follow](now.text)
     return dataclasses.replace(now, text=text, record=states.to_record(states.load(text)))
 
 
@@ -548,8 +560,8 @@ def adopt(
             )
         if kind not in FOLLOWABLE:
             raise Refused([f"a {kind} does not follow the default: {list(FOLLOWABLE)} do"])
-        if follow == FOLLOW_SPEC_STAGE and kind != STATE_TABLE:
-            raise Refused([f"only a {STATE_TABLE} follows {FOLLOW_SPEC_STAGE!r}"])
+        if follow in TABLE_FOLLOWS and kind != STATE_TABLE:
+            raise Refused([f"only a {STATE_TABLE} follows {follow!r}"])
         text, record = "", {}
     else:
         if text is None:

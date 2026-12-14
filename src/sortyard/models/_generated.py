@@ -1743,9 +1743,10 @@ class Workflow(Model):
     text: str
     #: On a version that holds no text: what its scope follows instead (sy-definitions-follow-
     #: default). `default`: the image's definition, as the running release ships it; `spec-stage` (a
-    #: state table only, SY-DEC-045): the image's table with the spec stage. Such a version's text
-    #: is empty and its record {}.
-    follow: Literal["default", "spec-stage"] | None = None
+    #: state table only, SY-DEC-045): the image's table with the spec stage; `design-stage` (a state
+    #: table only, SY-DEC-046): the image's table with the design workflow. Such a version's text is
+    #: empty and its record {}.
+    follow: Literal["default", "spec-stage", "design-stage"] | None = None
     #: The checked record: for a state table, sortyard.kernel.states.to_record; for a decision
     #: policy, {version, rules}.
     record: dict[str, Any]

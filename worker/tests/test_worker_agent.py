@@ -784,6 +784,62 @@ class Spec(Case):
         self.assertFalse(self.claude_ran())
 
 
+class Design(Case):
+    """The design workflow (sortyard SY-DEC-046): Codex reads the repository read-only, as a
+    review does, and answers with a risky item's design, or with the design review's verdict."""
+
+    DESIGN = json.dumps(
+        {
+            "design": {
+                "rule": "The file says hello in one place.",
+                "place": "hello.txt",
+                "covers": ["the file says hello"],
+                "doctrine": ["R1"],
+                "unchanged": ["goodbye.txt"],
+            }
+        }
+    )
+    APPROVED = json.dumps({"design-review": "approved", "checked": ["one rule, one place"]})
+
+    def run_mode(self, mode, play, *args, **env):
+        return self.run_agent(
+            mode, play, *args, brief=brief_text(mode), FAKE_CLAUDE_MODE="review", **env
+        )
+
+    def test_design_and_review_answers_are_printed_for_the_worker(self):
+        for mode, answer in (("design", self.DESIGN), ("design-review", self.APPROVED)):
+            with self.subTest(mode=mode):
+                self.checkout(mode)
+                done = self.run_mode(mode, "answer", FAKE_CLAUDE_ANSWER="I read it.\n" + answer)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_fake_accepted()
+                self.assertEqual((self.log / "ran-as").read_text(), "codex")
+                said = json.loads(done.stdout.strip().splitlines()[-1])
+                self.assertEqual(said, json.loads(answer))
+        asked = json.dumps({"needs-direction": "which credential?"})
+        self.assertEqual(self.run_mode("design", "answer", FAKE_CLAUDE_ANSWER=asked).returncode, 0)
+
+    def test_an_answer_the_mode_does_not_give_fails(self):
+        for mode, answer in (
+            ("design", "no json"),
+            ("design", self.APPROVED),
+            ("design-review", self.DESIGN),
+            ("design-review", json.dumps({"design-review": "maybe"})),
+        ):
+            with self.subTest(mode=mode, answer=answer):
+                self.checkout(mode)
+                done = self.run_mode(mode, "answer", FAKE_CLAUDE_ANSWER=answer)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(done.stdout, "")
+
+    def test_a_design_given_a_model_is_refused_and_never_runs_codex(self):
+        self.checkout("design")
+        done = self.run_mode("design", "answer", "--model", "opus", FAKE_CLAUDE_ANSWER=self.DESIGN)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("design runs on Codex only", done.stderr)
+        self.assertFalse(self.claude_ran())
+
+
 class Review(Case):
     """review ends its answer with one verdict line the worker entry point accepts."""
 
