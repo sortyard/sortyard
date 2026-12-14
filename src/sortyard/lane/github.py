@@ -328,33 +328,59 @@ CREDENTIAL = re.compile(
 # live at once (each lives an hour).
 KNOWN_TOKENS = 512
 
-# Text redacted is first cut to this many characters (an error shows 300): the pattern's work
-# stays small whatever a reply says.
+# A reply's text is cut to this many characters before it is redacted (an error shows its first
+# 300): the pattern's work stays small whatever a reply says, and a token the cut splits lies
+# past what is shown.
 REDACTED_TEXT = 2000
 
 # A known token's dotted part this long or longer is taken out on its own too: a reply may echo
 # one part of a stateless token (its signature) and not the rest.
 SECRET_PART = 8
 
+# In a reply's text, a run this long of a token's characters with a letter and a digit, not
+# hexadecimal alone (a commit's SHA), is taken for a secret: a part of a token no pattern knows
+# (another client's signature). GitHub's words are shorter, or have no digit.
+_OPAQUE = re.compile(r"[A-Za-z0-9_-]{32,}")
+_HEX = re.compile(r"[0-9a-f]+")
+_LETTER, _DIGIT = re.compile(r"[A-Za-z]"), re.compile(r"[0-9]")
 
-def _redacted(said: str, known: Iterable[str]) -> str:
-    """`said` with every credential taken out, whole credentials first: the `known` values (the
-    request's bearer, the tokens minted) exactly, longest first; then anything shaped like a
-    credential, its prefix and every dotted part; only then each dotted part of a known value
-    on its own (an echo of one part, a signature). Parts go last: masking a part shared with
-    another token (a stateless token's header and claims, the same for one App and
-    installation) first would break that token's shape and leave its other parts visible. A
-    reply's text may echo a token other than the one the request carried (a mint's reply, a
-    token minted before or through another client), whole, in part, or inside other text."""
-    said = said[:REDACTED_TEXT]
+
+def _redacted(said: str, known: Iterable[str], *, reply: bool = False) -> str:
+    """`said` with every credential taken out: each place it holds a `known` value (the
+    request's bearer, the tokens minted) or a dotted part of one, anything shaped like a
+    credential (its prefix and every dotted part), and, in a `reply`'s text, any long run that
+    looks like a secret. Every place is found in the text as given and the places are merged
+    before any is masked, so masking one never hides another from its match (a part shared
+    by two tokens, a prefix inside a signature). A reply's text may echo a token other than
+    the one the request carried (a mint's reply, a token minted before or through another
+    client), whole, in part, or inside other text."""
     values = {value for value in known if value}
-    for value in sorted(values, key=len, reverse=True):
-        said = said.replace(value, "[credential]")
-    said = CREDENTIAL.sub("[credential]", said)
-    parts = {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
-    for part in sorted(parts, key=len, reverse=True):
-        said = said.replace(part, "[credential]")
-    return said
+    values |= {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
+    spans: list[tuple[int, int]] = []
+    for value in values:
+        at = said.find(value)
+        while at != -1:
+            spans.append((at, at + len(value)))
+            at = said.find(value, at + 1)
+    spans += [match.span() for match in CREDENTIAL.finditer(said)]
+    if reply:
+        spans += [
+            match.span()
+            for match in _OPAQUE.finditer(said)
+            if _LETTER.search(match[0]) and _DIGIT.search(match[0]) and not _HEX.fullmatch(match[0])
+        ]
+    merged: list[list[int]] = []
+    for start, stop in sorted(spans):
+        if merged and start <= merged[-1][1]:  # overlapping or touching: one place
+            merged[-1][1] = max(merged[-1][1], stop)
+        else:
+            merged.append([start, stop])
+    shown, end = [], 0
+    for start, stop in merged:
+        shown += [said[end:start], "[credential]"]
+        end = stop
+    shown.append(said[end:])
+    return "".join(shown)
 
 
 def _plain(once: Callable[[], _Read]) -> _Read:
@@ -487,7 +513,8 @@ class HttpGitHub:
                 said = json.loads(error.read())["message"]
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
-            refused = GitHubError(error.code, method, path, _redacted(str(said), known)[:300])
+            shown = _redacted(str(said)[:REDACTED_TEXT], known, reply=True)
+            refused = GitHubError(error.code, method, path, shown[:300])
             wait = self._wait(error.code, error.headers)
             # A 403 is a rate limit (to wait out) when it says the limit is spent, or when it
             # asks for a wait (GitHub's secondary limits); a plain 403 is a refusal.
@@ -505,10 +532,13 @@ class HttpGitHub:
         except (OSError, http.client.HTTPException) as error:  # no answer, or a broken one
             lost = GitHubError(0, method, path, f"no answer ({type(error).__name__})")
             raise Retryable(lost, None, what) from None
+        # Raised outside the handler: the decode error, which holds the reply (a minted token),
+        # is then no exception's context either.
         try:
             return json.loads(raw) if raw else None
         except ValueError:
-            raise GitHubError(0, method, path, "the reply is not JSON") from None
+            pass
+        raise GitHubError(0, method, path, "the reply is not JSON")
 
     def _read(
         self, shape: Callable[[Any], _Read], method: str, path: str, token: Token, **more: Any

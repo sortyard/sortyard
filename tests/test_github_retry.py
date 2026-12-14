@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from sortyard.lane.github import GitHubError, HttpGitHub, Token
+from sortyard.lane.github import GitHubError, HttpGitHub, Token, _redacted
 from tests.fake_github import APP_ID, DROP, KEY, PEM, FakeGitHub, FakeRepo, Fault, serving
 
 REPO = "walwarden/app"
@@ -255,6 +255,64 @@ def test_case6_a_token_sharing_parts_with_a_minted_one_is_redacted_whole(
         for line in [*retried, str(error), error.said]:
             assert signature not in line and theirs not in line, line
             assert not any(part in line for part in theirs.split(".")), line
+
+
+def test_case6_a_signature_holding_a_token_prefix_is_redacted_whole() -> None:
+    """A known stateless token's signature echoed alone, with a GitHub token prefix inside it:
+    the pattern's match inside it does not hide the signature from its exact match, whichever
+    is found first, so no fragment of it is left."""
+    signature = "AbC9xYz_ghp_Q1w2E3r4T5y6U7i8O9p0-LkJh"
+    token = f"ghs_{APP_ID}_eyJhbGciOiJSUzI1NiJ9.eyJpaWQiOjQyfQ.{signature}"
+    for echo in (f"signature {signature} is bad", f"sig={signature}.", f"{signature}"):
+        said = _redacted(echo, [token])
+        assert "[credential]" in said
+        assert not any(signature[i : i + 6] in said for i in range(len(signature) - 5)), said
+
+
+def test_case6_another_clients_token_in_part_or_opaque_is_redacted(
+    w: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Tokens minted through another client, which this port never saw: a stateless one's
+    signature echoed alone, and an opaque one whole. Neither has a prefix the pattern knows;
+    neither reaches a retry line or the error."""
+    caplog.set_level(logging.DEBUG)
+    other_client = HttpGitHub(
+        APP_ID, PEM, base_url=w.fake.url, sleep=w.port._sleep, clock=w.port._clock
+    )
+    w.fake.token_shape = "stateless"
+    signature = other_client.token(REPO, {"contents": "read"}).value.rsplit(".", 1)[1]
+    w.fake.token_shape = "opaque"
+    opaque = other_client.token(REPO, {"contents": "read"}).value
+    for echo, secret in ((f"signature {signature} is bad", signature), (f"token {opaque}", opaque)):
+        caplog.clear()
+        w.fake.fail_next(*[Fault(502, message=echo)] * 5, operation=MINT)
+        error = failing(lambda: w.port.token(REPO, {"contents": "read"}))
+        retried = [record.getMessage() for record in caplog.records if "try " in record.message]
+        assert len(retried) == 4 and "[credential]" in error.said, echo
+        assert all(secret not in line for line in [*retried, str(error), error.said]), echo
+    # A commit's SHA in GitHub's words is kept: it is no secret.
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    w.fake.fail_next(Fault(422, message=f"No commit found for SHA: {sha}"))
+    kept = failing(lambda: w.port.comment(w.token, REPO, w.number, "hello"))
+    assert kept.said == f"No commit found for SHA: {sha}"
+
+
+def test_case6_a_known_token_past_a_long_path_is_redacted_whole(
+    w: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A path is redacted whole, however long: a minted token that crosses 2000 characters of
+    it leaves no fragment in a retry line or the error."""
+    caplog.set_level(logging.DEBUG)
+    w.fake.token_shape = "opaque"
+    opaque = w.port.token(REPO, {"contents": "read"}).value
+    ref = "a" * (1990 - len(f"/repos/{REPO}/commits/")) + opaque
+    w.fake.fail_next(*[Fault(502)] * 5)
+    error = failing(lambda: w.port.checks(w.token, REPO, ref))
+    retried = [record.getMessage() for record in caplog.records if "try " in record.message]
+    assert len(retried) == 4
+    for line in [*retried, str(error)]:
+        assert "[credential]" in line
+        assert not any(opaque[i : i + 6] in line for i in range(len(opaque) - 5)), line
 
 
 def test_case6_the_fallback_keeps_ordinary_words(w: World) -> None:
