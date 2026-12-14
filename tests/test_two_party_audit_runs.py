@@ -867,19 +867,37 @@ def _carried(w: Any, dispatch: int, kept: pathlib.Path) -> tuple[str, str]:
     os.environ[entry.RESULT_ENV] = str(kept / "push.json")
     try:
         entry._USED.clear()
-        hand = threading.Thread(
-            target=lambda: entry._launched(entry._hand_over(brief, kept, key, 30), key)
-        )
+
+        def hand_over() -> None:
+            # As the entry point does when it ends: the connection is closed after the
+            # `launched` word, never left to garbage collection.
+            handed = entry._hand_over(brief, kept, key, 30)
+            try:
+                entry._launched(handed, key)
+            finally:
+                if handed is not None:
+                    handed.conn.close()
+
+        hand = threading.Thread(target=hand_over)
         hand.start()
+        held = entry._CARRY.setdefault(str(kept), {})
         until = time.monotonic() + 30
-        while (hand.is_alive() or not entry._USED) and time.monotonic() < until:
+        # The witness is done only once it has read the connection to its end and removed the
+        # socket; the record alone is written earlier, while the connection is still open.
+        while not held.get("done") and time.monotonic() < until:
             entry._carry(brief, kept, key)
-            time.sleep(0.02)
-        hand.join()
+            if not held.get("done"):
+                time.sleep(0.02)
+        hand.join(30)
+        assert not hand.is_alive(), "the hand-over did not end within 30 seconds"
+        assert held.get("done"), "push's witness was not done within 30 seconds"
         assert entry._USED, "push wrote no record of the agent's start"
         entry._USED.clear()
     finally:
-        entry._CARRY.pop(str(kept), None)
+        left = entry._CARRY.pop(str(kept), None) or {}
+        for part in ("conn", "listener"):
+            if left.get(part) is not None:
+                left[part].close()
         if before is None:
             os.environ.pop(entry.RESULT_ENV, None)
         else:
