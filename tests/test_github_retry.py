@@ -229,6 +229,34 @@ def test_case6_a_mint_echo_of_stateless_and_embedded_tokens_is_redacted(
     assert all("[credential]" in line for line in said)
 
 
+def test_case6_a_token_sharing_parts_with_a_minted_one_is_redacted_whole(
+    w: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two stateless tokens of one App and installation share their header and claims and
+    differ in their signature. A mint echo of the one minted through another client is taken
+    out whole: masking the parts shared with the one this port minted first must not leave the
+    other's signature visible, in any retry line or the error."""
+    caplog.set_level(logging.DEBUG)
+    w.fake.token_shape = "stateless"
+    mine = w.port.token(REPO, {"contents": "read"}).value
+    other_client = HttpGitHub(
+        APP_ID, PEM, base_url=w.fake.url, sleep=w.port._sleep, clock=w.port._clock
+    )
+    theirs = other_client.token(REPO, {"contents": "read"}).value
+    shared, signature = theirs.rsplit(".", 1)
+    assert mine.rsplit(".", 1)[0] == shared and mine.rsplit(".", 1)[1] != signature
+    for echo in (f"token {theirs} is bad", f"token x_{theirs}, and {theirs}."):
+        caplog.clear()
+        w.fake.fail_next(*[Fault(502, message=echo)] * 5, operation=MINT)
+        error = failing(lambda: w.port.token(REPO, {"contents": "read"}))
+        assert error.status == 502 and "[credential]" in error.said
+        retried = [record.getMessage() for record in caplog.records if "try " in record.message]
+        assert len(retried) == 4, echo
+        for line in [*retried, str(error), error.said]:
+            assert signature not in line and theirs not in line, line
+            assert not any(part in line for part in theirs.split(".")), line
+
+
 def test_case6_the_fallback_keeps_ordinary_words(w: World) -> None:
     """The pattern takes out GitHub's token prefixes only: `height_limit` stays as it is."""
     w.fake.fail_next(Fault(422, message="height_limit and weight_class exceeded"))

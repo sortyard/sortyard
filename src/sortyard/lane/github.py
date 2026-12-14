@@ -338,16 +338,23 @@ SECRET_PART = 8
 
 
 def _redacted(said: str, known: Iterable[str]) -> str:
-    """`said` with every credential taken out: the `known` values (the request's bearer, the
-    tokens minted) exactly, and each of their dotted parts, longest first, then anything shaped
-    like a credential. A reply's text may echo a token other than the one the request carried
-    (a mint's reply, a token minted before), whole, in part, or inside other text."""
+    """`said` with every credential taken out, whole credentials first: the `known` values (the
+    request's bearer, the tokens minted) exactly, longest first; then anything shaped like a
+    credential, its prefix and every dotted part; only then each dotted part of a known value
+    on its own (an echo of one part, a signature). Parts go last: masking a part shared with
+    another token (a stateless token's header and claims, the same for one App and
+    installation) first would break that token's shape and leave its other parts visible. A
+    reply's text may echo a token other than the one the request carried (a mint's reply, a
+    token minted before or through another client), whole, in part, or inside other text."""
     said = said[:REDACTED_TEXT]
     values = {value for value in known if value}
-    values |= {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
     for value in sorted(values, key=len, reverse=True):
         said = said.replace(value, "[credential]")
-    return CREDENTIAL.sub("[credential]", said)
+    said = CREDENTIAL.sub("[credential]", said)
+    parts = {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
+    for part in sorted(parts, key=len, reverse=True):
+        said = said.replace(part, "[credential]")
+    return said
 
 
 def _plain(once: Callable[[], _Read]) -> _Read:
