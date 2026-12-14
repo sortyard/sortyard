@@ -71,7 +71,7 @@ from sortyard.kernel.store import (
     stay_log,
 )
 from sortyard.models import schema
-from sortyard.report.exit_report import hand_actions
+from sortyard.report.exit_report import cutoff, hand_actions
 from sortyard.secrets import CredentialStore, slots
 from sortyard.telemetry import item_trace_id
 
@@ -1730,18 +1730,16 @@ def get_item_throughput(req: Request) -> Reply:
 
 
 def _instant(req: Request, name: str, default: datetime | None = None) -> datetime:
-    raw = req.query.get(name)
-    if raw is None and default is not None:
-        return default
-    if not raw:
+    """A window bound of the query, read by the exit report's own parser (`cutoff`): given
+    (even empty) it must be a date-time with its offset; absent, `default` or required."""
+    if name not in req.query:
+        if default is not None:
+            return default
         raise store.bad_request(f"{name} is required (an ISO 8601 time with its offset)")
     try:
-        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return cutoff(req.query[name])
     except ValueError:
         raise store.bad_request(f"{name} is an ISO 8601 time with its offset") from None
-    if moment.tzinfo is None:
-        raise store.bad_request(f"{name} is an ISO 8601 time with its offset")
-    return moment.astimezone(UTC)
 
 
 @handles("getProjectHandActions")

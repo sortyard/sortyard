@@ -186,3 +186,69 @@ def test_case_5_a_token_without_read_on_the_project_is_refused(api: Api) -> None
     assert refused.status == 403
     assert refused.body["reason_code"] == "project_scope"
     assert hand_actions(api, "filer").status == 403
+
+
+@requires_postgres
+def test_case_2_one_amendment_after_the_merge_is_one_hand_and_the_item_stays_merged(
+    api: Api,
+) -> None:
+    # store.record writes the audit entry and the ledger event that references it: one act.
+    seed = Seed(api)
+    seed.item("amended", STRAIGHT)
+    with seed.connect() as conn:
+        store.record(
+            conn,
+            WS,
+            OPERATOR,
+            "item",
+            "amended",
+            action="update",
+            transition="amend",
+            before={"input_version": 1},
+            after={"input_version": 2, "title": "renamed"},
+            reason="clearer title",
+        )
+    with seed.connect() as conn:
+        found = report(conn, WS, PROJECT, START, datetime.now(UTC) + timedelta(days=1))
+    reply = api.call(
+        "GET",
+        f"/v1/workspaces/{WS}/projects/{PROJECT}/hand-actions?since={quote(START.isoformat())}",
+        "viewer",
+    )
+    assert reply.status == 200, reply.body
+    amended = by_id(reply.body)["amended"]
+    assert amended["merged"] is True and amended["hand_count"] == 1
+    assert [hand["kind"] for hand in amended["hands"]] == ["operator"]
+    assert found["hand_count"] == reply.body["totals"]["hands"] == 1
+
+
+def _window(api: Api, since: str, until: str | None) -> Any:
+    query = f"since={quote(since)}" + ("" if until is None else f"&until={quote(until)}")
+    return api.call("GET", f"/v1/workspaces/{WS}/projects/{PROJECT}/hand-actions?{query}", "viewer")
+
+
+@requires_postgres
+def test_the_window_is_half_open_at_the_ledgers_precision_and_bad_bounds_are_refused(
+    api: Api,
+) -> None:
+    seed = Seed(api)
+    seed.at = datetime(2026, 12, 7, 12, 0, 0, 123456, tzinfo=UTC) - timedelta(minutes=7)
+    seed.item("edge", STRAIGHT)  # merged at 12:00:00.123456Z
+    finer = "2026-12-07T12:00:00.1234561Z"
+    assert _window(api, finer, "2026-12-08T00:00:00Z").body["items"] == []
+    (inside,) = _window(api, "2026-12-07T00:00:00Z", finer).body["items"]
+    assert inside["item_id"] == "edge"
+    exact = "2026-12-07T12:00:00.123456Z"
+    assert [i["item_id"] for i in _window(api, exact, "2026-12-08T00:00:00Z").body["items"]] == [
+        "edge"
+    ]
+    assert _window(api, "2026-12-07T00:00:00Z", exact).body["items"] == []
+    for since, until in (
+        ("0001-01-01T00:00:00+01:00", None),
+        ("2026-12-07T00:00:00Z", "9999-12-31T23:59:59-01:00"),
+        ("2026-12-07T00:00:00Z", ""),
+        ("", None),
+        ("2026-12-07T00:00:00", None),
+        ("2026-12-07", None),
+    ):
+        assert _window(api, since, until).status == 400, (since, until)
