@@ -738,6 +738,52 @@ class BuildAndFix(Case):
         self.assertIn("is not", (self.log / "refused").read_text())
 
 
+class Spec(Case):
+    """The spec stage (sortyard SY-DEC-045): Codex reads the repository read-only, as a review
+    does, and answers with the item's spec of record, or why the ask needs a person."""
+
+    SPEC = json.dumps(
+        {
+            "spec": {
+                "outcome": "the file says hello",
+                "cases": ["CASE 1. The file says hello.", "OUT OF SCOPE: `goodbye`."],
+                "acceptance": [{"test": "test_hello.py", "name": "hello", "user-flow": True}],
+            }
+        }
+    )
+
+    def run_spec(self, play, *args, **env):
+        return self.run_agent(
+            "spec", play, *args, brief=brief_text("spec"), FAKE_CLAUDE_MODE="review", **env
+        )
+
+    def test_a_spec_answer_is_printed_for_the_worker(self):
+        self.checkout("spec")
+        done = self.run_spec("answer", FAKE_CLAUDE_ANSWER="I read it.\n" + self.SPEC)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        self.assertEqual((self.log / "ran-as").read_text(), "codex")
+        self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), json.loads(self.SPEC))
+        asked = json.dumps({"needs-spec": "the ask is open-ended"})
+        done = self.run_spec("answer", FAKE_CLAUDE_ANSWER=asked)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_an_answer_that_is_neither_a_spec_nor_a_question_fails(self):
+        self.checkout("spec")
+        for answer in ("no json", json.dumps({"verdict": "approve"})):
+            with self.subTest(answer=answer):
+                done = self.run_spec("answer", FAKE_CLAUDE_ANSWER=answer)
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(done.stdout, "")
+
+    def test_a_spec_given_a_model_is_refused_and_never_runs_codex(self):
+        self.checkout("spec")
+        done = self.run_spec("answer", "--model", "opus", FAKE_CLAUDE_ANSWER=self.SPEC)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("spec runs on Codex only", done.stderr)
+        self.assertFalse(self.claude_ran())
+
+
 class Review(Case):
     """review ends its answer with one verdict line the worker entry point accepts."""
 

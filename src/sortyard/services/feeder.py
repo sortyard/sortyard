@@ -18,7 +18,10 @@ An entry is ready when:
   enough for the queue to build unattended. An entry with no runner, or `runner =
   "local-agent"` (design, security, credentials, installs: work a person or a local agent
   does), is never admitted by the feeder.
-  The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`);
+  The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
+  A lane that says `take-asks = true` takes `runner = "ask"` too: an outcome a person wants,
+  whose spec of record the project's spec stage writes before any build (SY-DEC-045); the
+  stage runs in the item's lane slot, so asks are never admitted faster than the lane works;
 - every entry or item it is blocked by is an item in a merged state (its pinned table's, else
   the shipped table's), so an entry never takes a slot only to wait;
 - it was not refused before as it stands now (below);
@@ -67,6 +70,8 @@ The feeder file:
   role-binding = "rb-feeder"       # an operator binding to that project
   on-behalf-of = "lead"            # the accountable human its tokens name
   take-filed = false               # optional: take entries a filer created too
+  take-asks = false                # optional: take asks (runner ask) too; the project's table
+                                   # must have a spec stage (SY-DEC-045), else admission refuses
 """
 
 from __future__ import annotations
@@ -93,7 +98,7 @@ import psycopg
 
 from sortyard.api import auth
 from sortyard.kernel import scheduler
-from sortyard.kernel.admission import PLATFORM_RUNNER
+from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import pins_ready
@@ -136,7 +141,7 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         " LEFT JOIN sortyard.backlog_admit_refusal AS r"
         "   ON (r.workspace_id, r.entry_id) = (e.workspace_id, e.id)"
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
-        "   AND e.state = 'open' AND e.spec ->> 'runner' = %(runner)s"
+        "   AND e.state = 'open' AND e.spec ->> 'runner' = ANY(%(runners)s)"
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
         "        OR r.refused_at < now() - %(retry)s)" + ("" if take_filed else _FILED) + ""
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
@@ -169,6 +174,9 @@ class Fed:
     #: Whether entries a filer created are taken too. A filer may file work but not start it,
     #: so by default the feeder does not start it for them either.
     take_filed: bool = False
+    #: Whether asks (runner ask) are taken too: the lane's project runs a table with a spec stage
+    #: (SY-DEC-045), which writes each one's spec of record before it is built.
+    take_asks: bool = False
 
 
 def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
@@ -181,20 +189,30 @@ def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
     keys = ("lane", "project", "role-binding", "on-behalf-of")
     fed: list[Fed] = []
     for entry in entries:
-        if not isinstance(entry, dict) or not set(keys) <= set(entry) <= {*keys, "take-filed"}:
-            raise ValueError(f"a fed lane has the keys {list(keys)} (and take-filed): {entry!r}")
+        optional = {"take-filed", "take-asks"}
+        if not isinstance(entry, dict) or not set(keys) <= set(entry) <= {*keys, *optional}:
+            raise ValueError(
+                f"a fed lane has the keys {list(keys)} (and take-filed, take-asks): {entry!r}"
+            )
         if not all(isinstance(entry[key], str) and entry[key] for key in keys):
             raise ValueError(f"a fed lane's keys are non-empty strings: {entry!r}")
-        take_filed = entry.get("take-filed", False)
-        if not isinstance(take_filed, bool):
-            raise ValueError(f"take-filed is true or false: {entry!r}")
+        take_filed, take_asks = entry.get("take-filed", False), entry.get("take-asks", False)
+        if not isinstance(take_filed, bool) or not isinstance(take_asks, bool):
+            raise ValueError(f"take-filed and take-asks are true or false: {entry!r}")
         lane = lanes.get(entry["lane"])
         if lane is None:
             raise ValueError(f"no lane capability file for lane {entry['lane']!r}")
         if any(f.lane.name == lane.name for f in fed):
             raise ValueError(f"lane {lane.name!r} is fed twice")
         fed.append(
-            Fed(lane, entry["project"], entry["role-binding"], entry["on-behalf-of"], take_filed)
+            Fed(
+                lane,
+                entry["project"],
+                entry["role-binding"],
+                entry["on-behalf-of"],
+                take_filed,
+                take_asks,
+            )
         )
     return fed
 
@@ -305,7 +323,7 @@ class Feeder:
         params = {
             **values,
             "merged": merged,
-            "runner": PLATFORM_RUNNER,
+            "runners": [PLATFORM_RUNNER, *([ASK_RUNNER] if fed.take_asks else [])],
             "retry": RETRY_AFTER,
             "limit": free + LOOK_AHEAD,
         }

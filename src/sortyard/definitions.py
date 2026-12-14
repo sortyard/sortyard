@@ -45,7 +45,7 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import MODES
+from sortyard.lane.worker import MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
@@ -306,8 +306,12 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # The preflight's owner, which the planning stage replaced in the image table (G3): every
     # lane runtime still registers it, for items and tables that keep preflight.
     workers.add(CHECKER_OWNER)
+    # The spec stage's writer (SY-DEC-045): every lane runtime registers it, for a project table
+    # with a spec stage (`states.spec_stage_text`); the shipped table has none.
+    workers.add(SPEC_OWNER)
     decider = next(s.owner for s in image.states.values() if s.decision)
-    modes = {name: ("reviewer" if mode == "review" else "executor") for name, mode in MODES.items()}
+    owner_of = {"review": "reviewer", "spec": SPEC_OWNER}
+    modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
             continue

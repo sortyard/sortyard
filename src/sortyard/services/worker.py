@@ -505,6 +505,36 @@ def _verdict(
     return Whole({**result, "full": digest}, whole)
 
 
+def _spec_result(answer: str, head: str) -> dict[str, Any]:
+    """The spec stage's result in the agent's answer (SY-DEC-045), or `WorkerError` when its
+    last line is neither `{"spec": {..}}` nor `{"needs-spec": "<why>"}`. A spec too big for the
+    termination message is printed whole to the Job's log, and the message names its digest
+    (`full`), as a review's findings are; the kernel checks it against admission's checks."""
+    said = _last_json(answer)
+    if isinstance(said, Mapping) and isinstance(why := said.get("needs-spec"), str) and why:
+        result = {"outcome": "needs-spec", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
+        return result
+    if not isinstance(said, Mapping) or not isinstance(said.get("spec"), Mapping):
+        raise WorkerError('the spec answer does not end with {"spec": ..} or {"needs-spec": ..}')
+    whole: dict[str, Any] = masked(
+        {"outcome": "specified", "head": head, "spec": dict(said["spec"])}
+    )
+    if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
+        return whole
+    return Whole(
+        {"outcome": "specified", "head": head, "full": {"sha256": full_digest(whole)}}, whole
+    )
+
+
+def _last_json(answer: str) -> Any:
+    """The JSON value on the answer's last non-empty line, or None."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        return json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+
+
 class Whole(dict):  # type: ignore[type-arg]
     """A packed review result that names its whole one (`full`), with the whole one beside it
     (`whole`), for `main` to print to the Job's log; as JSON it is the packed result alone."""
@@ -713,6 +743,10 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)
     elif mode == "review":
         git("checkout", "--quiet", "--detach", reviewed, cwd=workspace)
+    elif mode == "spec":  # the spec stage reads the base, as the build will start from it
+        git(
+            "checkout", "--quiet", "--detach", f"refs/remotes/origin/{brief['base']}", cwd=workspace
+        )
     elif not seen:
         raise WorkerError(f"the branch {branch} is not on the remote")
     else:
@@ -1835,6 +1869,8 @@ def _report(
         tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
         if tip != [before]:  # the verdict would be for a commit no longer the head: none
             return {"outcome": "moved", "head": before}
+    if mode == "spec":  # it reads and answers; nothing it did is pushed (SY-DEC-045)
+        return _spec_result(answer, before)
     if mode == "review":
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
@@ -2055,7 +2091,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
             result = probe(brief)
-        elif brief.get("mode") not in ("build", "fix", "review") or not brief.get("agent"):
+        elif brief.get("mode") not in ("build", "fix", "review", "spec") or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
             result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
