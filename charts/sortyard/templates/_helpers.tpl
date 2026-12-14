@@ -177,8 +177,12 @@ doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- fail (printf "kernel.worker.agents.%s is required when kernel.enabled=true and kernel.worker.providers is empty: the agent command (an argv) for %s work" $mode $mode) }}
 {{- end }}
 {{- if $argv }}
-{{ $mode }} = {{ toJson $argv }}
+{{ $mode }} = {{ toJson $argv | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}
+{{- end }}
+{{- /* The spec stage's command (SY-DEC-045): optional; a project with no spec stage needs none */}}
+{{- with index $w.agents "spec" }}
+spec = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}
 
 {{- range $name, $p := $w.providers }}
