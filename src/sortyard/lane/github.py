@@ -45,14 +45,18 @@ A token is never printed or returned in an error: `Token` hides its value from `
 from __future__ import annotations
 
 import base64
+import email.utils
 import http.client
 import json
+import math
+import re
 import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -74,6 +78,7 @@ from sortyard.kernel.item import (
     logged,
 )
 from sortyard.kernel.preflight import ProbeResult
+from sortyard.lane.retry import STANDARD, Policy, Retryable, retry
 
 # The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
 GITHUB_COMMITTER = "noreply@github.com"
@@ -301,6 +306,91 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
     )
 
 
+# The installation-token mint: a write, and the one retried (it changes nothing a second
+# mint would not).
+MINT = re.compile(r"/app/installations/[0-9]+/access_tokens")
+
+
+# A credential GitHub's text may carry, wherever it starts (after a letter or `_` too, so no
+# word boundary): a token of GitHub's kinds (its documented prefixes), whole, its dotted parts
+# included (an installation token is `ghs_...`; a stateless one is `ghs_`, the App's id, `_` and
+# a dotted web token), a legacy `v1.` installation token, or a JSON Web Token (an App's). A
+# backstop: the values the caller knows are taken out first, exactly.
+_PART = r"[A-Za-z0-9_-]+"
+CREDENTIAL = re.compile(
+    rf"(?:gh[pousr]_{_PART}(?:\.{_PART})*"
+    rf"|github_pat_{_PART}(?:\.{_PART})*"
+    rf"|v1\.[0-9a-f]{{40}}"
+    rf"|eyJ{_PART}(?:\.{_PART})+)"
+)
+
+# How many minted tokens an `HttpGitHub` remembers, to take out of what GitHub says: more than
+# live at once (each lives an hour).
+KNOWN_TOKENS = 512
+
+# A reply's text is cut to this many characters before it is redacted (an error shows its first
+# 300): the pattern's work stays small whatever a reply says, and a token the cut splits lies
+# past what is shown.
+REDACTED_TEXT = 2000
+
+# A known token's dotted part this long or longer is taken out on its own too: a reply may echo
+# one part of a stateless token (its signature) and not the rest.
+SECRET_PART = 8
+
+# In a reply's text, a run this long of a token's characters with a letter and a digit, not
+# hexadecimal alone (a commit's SHA), is taken for a secret: a part of a token no pattern knows
+# (another client's signature). GitHub's words are shorter, or have no digit.
+_OPAQUE = re.compile(r"[A-Za-z0-9_-]{32,}")
+_HEX = re.compile(r"[0-9a-f]+")
+_LETTER, _DIGIT = re.compile(r"[A-Za-z]"), re.compile(r"[0-9]")
+
+
+def _redacted(said: str, known: Iterable[str], *, reply: bool = False) -> str:
+    """`said` with every credential taken out: each place it holds a `known` value (the
+    request's bearer, the tokens minted) or a dotted part of one, anything shaped like a
+    credential (its prefix and every dotted part), and, in a `reply`'s text, any long run that
+    looks like a secret. Every place is found in the text as given and the places are merged
+    before any is masked, so masking one never hides another from its match (a part shared
+    by two tokens, a prefix inside a signature). A reply's text may echo a token other than
+    the one the request carried (a mint's reply, a token minted before or through another
+    client), whole, in part, or inside other text."""
+    values = {value for value in known if value}
+    values |= {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
+    spans: list[tuple[int, int]] = []
+    for value in values:
+        at = said.find(value)
+        while at != -1:
+            spans.append((at, at + len(value)))
+            at = said.find(value, at + 1)
+    spans += [match.span() for match in CREDENTIAL.finditer(said)]
+    if reply:
+        spans += [
+            match.span()
+            for match in _OPAQUE.finditer(said)
+            if _LETTER.search(match[0]) and _DIGIT.search(match[0]) and not _HEX.fullmatch(match[0])
+        ]
+    merged: list[list[int]] = []
+    for start, stop in sorted(spans):
+        if merged and start <= merged[-1][1]:  # overlapping or touching: one place
+            merged[-1][1] = max(merged[-1][1], stop)
+        else:
+            merged.append([start, stop])
+    shown, end = [], 0
+    for start, stop in merged:
+        shown += [said[end:start], "[credential]"]
+        end = stop
+    shown.append(said[end:])
+    return "".join(shown)
+
+
+def _plain(once: Callable[[], _Read]) -> _Read:
+    """A call sent once: its error that may pass is raised as it is."""
+    try:
+        return once()
+    except Retryable as failed:
+        raise failed.error from None
+
+
 class HttpGitHub:
     """The port over GitHub's REST API, as a GitHub App.
 
@@ -316,6 +406,8 @@ class HttpGitHub:
         base_url: str = API,
         timeout: float = 20.0,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        retries: Policy = STANDARD,
     ) -> None:
         key = serialization.load_pem_private_key(private_key, password=None)
         if not isinstance(key, rsa.RSAPrivateKey):
@@ -324,8 +416,11 @@ class HttpGitHub:
             raise ValueError("base_url must be an http(s) URL")
         self._app_id, self._key, self._clock = app_id, key, clock
         self._base, self._timeout = base_url.rstrip("/"), timeout
+        self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
+        # The tokens this port minted, the newest `KNOWN_TOKENS`: never in an error or a log.
+        self._minted: deque[str] = deque(maxlen=KNOWN_TOKENS)
 
     def _app_token(self) -> str:
         """The App's JSON web token (RS256), valid nine minutes; GitHub allows ten."""
@@ -346,8 +441,57 @@ class HttpGitHub:
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
     ) -> Any:
+        """One call to GitHub. A read (GET) or an installation-token mint that got no answer,
+        or an answer of 429 or 5xx (or a 403 that says the rate limit is spent or asks for a
+        wait), is tried again within `retries` (Retry-After and x-ratelimit-reset honoured);
+        every other write is sent once. When no try is left, the last try's `GitHubError`, as
+        a single try raises it."""
+        once = lambda: self._once(method, path, bearer, body, query)  # noqa: E731
+        if not (method == "GET" or (method == "POST" and MINT.fullmatch(path))):
+            return _plain(once)
+        return retry(
+            once, policy=self._retries, sleep=self._sleep, clock=self._clock, jitter=self._jitter
+        )
+
+    def _jitter(self) -> float:
+        return secrets.randbelow(1 << 16) / (1 << 16)
+
+    def _wait(self, status: int, headers: Any) -> float | None:
+        """The wait GitHub asked for in its reply's headers, if it asked for one: the longest
+        of Retry-After and, on a 403 or 429 with the rate limit spent, x-ratelimit-reset. A
+        header that is no finite number or date is not a wait."""
+        if headers is None:
+            return None
+        asked: list[float] = []
+        if status in (403, 429) and headers.get("x-ratelimit-remaining") == "0":
+            with suppress(TypeError, ValueError):
+                asked.append(float(headers["x-ratelimit-reset"]) - self._clock())
+        after = headers.get("retry-after")
+        if after is not None:
+            try:
+                asked.append(float(after))
+            except ValueError:
+                with suppress(TypeError, ValueError, OverflowError):
+                    at = email.utils.parsedate_to_datetime(after).timestamp()
+                    asked.append(at - self._clock())
+        finite = [wait for wait in asked if math.isfinite(wait)]
+        return max(finite) if finite else None
+
+    def _once(
+        self,
+        method: str,
+        path: str,
+        bearer: str,
+        body: Mapping[str, Any] | None,
+        query: Mapping[str, Any] | None,
+    ) -> Any:
+        """One try; an error that may pass is raised as `Retryable` around its `GitHubError`."""
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        # What an error and the retry log name: the path, with any credential in it taken out.
+        known = (bearer, *self._minted.copy())
+        path = _redacted(path, known)
+        what = f"{method} {path}"
         request = urllib.request.Request(
             url,
             data=None if body is None else json.dumps(body).encode(),
@@ -367,16 +511,34 @@ class HttpGitHub:
         except urllib.error.HTTPError as error:
             try:
                 said = json.loads(error.read())["message"]
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
-            said = str(said).replace(bearer, "[credential]")[:300]
-            raise GitHubError(error.code, method, path, said) from None
+            shown = _redacted(str(said)[:REDACTED_TEXT], known, reply=True)
+            refused = GitHubError(error.code, method, path, shown[:300])
+            wait = self._wait(error.code, error.headers)
+            # A 403 is a rate limit (to wait out) when it says the limit is spent, or when it
+            # asks for a wait (GitHub's secondary limits); a plain 403 is a refusal.
+            limited = (
+                error.code == 403
+                and error.headers is not None
+                and (
+                    error.headers.get("x-ratelimit-remaining") == "0"
+                    or error.headers.get("retry-after") is not None
+                )
+            )
+            if error.code == 429 or error.code >= 500 or limited:
+                raise Retryable(refused, wait, what) from None
+            raise refused from None
         except (OSError, http.client.HTTPException) as error:  # no answer, or a broken one
-            raise GitHubError(0, method, path, f"no answer ({type(error).__name__})") from None
+            lost = GitHubError(0, method, path, f"no answer ({type(error).__name__})")
+            raise Retryable(lost, None, what) from None
+        # Raised outside the handler: the decode error, which holds the reply (a minted token),
+        # is then no exception's context either.
         try:
             return json.loads(raw) if raw else None
         except ValueError:
-            raise GitHubError(0, method, path, "the reply is not JSON") from None
+            pass
+        raise GitHubError(0, method, path, "the reply is not JSON")
 
     def _read(
         self, shape: Callable[[Any], _Read], method: str, path: str, token: Token, **more: Any
@@ -386,7 +548,8 @@ class HttpGitHub:
         try:
             return shape(reply)
         except (KeyError, TypeError, IndexError):
-            raise GitHubError(0, method, path, "the reply does not have the shape") from None
+            shown = _redacted(path, (token.value, *self._minted.copy()))
+            raise GitHubError(0, method, shown, "the reply does not have the shape") from None
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         app = Token(self._app_token(), "", {})
@@ -402,6 +565,7 @@ class HttpGitHub:
             value, expires = reply["token"], reply["expires_at"]
             if not (isinstance(value, str) and value and isinstance(expires, str)):
                 raise TypeError
+            self._minted.append(value)
             return Token(value, expires, dict(reply.get("permissions") or {}))
 
         try:
