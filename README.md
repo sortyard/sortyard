@@ -722,9 +722,11 @@ corpus remain provenance, with the active baseline taking precedence where they 
 Sortyard is open source. Sortyard is licensed under the Apache License, Version 2.0; see
 LICENSE. Versions of this repository from commit c68a500d up to the commit that added this
 notice were published under the Functional Source License, Version 1.1, ALv2 Future License
-(FSL-1.1-ALv2); they are now also available under the Apache License, Version 2.0. Versions
-published before commit c68a500d were published under the Apache License, Version 2.0 and
-remain available under it.
+(FSL-1.1-ALv2); they are now also available under the Apache License, Version 2.0. The spec/
+directory stayed under the Apache License, Version 2.0 throughout. Versions published before
+commit c68a500d were published under the Apache License, Version 2.0 and remain available under
+it. Third-party files included in the repository keep their own licences, as their provenance
+records state.
 
 The licence text is in [`LICENSE`](LICENSE), and the same statement is in [`NOTICE`](NOTICE).
 The spec/ directory carries its own copy of the same licence in [`spec/LICENSE`](spec/LICENSE).

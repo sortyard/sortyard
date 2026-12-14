@@ -7337,14 +7337,19 @@ a build entry settles is listed as its open points; this record does not settle 
   relicense sortyard/sortyard from FSL-1.1-ALv2 back to Apache-2.0.
 - **Context:** the repository was Apache-2.0 until commit c68a500d (sortyard#15, 2026-11-23,
   SY-LICENSE-FSL), which licensed it FSL-1.1-ALv2 from that change on, keeping spec/ and earlier
-  versions Apache-2.0. NONCE LOGIC LLC is the sole copyright holder, so it can relicense alone.
+  versions Apache-2.0. NONCE LOGIC LLC is the sole copyright holder of Sortyard's own work, so
+  it can relicense that work alone.
 - **Decision:**
-  1. The whole repository, spec/ included, is licensed under the Apache License, Version 2.0.
+  1. Sortyard's own work in the repository, spec/ included, is licensed under the Apache
+     License, Version 2.0. Third-party files keep their own licences as their provenance records
+     state (the vendored A2UI schemas in spec/a2ui, Apache-2.0; the console's bundled
+     dependencies, listed in its third-party notices).
      `LICENSE` is the Apache 2.0 text (byte for byte the text kept as `LICENSE-APACHE` and
      `spec/LICENSE`); `LICENSE.md` (the FSL text) and `LICENSE-APACHE` are removed.
   2. Versions from commit c68a500d up to this change, published under FSL-1.1-ALv2, are now also
-     available under the Apache License, Version 2.0. Versions before c68a500d remain
-     Apache-2.0. `NOTICE` and the README's Licence section state both.
+     available under the Apache License, Version 2.0; spec/ stayed Apache-2.0 throughout.
+     Versions before c68a500d remain Apache-2.0. `NOTICE` and the README's Licence section say
+     so.
   3. Distributions declare `License-Expression: Apache-2.0` and ship `LICENSE` and `NOTICE`
      (`pyproject.toml`); the image copies the same files. tests/test_license.py checks the sdist
      and the wheel built from it for those files, that metadata and that statement.

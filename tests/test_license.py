@@ -34,9 +34,11 @@ NOTICE_TEXT = (
     "Sortyard is licensed under the Apache License, Version 2.0; see LICENSE. Versions of this "
     "repository from commit c68a500d up to the commit that added this notice were published "
     "under the Functional Source License, Version 1.1, ALv2 Future License (FSL-1.1-ALv2); they "
-    "are now also available under the Apache License, Version 2.0. Versions published before "
-    "commit c68a500d were published under the Apache License, Version 2.0 and remain available "
-    "under it."
+    "are now also available under the Apache License, Version 2.0. The spec/ directory stayed "
+    "under the Apache License, Version 2.0 throughout. Versions published before commit "
+    "c68a500d were published under the Apache License, Version 2.0 and remain available under "
+    "it. Third-party files included in the repository keep their own licences, as their "
+    "provenance records state."
 )
 
 # The FSL terms are named only in the relicensing statement; no restriction they carried may
@@ -161,6 +163,7 @@ def _notice_states_the_licence_and_the_relicensed_versions(
             "from commit c68a500d up to the commit that added this notice",
             "FSL-1.1-ALv2",
             "now also available under the Apache License, Version 2.0",
+            "The spec/ directory stayed under the Apache License, Version 2.0 throughout",
             "before commit c68a500d",
             "remain available under it",
         ):
