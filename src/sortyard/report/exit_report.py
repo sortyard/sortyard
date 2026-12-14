@@ -39,37 +39,44 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 
 Conn = psycopg.Connection[Any]
 
-_ITEMS = (
-    "SELECT id, state, state_kind FROM sortyard.item"
-    " WHERE workspace_id = %s AND project_id = %s ORDER BY position"
-)
-_EVENTS = (
-    "SELECT e.object_id, e.seq, e.doc FROM sortyard.event AS e"
-    " JOIN sortyard.item AS i ON (i.workspace_id, i.id) = (e.workspace_id, e.object_id)"
-    " WHERE e.workspace_id = %s AND e.object_kind = 'item' AND i.project_id = %s ORDER BY e.seq"
-)
+# Items, their events and the audit entries of a person's acts on them, read in one statement:
+# one snapshot (even under READ COMMITTED), so an item admitted, or an act recorded, between
+# separate reads can never leave an event or an entry without its item, or an event without
+# its audit entry.
+#
 # A person's acts on an item after admitting it: a request, or any act on the item but its
 # creation or a read. Admission audits ("create", "item"); a request audits ("create",
 # "item_request") with the item in `after`; a protected read (two-party audit, sortyard#268)
-# audits ("read", "item"), which changes nothing on the item and is no hand.
-_HANDS = (
-    "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND ("
-    "  (doc->'object'->>'kind' = 'item_request' AND doc->'after'->>'item_id' = ANY(%s))"
-    "  OR (doc->'object'->>'kind' = 'item' AND doc->'object'->>'id' = ANY(%s)"
-    "      AND doc->>'action' NOT IN ('create', 'read')))"
-    # A service account's act on the item's run (the worker's push and report, SY-DEC-028
-    # (4).1) is the workflow's, not a person's: no hand.
-    "  AND coalesce(doc->'actor'->>'kind', '') NOT IN ('agent', 'system')"
-    " ORDER BY recorded_at, id"
+# audits ("read", "item"), which changes nothing on the item and is no hand. A service
+# account's act on the item's run (the worker's push and report, SY-DEC-028 (4).1) is the
+# workflow's, not a person's: no hand.
+_LEDGER = (
+    "WITH items AS ("
+    "  SELECT id, state, state_kind, position FROM sortyard.item"
+    "  WHERE workspace_id = %(ws)s AND project_id = %(project)s),"
+    " ids AS (SELECT coalesce(array_agg(id), ARRAY[]::text[]) AS ids FROM items)"
+    " SELECT"
+    "  (SELECT coalesce(jsonb_agg(jsonb_build_array(id, state, state_kind) ORDER BY position),"
+    "   '[]'::jsonb) FROM items),"
+    "  (SELECT coalesce(jsonb_agg(jsonb_build_array(e.object_id, e.seq, e.doc) ORDER BY e.seq),"
+    "   '[]'::jsonb) FROM sortyard.event AS e JOIN items AS i ON i.id = e.object_id"
+    "   WHERE e.workspace_id = %(ws)s AND e.object_kind = 'item'),"
+    "  (SELECT coalesce(jsonb_agg(a.doc ORDER BY a.recorded_at, a.id), '[]'::jsonb)"
+    "   FROM sortyard.audit_log AS a, ids WHERE a.workspace_id = %(ws)s AND ("
+    "    (a.doc->'object'->>'kind' = 'item_request' AND a.doc->'after'->>'item_id' = ANY(ids.ids))"
+    "    OR (a.doc->'object'->>'kind' = 'item' AND a.doc->'object'->>'id' = ANY(ids.ids)"
+    "        AND a.doc->>'action' NOT IN ('create', 'read')))"
+    "   AND coalesce(a.doc->'actor'->>'kind', '') NOT IN ('agent', 'system'))"
 )
 
 
@@ -117,8 +124,54 @@ def _hand_of(entry: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         "action": f"{entry.get('action')} {obj.get('kind')}",
         "by": actor.get("id"),
         "reason": entry.get("reason"),
+        "id": obj.get("id"),
+        "audit_id": entry.get("id"),
     }
     return str(item), shown
+
+
+def hands_of(
+    transitions: Sequence[Mapping[str, Any]], operator_acts: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Each hand on one item, in time order: the one definition of a hand, shared by this
+    report and the API's getProjectHandActions, so the two never disagree.
+
+    A request is one hand where it is put (a transition whose cause is `request` or that
+    carries one); the decision that answers it is the same hand. An audit entry of a request
+    the ledger already carries (same id) is that hand too. Any other act of a person on the
+    item after admission (an audit entry, a transition by a person) is one hand each.
+
+    One act is one hand however many records it left: an audit entry a transition references
+    (`refs` "audit-log:<id>", as every mutation's paper trail writes the pair) is that
+    transition's own record, and the transition alone says whether it is a hand."""
+    found: list[dict[str, Any]] = []
+    requests: set[str] = set()
+    recorded: set[str] = set()
+    for move in transitions:
+        for ref in move.get("_refs") or ():
+            if isinstance(ref, str) and ref.startswith("audit-log:"):
+                recorded.add(ref.removeprefix("audit-log:"))
+    for move in transitions:
+        facts = move.get("_facts") or {}
+        request = facts.get("request")
+        if facts.get("cause") == "request" or request is not None:
+            rid = request.get("id") if isinstance(request, Mapping) else None
+            if rid:
+                requests.add(str(rid))
+            found.append({"ts": move["ts"], "kind": "request", "id": rid})
+        elif move["operator"] and not move["requested"]:
+            found.append({"ts": move["ts"], "kind": "operator", "id": None})
+    for act in operator_acts:
+        if act.get("audit_id") in recorded:
+            continue
+        if act.get("action") == "create item_request":
+            if act.get("id") in requests:
+                continue
+            found.append({"ts": act["ts"], "kind": "request", "id": act.get("id")})
+        else:
+            found.append({"ts": act["ts"], "kind": "operator", "id": act.get("id")})
+    found.sort(key=lambda hand: _moment(str(hand["ts"])))
+    return found
 
 
 def _moment(value: str) -> datetime:
@@ -129,15 +182,17 @@ def report(
     conn: Conn, workspace: str, project: str, since: datetime, until: datetime
 ) -> dict[str, Any]:
     """The exit report of `project` for the items that ended in [since, until)."""
-    items = conn.execute(_ITEMS, (workspace, project)).fetchall()
+    row = conn.execute(_LEDGER, {"ws": workspace, "project": project}).fetchone()
+    assert row is not None
+    items, all_events, entries = row
     events: dict[str, list[tuple[int, dict[str, Any]]]] = {row[0]: [] for row in items}
-    for item, seq, doc in conn.execute(_EVENTS, (workspace, project)).fetchall():
+    for item, seq, doc in all_events:
         if (doc.get("actor") or {}).get("kind") == "agent":
             continue  # a service account's act on a run (the worker's push, report): no move
-        events[item].append((seq, doc))
-    ids = list(events)
-    hands: dict[str, list[dict[str, Any]]] = {item: [] for item in ids}
-    for (entry,) in conn.execute(_HANDS, (workspace, ids, ids)).fetchall():
+        if item in events:
+            events[item].append((int(seq), doc))
+    hands: dict[str, list[dict[str, Any]]] = {item: [] for item in events}
+    for entry in entries:
         item, shown = _hand_of(entry)
         if item in hands:
             hands[item].append(shown)
@@ -149,14 +204,30 @@ def report(
         if kind != "terminal" or not history:
             still_open += 1
             continue
-        last_seq, last = history[-1]
+        # The item ended with its last move of state (a transition carrying its lifecycle); a
+        # person's act recorded on it after that (an amendment, say) is a hand, not its end.
+        last_seq, last = next(
+            (
+                (seq, doc)
+                for seq, doc in reversed(history)
+                if (doc.get("facts") or {}).get("lifecycle")
+            ),
+            history[-1],
+        )
         ended_at = _moment(last["ts"])
         if not since <= ended_at < until:
             continue
         transitions = [_transition(doc) for _, doc in history]
+        hands_on = hands_of(
+            [
+                {**move, "_facts": doc.get("facts") or {}, "_refs": doc.get("refs") or []}
+                for move, (_, doc) in zip(transitions, history, strict=True)
+            ],
+            hands[item],
+        )
         requested = any(move["requested"] for move in transitions)
         operator = bool(hands[item]) or any(move["operator"] for move in transitions)
-        merged = transitions[-1]["lifecycle"] == "merged"
+        merged = _transition(last)["lifecycle"] == "merged"
         ended.append(
             {
                 "item": item,
@@ -169,6 +240,7 @@ def report(
                 "hands_off": merged and not requested and not operator,
                 "transitions": transitions,
                 "operator_acts": hands[item],
+                "hands": hands_on,
                 "fix_diff": next(
                     (move["fix_diff"] for move in reversed(transitions) if move["fix_diff"]), None
                 ),
@@ -190,7 +262,41 @@ def report(
         "until": until.isoformat(),
         "items": ended,
         "still_open": still_open,
+        "hand_count": sum(len(entry["hands"]) for entry in ended),
         "longest_hands_off_run": {"length": len(best), "items": best},
+    }
+
+
+def hand_actions(
+    conn: Conn, workspace: str, project: str, since: datetime, until: datetime
+) -> dict[str, Any]:
+    """Hand actions per item that ended in [since, until) and the totals, read through
+    `report`: merged items, hands (on every item that ended in the window, merged or not) and
+    hands per merged item."""
+    found = report(conn, workspace, project, since, until)
+    items = [
+        {
+            "item_id": entry["item"],
+            "state": entry["state"],
+            "merged": entry["merged"],
+            "ended_at": entry["ended_at"],
+            "hand_count": len(entry["hands"]),
+            "hands": [{"ts": hand["ts"], "kind": hand["kind"]} for hand in entry["hands"]],
+        }
+        for entry in found["items"]
+    ]
+    merged = sum(1 for item in items if item["merged"])
+    total = found["hand_count"]
+    return {
+        "project_id": project,
+        "since": found["since"],
+        "until": found["until"],
+        "items": items,
+        "totals": {
+            "merged": merged,
+            "hands": total,
+            "hands_per_merged_item": round(total / merged, 4) if merged else None,
+        },
     }
 
 
@@ -243,7 +349,7 @@ def render(found: Mapping[str, Any]) -> str:
     lines += [
         f"merged: {len(merged)}; hands-off: {sum(e['hands_off'] for e in merged)};"
         f" ended without merging: {len(found['items']) - len(merged)};"
-        f" still open: {found['still_open']}",
+        f" still open: {found['still_open']}; hands: {found.get('hand_count', 0)}",
         f"longest run of merged items with no request and no operator action: {run['length']}"
         + (f" ({', '.join(run['items'])})" if run["items"] else ""),
     ]
@@ -265,11 +371,40 @@ def _connect() -> Conn:
     return conn
 
 
-def _when(value: str) -> datetime:
-    moment = _moment(value)
-    if moment.utcoffset() is None:
-        raise argparse.ArgumentTypeError(f"give the offset: {value!r}")
+_INSTANT = re.compile(
+    r"(?P<base>\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d+))?"
+    r"(?P<offset>[Zz]|[+-]\d{2}:\d{2})"
+)
+
+
+def cutoff(value: str) -> datetime:
+    """A window bound (RFC 3339 date-time with its offset) as a UTC instant at the ledger's
+    precision (microseconds). A bound finer than that is rounded up to the next microsecond:
+    for times recorded in microseconds, `ts >= b` and `ts < b` then hold exactly as for the
+    bound given, so the window [since, until) stays half-open. ValueError for anything else,
+    an instant out of range included."""
+    found = _INSTANT.fullmatch(value)
+    if found is None:
+        raise ValueError(f"not a date-time with its offset: {value!r}")
+    frac = found["frac"] or ""
+    offset = "+00:00" if found["offset"] in ("Z", "z") else found["offset"]
+    try:
+        moment = datetime.fromisoformat(f"{found['base'].replace('t', 'T')}{offset}")
+        moment = moment.astimezone(UTC)
+        micro = int((frac + "000000")[:6])
+        moment = moment.replace(microsecond=micro)
+        if frac[6:].strip("0"):
+            moment += timedelta(microseconds=1)
+    except (ValueError, OverflowError) as error:
+        raise ValueError(f"not a date-time in range: {value!r}") from error
     return moment
+
+
+def _when(value: str) -> datetime:
+    try:
+        return cutoff(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def main(argv: Sequence[str] | None = None, connect: Callable[[], Conn] = _connect) -> int:

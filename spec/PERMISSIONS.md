@@ -210,6 +210,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listProjectAsks` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/asks` | implemented | `list_project_asks` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `listItems` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/items` | implemented | `list_items` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `getItemThroughput` | GET | `/v1/workspaces/{workspace_id}/item-throughput` | implemented | `get_item_throughput` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `getProjectHandActions` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions` | implemented | `get_project_hand_actions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | implemented | `list_backlog` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | implemented | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |  |
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | implemented | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
