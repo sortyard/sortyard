@@ -110,3 +110,33 @@ def test_case_4_lane_with_nothing_in_window_is_listed_with_zeros(api: Api) -> No
     zeros = {"merged": 0, "ended_otherwise": 0, "busy_hours": 0.0, "merges_per_busy_hour": 0.0}
     for name in ("quiet", "example"):
         assert {k: lanes[name][k] for k in zeros} == zeros
+
+
+@requires_postgres
+def test_rate_and_busy_hours_come_from_unrounded_seconds(api: Api) -> None:
+    """Neither field is rounded before division: one merge over 60 busy seconds is 60 merges
+    per busy hour, and one over 0.1 busy seconds is not rounded away to zero."""
+    items = Items(api)
+    on_lane(api, items, "m", "quick", ("admitted", T0), ("merged", T0 + timedelta(seconds=60)))
+    tick = timedelta(milliseconds=100)
+    on_lane(api, items, "t", "tiny", ("admitted", T0), ("merged", T0 + tick))
+    lanes = rate(api, T0, T0 + timedelta(hours=1))
+    assert lanes["quick"]["busy_hours"] == pytest.approx(60 / 3600)
+    assert lanes["quick"]["merges_per_busy_hour"] == pytest.approx(60.0)
+    assert lanes["tiny"]["busy_hours"] == pytest.approx(0.1 / 3600)
+    assert lanes["tiny"]["merges_per_busy_hour"] == pytest.approx(36000.0)
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("since", "until"),
+    [
+        ("0001-01-01T00:00:00+01:00", "2026-03-02T00:00:00+00:00"),
+        ("2026-03-02T00:00:00+00:00", "9999-12-31T23:30:00-01:00"),
+    ],
+)
+def test_an_instant_outside_the_utc_range_is_a_400(api: Api, since: str, until: str) -> None:
+    """A date-time whose offset carries it outside the UTC range is refused with 400."""
+    query = urllib.parse.urlencode({"since": since, "until": until})
+    reply = api.ws("GET", f"/lane-rate?{query}", "viewer")
+    assert reply.status == 400, reply.body

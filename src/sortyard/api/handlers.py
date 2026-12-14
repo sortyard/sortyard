@@ -1760,7 +1760,11 @@ def _instant(req: Request, name: str) -> datetime:
         raise store.bad_request(f"{name} is an ISO 8601 date-time with an offset") from None
     if at.tzinfo is None:
         raise store.bad_request(f"{name} is an ISO 8601 date-time with an offset")
-    return at.astimezone(UTC)
+    try:
+        # An offset can carry an instant past the range a UTC datetime holds (year 1 to 9999).
+        return at.astimezone(UTC)
+    except OverflowError:
+        raise store.bad_request(f"{name} is outside the supported UTC range") from None
 
 
 @handles("getLaneRate")
@@ -1792,14 +1796,16 @@ def get_lane_rate(req: Request) -> Reply:
     for name in sorted(names):
         row = found_rows.get(name)
         merges = int(row["merged"]) if row else 0
-        busy = _hours(row["seconds"]) if row else 0.0
+        # Both fields come from the elapsed seconds at full precision: nothing is rounded
+        # before it is divided, and a short busy time is not rounded away to zero.
+        seconds = float(row["seconds"]) if row else 0.0
         lanes.append(
             {
                 "lane": name,
                 "merged": merges,
                 "ended_otherwise": int(row["ended"]) if row else 0,
-                "busy_hours": busy,
-                "merges_per_busy_hour": round(merges / busy, 4) if busy else 0.0,
+                "busy_hours": seconds / 3600,
+                "merges_per_busy_hour": merges * 3600 / seconds if seconds > 0 else 0.0,
             }
         )
     return Reply(200, {"since": since.isoformat(), "until": until.isoformat(), "lanes": lanes})
