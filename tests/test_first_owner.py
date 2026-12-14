@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -49,55 +50,137 @@ def api() -> Iterator[Api]:
     yield from running_api()
 
 
-# --- the release before 0033 still runs ----------------------------------------------------
+# --- 0038: the database refuses an operator token that names no human ----------------------
 
 
-def test_the_release_before_0033_can_still_write_an_operator_token(api: Api) -> None:
-    """During a rolling update, and after a rollback, the previous release (6a41661) still writes
-    operator tokens with neither on_behalf_of nor break_glass: its exact INSERT is accepted, and
-    the row reads as the reserved legacy operator (0034: the rule stays in the API)."""
+def _the_release_before_0033s_insert(conn: Any, binding_id: str) -> tuple[str, str]:
+    """6a41661's issue_operator_token, verbatim: no on_behalf_of, no break_glass. Returns the
+    token id and the token."""
     import secrets
 
     from psycopg.types.json import Jsonb
 
     from sortyard.api import permissions
 
+    row = conn.execute(
+        "SELECT doc FROM sortyard.role_binding WHERE id = %s", [binding_id]
+    ).fetchone()
+    assert row is not None
+    workspace_id, principal_doc, role = (
+        row[0]["workspace_id"],
+        row[0]["principal"],
+        row[0]["role"],
+    )
+    token_id = store.new_id("tok")
+    token = auth.TOKEN_PREFIX + secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id, role_binding_id,"
+        " principal, role, capabilities, project_id, stage_run_id, issued_by, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() + interval '1 hour')",
+        [
+            token_id,
+            auth.hash_token(token),
+            workspace_id,
+            binding_id,
+            Jsonb(principal_doc),
+            role,
+            sorted(permissions.capabilities(role)),
+            None,
+            None,
+            None,
+        ],
+    )
+    return token_id, token
+
+
+def test_the_release_before_0033s_operator_token_insert_is_refused(api: Api) -> None:
+    """Every release a rollback can reach writes both columns, so 0038 brings the check back:
+    the release before 0033's exact INSERT (an operator row with neither on_behalf_of nor
+    break_glass) fails with a check violation naming operator_token_names_a_human, and no row
+    is written."""
+    import psycopg
+
+    with api.db() as conn:
+        before = conn.execute("SELECT count(*) FROM sortyard.api_token").fetchone()
+        for binding_id in ("rb-operator", "rb-filer"):
+            with pytest.raises(psycopg.errors.CheckViolation, match="operator_token_names_a_human"):
+                _the_release_before_0033s_insert(conn, binding_id)
+        after = conn.execute("SELECT count(*) FROM sortyard.api_token").fetchone()
+    assert after == before  # nothing was written
+
+
+def test_an_on_behalf_of_token_still_issues_and_authenticates_through_the_api(api: Api) -> None:
+    """With the check back, `auth.issue_operator_token` with an on-behalf-of name still issues
+    a break-glass token, and it authenticates on the running API."""
+    with api.db() as conn:
+        issued = auth.issue_operator_token(conn, "rb-operator", on_behalf_of="alice")
+        row = conn.execute(
+            "SELECT break_glass, on_behalf_of FROM sortyard.api_token WHERE id = %s",
+            [issued.token_id],
+        ).fetchone()
+    assert row == (True, {"kind": "human", "id": "alice"})
+    session = api.call("GET", "/v1/session", token=issued.token)
+    assert session.status == 200, session.body
+    assert session.body["role"] == "operator"
+
+
+def test_a_filer_token_from_before_0033_still_renews_as_the_legacy_operator(api: Api) -> None:
+    """A filer token written before 0033 (no on_behalf_of; the constraint is NOT VALID, so the
+    row stays) still renews through the API: the fresh token is break-glass for the reserved
+    legacy operator, and it authenticates."""
+    # The database as it was before 0033: the old row is written with the check absent, then
+    # the check comes back exactly as 0038 added it, sparing the row already there.
+    with api.db() as conn, conn.transaction():
+        check = conn.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+            " WHERE conname = 'operator_token_names_a_human'"
+        ).fetchone()
+        assert check is not None and "NOT VALID" in check[0]
+        conn.execute("ALTER TABLE sortyard.api_token DROP CONSTRAINT operator_token_names_a_human")
+        old_id, old = _the_release_before_0033s_insert(conn, "rb-filer")
+        conn.execute(
+            "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human " + check[0]
+        )
+    assert api.call("GET", "/v1/session", token=old).status == 200
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    new = renewed.body["token"]
     with api.db() as conn:
         row = conn.execute(
-            "SELECT doc FROM sortyard.role_binding WHERE id = %s", ["rb-operator"]
+            "SELECT break_glass, on_behalf_of FROM sortyard.api_token WHERE token_sha256 = %s",
+            [auth.hash_token(new)],
         ).fetchone()
-        assert row is not None
-        workspace_id, principal_doc, role = (
-            row[0]["workspace_id"],
-            row[0]["principal"],
-            row[0]["role"],
+        assert row == (True, dict(store.LEGACY_OPERATOR))
+        # The old row was not rewritten.
+        assert conn.execute(
+            "SELECT break_glass, on_behalf_of FROM sortyard.api_token WHERE id = %s", [old_id]
+        ).fetchone() == (False, None)
+    assert api.call("GET", "/v1/session", token=new).status == 200
+
+
+def test_a_service_account_row_naming_a_human_is_refused(api: Api) -> None:
+    """A service-account token names no human: a row with on_behalf_of set is refused by the
+    check (one that names none still issues, case 3 below)."""
+    import psycopg
+
+    with api.db() as conn:
+        issued = auth.issue_service_account_token(
+            conn,
+            WS,
+            "rb-sensor",
+            {"agent_role": "sensor", "project_id": "proj-a"},
+            issued_by={"kind": "operator", "id": "op-admin"},
         )
-        token = auth.TOKEN_PREFIX + secrets.token_urlsafe(32)
-        # 6a41661's issue_operator_token, verbatim: no on_behalf_of, no break_glass.
-        conn.execute(
-            "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id, role_binding_id,"
-            " principal, role, capabilities, project_id, stage_run_id, issued_by, expires_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() + interval '1 hour')",
-            [
-                store.new_id("tok"),
-                auth.hash_token(token),
-                workspace_id,
-                "rb-operator",
-                Jsonb(principal_doc),
-                role,
-                sorted(permissions.capabilities(role)),
-                None,
-                None,
-                None,
-            ],
-        )
-        principal = auth.authenticate(conn, token)
-        assert (
-            principal is not None
-            and principal.on_behalf_of is None
-            and principal.break_glass is False
-        )
-        assert auth.on_behalf_of(conn, principal) == dict(store.LEGACY_OPERATOR)
+        with pytest.raises(psycopg.errors.CheckViolation, match="operator_token_names_a_human"):
+            conn.execute(
+                'UPDATE sortyard.api_token SET on_behalf_of = \'{"kind": "human",'
+                ' "id": "alice"}\' WHERE id = %s',
+                [issued.token_id],
+            )
+        row = conn.execute(
+            "SELECT on_behalf_of FROM sortyard.api_token WHERE id = %s", [issued.token_id]
+        ).fetchone()
+    assert row == (None,)
 
 
 # --- case 1: --on-behalf-of is required ---------------------------------------------------
