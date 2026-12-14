@@ -370,6 +370,13 @@ feeder:
     limits:
       memory: 256Mi
 
+drain:
+  # The operator drain (startDrain; sy-operator-drain). Off: startDrain answers 409
+  # drain_disabled. A stay the drain held records a history a kernel from before the drain cannot
+  # replay, and such a kernel does not read sortyard.drain, so turn it on in a later install than
+  # the first one that has the drain: then an automatic rollback goes back to a release with it.
+  enabled: false
+
 redMain:
   enabled: false
   # The workspace the triage items are admitted in. Required.

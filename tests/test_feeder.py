@@ -31,7 +31,7 @@ from sortyard.kernel import capabilities
 from sortyard.kernel.ledger import Ledger
 from sortyard.services import feeder
 from sortyard.services.red_main import OperatorTokens
-from tests.api_harness import WS, Api, FakeStarts, running_api
+from tests.api_harness import WS, Api, FakeStarts, role_binding, running_api
 from tests.pg import requires_postgres
 from tests.test_tracker_view import enter
 
@@ -266,3 +266,84 @@ def test_only_an_entry_for_the_platform_runner_is_admitted(api: Api) -> None:
     tagged = api.ws("PATCH", "/backlog/fd-unflagged", "operator", {"spec": SPEC})
     assert tagged.status == 200, tagged.body
     assert [a.entry for a in fed.run_once()] == ["fd-unflagged"]
+
+
+def needs_of(api: Api, item: str) -> list[str]:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT needs FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+            [WS, item],
+        ).fetchone()
+    assert row is not None, f"no item {item}"
+    return list(row[0])
+
+
+@requires_postgres
+def test_an_entry_the_feeder_admits_lists_the_needs_the_entry_declares(api: Api) -> None:
+    """estate-gitops#389 review: the feeder admits with no body, so the entry's own declared
+    needs must reach the item and the lane's capability check, as a person's admission with
+    `needs` in its body does."""
+    body = {
+        "id": "fd-needs",
+        "project_id": "proj-b",
+        "title": "Needs a service",
+        "spec": SPEC,
+        "lane": LANE.name,
+        "repository": "example/app",
+        "needs": ["service:cluster-api"],
+    }
+    created = api.ws("POST", "/backlog", "operator", body)
+    assert created.status == 201, created.body
+    assert created.body["needs"] == ["service:cluster-api"]
+    assert [a.entry for a in make(api).run_once()] == ["fd-needs"]
+    assert "service:cluster-api" in needs_of(api, "fd-needs")
+
+
+def _binding(api: Api, rb: str, operator: str, *, project: str | None, state: str) -> None:
+    api.insert(
+        "operator",
+        {
+            "id": operator,
+            "workspace_id": WS,
+            "subject": f"oidc|{operator}",
+            "display_name": operator,
+            "state": state,
+        },
+    )
+    binding = role_binding(rb, "operator", operator, "operator")
+    if project is not None:
+        binding["scope"] = {"kind": "project", "ref": project}
+    api.insert("role_binding", binding)
+
+
+def _fed(api: Api, rb: str) -> feeder.Feeder:
+    return make(api, FILE.replace("rb-operator", rb))
+
+
+@requires_postgres
+def test_a_feeder_whose_binding_cannot_admit_says_so_and_exits(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """estate-gitops#389 review: a fed lane whose role binding could not admit its project's
+    entries stops the feeder at its start (exit 2, naming why), so its pod restarts where a
+    person looks: never bootstrapped, not admin or operator, scoped to another project, its
+    operator disabled. One that can (an operator binding for the project, an admin) starts."""
+    _binding(api, "rb-proj-b", "op-proj-b", project="proj-b", state="active")
+    _binding(api, "rb-proj-z", "op-proj-z", project="proj-z", state="active")
+    _binding(api, "rb-disabled", "op-disabled", project="proj-b", state="disabled")
+    assert make(api).binding_problems() == []
+    assert _fed(api, "rb-proj-b").binding_problems() == []
+    assert _fed(api, "rb-admin").binding_problems() == []
+    assert _fed(api, "rb-never").binding_problems() == [
+        "rb-never: no such role binding in the workspace"
+    ]
+    assert _fed(api, "rb-viewer").binding_problems() == [
+        "rb-viewer: role 'viewer' cannot admit (admin or operator)"
+    ]
+    assert _fed(api, "rb-proj-z").binding_problems() == [
+        "rb-proj-z: scoped to project 'proj-z', not 'proj-b'"
+    ]
+    assert _fed(api, "rb-disabled").binding_problems() == ["rb-disabled: its operator is disabled"]
+    monkeypatch.setattr(feeder, "build", lambda env: (_fed(api, "rb-never"), 60.0))
+    assert feeder.main(["--once"]) == 2
+    assert "rb-never" in capsys.readouterr().err

@@ -38,6 +38,14 @@ from tests.runtime_harness import Service, World, world
 from tests.worker_harness import DIGEST
 
 REASON = "a worker pin installs in a quiet window"
+
+
+@pytest.fixture(autouse=True)
+def drain_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The installation has turned the drain on (chart drain.enabled)."""
+    monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")
+
+
 PASSES = 6  # passes of the observer that would dispatch a held stage, were it not held
 
 
@@ -602,3 +610,19 @@ def test_case_4_a_drained_workspace_does_not_hold_a_shared_lanes_slot(
         )
     assert position is not None
     assert ask(WS, "OURS")  # after resume, its place kept: granted the free slot
+
+
+def test_a_drain_is_refused_until_the_installation_turns_it_on(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """estate-gitops#392 review: a held stay is a history the kernel before the drain cannot
+    replay, so startDrain is refused (409 drain_disabled) until the chart's drain.enabled, set
+    once the release an automatic rollback would go back to has the drain too."""
+    monkeypatch.delenv("SORTYARD_DRAIN_ENABLED")
+    refused = api.ws("POST", "/drain", "operator", {"reason": "an install"})
+    assert refused.status == 409, refused.body
+    assert refused.body["reason_code"] == "drain_disabled"
+    monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")
+    started = api.ws("POST", "/drain", "operator", {"reason": "an install"})
+    assert started.status == 201, started.body
+    assert api.ws("POST", "/drain/resume", "operator", {"reason": "done"}).status == 200

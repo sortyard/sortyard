@@ -16,6 +16,7 @@ entry with who, when and why. A drain ends only on resume: no limit, restart or 
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -105,8 +106,26 @@ def get_drain(req: Request) -> Reply:
     return Reply(200, _read(req))
 
 
+#: The installation turns the drain on (chart `drain.enabled`): until then startDrain is refused.
+#: A held stay's history is one a kernel from before the drain cannot replay, and such a kernel
+#: does not read `sortyard.drain` (tests/test_drain_rollback.py), so a drain is turned on only
+#: once the release an automatic rollback would go back to has it too: a later install than the
+#: first one with the drain (estate-gitops#392 review).
+ENABLED_ENV = "SORTYARD_DRAIN_ENABLED"
+
+
+def enabled() -> bool:
+    return os.environ.get(ENABLED_ENV, "").strip().lower() == "true"
+
+
 @handles("startDrain")
 def start_drain(req: Request) -> Reply:
+    if not enabled():
+        raise conflict(
+            "the operator drain is not turned on in this installation (chart drain.enabled):"
+            " turn it on only once the release a rollback would go back to has the drain too",
+            "drain_disabled",
+        )
     reason = _reason(req)
     _granted(req, START)
     # Taken exclusively until commit: a Job creation that read no drain (`drain.gate`, shared)
