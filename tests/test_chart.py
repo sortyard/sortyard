@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import tomllib
 import os
 import pathlib
 import re
@@ -1833,10 +1834,15 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     assert "providers.codex.argv" in render_fails(*kernel_values(tmp_path, worker=empty))
     # The spec stage's command (SY-DEC-045) renders when given, and only then.
     assert "spec = " not in json.dumps(base)
-    spec = {"agents": {**AGENTS, "spec": ["estate-agent", "spec"]}}
-    assert 'spec = [\\"estate-agent\\",\\"spec\\"]' in json.dumps(
-        render(*kernel_values(tmp_path, worker=spec))
-    )
+    # The argv reaches the kernel as given, a DEL in it too (escaped, so the TOML parses).
+    spec = {"agents": {**AGENTS, "spec": ["estate-agent", "spec", "x\x7fy"]}}
+    (worker_config,) = [
+        d
+        for d in render(*kernel_values(tmp_path, worker=spec))
+        if d["kind"] == "ConfigMap" and "worker.toml" in d.get("data", {})
+    ]
+    parsed = tomllib.loads(worker_config["data"]["worker.toml"])
+    assert parsed["agents"]["spec"] == ["estate-agent", "spec", "x\x7fy"]
     none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
 
