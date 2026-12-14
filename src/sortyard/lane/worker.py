@@ -136,6 +136,9 @@ from sortyard.lane.jobs import (
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
+# A review Codex refused to do: its reviewed head and Codex's words, data for the decision; no
+# verdict and no findings. Only a table whose reviewing state takes it gets it.
+REFUSED, REFUSED_REASON = "refused", 300
 # The spec stage (SY-DEC-045): its Job reads the repository and writes an ask's spec of record.
 SPEC, SPEC_OWNER = "spec", admissions.SPEC_OWNER
 SPECIFIED, NEEDS_SPEC, INFEASIBLE = "specified", "needs-spec", "infeasible"
@@ -253,7 +256,7 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
         {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}
     ),
     "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}),
-    "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
+    "reviewing": frozenset({"approved", "findings", "moved", CAPACITY, REFUSED}),
     "specifying": frozenset({SPECIFIED, NEEDS_SPEC, INFEASIBLE, CAPACITY}),
     "designing": frozenset({DESIGNED, NEEDS_DIRECTION, CAPACITY}),
     "design-review": frozenset({APPROVED, REVISE, TO_DOCTRINE, CAPACITY}),
@@ -1649,6 +1652,10 @@ def outcome_of(
             detail["full"] = dict(full)
         else:
             return None
+    elif result["outcome"] == REFUSED:  # Codex's words, as data: it says why, or is none
+        if not (reason := str(result.get("reason") or "").strip()):
+            return None
+        detail["reason"] = reason[:REFUSED_REASON]
     elif result["outcome"] in (NEEDS_SPEC, INFEASIBLE):  # it says why, or it is no outcome
         if not (reason := str(result.get("reason") or "").strip()):
             return None
@@ -2626,6 +2633,17 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
+        if reply["outcome"] == REFUSED:
+            # A refused review: only a stay whose table takes `refused` gets it (the outcomes
+            # it was sent); any other ends as a review that failed does, by the failure route.
+            detail = stay.get("detail")
+            takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+            if REFUSED not in (takes if isinstance(takes, list) else ()):
+                return _ended(
+                    f"the Job {name} ended with a refused review, which {state} does not take",
+                    "failure",
+                )
+            return reply
         if MODES.get(state) == SPEC and reply["outcome"] == SPECIFIED:
             return self._spec_of_record(stay, name, reply)  # checked and written, or stale: none
         if MODES.get(state) in DESIGN_OWNERS and reply["outcome"] != CAPACITY:

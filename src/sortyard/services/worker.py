@@ -82,6 +82,12 @@ nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset
 UTC in one short form (so the result always fits the termination message), or null when the
 time given cannot be read. Any other answer with that status is a failed result, as before.
 
+A review agent command that exits `REFUSED_STATUS` (76) with an answer whose last line is
+`{"refused":{"reason":"<Codex's words>"}}` says Codex refused to do the review: `push` reports
+`{"outcome":"refused","head":...,"reason":...}`, the reason a nonempty string of at most
+`REFUSED_REASON` characters, read only from the attested answer. It carries no verdict and no
+findings. That status in another mode, or with no such line, is a failed result.
+
 A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-034) is
 told what each changed on the branch: `clone` reads each round's commit subjects and diffstat
 from the bare clone (beyond the head the round before left, the base branch for the first),
@@ -245,6 +251,8 @@ BLOCKING = ("security", "data-loss")
 FAILED = "failed"
 # The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
 CAPACITY_STATUS = "75"
+# The exit status of a review agent command Codex refused, and the most of its reason kept.
+REFUSED_STATUS, REFUSED_REASON = "76", 300
 # What an approve verdict must carry to be an approval: the findings the reviewer checked and
 # ruled out, and the evidence it ran (SORTYARD-196).
 APPROVAL_EVIDENCE = ("checked", "evidence")
@@ -738,6 +746,21 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     except (ValueError, OverflowError):
         reset = None
     return {"outcome": "capacity", "head": head, "reset": reset}
+
+
+def _refused(answer: str, head: str) -> dict[str, Any]:
+    """The refused result in the attested answer of a review agent that exited
+    `REFUSED_STATUS`, or `WorkerError` when its last line is not a well-formed refused line."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        said = None
+    refused = said.get("refused") if isinstance(said, Mapping) and len(said) == 1 else None
+    reason = refused.get("reason") if isinstance(refused, Mapping) else None
+    if not isinstance(reason, str) or not reason.strip():
+        raise WorkerError(f"the agent command exited {REFUSED_STATUS} with no refused line")
+    return {"outcome": "refused", "head": head, "reason": reason.strip()[-REFUSED_REASON:]}
 
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -1880,6 +1903,8 @@ def _report(
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
+    if status == REFUSED_STATUS and mode == "review":
+        return _refused(answer, before)
     # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-037).
     stopped = status == LIMIT_STATUS and mode in ("build", "fix")
     if status.endswith(FORCED) and mode in ("build", "fix"):

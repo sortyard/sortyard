@@ -194,6 +194,12 @@
 # a table before G3) and is dispatched again with no decision and no retry spent (sortyard.kernel.preflight
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
+# refused (reviewing): Codex refused to do the review (its own cybersecurity-risk refusal). No
+# verdict, no findings, never a merge: the item goes to the decision, whose default answers
+# resume (the review is dispatched again for the same head); a second refusal straight after is
+# the default's on-repeat, escalate: a person, offered the decision's refused answers. A table
+# whose reviewing state names no refused takes it as a review that failed (sy-review-refusal-outcome).
+#
 # dependency:github-actions (checking): at each checking limit, the final one included, the
 # lane reads the CI provider's status (a port in sortyard.services.ci_status). Not operational:
 # the observation is dependency-unavailable and the item waits on that need; the wait polls the
@@ -349,7 +355,7 @@ review = { blocking = ["security", "data-loss"] }
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", refused = "decision" }
 
 [states.fixing]
 owner = "executor"
@@ -449,6 +455,10 @@ unknown-need = ["add-to-set", "re-scope", "proceed", "withdraw"]
 # accepts the head as reviewed (waive: the item goes to its checks and merges), or withdraws.
 unanswered-after-fix = ["direct", "waive", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
+# A review Codex refused to do (its refusal's words are the question's reason, as data): the
+# decision's default answers resume, one more review of the same head, and a second refusal
+# straight after escalates to a person, who is offered these.
+refused = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 
 [states.escalated]
 owner = "person"

@@ -494,6 +494,54 @@ def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
         entry._capacity('{"capacity":"soon"}', "abc")
 
 
+def test_a_review_codex_refused_is_reported_as_refused_only_from_the_attested_output(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-review-refusal-outcome CASE 3: a review agent that exits 76 with the refused line last
+    on its attested output is reported as `refused`, with the head it reviewed and the reason,
+    and nothing is pushed; the same status with no refused line, a malformed one, the line
+    written to a file in the workspace instead, or the line in a build, is a failed result."""
+    bare = make_remote(tmp_path)
+    pushed = push_branch(tmp_path, bare)
+    why = "This content was flagged for possible cybersecurity risk."
+
+    def said(value: Any) -> str:
+        return json.dumps({"refused": {"reason": value}})
+
+    status, text = run_worker(
+        tmp_path / "refused", brief(bare, "review", agent_command(tmp_path, f"exit:76:{said(why)}"))
+    )
+    assert status == 0, text
+    assert json.loads(text) == {"outcome": "refused", "head": pushed, "reason": why}
+    assert remote_head(bare, BRANCH) == pushed
+    for n, (mode, action) in enumerate(
+        [
+            ("review", "exit:76:refused"),
+            ("review", f"exit:76:{said('')}"),
+            ("review", f"exit:76:{said(7)}"),
+            ("review", 'exit:76:{"refused":"flagged"}'),
+            ("review", f"exit-file:76:{said(why)}"),  # on disk, not on the attested channel
+            ("review", f"exit:1:{said(why)}"),
+            ("build", f"exit:76:{said(why)}"),
+        ]
+    ):
+        status, text = run_worker(
+            tmp_path / f"job{n}", brief(bare, mode, agent_command(tmp_path, action))
+        )
+        result = json.loads(text)
+        assert (status, result["outcome"]) == (1, "failed"), (mode, action, result)
+        assert set(result) == {"outcome", "reason"}
+        assert remote_head(bare, BRANCH) == pushed
+    assert entry._refused(f"working\n{said(why)}\n", "abc") == {
+        "outcome": "refused",
+        "head": "abc",
+        "reason": why,
+    }
+    assert len(entry._refused(said("x" * 1000), "abc")["reason"]) == entry.REFUSED_REASON
+    with pytest.raises(entry.WorkerError):
+        entry._refused(f"{said(why)}\nanother line", "abc")
+
+
 def test_git_configuration_the_agent_left_cannot_redirect_the_push_or_reach_the_token(
     tmp_path: pathlib.Path,
 ) -> None:
