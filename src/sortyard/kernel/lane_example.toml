@@ -69,11 +69,14 @@ ci = "registry.example/lanes/example-ci@sha256:0123456789abcdef0123456789abcdef0
 # request there must pass before review and merge: left out, the base branch's required checks
 # (and when it requires none, every check that runs); an empty list, the repository runs none.
 # proof (T1) is no longer run (owner intent I123: the evidence is CI); a file that still gives it
-# loads, and the key is ignored.
+# loads, and the key is ignored. local-checks lists, in order, the commands (lint, format, type
+# checks) the repository's CI runs that the build and fix briefs ask the agent to run and pass
+# before it commits; left out, the briefs ask for none.
 [[repositories]]
 name = "example/app"
 workflow-files = true
 checks = ["test"]
+local-checks = ["ruff check .", "ruff format --check .", "mypy src tests"]
 
 [[repositories]]
 name = "example/charts"

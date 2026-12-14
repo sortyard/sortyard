@@ -65,6 +65,7 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
+    from sortyard.kernel.capabilities import Repository
     from sortyard.lane import runtime
 
     def open_stays() -> list[dict[str, Any]]:
@@ -76,7 +77,7 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
             return []
         return [{**calls[-1], "owner": state.owner}]
 
-    declared = SimpleNamespace(workflow_files=False, checks=None)
+    declared = Repository(REPO)
     lane: Any = SimpleNamespace(repositories={REPO: declared})
     spec = SimpleNamespace(
         lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"

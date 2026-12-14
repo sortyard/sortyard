@@ -1452,6 +1452,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
+    from sortyard.kernel.capabilities import Repository
     from sortyard.kernel.item import LIMIT_STATUS
     from sortyard.lane.github import DEPENDENCY, NO_RUN
     from sortyard.lane.runtime import build
@@ -1470,7 +1471,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         reads.append(status[0])
         return status[0]
 
-    declared = SimpleNamespace(workflow_files=False, checks=None)
+    declared = Repository(REPOSITORY)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
     spec = SimpleNamespace(
         lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
@@ -1555,6 +1556,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
+    from sortyard.kernel.capabilities import Repository
     from sortyard.kernel.preflight import NEED_OWNER, OPEN_GAP_ACTION, PREFLIGHT_NEED
     from sortyard.lane.github import DEPENDENCY
     from sortyard.lane.runtime import build
@@ -1567,7 +1569,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
     monkeypatch.setattr(runtime, "PgGapRegistry", lambda connect: gaps)
     # No operator drain: the mocked database would read one in force (sy-operator-drain).
     monkeypatch.setattr(drain, "in_force", lambda connect: lambda tenant: False)
-    declared = SimpleNamespace(workflow_files=False, checks=None)
+    declared = Repository(REPOSITORY)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
     spec = SimpleNamespace(
         lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"

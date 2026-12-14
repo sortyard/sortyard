@@ -97,7 +97,7 @@ _TOP_KEYS = frozenset(
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
-    "repositories": frozenset({"name", "workflow-files", "checks", "proof"}),
+    "repositories": frozenset({"name", "workflow-files", "checks", "proof", "local-checks"}),
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
@@ -190,6 +190,10 @@ class Repository:
     #: The commands that prove a change works (T1), which the worker, not the model, runs in the
     #: sandbox on the commit it pushes; None when the repository declares none.
     proof: Proof | None = None
+    #: The commands the build and fix briefs ask the agent to run before it commits, in order:
+    #: the lint, format and type checks the repository's CI runs (sy-builder-ci-parity). Empty
+    #: when it declares none, and then the briefs are as they were.
+    local_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,6 +210,17 @@ class Proof:
 #: The proof's limit in seconds when the file gives none, and the most it may give.
 PROOF_SECONDS, PROOF_MAX_SECONDS = 900, 7200
 PROOF_KINDS = ("tests", "system")
+
+
+def _local_check(command: object) -> bool:
+    """A local check is kept exactly as declared, so the brief hands the agent the command the
+    lane names: it must be non-blank and one line (no control character but a tab), because the
+    brief carries it inline and a line break or NUL could not reach the agent unchanged."""
+    return (
+        isinstance(command, str)
+        and bool(command.strip())
+        and not any((ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F for c in command)
+    )
 
 
 def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
@@ -232,8 +247,17 @@ def _repository(entry: Mapping[str, Any], lane: str) -> Repository:
             why = f"proof seconds is a whole number from 1 to {PROOF_MAX_SECONDS}"
             raise _fail("malformed-file", lane, f"{where}: {why}")
         proof = Proof(str(commands[0]).strip(), str(commands[1]).strip(), seconds)
+    local = entry.get("local-checks", [])
+    given = local if isinstance(local, list) else [None]
+    if not all(_local_check(c) for c in given):
+        why = "local-checks is a list of commands, each one non-blank line"
+        raise _fail("malformed-file", lane, f"{where}: {why}")
     return Repository(
-        entry["name"], workflow_files, None if checks is None else tuple(checks), proof
+        entry["name"],
+        workflow_files,
+        None if checks is None else tuple(checks),
+        proof,
+        tuple(local),
     )
 
 
@@ -566,6 +590,8 @@ def set_text(lane: Lane) -> str:
             lines.append("workflow-files = true")
         if repository.checks is not None:
             lines.append(f"checks = {strings(repository.checks)}")
+        if repository.local_checks:
+            lines.append(f"local-checks = {strings(repository.local_checks)}")
     for section, names in (("secrets", lane.secrets), ("services", lane.services)):
         for name in names:
             lines += ["", f"[[{section}]]", f"name = {_quoted(name)}"]
