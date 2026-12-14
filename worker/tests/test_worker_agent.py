@@ -2968,53 +2968,63 @@ estate-sandbox 'pg="$(estate-ci-services start)" && eval "$pg" && psql -Atc "sel
 """
 
 
-# Runs in the container as the image's user: what a repository's browser tests do there. It
-# downloads Chromium's headless shell the way `playwright install` does (no root), proves every
-# library the binary loads is present, and launches it, directly and under the real sandbox.
-BROWSER_IN_IMAGE = r"""
+# Two runs in the image as its user, sharing one directory. The first downloads Chromium's
+# headless shell the way a repository's `playwright install` does (no root; it needs the
+# network). The second has no network: every library the binary loads is present, and it
+# launches and closes, directly and under the real sandbox, each with its own marker printed
+# only after the browser has closed.
+BROWSER_DOWNLOAD = r"""
+set -eu
+export HOME=/work/home TMPDIR=/work/tmp PLAYWRIGHT_BROWSERS_PATH=/work/browsers
+mkdir -p /work/home /work/tmp /work/app
+cd /work/app
+npm init -y >/dev/null
+npm install --no-audit --no-fund playwright-core@1.63.0
+npx --no-install playwright-core install chromium-headless-shell
+"""
+
+BROWSER_LAUNCH = r"""
 set -eu
 export HOME=/work/home TMPDIR=/work/tmp PLAYWRIGHT_BROWSERS_PATH=/work/browsers
 export ESTATE_RUNNER_HOME=/work/runner
-mkdir -p /work/home /work/tmp /work/app /work/runner/tmp
+mkdir -p /work/runner/tmp /work/hidden
 echo "uid=$(id -u)"
-cd /work/app
-npm init -y >/dev/null
-npm install --no-audit --no-fund --silent playwright-core@1.63.0
-npx --no-install playwright-core install chromium-headless-shell >/dev/null
 shell="$(find /work/browsers -type f -name chrome-headless-shell | head -n 1)"
 test -x "$shell"
-missing="$(ldd "$shell" | grep 'not found' || true)"
-test -z "$missing" || { echo "missing libraries: $missing"; exit 1; }
+ldd "$shell" > /work/tmp/ldd.out
+if grep -q 'not found' /work/tmp/ldd.out; then echo "missing libraries:"; grep 'not found' /work/tmp/ldd.out; exit 1; fi
 echo libraries-ok
+cd /work/app
 cat > launch.js <<'JS'
 const { chromium } = require("playwright-core");
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
   await page.setContent("<title>ok</title><p>browser</p>");
-  console.log("launched=" + (await page.title()));
+  const title = await page.title();
   await browser.close();
+  if (title !== "ok") throw new Error("title " + title);
+  console.log(process.argv[2] + "=closed");
 })().catch((error) => { console.error(error); process.exit(1); });
 JS
-node launch.js
+node launch.js direct
 export ESTATE_SANDBOX_HIDE=/work/hidden ESTATE_SANDBOX_WRITE=/work/runner:/work/home:/work/tmp:/work/app
-mkdir -p /work/hidden
 estate-sandbox --check
-estate-sandbox 'cd /work/app && node launch.js | sed s/launched=/sandboxed-launched=/'
+estate-sandbox 'cd /work/app && node launch.js sandboxed'
 """
 
 
 class BrowserInTheImage(unittest.TestCase):
     """A repository's headless-browser tests run in the built image as its user (the Rove lane's
     builds stopped on a missing libglib-2.0.so.0, Dec 13): the image carries Chromium's system
-    libraries, and the browser binary the repository downloads launches, directly and under the
-    real sandbox."""
+    libraries, and the browser binary the repository downloads launches, with no network,
+    directly and under the real sandbox."""
 
     @classmethod
     def setUpClass(cls):
         cls.image = CiServicesInTheImage.image_to_test()
 
-    def test_a_downloaded_headless_chromium_launches_as_the_image_user_and_under_the_sandbox(self):
+    def run_in_image(self, script, *network):
         name = f"browser-test-{os.getpid()}"
         argv = [
             "docker",
@@ -3022,29 +3032,55 @@ class BrowserInTheImage(unittest.TestCase):
             "--rm",
             "--name",
             name,
+            *network,
             "--security-opt",
             "seccomp=unconfined",
             "--security-opt",
             "apparmor=unconfined",
             "--read-only",
-            "--tmpfs",
-            "/work:mode=0777,exec",
+            "-v",
+            f"{self.work}:/work",
             "--entrypoint",
             "sh",
             self.image,
             "-c",
-            BROWSER_IN_IMAGE,
+            script,
         ]
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+            return subprocess.run(argv, capture_output=True, text=True, timeout=600)
         finally:
             subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
+
+    def test_a_downloaded_headless_chromium_launches_as_the_image_user_and_under_the_sandbox(self):
+        self.work = pathlib.Path(tempfile.mkdtemp(prefix="worker-browser-"))
+        self.work.chmod(0o777)
+        self.addCleanup(
+            subprocess.run,
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "-v",
+                f"{self.work}:/work",
+                "--entrypoint",
+                "sh",
+                self.image,
+                "-c",
+                "rm -rf /work/* /work/.[!.]*",
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+        fetched = self.run_in_image(BROWSER_DOWNLOAD)
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        done = self.run_in_image(BROWSER_LAUNCH, "--network", "none")
         said = done.stdout + done.stderr
         self.assertEqual(done.returncode, 0, said)
-        self.assertIn("uid=10001", said)
-        self.assertIn("libraries-ok", said)
-        self.assertIn("launched=ok", said)
-        self.assertIn("sandboxed-launched=ok", said)
+        lines = done.stdout.split("\n")
+        for marker in ("uid=10001", "libraries-ok", "direct=closed", "sandboxed=closed"):
+            self.assertIn(marker, lines, said)
 
 
 class CiServicesInTheImage(unittest.TestCase):

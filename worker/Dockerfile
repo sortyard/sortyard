@@ -65,7 +65,8 @@ ARG POSTGRES_VERSION=16.16-1.pgdg13+1
 # The system libraries a headless Chromium needs (Playwright's `install-deps chromium` list for
 # Debian 13), so a repository's browser tests run as the image's user: the repository's own
 # `playwright install` downloads the browser binary, which needs no root; these libraries do.
-# No browser is installed here. Debian 13's archive pins the versions.
+# No browser is installed here. The packages come from Debian 13's archive, authenticated by APT;
+# they are not version-pinned, so a rebuild takes the archive's current point release.
 ARG CHROMIUM_LIBS="libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation"
 ARG PGDG_ASC_SHA256=0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
 RUN set -eu; \
