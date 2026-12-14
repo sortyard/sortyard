@@ -547,7 +547,8 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
             if isinstance(said.get(key), str):
                 result[key] = said[key][:TEXT_LIMIT]
         if isinstance(said.get("checked"), list):
-            result["checked"] = [str(entry)[:TEXT_LIMIT] for entry in said["checked"][:20]]
+            checked = [entry for entry in said["checked"][:20] if isinstance(entry, str)]
+            result["checked"] = [entry[:TEXT_LIMIT] for entry in checked]
         return dict(masked(result))
     if isinstance(why := said.get("needs-direction"), str) and why.strip():
         return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}

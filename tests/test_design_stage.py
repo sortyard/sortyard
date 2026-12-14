@@ -25,6 +25,7 @@ import pytest
 from sortyard import definitions
 from sortyard.kernel import admission, states
 from sortyard.kernel.store import Items
+from sortyard.lane.worker import outcome_of
 from sortyard.services import worker as entry
 from tests.api_harness import WS
 from tests.pg import requires_postgres
@@ -100,6 +101,8 @@ def test_a_risky_item_is_designed_reviewed_and_built_on_its_agreed_design(
             assert "One rule, one place" in review_brief["text"]
             # The build is briefed on the agreed design.
             assert build_brief["spec"]["design"]["place"] == DESIGN["place"]
+            # Stamped by the review that approved it (its dispatch): only then is it "agreed".
+            assert isinstance(build_brief["spec"]["design"]["approved"], int)
             assert "This item's design was agreed before its build" in build_brief["text"]
             assert latest_spec(w, "RISKY-1")["design"]["doctrine"] == ["R1"]
             w.verify()
@@ -233,6 +236,9 @@ def test_a_project_that_does_not_follow_it_sees_no_change(tmp_path: pathlib.Path
             assert [b["mode"] for b in w.ran] == ["build", "review"]
             resolved = w.api.ws("GET", "/definitions/state-table", "viewer").body
             assert "[states.designing]" not in resolved["text"]
+            # A spec's design is the design workflow's alone: a caller never gives one.
+            given = w.admit("RISKY-6", spec={**RISKY, "design": DESIGN})
+            assert given.status == 422 and "reserved-design" in json.dumps(given.body)
 
     asyncio.run(scenario())
 
@@ -260,6 +266,7 @@ def test_what_is_risky_is_one_rule_the_declared_holds() -> None:
     assert held({"holds": "R10"}) == ["R10"]
     assert held({"cases": ["CASE 1. x", "Holds: R1, R4 - credentials"]}) == ["R1", "R4"]
     assert held({"outcome": "- **Holds:** R2"}) == ["R2"]
+    assert held({"cases": ["Holds: `R1`, `R4` - credentials"]}) == ["R1", "R4"]
     # Prose is not a hold, nor is none, nor a token that is not a rule, nor a written design.
     assert held({"outcome": "touches R2 indirectly"}) == []
     assert held({"holds": "none", "cases": ["Holds: none - no rule"]}) == []
@@ -275,6 +282,11 @@ def test_a_design_is_held_to_one_rule_in_one_place() -> None:
     odd = admission.design_reasons({**DESIGN, "doctrine": ["R1", "R11"]}, [])
     assert any(r.startswith("bad-doctrine") for r in odd)
     assert admission.design_reasons(["not", "an", "object"], []) != []
+    for oversized in ({**DESIGN, "rule": "a\x00b"}, {**DESIGN, "covers": ["x"] * 41}):
+        reasons = admission.design_reasons(oversized, ["R1"])
+        assert any(r.startswith("oversized-design") for r in reasons)
+    assert admission.reserved_reasons({"design": {}}) != []
+    assert admission.reserved_reasons(spec()) == []
 
 
 def test_the_worker_reads_design_answers() -> None:
@@ -288,6 +300,12 @@ def test_the_worker_reads_design_answers() -> None:
     assert asked == {"outcome": "needs-direction", "head": head, "reason": "which App?"}
     verdict = entry._design_result("design-review", json.dumps(REVISE), head)
     assert verdict == {"outcome": "revise", "head": head, "reason": REVISE["reason"]}
+    # An approval says what it checked, or the kernel reads no outcome from it.
+    head_line = {"outcome": "approved", "head": head}
+    bare = outcome_of("design-review", json.dumps(head_line), 0.0)
+    assert bare is None
+    checked = outcome_of("design-review", json.dumps({**head_line, "checked": ["R1"]}), 0.0)
+    assert checked is not None and checked["detail"]["phase"] == "design-review"
     for mode, answer in (("design", "no json"), ("design-review", json.dumps({"x": 1}))):
         with pytest.raises(entry.WorkerError):
             entry._design_result(mode, answer, head)
@@ -351,4 +369,13 @@ def test_a_design_is_written_once_with_its_round_and_a_second_revise_is_a_person
     assert launched.written[-1]["round"] == 2
     stop = launcher._design_stop(_stay("design-review", 5), "job", revise)
     assert stop["outcome"] == "unagreed"
+    # An approval is stamped on the design it approved, once.
+    approved: dict[str, Any] = {"head": "a" * 40, "checked": ["R1"]}
+    approval = {"outcome": "approved", "detail": approved}
+    for _ in range(2):
+        assert launcher._design_stop(_stay("design-review", 7), "job", approval) == {
+            **approval,
+            "detail": {**approved, "holds": ["R1"]},
+        }
+    assert launched.written[-1]["approved"] == 7 and len(launched.written) == 3
     assert stop["detail"]["holds"] == ["R1"] and stop["detail"]["rounds"] == 2

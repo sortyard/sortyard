@@ -319,10 +319,11 @@ DESIGNER_OWNER, DESIGN_REVIEWER_OWNER = "designer", "design-reviewer"
 _DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9_])R(?:10|[1-9])(?![A-Za-z0-9_])")
 #: A `Holds:` line and the rule list it begins with ("Holds: R2, R4 - why"), wherever it starts a
 #: line of any text in the spec (the doctrine puts it next to the cases), with any Markdown list,
-#: quote, heading or emphasis marks around the word ("- **Holds:** R2"). The list ends at the
+#: quote, heading or emphasis marks around the word ("- **Holds:** R2"), and code marks around a
+#: rule ("Holds: `R1`, `R4`"). The list ends at the
 #: first word that is not a rule, so "Holds: none - no R1-R10 rule held" declares none.
 _HOLDS_LINE = re.compile(
-    r"^[ \t>#*_\-+]*Holds[ \t*_]*:[ \t*_]*(R\w*(?:[ \t]*(?:,|&|\band\b)?[ \t]*R\w*)*)",
+    r"^[ \t>#*_\-+]*Holds[ \t*_]*:[ \t*_`]*(R\w*`?(?:[ \t]*(?:,|&|\band\b)?[ \t]*`?R\w*`?)*)",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -375,6 +376,21 @@ def designs_risky(table: StateTable | None) -> bool:
     )
 
 
+#: The spec key the design workflow alone writes (SY-DEC-046): a spec given at admission or by an
+#: amendment that carries it is refused, so no caller's text is ever taken for a design.
+DESIGN_KEY = "design"
+#: The bounds of a design (SY-DEC-046): each text, each list, and the whole, as JSON.
+DESIGN_TEXT, DESIGN_LIST, DESIGN_BYTES = 2000, 40, 32768
+
+
+def reserved_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Why a spec a caller gives (admission, an amendment) is refused: it carries `design`, which
+    only the design workflow writes (SY-DEC-046)."""
+    if DESIGN_KEY in spec:
+        return ["reserved-design: a spec's design is written by the design workflow, never given"]
+    return []
+
+
 def design_reasons(design: Any, holds: list[str]) -> list[str]:
     """Every reason a design is not one the design review can judge (SY-DEC-046): it names one
     rule (`rule`) and the one place it lives (`place`), the cases it covers (`covers`), the
@@ -383,6 +399,16 @@ def design_reasons(design: Any, holds: list[str]) -> list[str]:
     if not isinstance(design, Mapping):
         return ["no-design: the design is not an object"]
     reasons: list[str] = []
+    texts = _strings(design)
+    if (
+        any("\x00" in text or len(text) > DESIGN_TEXT for text in texts)
+        or any(isinstance(v, list) and len(v) > DESIGN_LIST for v in design.values())
+        or len(json.dumps(design, default=str).encode()) > DESIGN_BYTES
+    ):
+        reasons.append(
+            f"oversized-design: a design's texts are at most {DESIGN_TEXT} characters with no"
+            f" NUL, its lists at most {DESIGN_LIST} entries, the whole at most {DESIGN_BYTES} bytes"
+        )
     for key, what in (("rule", "the one rule"), ("place", "the one place the rule lives")):
         if not isinstance(design.get(key), str) or not design[key].strip():
             reasons.append(f"no-{key}: the design names no {what} (one string)")
@@ -523,6 +549,7 @@ def check(
             )
     else:
         reasons.extend(spec_reasons(asked.spec))
+    reasons.extend(reserved_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]

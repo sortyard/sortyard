@@ -7305,6 +7305,15 @@ a build entry settles is listed as its open points; this record does not settle 
      and no credential-precedence run. The build and its fixes are briefed on the agreed design.
   8. The chart renders `kernel.worker.agents.design` and `agents.design-review` when given; a
      deployment with no design workflow needs neither.
+- **Guards (from the one review):** a spec's `design` is the workflow's alone: admission and
+  amendments refuse a spec that carries one (`reserved-design`), so its round, its dispatch and
+  its approval are never a caller's. A review's approval is stamped on the design it approved
+  (`approved`, the review's dispatch) as the next input version, and a build or fix is told it
+  builds an agreed design only when that stamp is there. An approval must say what it checked;
+  a design is bounded (texts, lists, the whole; no NUL) before it is written; a `Holds:` line
+  with rules in code marks (`R1`) declares them. A design-workflow stay reads the spec when its
+  Job ends: an amendment cannot land meanwhile (amendItem refuses an item in work), and a
+  decision closes the stay first.
 - **Differs from the design doc:** the doc made the design workflow a second workflow kind, with
   the registry generalized to accept a table that is not the change table. Here, as the spec
   stage did, it is the change table with two states before the build (I112: one family,
