@@ -310,6 +310,130 @@ def takes_asks(table: StateTable | None) -> bool:
     )
 
 
+#: The owners of the design workflow's two states (SY-DEC-046, docs/decisions/design-workflow.md):
+#: `designing` writes the item's design, `design-review` holds it to one rule in one place.
+DESIGNER_OWNER, DESIGN_REVIEWER_OWNER = "designer", "design-reviewer"
+
+#: A doctrine rule token, R1 through R10 (RUNNER-DOCTRINE), as a spec names it: a complete
+#: token, so neither "R2D2", "R10beta", "XR2" nor "R11" names a rule.
+_DOCTRINE_RULE = re.compile(r"(?<![A-Za-z0-9_])R(?:10|[1-9])(?![A-Za-z0-9_])")
+#: A `Holds:` line and the rule list it begins with ("Holds: R2, R4 - why"), wherever it starts a
+#: line of any text in the spec (the doctrine puts it next to the cases), with any Markdown list,
+#: quote, heading or emphasis marks around the word ("- **Holds:** R2"), and code marks around a
+#: rule ("Holds: `R1`, `R4`"). The list ends at the
+#: first word that is not a rule, so "Holds: none - no R1-R10 rule held" declares none.
+_HOLDS_LINE = re.compile(
+    r"^[ \t>#*_\-+]*Holds[ \t*_]*:[ \t*_`]*(R\w*`?(?:[ \t]*(?:,|&|\band\b)?[ \t]*`?R\w*`?)*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _strings(value: Any) -> list[str]:
+    """Every string in a spec value, however nested: mapping keys and values, list entries."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [s for k, v in value.items() for s in _strings(k) + _strings(v)]
+    if isinstance(value, list | tuple):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def held_rules(holds: Any) -> list[str]:
+    """The doctrine rules (R1-R10) `holds` names, in order, once each, in any shape: a string
+    ("R2", "R2, R4", a `Holds: R2, R4` line), a list, a mapping or any nesting of them."""
+    found: list[str] = []
+    for value in _strings(holds):
+        found += [rule for rule in _DOCTRINE_RULE.findall(value) if rule not in found]
+    return found
+
+
+def declared_holds(spec: Mapping[str, Any]) -> list[str]:
+    """The one rule of what is risky (SY-DEC-046): every doctrine rule a spec declares it holds,
+    those its `holds` field names and those a `Holds:` line names wherever it starts a line of
+    any other text of the spec (RUNNER-DOCTRINE: credential, evidence, chart and RBAC work lists
+    "Holds: R1, R4" next to its cases). Prose that is not such a line is not read, so mentioning
+    R2 is not holding it, and "Holds: none" holds none. A design the workflow wrote (`design`)
+    is not the item's declaration and is not read."""
+    found = held_rules(spec.get("holds"))
+    for text in _strings({k: v for k, v in spec.items() if k not in ("holds", "design")}):
+        for line in _HOLDS_LINE.findall(text):
+            found += [rule for rule in held_rules(line) if rule not in found]
+    return found
+
+
+def designs_risky(table: StateTable | None) -> bool:
+    """Whether items under `table` go through the design workflow first (SY-DEC-046): every way
+    out of each queue state (the scheduler's grant) leads to a state the designer owns, so a
+    risky item's first work is its design, never a build. A table without it builds as before."""
+    if table is None:
+        return False
+    queued = [state for state in table.states.values() if state.queue]
+    return bool(queued) and all(
+        target in table.states and table.states[target].owner == DESIGNER_OWNER
+        for state in queued
+        for target in state.next.values()
+    )
+
+
+#: The spec key the design workflow alone writes (SY-DEC-046): a spec given at admission or by an
+#: amendment that carries it is refused, so no caller's text is ever taken for a design.
+DESIGN_KEY = "design"
+#: The bounds of a design (SY-DEC-046): each text, each list, and the whole, as JSON.
+DESIGN_TEXT, DESIGN_LIST, DESIGN_BYTES = 2000, 40, 32768
+
+
+def reserved_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Why a spec a caller gives (admission, an amendment) is refused: it carries `design`, which
+    only the design workflow writes (SY-DEC-046)."""
+    if DESIGN_KEY in spec:
+        return ["reserved-design: a spec's design is written by the design workflow, never given"]
+    return []
+
+
+def design_reasons(design: Any, holds: list[str]) -> list[str]:
+    """Every reason a design is not one the design review can judge (SY-DEC-046): it names one
+    rule (`rule`) and the one place it lives (`place`), the cases it covers (`covers`), the
+    doctrine rules it touches (`doctrine`, each R1-R10, the item's declared holds among them),
+    and what it does not change (`unchanged`)."""
+    if not isinstance(design, Mapping):
+        return ["no-design: the design is not an object"]
+    reasons: list[str] = []
+    texts = _strings(design)
+    if (
+        any("\x00" in text or len(text) > DESIGN_TEXT for text in texts)
+        or any(isinstance(v, list) and len(v) > DESIGN_LIST for v in design.values())
+        or len(json.dumps(design, default=str).encode()) > DESIGN_BYTES
+    ):
+        reasons.append(
+            f"oversized-design: a design's texts are at most {DESIGN_TEXT} characters with no"
+            f" NUL, its lists at most {DESIGN_LIST} entries, the whole at most {DESIGN_BYTES} bytes"
+        )
+    for key, what in (("rule", "the one rule"), ("place", "the one place the rule lives")):
+        if not isinstance(design.get(key), str) or not design[key].strip():
+            reasons.append(f"no-{key}: the design names no {what} (one string)")
+    for key, what in (("covers", "the cases it covers"), ("unchanged", "what it does not change")):
+        listed = design.get(key)
+        if (
+            not isinstance(listed, list)
+            or not listed
+            or not all(isinstance(entry, str) and entry.strip() for entry in listed)
+        ):
+            reasons.append(f"no-{key}: the design lists none of {what} (a list of strings)")
+    touched = design.get("doctrine")
+    if not isinstance(touched, list) or not all(isinstance(rule, str) for rule in touched):
+        reasons.append("no-doctrine: the design lists no doctrine rules it touches (R1-R10)")
+    else:
+        named = held_rules(touched)
+        if odd := [rule for rule in touched if rule.strip() not in named]:
+            reasons.append(f"bad-doctrine: {odd} are not doctrine rules (R1-R10)")
+        if missing := [rule for rule in holds if rule not in named]:
+            reasons.append(
+                f"unheld-rule: the design does not touch {missing}, which the item holds"
+            )
+    return reasons
+
+
 def ask_reasons(spec: Mapping[str, Any]) -> list[str]:
     """Every reason an ask is not one the spec stage can work from: it states no outcome."""
     outcome = spec.get("outcome")
@@ -425,6 +549,7 @@ def check(
             )
     else:
         reasons.extend(spec_reasons(asked.spec))
+    reasons.extend(reserved_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
@@ -662,7 +787,55 @@ def specified(
     if not inputs_ready(conn):
         return None
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"spec-stage:{tenant}:{item}",))
-    row = conn.execute(
+    row = _latest(conn, tenant, item)
+    if row is None:
+        return None
+    version, latest, scope, priority, links = row
+    if latest == dict(spec):  # written already (the stay's outcome looked at again): the same one
+        return int(version)
+    if not isinstance(latest, Mapping) or latest.get("runner") != ASK_RUNNER:
+        return None  # the ask was replaced meanwhile (a person's change-spec): never overwritten
+    _append(conn, tenant, item, version + 1, spec, scope, links, priority, by, reason)
+    return int(version) + 1
+
+
+def designed(
+    conn: Conn,
+    tenant: str,
+    item: str,
+    design: Mapping[str, Any],
+    based_on: Mapping[str, Any],
+    by: Mapping[str, Any],
+    reason: str,
+) -> int | None:
+    """Append `item`'s spec with the design the design workflow wrote (`design`, SY-DEC-046) as
+    its next input version, its other inputs as the latest version has them, and return that
+    version: the design review and the build read the latest version. `based_on` is the spec the
+    designer was given: a latest spec that is no longer it, with or without a design (a person
+    amended the item meanwhile), is never overwritten (None), and the same design written again
+    (the outcome observed twice) appends nothing and gives its version. None for an item
+    admitted without a spec, or before migration 0022."""
+    if not inputs_ready(conn):
+        return None
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"design:{tenant}:{item}",))
+    row = _latest(conn, tenant, item)
+    if row is None:
+        return None
+    version, latest, scope, priority, links = row
+    if not isinstance(latest, Mapping):
+        return None
+    spec = {**dict(based_on), "design": dict(design)}
+    if dict(latest) == spec:  # written already (the stay's outcome looked at again)
+        return int(version)
+    if dict(latest) != dict(based_on):
+        return None  # the item's spec changed meanwhile: this design is stale
+    _append(conn, tenant, item, version + 1, spec, scope, links, priority, by, reason)
+    return int(version) + 1
+
+
+def _latest(conn: Conn, tenant: str, item: str) -> Any:
+    """`item`'s latest input version: its number, spec, scope, priority and links of now."""
+    return conn.execute(
         "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec),"
         f" {scope_of('s', scope_ready(conn))}, v.priority,"
         "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
@@ -672,20 +845,28 @@ def specified(
         " WHERE s.workspace_id = %s AND s.item_id = %s",
         (tenant, item),
     ).fetchone()
-    if row is None:
-        return None
-    version, latest, scope, priority, links = row
-    if latest == dict(spec):  # written already (the stay's outcome looked at again): the same one
-        return int(version)
-    if not isinstance(latest, Mapping) or latest.get("runner") != ASK_RUNNER:
-        return None  # the ask was replaced meanwhile (a person's change-spec): never overwritten
+
+
+def _append(
+    conn: Conn,
+    tenant: str,
+    item: str,
+    version: int,
+    spec: Mapping[str, Any],
+    scope: Any,
+    links: Any,
+    priority: Any,
+    by: Mapping[str, Any],
+    reason: str,
+) -> None:
+    """Insert `item`'s input version `version`: the spec with the other inputs given."""
     conn.execute(
         "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
         " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             tenant,
             item,
-            version + 1,
+            version,
             Jsonb(dict(spec)),
             Jsonb(scope) if scope is not None else None,
             list(links),
@@ -694,4 +875,3 @@ def specified(
             reason,
         ),
     )
-    return int(version) + 1

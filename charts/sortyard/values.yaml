@@ -258,6 +258,9 @@ kernel:
       build: []
       fix: []
       review: []
+      # Optional, read-only on the review's provider: `spec` for a project table with the spec
+      # stage (SY-DEC-045); `design` and `design-review` for one with the design workflow
+      # (SY-DEC-046), e.g. ["estate-agent", "design"] and ["estate-agent", "design-review"].
     # Agent command templates by provider (claude, codex), each {argv: [...], secrets: [...],
     # effortFlag: "..."}. In argv `{model}` and `{effort}` are replaced by the dashboard's choice
     # for the stage, and `{stage}` by the stage (build, fix, review); an element exactly `{effort}` with no effort set is dropped, with

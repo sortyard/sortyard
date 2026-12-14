@@ -3605,6 +3605,11 @@ def write_inputs(
         raise unprocessable(
             "an ask's spec must be a spec of record: " + "; ".join(reasons), "admission"
         )
+    # A spec's design is the design workflow's alone (SY-DEC-046): a person's spec never gives one.
+    if isinstance(asked.get("spec"), Mapping) and (
+        reasons := admission.reserved_reasons(asked["spec"])
+    ):
+        raise unprocessable("; ".join(reasons), "admission")
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
     previous: Doc = {

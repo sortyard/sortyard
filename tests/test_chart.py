@@ -1843,6 +1843,23 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     ]
     parsed = tomllib.loads(worker_config["data"]["worker.toml"])
     assert parsed["agents"]["spec"] == ["estate-agent", "spec", "x\x7fy"]
+    # The design workflow's two commands (SY-DEC-046) likewise: only when given, as given.
+    assert "design" not in parsed["agents"] and "design = " not in json.dumps(base)
+    design = {
+        "agents": {
+            **AGENTS,
+            "design": ["estate-agent", "design"],
+            "design-review": ["estate-agent", "design-review"],
+        }
+    }
+    (worker_config,) = [
+        d
+        for d in render(*kernel_values(tmp_path, worker=design))
+        if d["kind"] == "ConfigMap" and "worker.toml" in d.get("data", {})
+    ]
+    parsed = tomllib.loads(worker_config["data"]["worker.toml"])
+    assert parsed["agents"]["design"] == ["estate-agent", "design"]
+    assert parsed["agents"]["design-review"] == ["estate-agent", "design-review"]
     none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
 

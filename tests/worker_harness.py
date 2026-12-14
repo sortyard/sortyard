@@ -284,6 +284,13 @@ elif action == "review-introduce-security":
     print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
+elif action.startswith("say-each:"):
+    # say-each:<a JSON list of lines>: its n-th run prints the n-th line (the last, once past it).
+    said = json.loads(action[len("say-each:"):])
+    count = seen.with_name(seen.name + ".runs")
+    runs = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(runs + 1))
+    print(said[min(runs, len(said) - 1)])
 elif action.startswith("say-wait:"):
     # say-wait:<line>:<gate>: prints the line at once, then runs on until the gate file is there.
     import time

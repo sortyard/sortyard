@@ -197,6 +197,9 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
+# The work this worker does, by the brief's mode: the spec stage's (SY-DEC-045) and the design
+# workflow's two (SY-DEC-046) read and answer, like a review.
+WORKS = ("build", "fix", "review", "spec", "design", "design-review")
 # A finding's text in a review's whole result (printed to the Job's log, not the message).
 WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
@@ -526,6 +529,41 @@ def _spec_result(answer: str, head: str) -> dict[str, Any]:
     )
 
 
+def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
+    """The design workflow's result in the agent's answer (SY-DEC-046), or `WorkerError` when
+    its last line is not one the mode answers. A design: `{"design": {..}}` (printed whole to the
+    Job's log, its digest in the message, when too big for it) or `{"needs-direction": "<why>"}`.
+    A design review: `{"design-review": "approved" | "revise" | "to-doctrine", ..}` with its
+    reason (and, for to-doctrine, the rule the design needs). The kernel judges what it says."""
+    said = _last_json(answer)
+    if not isinstance(said, Mapping):
+        raise WorkerError(f"the {mode} answer does not end with a JSON object")
+    if mode == "design-review":
+        verdict = said.get("design-review")
+        if verdict not in ("approved", "revise", "to-doctrine"):
+            raise WorkerError('the design review answer names no "design-review" verdict')
+        result: dict[str, Any] = {"outcome": verdict, "head": head}
+        for key in ("reason", "rule"):
+            if isinstance(said.get(key), str):
+                result[key] = said[key][:TEXT_LIMIT]
+        if isinstance(said.get("checked"), list):
+            checked = [entry for entry in said["checked"][:20] if isinstance(entry, str)]
+            result["checked"] = [entry[:TEXT_LIMIT] for entry in checked]
+        return dict(masked(result))
+    if isinstance(why := said.get("needs-direction"), str) and why.strip():
+        return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
+    if not isinstance(said.get("design"), Mapping):
+        raise WorkerError('the design answer is neither {"design": ..} nor {"needs-direction": ..}')
+    whole: dict[str, Any] = masked(
+        {"outcome": "designed", "head": head, "design": dict(said["design"])}
+    )
+    if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
+        return whole
+    return Whole(
+        {"outcome": "designed", "head": head, "full": {"sha256": full_digest(whole)}}, whole
+    )
+
+
 def _last_json(answer: str) -> Any:
     """The JSON value on the answer's last non-empty line, or None."""
     lines = [line for line in answer.splitlines() if line.strip()]
@@ -743,7 +781,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)
     elif mode == "review":
         git("checkout", "--quiet", "--detach", reviewed, cwd=workspace)
-    elif mode == "spec":  # the spec stage reads the base, as the build will start from it
+    elif mode in ("spec", "design", "design-review"):  # read the base the build will start from
         git(
             "checkout", "--quiet", "--detach", f"refs/remotes/origin/{brief['base']}", cwd=workspace
         )
@@ -1871,6 +1909,8 @@ def _report(
             return {"outcome": "moved", "head": before}
     if mode == "spec":  # it reads and answers; nothing it did is pushed (SY-DEC-045)
         return _spec_result(answer, before)
+    if mode in ("design", "design-review"):  # likewise (SY-DEC-046)
+        return _design_result(mode, answer, before)
     if mode == "review":
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
@@ -2091,7 +2131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
             result = probe(brief)
-        elif brief.get("mode") not in ("build", "fix", "review", "spec") or not brief.get("agent"):
+        elif brief.get("mode") not in WORKS or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
             result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))

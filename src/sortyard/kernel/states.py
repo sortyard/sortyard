@@ -742,6 +742,69 @@ def spec_stage_text(text: str | None = None) -> str:
     return text.replace("\n[states.building]\n", SPEC_STAGE + "\n[states.building]\n", 1)
 
 
+# The design workflow (SY-DEC-046, docs/decisions/design-workflow.md): a project that adopts the
+# table `design_stage_text` gives sends every granted item to its designer first. An item that
+# declares no doctrine hold passes at once (not-risky); a risky one (admission.declared_holds)
+# gets a read-only design Job, and its design a read-only design review that holds it to one
+# rule in one place, before any build. Both run in the item's slot, like the build they precede.
+DESIGN_STAGE = """
+[states.designing]
+owner = "designer"
+limit = "30m"
+default = { retry = 1, then = "decision" }
+reason = "design-in-progress"
+next = { designed = "design-review", not-risky = "building", needs-direction = "decision", \
+capacity = "waiting" }
+
+[states.design-review]
+owner = "design-reviewer"
+limit = "30m"
+default = { retry = 1, then = "decision" }
+reason = "design-review-in-progress"
+next = { approved = "building", revise = "designing", to-doctrine = "decision", \
+unagreed = "decision", capacity = "waiting" }
+"""
+
+#: The design workflow's outcomes a person answers (SY-DEC-046): the designer needs direction,
+#: the design needs a doctrine rule the lead adds before it is built (doctrine is never
+#: self-amended), or its one revision round did not agree a design.
+DESIGN_CAUSES = ("needs-direction", "to-doctrine", "unagreed")
+#: What a person may answer them: go on where it was asked (the designer again, after amending
+#: the spec; the review again, once the doctrine has the rule), withdraw, or wait.
+DESIGN_ANSWERS = ("continue", "withdraw", "wait")
+
+
+def design_stage_text(text: str | None = None) -> str:
+    """`text` (the shipped table when None) with the design workflow: the scheduler's grant leads
+    to `designing`; a risky item's design goes to `design-review`, whose `approved` leads to the
+    build and `revise` back to the designer; an item that holds no doctrine rule goes from
+    `designing` straight to the build. `ValueError` when the table is not one this can extend
+    (no single grant to the build, or a design workflow there already)."""
+    text = shipped_text() if text is None else text
+    granted = 'next = { dispatched = "building" }'
+    person = '"result-unreadable"], causes'
+    if text.count(granted) != 1 or text.count(person) != 1 or "[states.designing]" in text:
+        raise ValueError("the table has no single grant to the build to put a design stage before")
+    text = text.replace(granted, 'next = { dispatched = "designing" }')
+    causes = "".join(f', "{cause}"' for cause in DESIGN_CAUSES)
+    text = text.replace(person, f'"result-unreadable"{causes}], causes')
+    answers = "[states.decision.answers]\n"
+    words = ", ".join(f'"{answer}"' for answer in DESIGN_ANSWERS)
+    asked = "".join(f"{cause} = [{words}]\n" for cause in DESIGN_CAUSES)
+    text = text.replace(answers, answers + asked, 1)
+    reasons = "\n[reasons]\n"
+    said = (
+        'design-in-progress = "A designer is writing the one rule a risky item builds, and the'
+        ' one place it lives."\n'
+        'design-review-in-progress = "A design reviewer is holding the design to one rule in one'
+        ' place and the doctrine."\n'
+    )
+    if text.count(reasons) != 1:
+        raise ValueError("the table has no single [reasons] to declare the design stage's in")
+    text = text.replace(reasons, reasons + said, 1)
+    return text.replace("\n[states.building]\n", DESIGN_STAGE + "\n[states.building]\n", 1)
+
+
 def one_pass_text() -> str:
     """The one-pass workflow's table (SY-DEC-043, owner intent I118): the shipped table since it
     became the default (sy-change-one-pass-default). Kept as a name for what adopted it."""
