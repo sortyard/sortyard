@@ -17,6 +17,7 @@
  "getPolicyVersion": "/v1/workspaces/{workspace_id}/policies/{policy_id}/versions/{version}",
  "getPrioritizationPolicy": "/v1/workspaces/{workspace_id}/prioritization-policies/{prioritization_policy_id}",
  "getPrioritizationPolicyVersion": "/v1/workspaces/{workspace_id}/prioritization-policies/{prioritization_policy_id}/versions/{version}",
+ "getProjectHandActions": "/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions",
  "getProjectQueue": "/v1/workspaces/{workspace_id}/projects/{project_id}/queue",
  "getProviderConfig": "/v1/workspaces/{workspace_id}/provider-config",
  "getSequencingPolicy": "/v1/workspaces/{workspace_id}/sequencing-policies/{sequencing_policy_id}",
