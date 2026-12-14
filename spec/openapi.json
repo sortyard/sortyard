@@ -18460,7 +18460,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one. A filer token (an operator-account role that files and reads, nothing else) creates entries here and calls no other write.",
+        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted; `needs` counted only when not empty), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one. A filer token (an operator-account role that files and reads, nothing else) creates entries here and calls no other write.",
         "requestBody": {
           "required": true,
           "content": {
@@ -18538,6 +18538,15 @@
                     "type": "array",
                     "items": {
                       "$ref": "common.schema.json#/$defs/id"
+                    }
+                  },
+                  "needs": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The needs its item lists against its lane's capability file, as admitItem takes them (a service, a secret the lane must offer). Kept as declared, without repeats; admission takes them unless its body names others.",
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
                     }
                   },
                   "source": {
@@ -18777,6 +18786,15 @@
                     "type": "array",
                     "items": {
                       "$ref": "common.schema.json#/$defs/id"
+                    }
+                  },
+                  "needs": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The needs its item lists against its lane's capability file, as admitItem takes them (a service, a secret the lane must offer). Kept as declared, without repeats; admission takes them unless its body names others.",
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
                     }
                   }
                 }
@@ -19055,7 +19073,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). An override is a non-empty string (`needs`: a list of strings); null is refused (422), not taken as the default. The item as admitted is kept on the entry's `admit` ledger Event (`facts.item`): admitting an admitted entry again answers 200 with exactly that item (the body is not read again). An open entry whose item was admitted before with the same content (through admitItem) is admitted too, and answers 201: the entry changed. A dropped entry is refused (409, `state`).",
+        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. With no `needs` in the body the item lists the entry's own `needs`, so an admission with no body (the feeder's, a person's) starts the item the entry describes. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). An override is a non-empty string (`needs`: a list of strings); null is refused (422), not taken as the default. The item as admitted is kept on the entry's `admit` ledger Event (`facts.item`): admitting an admitted entry again answers 200 with exactly that item: a valid body is not applied again (a malformed one is still refused, 422). An open entry whose item was admitted before with the same content (through admitItem) is admitted too, and answers 201: the entry changed. A dropped entry is refused (409, `state`).",
         "requestBody": {
           "required": false,
           "content": {
@@ -19090,7 +19108,7 @@
                   },
                   "needs": {
                     "x-sortyard-api-defined": true,
-                    "description": "The needs the item lists against its lane's capability file, as admitItem takes them.",
+                    "description": "The needs the item lists against its lane's capability file, as admitItem takes them, instead of the entry's `needs`.",
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -23801,7 +23819,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Start an operator drain in the workspace, with a reason (sy-operator-drain). From now on the kernel makes no new worker Job here: Jobs already running finish, and their collection and audit complete as usual; items whose next stage would dispatch wait in their state, neither failed, withdrawn nor charged the drained time against their stage limits; queued items keep their places. Admitting items is still allowed. The drain ends only on resumeDrain: no limit, restart or install ends it. The role must be one the workspace's decision policy grants the answer `start-drain` (cause `drain`), else 403 (`decision_policy`, naming in `roles` the roles it takes); a drain already in force is 409 (`drained`). Written to the audit log with who, when and the reason.",
+        "description": "Start an operator drain in the workspace, with a reason (sy-operator-drain). From now on the kernel makes no new worker Job here: Jobs already running finish, and their collection and audit complete as usual; items whose next stage would dispatch wait in their state, neither failed, withdrawn nor charged the drained time against their stage limits; queued items keep their places. Admitting items is still allowed. The drain ends only on resumeDrain: no limit, restart or install ends it. The role must be one the workspace's decision policy grants the answer `start-drain` (cause `drain`), else 403 (`decision_policy`, naming in `roles` the roles it takes); a drain already in force is 409 (`drained`). Written to the audit log with who, when and the reason. The installation must have turned the drain on (the chart's `drain.enabled`, SORTYARD_DRAIN_ENABLED=true), else 409 `drain_disabled`: a stay the drain held records a history a kernel from before the drain cannot replay, so the drain is turned on only once the release an automatic rollback would go back to has it too.",
         "requestBody": {
           "required": true,
           "content": {
@@ -24503,6 +24521,7 @@
           "base",
           "risk_tier",
           "blocked_by",
+          "needs",
           "rank",
           "state",
           "drop_reason",
@@ -24556,6 +24575,14 @@
             "items": {
               "$ref": "common.schema.json#/$defs/id"
             }
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "The needs its item lists against its lane's capability file (admitItem `needs`), as declared, without repeats. Admission takes them unless its body names others."
           },
           "rank": {
             "type": "number",

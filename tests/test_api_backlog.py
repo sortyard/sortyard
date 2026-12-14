@@ -563,3 +563,73 @@ def test_the_backlog_shows_an_admitted_entry_with_its_item_state(api: Api) -> No
     )
     still_open = api.ws("GET", "/backlog/ad-open", "viewer").body
     assert (still_open["item_id"], still_open["item_state"]) == (None, None)
+
+
+@requires_postgres
+def test_an_entry_keeps_its_declared_needs_and_a_plain_admit_lists_them(api: Api) -> None:
+    """estate-gitops#389 review: an entry keeps the needs its item declares (as declared,
+    without repeats), an update replaces them, and an admission with no body lists them, as an
+    admission whose body names them does; a body's `needs` still takes their place."""
+    needs = ["secret:EXAMPLE_DEPLOY_TOKEN", "service:cluster-api"]
+    made = create(
+        api,
+        entry("nd-1", lane="example", repository="example/app", needs=[*needs, needs[0]]),
+    )
+    assert made["needs"] == needs
+    assert api.ws("GET", "/backlog/nd-1", "viewer").body["needs"] == needs
+    for bad in ([1], [""], "service:cluster-api"):
+        r = api.ws("PATCH", "/backlog/nd-1", "operator", {"needs": bad})
+        assert r.status == 422, (bad, r.body)
+    plain = admit(api, "nd-1")
+    assert plain.status == 201, plain.body
+    assert plain.body["item"]["needs"] == needs
+    create(api, entry("nd-2", lane="example", repository="example/app", needs=needs))
+    changed = api.ws("PATCH", "/backlog/nd-2", "operator", {"needs": ["service:artifact-store"]})
+    assert changed.status == 200 and changed.body["needs"] == ["service:artifact-store"]
+    named = admit(api, "nd-2", {"needs": ["secret:EXAMPLE_REGISTRY_PASSWORD"]})
+    assert named.status == 201, named.body
+    assert named.body["item"]["needs"] == ["secret:EXAMPLE_REGISTRY_PASSWORD"]
+
+
+@requires_postgres
+def test_a_create_from_before_entries_kept_needs_still_compares_equal(api: Api) -> None:
+    """Needs count in the create's comparison only when there are some: a filer that files the
+    same body as before (no needs) gets the entry it made, and one with needs is another body."""
+    body = entry("nd-old", lane="example")
+    first = create(api, body)
+    assert first["needs"] == []
+    assert api.ws("POST", "/backlog", "operator", {**body, "needs": []}).status == 200
+    other = api.ws("POST", "/backlog", "operator", {**body, "needs": ["service:cluster-api"]})
+    assert other.status == 409 and other.body["reason_code"] == "different", other.body
+
+
+@requires_postgres
+def test_an_entry_from_before_0037_is_re_filed_as_the_same_body(api: Api) -> None:
+    """Migration 0037 gave entries made before it an empty `needs`; their stored hash is the one
+    the release before computed (no `needs` key), so the same body filed again answers 200."""
+    from sortyard.api import store
+
+    body = entry("nd-legacy", lane="example")
+    asked = {
+        "project_id": "proj-a",
+        "source": "native",
+        "blocked_by": [],
+        "lane": "example",
+        "repository": None,
+        "base": None,
+        "risk_tier": None,
+        "title": body["title"],
+        "spec": body["spec"],
+    }
+    legacy_hash = store.content_hash({"id": "nd-legacy", **asked})
+    with api.db() as conn:  # as the release before 0037 inserted it: no needs column named
+        conn.execute(
+            "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
+            " repository, base, risk_tier, blocked_by, rank, source, created_hash)"
+            " VALUES (%s, 'nd-legacy', 'proj-a', %s, %s, 'example', NULL, NULL, NULL, '{}',"
+            " 99999, 'native', %s)",
+            [WS, body["title"], psycopg.types.json.Jsonb(body["spec"]), legacy_hash],
+        )
+    again = api.ws("POST", "/backlog", "operator", body)
+    assert again.status == 200, again.body
+    assert again.body["needs"] == []
