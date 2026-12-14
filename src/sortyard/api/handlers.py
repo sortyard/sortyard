@@ -71,6 +71,7 @@ from sortyard.kernel.store import (
     stay_log,
 )
 from sortyard.models import schema
+from sortyard.report.exit_report import cutoff, hand_actions
 from sortyard.secrets import CredentialStore, slots
 from sortyard.telemetry import item_trace_id
 
@@ -1750,7 +1751,7 @@ _LANE_RATE = (
 )
 
 
-def _instant(req: Request, name: str) -> datetime:
+def _lane_rate_instant(req: Request, name: str) -> datetime:
     raw = req.query.get(name)
     if raw is None:
         raise store.bad_request(f"{name} is required")
@@ -1772,7 +1773,7 @@ def get_lane_rate(req: Request) -> Reply:
     """Per lane over [since, until): items merged, items ended otherwise, busy lane-hours, and
     merges per busy lane-hour, computed from sortyard.item_run on this call."""
     workspace_wide(req.principal, "a lane's rate")
-    since, until = _instant(req, "since"), _instant(req, "until")
+    since, until = _lane_rate_instant(req, "since"), _lane_rate_instant(req, "until")
     if until <= since:
         raise store.bad_request("until is after since")
     merged = (
@@ -1809,6 +1810,38 @@ def get_lane_rate(req: Request) -> Reply:
             }
         )
     return Reply(200, {"since": since.isoformat(), "until": until.isoformat(), "lanes": lanes})
+
+
+# --- hand actions per merged item (FIX-CHECKLIST class 6) ---------------------------------
+#
+# The exit report's own count (sortyard.report.exit_report.hand_actions), served: one
+# definition of a hand, so this and sortyard-exit-report never disagree.
+
+
+def _instant(req: Request, name: str, default: datetime | None = None) -> datetime:
+    """A window bound of the query, read by the exit report's own parser (`cutoff`): given
+    (even empty) it must be a date-time with its offset; absent, `default` or required."""
+    if name not in req.query:
+        if default is not None:
+            return default
+        raise store.bad_request(f"{name} is required (an ISO 8601 time with its offset)")
+    try:
+        return cutoff(req.query[name])
+    except ValueError:
+        raise store.bad_request(f"{name} is an ISO 8601 time with its offset") from None
+
+
+@handles("getProjectHandActions")
+def get_project_hand_actions(req: Request) -> Reply:
+    """Per item of the project that ended in [since, until), its end state and its hands
+    (each with its time and kind), and the totals: merged items, hands, hands per merged item."""
+    project_id = req.params["project_id"]
+    in_project_scope(req.principal, project_id)
+    since = _instant(req, "since")
+    until = _instant(req, "until", datetime.now(UTC))
+    if until <= since:
+        raise store.bad_request("until is after since")
+    return Reply(200, hand_actions(req.conn, req.workspace_id, project_id, since, until))
 
 
 def load_item(req: Request) -> str:

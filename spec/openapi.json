@@ -23618,6 +23618,193 @@
         ]
       }
     },
+    "/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "project_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getProjectHandActions",
+        "summary": "Hand actions per item of a project that ended in a window, and hands per merged item",
+        "tags": [
+          "Work"
+        ],
+        "description": "The count sortyard-exit-report makes (one function): a hand is a request (one per request, the decision answering it included), or an act of a person on the item after admission (an audit entry other than its creation or a read). Admission is no hand. For each item that ended in [since, until) (merged or not), its id, end state, end time and hands, each with its time and kind; totals over those items: merged items, hands (on every listed item) and hands per merged item (null with no merge).",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Defaults to now."
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "The project's hand actions in the window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "project_id",
+                    "since",
+                    "until",
+                    "items",
+                    "totals"
+                  ],
+                  "properties": {
+                    "project_id": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "type": "string"
+                    },
+                    "until": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "item_id",
+                          "state",
+                          "merged",
+                          "ended_at",
+                          "hand_count",
+                          "hands"
+                        ],
+                        "properties": {
+                          "item_id": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "merged": {
+                            "type": "boolean"
+                          },
+                          "ended_at": {
+                            "type": "string"
+                          },
+                          "hand_count": {
+                            "type": "integer"
+                          },
+                          "hands": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ts",
+                                "kind"
+                              ],
+                              "properties": {
+                                "ts": {
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "request",
+                                    "operator"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "totals": {
+                      "type": "object",
+                      "required": [
+                        "merged",
+                        "hands",
+                        "hands_per_merged_item"
+                      ],
+                      "properties": {
+                        "merged": {
+                          "type": "integer"
+                        },
+                        "hands": {
+                          "type": "integer"
+                        },
+                        "hands_per_merged_item": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "x-sortyard-mcp-tool": "get_project_hand_actions"
+      }
+    },
     "/v1/workspaces/{workspace_id}/drain": {
       "parameters": [
         {
