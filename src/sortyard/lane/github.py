@@ -45,8 +45,10 @@ A token is never printed or returned in an error: `Token` hides its value from `
 from __future__ import annotations
 
 import base64
+import email.utils
 import http.client
 import json
+import re
 import secrets
 import time
 import urllib.error
@@ -74,6 +76,7 @@ from sortyard.kernel.item import (
     logged,
 )
 from sortyard.kernel.preflight import ProbeResult
+from sortyard.lane.retry import STANDARD, Policy, Retryable, retry
 
 # The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
 GITHUB_COMMITTER = "noreply@github.com"
@@ -301,6 +304,19 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
     )
 
 
+# The installation-token mint: a write, and the one retried (it changes nothing a second
+# mint would not).
+MINT = re.compile(r"/app/installations/[0-9]+/access_tokens")
+
+
+def _plain(once: Callable[[], _Read]) -> _Read:
+    """A call sent once: its error that may pass is raised as it is."""
+    try:
+        return once()
+    except Retryable as failed:
+        raise failed.error from None
+
+
 class HttpGitHub:
     """The port over GitHub's REST API, as a GitHub App.
 
@@ -316,6 +332,8 @@ class HttpGitHub:
         base_url: str = API,
         timeout: float = 20.0,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        retries: Policy = STANDARD,
     ) -> None:
         key = serialization.load_pem_private_key(private_key, password=None)
         if not isinstance(key, rsa.RSAPrivateKey):
@@ -324,6 +342,7 @@ class HttpGitHub:
             raise ValueError("base_url must be an http(s) URL")
         self._app_id, self._key, self._clock = app_id, key, clock
         self._base, self._timeout = base_url.rstrip("/"), timeout
+        self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
 
@@ -346,8 +365,48 @@ class HttpGitHub:
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
     ) -> Any:
+        """One call to GitHub. A read (GET) or an installation-token mint that got no answer,
+        or an answer of 429 or 5xx (or a 403 that says the rate limit is spent), is tried again
+        within `retries` (Retry-After and x-ratelimit-reset honoured); every other write is sent
+        once. When no try is left, the last try's `GitHubError`, as a single try raises it."""
+        once = lambda: self._once(method, path, bearer, body, query)  # noqa: E731
+        if not (method == "GET" or (method == "POST" and MINT.fullmatch(path))):
+            return _plain(once)
+        return retry(
+            once, policy=self._retries, sleep=self._sleep, clock=self._clock, jitter=self._jitter
+        )
+
+    def _jitter(self) -> float:
+        return secrets.randbelow(1 << 16) / (1 << 16)
+
+    def _wait(self, status: int, headers: Any) -> float | None:
+        """The wait GitHub asked for in its reply's headers, if it asked for one."""
+        if headers is None:
+            return None
+        if status in (403, 429) and headers.get("x-ratelimit-remaining") == "0":
+            with suppress(TypeError, ValueError):
+                return float(headers["x-ratelimit-reset"]) - self._clock()
+        after = headers.get("retry-after")
+        if after is None:
+            return None
+        with suppress(ValueError):
+            return float(after)
+        with suppress(TypeError, ValueError):
+            return email.utils.parsedate_to_datetime(after).timestamp() - self._clock()
+        return None
+
+    def _once(
+        self,
+        method: str,
+        path: str,
+        bearer: str,
+        body: Mapping[str, Any] | None,
+        query: Mapping[str, Any] | None,
+    ) -> Any:
+        """One try; an error that may pass is raised as `Retryable` around its `GitHubError`."""
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        what = f"{method} {path}"
         request = urllib.request.Request(
             url,
             data=None if body is None else json.dumps(body).encode(),
@@ -367,12 +426,22 @@ class HttpGitHub:
         except urllib.error.HTTPError as error:
             try:
                 said = json.loads(error.read())["message"]
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
             said = str(said).replace(bearer, "[credential]")[:300]
-            raise GitHubError(error.code, method, path, said) from None
+            refused = GitHubError(error.code, method, path, said)
+            wait = self._wait(error.code, error.headers)
+            limited = (
+                error.code == 403
+                and error.headers is not None
+                and error.headers.get("x-ratelimit-remaining") == "0"
+            )
+            if error.code == 429 or error.code >= 500 or limited:
+                raise Retryable(refused, wait, what) from None
+            raise refused from None
         except (OSError, http.client.HTTPException) as error:  # no answer, or a broken one
-            raise GitHubError(0, method, path, f"no answer ({type(error).__name__})") from None
+            lost = GitHubError(0, method, path, f"no answer ({type(error).__name__})")
+            raise Retryable(lost, None, what) from None
         try:
             return json.loads(raw) if raw else None
         except ValueError:
