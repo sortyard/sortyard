@@ -7330,3 +7330,31 @@ a build entry settles is listed as its open points; this record does not settle 
   adopted the design table goes back to its earlier table, and every item pinned to the design
   table that has not passed `design-review` (queued ones too) is withdrawn first.
 - **To reverse:** adopt the project's earlier table again; risky items are then built as before.
+
+## SY-DEC-047 — The repository is licensed Apache-2.0 again; the FSL-1.1-ALv2 versions are also available under Apache-2.0 (2026-12-14)
+
+- **Owner direction:** owner intent I130 (2026-12-14, meta-harness company/INTENTS.md):
+  relicense sortyard/sortyard from FSL-1.1-ALv2 back to Apache-2.0.
+- **Context:** the repository was Apache-2.0 until commit c68a500d (sortyard#15, 2026-11-23,
+  SY-LICENSE-FSL), which licensed it FSL-1.1-ALv2 from that change on, keeping spec/ and earlier
+  versions Apache-2.0. NONCE LOGIC LLC is the sole copyright holder of Sortyard's own work, so
+  it can relicense that work alone.
+- **Decision:**
+  1. Sortyard's own work in the repository, spec/ included, is licensed under the Apache
+     License, Version 2.0. Third-party files keep their own licences as their provenance records
+     state (the vendored A2UI schemas in spec/a2ui, Apache-2.0; the console's bundled
+     dependencies, listed in its third-party notices).
+     `LICENSE` is the Apache 2.0 text (byte for byte the text kept as `LICENSE-APACHE` and
+     `spec/LICENSE`); `LICENSE.md` (the FSL text) and `LICENSE-APACHE` are removed.
+  2. Versions from commit c68a500d up to this change, published under FSL-1.1-ALv2, are now also
+     available under the Apache License, Version 2.0; spec/ stayed Apache-2.0 throughout.
+     Versions before c68a500d remain Apache-2.0. `NOTICE` and the README's Licence section say
+     so.
+  3. Distributions declare `License-Expression: Apache-2.0` and ship `LICENSE` and `NOTICE`
+     (`pyproject.toml`); the image copies the same files. tests/test_license.py checks the sdist
+     and the wheel built from it for those files, that metadata and that statement.
+- **Supersedes:** the FSL-1.1-ALv2 terms introduced by c68a500d (SY-LICENSE-FSL), which had no
+  decision record of its own. The catalog's licence requirement (Apache-2.0, DCO, licence scan)
+  is unchanged and holds again as written.
+- **To reverse:** a further relicensing needs a new owner decision and its own record; versions
+  published under Apache-2.0 stay available under it.

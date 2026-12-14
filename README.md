@@ -9,7 +9,7 @@
 > (SY-DEC-004 no longer applies to the core), with a durable workflow engine behind one module.
 > Delivery-plan increments MS1, MS2 and MS6 are deferred until the kernel runs one lane.
 
-Sortyard is a source-available delivery harness — conductor, control plane and task manager —
+Sortyard is an open-source delivery harness — conductor, control plane and task manager —
 deployed with one Helm chart, with a UI for everything for the operator and APIs for everything
 for agents. The design record is [`DESIGN.md`](DESIGN.md) (architecture: §4); the stack is
 decided in [`DECISIONS.md`](DECISIONS.md) (SY-DEC-001); the frozen domain model and API
@@ -719,15 +719,15 @@ corpus remain provenance, with the active baseline taking precedence where they 
 
 ## Licence
 
-Sortyard is source-available. Sortyard is licensed under the Functional Source License,
-Version 1.1, ALv2 Future License (FSL-1.1-ALv2); see LICENSE.md. You may use,
-copy, modify and redistribute it for any purpose other than a Competing Use as that licence
-defines it. Each version becomes available under the Apache License, Version 2.0 on the second
-anniversary of the date that version was made available. The spec/ directory is licensed under
-the Apache License, Version 2.0; see LICENSE-APACHE. Versions of this repository published
-before the commit that added this notice were published under the Apache License, Version 2.0
-and remain available under it.
+Sortyard is open source. Sortyard is licensed under the Apache License, Version 2.0; see
+LICENSE. Versions of this repository from commit c68a500d up to the commit that added this
+notice were published under the Functional Source License, Version 1.1, ALv2 Future License
+(FSL-1.1-ALv2); they are now also available under the Apache License, Version 2.0. The spec/
+directory stayed under the Apache License, Version 2.0 throughout. Versions published before
+commit c68a500d were published under the Apache License, Version 2.0 and remain available under
+it. Third-party files included in the repository keep their own licences, as their provenance
+records state.
 
-The licence text is in [`LICENSE.md`](LICENSE.md) and the same statement is in
-[`NOTICE`](NOTICE). The Apache License 2.0 text is in [`LICENSE-APACHE`](LICENSE-APACHE) and
-[`spec/LICENSE`](spec/LICENSE).
+The licence text is in [`LICENSE`](LICENSE), and the same statement is in [`NOTICE`](NOTICE).
+The spec/ directory carries its own copy of the same licence in [`spec/LICENSE`](spec/LICENSE).
+The relicensing is recorded in [`DECISIONS.md`](DECISIONS.md) (SY-DEC-047).

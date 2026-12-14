@@ -28,7 +28,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY pyproject.toml MANIFEST.in README.md LICENSE.md LICENSE-APACHE NOTICE ./
+COPY pyproject.toml MANIFEST.in README.md LICENSE NOTICE ./
 COPY src ./src
 COPY --from=console /build/src/sortyard/console/static ./src/sortyard/console/static
 RUN pip install . && rm -rf /src
