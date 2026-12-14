@@ -62,12 +62,11 @@ t.extractall("/usr/local", members=keep, filter="tar")' "$NODE_VERSION" "$NODE_S
 ARG HELM_VERSION=3.16.3
 ARG HELM_SHA256=f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
 ARG POSTGRES_VERSION=16.16-1.pgdg13+1
-# The system libraries a headless Chromium needs (Playwright's `install-deps chromium` list for
-# Debian 13), so a repository's browser tests run as the image's user: the repository's own
-# `playwright install` downloads the browser binary, which needs no root; these libraries do.
+# The RUN below also installs the system libraries a headless Chromium needs (Playwright's
+# `install-deps chromium` list for Debian 13), so a repository's browser tests run as the
+# image's user: its own `playwright install` downloads the browser, which needs no root.
 # No browser is installed here. The packages come from Debian 13's archive, authenticated by APT;
 # they are not version-pinned, so a rebuild takes the archive's current point release.
-ARG CHROMIUM_LIBS="libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation"
 ARG PGDG_ASC_SHA256=0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
 RUN set -eu; \
     python3 -c 'import hashlib, io, sys, tarfile, urllib.request; \
@@ -97,7 +96,7 @@ open("/usr/share/keyrings/estate-pgdg.asc", "wb").write(data)' "$PGDG_ASC_SHA256
     cp -a unpacked/usr/share/postgresql/16 /usr/share/postgresql/16; \
     cd /; rm -rf /tmp/pg /etc/apt/sources.list.d/estate-pgdg.list /etc/apt/preferences.d/estate-pgdg /usr/share/keyrings/estate-pgdg.asc; \
     apt-get install -y -qq --no-install-recommends libpq5 libicu76 libxml2 libxslt1.1; \
-    apt-get install -y -qq --no-install-recommends $CHROMIUM_LIBS; \
+    apt-get install -y -qq --no-install-recommends libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb; \
     python3 -c 'import os, subprocess, sys; \
 files = [os.path.join(d, n) for d, _, names in os.walk(sys.argv[1]) for n in names]; \
