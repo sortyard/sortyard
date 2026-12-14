@@ -312,13 +312,13 @@ MINT = re.compile(r"/app/installations/[0-9]+/access_tokens")
 
 
 # A credential GitHub's text may carry, wherever it starts (after a letter or `_` too, so no
-# word boundary): a token of any of GitHub's kinds, whole, its dotted parts included (an
-# installation token is `ghs_...`; a stateless one is `ghs_` and a dotted web token), a legacy
-# `v1.` installation token, or a JSON Web Token (an App's). A backstop: the values the caller
-# knows are taken out first, exactly.
+# word boundary): a token of GitHub's kinds (its documented prefixes), whole, its dotted parts
+# included (an installation token is `ghs_...`; a stateless one is `ghs_`, the App's id, `_` and
+# a dotted web token), a legacy `v1.` installation token, or a JSON Web Token (an App's). A
+# backstop: the values the caller knows are taken out first, exactly.
 _PART = r"[A-Za-z0-9_-]+"
 CREDENTIAL = re.compile(
-    rf"(?:gh[a-z]_{_PART}(?:\.{_PART})*"
+    rf"(?:gh[pousr]_{_PART}(?:\.{_PART})*"
     rf"|github_pat_{_PART}(?:\.{_PART})*"
     rf"|v1\.[0-9a-f]{{40}}"
     rf"|eyJ{_PART}(?:\.{_PART})+)"
@@ -328,13 +328,24 @@ CREDENTIAL = re.compile(
 # live at once (each lives an hour).
 KNOWN_TOKENS = 512
 
+# Text redacted is first cut to this many characters (an error shows 300): the pattern's work
+# stays small whatever a reply says.
+REDACTED_TEXT = 2000
+
+# A known token's dotted part this long or longer is taken out on its own too: a reply may echo
+# one part of a stateless token (its signature) and not the rest.
+SECRET_PART = 8
+
 
 def _redacted(said: str, known: Iterable[str]) -> str:
     """`said` with every credential taken out: the `known` values (the request's bearer, the
-    tokens minted) exactly, longest first, then anything shaped like a credential. A reply's
-    text may echo a token other than the one the request carried (a mint's reply, a token
-    minted before), whole or inside other text."""
-    for value in sorted({value for value in known if value}, key=len, reverse=True):
+    tokens minted) exactly, and each of their dotted parts, longest first, then anything shaped
+    like a credential. A reply's text may echo a token other than the one the request carried
+    (a mint's reply, a token minted before), whole, in part, or inside other text."""
+    said = said[:REDACTED_TEXT]
+    values = {value for value in known if value}
+    values |= {part for value in values for part in value.split(".") if len(part) >= SECRET_PART}
+    for value in sorted(values, key=len, reverse=True):
         said = said.replace(value, "[credential]")
     return CREDENTIAL.sub("[credential]", said)
 
@@ -444,6 +455,9 @@ class HttpGitHub:
         """One try; an error that may pass is raised as `Retryable` around its `GitHubError`."""
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        # What an error and the retry log name: the path, with any credential in it taken out.
+        known = (bearer, *self._minted.copy())
+        path = _redacted(path, known)
         what = f"{method} {path}"
         request = urllib.request.Request(
             url,
@@ -466,9 +480,7 @@ class HttpGitHub:
                 said = json.loads(error.read())["message"]
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
-            refused = GitHubError(
-                error.code, method, path, _redacted(str(said), (bearer, *self._minted.copy()))[:300]
-            )
+            refused = GitHubError(error.code, method, path, _redacted(str(said), known)[:300])
             wait = self._wait(error.code, error.headers)
             # A 403 is a rate limit (to wait out) when it says the limit is spent, or when it
             # asks for a wait (GitHub's secondary limits); a plain 403 is a refusal.
@@ -499,7 +511,8 @@ class HttpGitHub:
         try:
             return shape(reply)
         except (KeyError, TypeError, IndexError):
-            raise GitHubError(0, method, path, "the reply does not have the shape") from None
+            shown = _redacted(path, (token.value, *self._minted.copy()))
+            raise GitHubError(0, method, shown, "the reply does not have the shape") from None
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         app = Token(self._app_token(), "", {})

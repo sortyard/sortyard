@@ -368,9 +368,11 @@ class FakeGitHub:
         self.short_logs = False  # a download that ends before its Content-Length
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
-        # Installation tokens minted from then on are stateless-shaped: `ghs_` and a dotted
-        # web token (header.claims.signature), as GitHub's newer ones are.
-        self.stateless = False
+        # The shape of the installation tokens minted from then on: "legacy" (`ghs_` and 36
+        # characters), "stateless" (`ghs_`, the App's id, `_` and a dotted web token, as
+        # GitHub's newer ones are), or "opaque" (no shape a pattern knows: only a port that
+        # remembers what it minted can tell it is a token).
+        self.token_shape = "legacy"
         # Faults for the next requests (`fail_next`): a dropped connection, or a status with
         # headers, each answered in place of the request (which is still kept in `requests`).
         self._faults: list[tuple[str | None, Fault]] = []
@@ -770,11 +772,13 @@ class FakeGitHub:
         ):
             raise Refused(422, "The permissions requested are not granted to this installation.")
         seed = hashlib.sha256(f"token {len(self.tokens)}".encode())
-        if self.stateless:
+        if self.token_shape == "stateless":
             parts = (b'{"alg":"RS256","typ":"JWT"}', b'{"iid":%d}' % installation, seed.digest())
-            value = "ghs_" + ".".join(
+            value = f"ghs_{app}_" + ".".join(
                 base64.urlsafe_b64encode(part).rstrip(b"=").decode() for part in parts
             )
+        elif self.token_shape == "opaque":
+            value = "tok" + seed.hexdigest()[:40]
         else:
             value = "ghs_" + seed.hexdigest()[:36]
         expires = self._clock() + 3600

@@ -183,36 +183,57 @@ def test_case6_a_reply_that_echoes_a_minted_token_is_redacted(
 def test_case6_a_mint_echo_of_stateless_and_embedded_tokens_is_redacted(
     w: World, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """No part of a token reaches the retry log or the error: a stateless token (`ghs_` and a
-    dotted web token) whole, and a legacy token right after `_` or any other character; both
-    those this port minted and, by their shape, those it never saw."""
+    """No part of a token reaches the retry log or the error: a stateless token (`ghs_`, the
+    App's id and a dotted web token) whole or only its signature, a legacy token right after
+    `_` or any other character, and a token of no known shape this port minted; those it never
+    saw by their shape."""
     caplog.set_level(logging.DEBUG)
     legacy = w.token.value  # minted before, legacy-shaped
-    w.fake.stateless = True
+    w.fake.token_shape = "stateless"
     stateless = w.port.token(REPO, {"contents": "read"}).value
-    assert stateless.startswith("ghs_eyJ") and stateless.count(".") == 2
+    assert stateless.startswith(f"ghs_{APP_ID}_eyJ") and stateless.count(".") == 2
+    w.fake.token_shape = "opaque"
+    opaque = w.port.token(REPO, {"contents": "read"}).value  # only the port knows it
     # Tokens this port never minted: only their shape gives them away.
-    other_stateless = "ghs_eyJhbGciOiJSUzI1NiJ9.eyJpaWQiOjQyfQ.c2lnbmF0dXJlLWJ5dGVz"
+    other_stateless = f"ghs_{APP_ID}_eyJhbGciOiJSUzI1NiJ9.eyJpaWQiOjQyfQ.c2lnbmF0dXJlLWJ5dGVz"
     other_legacy = "ghs_" + "0123456789abcdef" * 2 + "0123"
+    signature = stateless.rsplit(".", 1)[1]
     echoes = [
         f"token {stateless} is bad",
+        f"signature {signature} is bad",
         f"token id_{legacy}, x{legacy} and {legacy}.",
+        f"token {opaque} is bad",
         f"tokens {other_stateless}; key_{other_legacy}|a{other_legacy}",
     ]
     secret = {
         part
-        for token in (legacy, stateless, other_stateless, other_legacy)
-        for part in (token, *token.removeprefix("ghs_").split("."))
+        for token in (legacy, stateless, opaque, other_stateless, other_legacy)
+        for part in (token, *token.split("."))
     }
-    said: list[str] = []
     for echo in echoes:
+        caplog.clear()
         w.fake.fail_next(*[Fault(502, message=echo)] * 5, operation=MINT)
         error = failing(lambda: w.port.token(REPO, {"contents": "read"}))
         assert error.status == 502 and "[credential]" in error.said
-        said += [str(error), error.said]
-    said += [record.getMessage() for record in caplog.records]
-    assert any(record.getMessage().startswith("try ") for record in caplog.records)
-    assert [part for part in secret for line in said if part in line] == []
+        retried = [record.getMessage() for record in caplog.records if "try " in record.message]
+        assert len(retried) == 4, echo
+        said = [*retried, str(error), error.said]
+        assert [part for part in secret for line in said if part in line] == [], echo
+    # A path that carries a token (a caller's mistake) names it redacted, in the log and error.
+    caplog.clear()
+    w.fake.fail_next(*[Fault(502)] * 5)
+    error = failing(lambda: w.port.checks(w.token, REPO, opaque))
+    retried = [record.getMessage() for record in caplog.records if "try " in record.message]
+    said = [*retried, str(error)]
+    assert len(retried) == 4 and all(opaque not in line for line in said)
+    assert all("[credential]" in line for line in said)
+
+
+def test_case6_the_fallback_keeps_ordinary_words(w: World) -> None:
+    """The pattern takes out GitHub's token prefixes only: `height_limit` stays as it is."""
+    w.fake.fail_next(Fault(422, message="height_limit and weight_class exceeded"))
+    error = failing(lambda: w.port.comment(w.token, REPO, w.number, "hello"))
+    assert error.said == "height_limit and weight_class exceeded"
 
 
 def test_case7_no_try_starts_past_the_budget(w: World) -> None:
