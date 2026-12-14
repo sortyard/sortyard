@@ -1725,7 +1725,7 @@ def spec(brief: str, auth: str, limit: float) -> int:
             "do not commit, and do not check out anything else.",
             "The LAST line of your answer must be exactly one JSON object on one line, with no "
             'code fence and nothing after it: {"spec":{"outcome":"...","cases":["CASE 1. ...",'
-            '"OUT OF SCOPE: ..."],"acceptance":[{"test":"...","name":"...","user-flow":true}]}} '
+            '"OUT OF SCOPE: ..."],"acceptance":[{"test":"...","name":"..."}]}} '
             'or {"needs-spec":"<why>"}.',
             "",
         ]

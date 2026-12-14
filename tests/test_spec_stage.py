@@ -204,3 +204,82 @@ def test_a_lane_takes_asks_only_when_its_feeder_file_says_so() -> None:
     assert (plain.take_asks, asking.take_asks) == (False, True)
     with pytest.raises(ValueError):
         feeder.load_fed(base + 'take-asks = "yes"\n', lanes)
+
+
+class _Launched:
+    """A launcher as the spec stage's guards see it: the item's spec of now, and what the stage
+    writes; nothing reaches a cluster (each guard answers before any Job)."""
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        self.spec: dict[str, Any] = spec
+        self.written: list[dict[str, Any]] = []
+
+    def launcher(self) -> Any:
+        from sortyard.lane.worker import Launcher, Work, WorkerConfig
+        from tests.worker_harness import LANE
+
+        def write(tenant: str, item: str, spec: Any) -> int | None:
+            if self.spec == dict(spec):  # as admission.specified: the same one, once
+                return len(self.written) + 1
+            if self.spec.get("runner") != admission.ASK_RUNNER:
+                return None  # as admission.specified: never over a person's spec
+            self.written.append(dict(spec))
+            self.spec = dict(spec)
+            return len(self.written) + 1
+
+        agents = {"build": ["b"], "fix": ["f"], "review": ["r"], "spec": ["s"]}
+        return Launcher(
+            jobs=None,  # type: ignore[arg-type]
+            lookup=lambda tenant, item: Work(LANE, "walwarden/app", self.spec),
+            tokens=lambda repository, permissions: "token",
+            config=WorkerConfig(agents=agents),
+            choose=lambda tenant, mode: ("codex", "", None),
+            write_spec=write,
+        )
+
+
+def _stay() -> dict[str, Any]:
+    return {"tenant": "acme", "item": "ASK", "state": "specifying", "dispatch": 2}
+
+
+def test_no_build_or_fix_job_is_made_while_the_spec_is_an_ask() -> None:
+    launched = _Launched(dict(ASK))
+    for state in ("building", "fixing"):
+        call = {**_stay(), "state": state}
+        reply = launched.launcher().launch(call)
+        assert reply is not None and reply["outcome"] == "unrunnable", reply
+        assert "is an ask" in reply["detail"]["finding"]
+
+
+def test_the_stage_writes_once_never_over_a_persons_spec_and_strips_the_user_flow_flag() -> None:
+    launched = _Launched(dict(ASK))
+    launcher = launched.launcher()
+    reply = {"outcome": "specified", "detail": {"head": "a" * 40, "spec": WRITTEN}}
+    first = launcher._spec_of_record(_stay(), "job", reply)
+    again = launcher._spec_of_record(_stay(), "job", reply)  # the same result looked at again
+    assert first == again and first["outcome"] == "specified"
+    (written,) = launched.written
+    assert written["ask"] == ASK["outcome"] and written["runner"] == "platform"
+    assert all("user-flow" not in test for test in written["acceptance"])
+    # A person's spec replaced the ask meanwhile: a late result writes nothing.
+    launched.spec = {**WRITTEN, "runner": "platform"}
+    assert launcher._spec_of_record(_stay(), "job", reply) is None
+    assert len(launched.written) == 1
+
+
+def test_asks_are_taken_only_where_the_grant_leads_to_the_spec_writer() -> None:
+    assert admission.takes_asks(states.load(SPEC_TABLE))
+    assert not admission.takes_asks(states.shipped())
+    # A table with a spec-writer state that the grant does not lead to (the definitions check
+    # takes one reached through a decision, say): its asks would be built first.
+    from types import SimpleNamespace
+
+    loaded = states.load(SPEC_TABLE)
+    admitted = loaded.state("admitted")
+    around = SimpleNamespace(
+        states={
+            **loaded.states,
+            "admitted": SimpleNamespace(queue=True, owner=admitted.owner, next={"x": "building"}),
+        }
+    )
+    assert not admission.takes_asks(around)  # type: ignore[arg-type]

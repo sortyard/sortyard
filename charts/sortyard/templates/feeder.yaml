@@ -27,7 +27,7 @@ binding. A lane not listed is not fed.
 {{- fail (printf "feeder.lanes: lane %q is listed twice: its slots would be counted twice" .lane) }}
 {{- end }}
 {{- $_ := set $seen .lane true }}
-{{- $file = printf "%s\n[[lanes]]\nlane = %s\nproject = %s\nrole-binding = %s\non-behalf-of = %s\ntake-filed = %t\ntake-asks = %t\n" $file (toJson .lane) (toJson (required "feeder.lanes[].project is required" .project)) (toJson (required "feeder.lanes[].roleBinding is required: an operator role binding to the project" .roleBinding)) (toJson (required "feeder.lanes[].onBehalfOf is required: the accountable human the lane's operator token is issued for (SY-DEC-028 (4).3)" .onBehalfOf)) (eq (toString .takeFiled) "true") (eq (toString .takeAsks) "true") }}
+{{- $file = printf "%s\n[[lanes]]\nlane = %s\nproject = %s\nrole-binding = %s\non-behalf-of = %s\ntake-filed = %t\n%s" $file (toJson .lane) (toJson (required "feeder.lanes[].project is required" .project)) (toJson (required "feeder.lanes[].roleBinding is required: an operator role binding to the project" .roleBinding)) (toJson (required "feeder.lanes[].onBehalfOf is required: the accountable human the lane's operator token is issued for (SY-DEC-028 (4).3)" .onBehalfOf)) (eq (toString .takeFiled) "true") (ternary "take-asks = true\n" "" (eq (toString .takeAsks) "true")) }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

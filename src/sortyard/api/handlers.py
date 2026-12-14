@@ -3594,6 +3594,17 @@ def write_inputs(
     tenant = req.workspace_id
     if asked.get("scope") is not None:
         scope_in_lane(req, item_id, asked["scope"])
+    admitted = admitted_spec if isinstance(admitted_spec, Mapping) else {}
+    # An item admitted as an ask is built only on a spec of record (SY-DEC-045): a person's spec
+    # for it is held to the three checks the spec stage holds its own to.
+    if (
+        "spec" in asked
+        and admitted.get("runner") == admission.ASK_RUNNER
+        and (reasons := admission.spec_of_record_reasons(asked["spec"]))
+    ):
+        raise unprocessable(
+            "an ask's spec must be a spec of record: " + "; ".join(reasons), "admission"
+        )
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
     previous: Doc = {

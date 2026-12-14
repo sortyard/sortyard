@@ -1258,7 +1258,9 @@ def test_feeder_enabled_renders_the_feeder_and_nothing_else_new(tmp_path: pathli
         if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "sy-sortyard-feeder"
     ]
     assert "take-filed = true" in config["data"]["feeder.toml"]
-    assert "take-asks = false" in config["data"]["feeder.toml"]  # asks only when a lane says so
+    # Asks only when a lane says so, and no key otherwise: a feeder before SY-DEC-045 (an image
+    # rolled back) refuses a key it does not know.
+    assert "take-asks" not in config["data"]["feeder.toml"]
     asking = render(*feeder_values(tmp_path, lanes=[{**FED, "takeAsks": True}]))
     (config,) = [
         d

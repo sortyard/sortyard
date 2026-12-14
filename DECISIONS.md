@@ -7247,7 +7247,19 @@ a build entry settles is listed as its open points; this record does not settle 
   `slot = "release"`. Here it follows the grant and holds the slot, so a person's `change-spec`
   goes to the build through the existing `@fix` rule with its slot, and asks are never started
   faster than the lane builds. The spec stage binds no credential-precedence run of its own.
-- **Rollback:** a release before this one does not know the `spec-writer` owner. A project that
-  adopted the spec-stage table must go back to its earlier table before such a rollback, and an
-  item in `specifying` is withdrawn or answered first.
+- **Rollback:** a release before this one does not know the `spec-writer` owner, nor the
+  follow value `spec-stage`. Before such a rollback, a project that follows or adopted the
+  spec-stage table goes back to its earlier table, and every item pinned to the spec-stage table
+  that has not passed `specifying` (queued ones too) is withdrawn first; the feeder file names
+  `take-asks` only for a lane that takes asks, so an image-only rollback of a deployment with
+  none is unaffected.
+- **Guards (from the one review):** a build or fix Job is never made while the item's spec is
+  still an ask (`UNRUNNABLE`), whatever answer sent it there (restart, say); a person's spec for an
+  item admitted as an ask (change-spec, amendItem) is held to the same three checks; the stage
+  writes only while the latest input is still the ask (a stale result never overwrites a
+  person's), and only when its stay is still open; `takes_asks` holds only for a table whose
+  grant leads to the spec writer; the written acceptance tests lose the user-flow flag, so the
+  build writes the user-flow test that fails on the base (I123) rather than trust a test the
+  model named; a spec Job takes no stored credential (its use would have no stage to be
+  recorded under, SY-DEC-028).
 - **To reverse:** adopt the project's earlier table again; asks are then refused at admission.

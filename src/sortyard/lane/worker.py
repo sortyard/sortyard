@@ -153,6 +153,11 @@ MISSING_RULE = (
     'credential:VARIABLE, service:NAME, secret:NAME or data:/PATH>","output":"<what you ran and '
     'what it showed>"}}. Nothing is pushed; the item waits until the need is provided.'
 )
+# Why a build or fix Job is not made for an item whose spec is still an ask (SY-DEC-045).
+ASK_UNBUILT = (
+    "the item's spec is an ask: it is built only on its spec of record, which the spec stage "
+    "writes (or a person gives with change-spec)"
+)
 # The parts of a spec of record the spec stage keeps from what its Job wrote (SY-DEC-045).
 SPEC_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
 # What a spec Job is told (SY-DEC-045): the spec of record's one shape, the admission checks'.
@@ -165,14 +170,14 @@ SPEC_RULE = (
     "(a finite list: each a behaviour a user sees, observable in a test), plus at least one entry "
     "beginning `OUT OF SCOPE:` that names what the item will not do (put an excluded term in "
     "backticks; no case may use a term an OUT OF SCOPE entry excludes); and `acceptance`, a list "
-    "of tests, one of them the user-flow test: "
+    "of tests, the first the user-flow test the build writes: "
     '{{"test":"<path of the test file in this repository, existing or new, that its CI runs>",'
-    '"name":"<the test name>","user-flow":true}}, a test that fails on {base} as it '
+    '"name":"<the test name>"}}, a test that fails on {base} as it '
     "is and passes once the outcome holds. Name only files, functions and interfaces that exist "
     "here or that the item adds. If the ask is open-ended (no finite list of cases), ambiguous, "
     "or needs a design decision, do not guess. End your answer with one line holding a single "
     'JSON object: {{"spec":{{"outcome":"...","cases":["CASE 1. ...","OUT OF SCOPE: ..."],'
-    '"acceptance":[{{"test":"...","name":"...","user-flow":true}}]}}}}, or '
+    '"acceptance":[{{"test":"...","name":"..."}}]}}}}, or '
     '{{"needs-spec":"<why the ask cannot become a spec of record without a person>"}}.'
 )
 # What the worker does in each state, and the outcomes it may report there.
@@ -1893,7 +1898,9 @@ class Launcher:
                 made["env_from"] = list(template.env_from)
             if effort:  # shown on the Job's span (I123, traces), never relied on
                 made["effort"] = str(effort)
-            if template.credentials and self._credentials is not None:
+            # A spec Job takes no stored credential (SY-DEC-045): its use would have no stage to
+            # be recorded under (SY-DEC-028); it runs on the lane's secrets.
+            if template.credentials and self._credentials is not None and mode != SPEC:
                 made["kinds"] = list(template.credentials)
                 if pool and (credential := self._credential(provider, made["kinds"], tenant)):
                     made["credential"] = credential
@@ -1954,6 +1961,10 @@ class Launcher:
     def _launch(
         self, call: Payload, tenant: str, item: str, state: str, dispatch: int, name: str
     ) -> Payload | None:
+        if MODES[state] in (BUILD, FIX):
+            spec = self._lookup(tenant, item).spec
+            if spec.get("runner") == admissions.ASK_RUNNER:  # SY-DEC-045: never on the ask
+                return {"outcome": UNRUNNABLE, "detail": {"finding": ASK_UNBUILT}}
         # A dispatch whose stay closed already (an owner call that outlived its step, say) makes
         # nothing: the later stay's launch has swept the item's Jobs, so a Job made now would
         # hold a live token outside that sweep. The workflow has moved on: no outcome is read.
@@ -2232,7 +2243,7 @@ class Launcher:
             "detail": {"head": reply["detail"].get("head"), "reason": reason},
         }
 
-    def _spec_of_record(self, stay: Payload, name: str, reply: Payload) -> Payload:
+    def _spec_of_record(self, stay: Payload, name: str, reply: Payload) -> Payload | None:
         """A spec Job's result as the spec stage ends on it (SY-DEC-045): the spec it wrote,
         read whole from the kept log when its message names a digest, held to the three
         admission checks as a platform spec; one that passes is written as the item's next
@@ -2247,17 +2258,36 @@ class Launcher:
         def refused(outcome: str, reason: str) -> Payload:
             return {"outcome": outcome, "detail": {"head": head, "reason": reason[:1000]}}
 
+        if self._closed(tenant, item, int(stay["dispatch"])):
+            return None  # a later stay (a person's change-spec, a withdraw) moved on: nothing
         written: Any = detail.get("spec")
         if written is None:
             written, why = self._whole_spec(stay, name, detail.get("full"))
             if written is None:
                 return refused(NEEDS_SPEC, f"the spec Job's whole spec could not be read: {why}")
-        ask = self._lookup(tenant, item).spec
+        now = self._lookup(tenant, item).spec
+        if now.get("runner") == admissions.ASK_RUNNER:
+            asked = now.get("outcome")
+        elif isinstance(now.get("ask"), str):  # written already: the same result looked at again
+            asked = now["ask"]
+        else:
+            return None  # a person's spec replaced the ask meanwhile: this result is stale
         spec = {key: written[key] for key in SPEC_KEYS if key in written}
         if not isinstance(spec.get("outcome"), str) or not spec["outcome"].strip():
-            spec["outcome"] = ask.get("outcome")
+            spec["outcome"] = asked
+        # Acceptance tests as named, without the user-flow flag: a model cannot designate an
+        # existing test as already proving the flow (`named_checks`); the build writes the
+        # user-flow test that fails on the base (I123), and the review judges it.
+        tests = spec.get("acceptance")
+        if isinstance(tests, list):
+            spec["acceptance"] = [
+                {k: v for k, v in test.items() if k in ("test", "name")}
+                if isinstance(test, Mapping)
+                else test
+                for test in tests
+            ]
         spec["runner"] = admissions.PLATFORM_RUNNER  # a spec of record: the queue builds it
-        spec["ask"] = ask.get("outcome")  # what was asked, beside what it became
+        spec["ask"] = asked  # what was asked, beside what it became
         if reasons := admissions.spec_of_record_reasons(spec):
             infeasible = any(reason.startswith("infeasible-ref") for reason in reasons)
             said = "the spec the stage wrote fails admission's checks: " + "; ".join(reasons)
@@ -2265,8 +2295,8 @@ class Launcher:
         if self._write_spec is None:
             return refused(NEEDS_SPEC, "no spec writer here: a person writes the spec of record")
         version = self._write_spec(tenant, item, spec)
-        if version is None:
-            return refused(NEEDS_SPEC, "the item keeps no input versions: a person writes it")
+        if version is None:  # superseded meanwhile (`admission.specified`): stale, nothing
+            return None
         return {"outcome": SPECIFIED, "detail": {"head": head, "version": version}}
 
     def _whole_spec(
@@ -2364,8 +2394,8 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
-        if MODES.get(state) == SPEC:
-            reply = self._spec_of_record(stay, name, reply)
+        if MODES.get(state) == SPEC and reply["outcome"] == SPECIFIED:
+            return self._spec_of_record(stay, name, reply)  # checked and written, or stale: none
         if MODES.get(state) == REVIEW and reply["outcome"] == "findings":
             reply = self._whole(stay, name, status.message, reply)
         if MODES.get(state) == REVIEW:

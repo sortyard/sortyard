@@ -297,9 +297,17 @@ SPEC_OWNER = "spec-writer"
 
 
 def takes_asks(table: StateTable | None) -> bool:
-    """Whether items under `table` go through a spec stage first (a state the spec writer
-    owns): only then is an ask admitted without a spec of record."""
-    return table is not None and any(state.owner == SPEC_OWNER for state in table.states.values())
+    """Whether items under `table` go through a spec stage first: every way out of each queue
+    state (the scheduler's grant) leads to a state the spec writer owns, so no item's first work
+    is a build. Only then is an ask admitted without a spec of record."""
+    if table is None:
+        return False
+    queued = [state for state in table.states.values() if state.queue]
+    return bool(queued) and all(
+        target in table.states and table.states[target].owner == SPEC_OWNER
+        for state in queued
+        for target in state.next.values()
+    )
 
 
 def ask_reasons(spec: Mapping[str, Any]) -> list[str]:
@@ -647,7 +655,9 @@ def specified(
     """Append the spec of record the spec stage wrote as `item`'s next input version, its other
     inputs (scope, links, priority) as the latest version has them, and return that version; the
     build reads the latest version (`latest_input`), never the ask. The same spec written again
-    (the outcome observed twice) appends nothing and gives its version. None for an item admitted
+    (the outcome observed twice) appends nothing and gives its version; a latest version that is
+    no longer the ask (a person's spec replaced it) is never overwritten: None. A concurrent
+    writer of the same version number fails the insert (the key). None for an item admitted
     without a spec, or before migration 0022 (no input versions: no spec stage runs there)."""
     if not inputs_ready(conn):
         return None
@@ -667,6 +677,8 @@ def specified(
     version, latest, scope, priority, links = row
     if latest == dict(spec):  # written already (the stay's outcome looked at again): the same one
         return int(version)
+    if not isinstance(latest, Mapping) or latest.get("runner") != ASK_RUNNER:
+        return None  # the ask was replaced meanwhile (a person's change-spec): never overwritten
     conn.execute(
         "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
         " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
