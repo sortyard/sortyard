@@ -312,10 +312,12 @@ class FakeRepo:
 @dataclass(frozen=True)
 class Fault:
     """How the fake answers one request in place of serving it: `status` None drops the
-    connection with no answer; otherwise that status, `headers`, and GitHub's error body."""
+    connection with no answer; otherwise that status, `headers`, and GitHub's error body
+    carrying `message`."""
 
     status: int | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
+    message: str = "Injected by the test"
 
 
 DROP = Fault()
@@ -585,7 +587,7 @@ class FakeGitHub:
             status, payload = self.handle(method, target, headers, raw, _faults=True)
             if len(self.requests) > before and isinstance(payload, Fault):
                 fault = payload
-                return fault.status, self._error("Injected by the test"), fault.headers
+                return fault.status, self._error(fault.message), fault.headers
             return status, payload, {}
 
     def seen(self, operation: str) -> list[Seen]:

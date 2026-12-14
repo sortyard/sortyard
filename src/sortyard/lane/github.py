@@ -48,6 +48,7 @@ import base64
 import email.utils
 import http.client
 import json
+import math
 import re
 import secrets
 import time
@@ -309,6 +310,22 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
 MINT = re.compile(r"/app/installations/[0-9]+/access_tokens")
 
 
+# A credential GitHub's text may carry: a token of any of GitHub's kinds (an installation
+# token is `ghs_...`), or a JSON Web Token (an App's).
+CREDENTIAL = re.compile(
+    r"\b(?:gh[a-z]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+)"
+)
+
+
+def _redacted(said: str, bearer: str) -> str:
+    """`said` with the request's bearer and anything shaped like a credential taken out: a
+    reply's text may echo a token other than the one the request carried (a mint's reply, a
+    token minted before)."""
+    if bearer:
+        said = said.replace(bearer, "[credential]")
+    return CREDENTIAL.sub("[credential]", said)
+
+
 def _plain(once: Callable[[], _Read]) -> _Read:
     """A call sent once: its error that may pass is raised as it is."""
     try:
@@ -366,9 +383,10 @@ class HttpGitHub:
         query: Mapping[str, Any] | None = None,
     ) -> Any:
         """One call to GitHub. A read (GET) or an installation-token mint that got no answer,
-        or an answer of 429 or 5xx (or a 403 that says the rate limit is spent), is tried again
-        within `retries` (Retry-After and x-ratelimit-reset honoured); every other write is sent
-        once. When no try is left, the last try's `GitHubError`, as a single try raises it."""
+        or an answer of 429 or 5xx (or a 403 that says the rate limit is spent or asks for a
+        wait), is tried again within `retries` (Retry-After and x-ratelimit-reset honoured);
+        every other write is sent once. When no try is left, the last try's `GitHubError`, as
+        a single try raises it."""
         once = lambda: self._once(method, path, bearer, body, query)  # noqa: E731
         if not (method == "GET" or (method == "POST" and MINT.fullmatch(path))):
             return _plain(once)
@@ -380,20 +398,25 @@ class HttpGitHub:
         return secrets.randbelow(1 << 16) / (1 << 16)
 
     def _wait(self, status: int, headers: Any) -> float | None:
-        """The wait GitHub asked for in its reply's headers, if it asked for one."""
+        """The wait GitHub asked for in its reply's headers, if it asked for one: the longest
+        of Retry-After and, on a 403 or 429 with the rate limit spent, x-ratelimit-reset. A
+        header that is no finite number or date is not a wait."""
         if headers is None:
             return None
+        asked: list[float] = []
         if status in (403, 429) and headers.get("x-ratelimit-remaining") == "0":
             with suppress(TypeError, ValueError):
-                return float(headers["x-ratelimit-reset"]) - self._clock()
+                asked.append(float(headers["x-ratelimit-reset"]) - self._clock())
         after = headers.get("retry-after")
-        if after is None:
-            return None
-        with suppress(ValueError):
-            return float(after)
-        with suppress(TypeError, ValueError):
-            return email.utils.parsedate_to_datetime(after).timestamp() - self._clock()
-        return None
+        if after is not None:
+            try:
+                asked.append(float(after))
+            except ValueError:
+                with suppress(TypeError, ValueError, OverflowError):
+                    at = email.utils.parsedate_to_datetime(after).timestamp()
+                    asked.append(at - self._clock())
+        finite = [wait for wait in asked if math.isfinite(wait)]
+        return max(finite) if finite else None
 
     def _once(
         self,
@@ -428,13 +451,17 @@ class HttpGitHub:
                 said = json.loads(error.read())["message"]
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
-            said = str(said).replace(bearer, "[credential]")[:300]
-            refused = GitHubError(error.code, method, path, said)
+            refused = GitHubError(error.code, method, path, _redacted(str(said), bearer)[:300])
             wait = self._wait(error.code, error.headers)
+            # A 403 is a rate limit (to wait out) when it says the limit is spent, or when it
+            # asks for a wait (GitHub's secondary limits); a plain 403 is a refusal.
             limited = (
                 error.code == 403
                 and error.headers is not None
-                and error.headers.get("x-ratelimit-remaining") == "0"
+                and (
+                    error.headers.get("x-ratelimit-remaining") == "0"
+                    or error.headers.get("retry-after") is not None
+                )
             )
             if error.code == 429 or error.code >= 500 or limited:
                 raise Retryable(refused, wait, what) from None

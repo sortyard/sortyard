@@ -163,3 +163,66 @@ def test_case7_a_read_that_keeps_failing(w: World) -> None:
     w.fake.fail_next()  # the sixth fault is still due; the next read takes it and goes on
     assert w.fake.faulted() == 1
     assert w.port.pull(w.token, REPO, w.number).number == w.number
+
+
+def test_case6_a_reply_that_echoes_a_minted_token_is_redacted(
+    w: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    leaked = w.token.value  # minted before; the mint's own bearer is the App's JWT
+    echo = Fault(502, message=f"token {leaked} is bad")
+    w.fake.fail_next(*[echo] * 5, operation=MINT)
+    error = failing(lambda: w.port.token(REPO, {"contents": "read"}))
+    assert error.status == 502 and "[credential]" in error.said
+    w.fake.fail_next(*[echo] * 5)  # a read's reply too
+    read = failing(lambda: w.port.pull(w.token, REPO, w.number))
+    said = [record.getMessage() for record in caplog.records] + [str(error), str(read)]
+    assert all(leaked not in line for line in said)
+
+
+def test_case7_no_try_starts_past_the_budget(w: World) -> None:
+    late = w.port._sleep
+
+    def oversleep(seconds: float) -> None:
+        late(seconds + 1.0)
+
+    w.port._sleep = oversleep
+    began = w.now[0]
+    w.fake.fail_next(Fault(503, {"Retry-After": "300"}))
+    assert failing(lambda: w.port.pull(w.token, REPO, w.number)).status == 503
+    assert w.calls(PULLS_GET) == 1 and w.now[0] == began  # a wait past the budget is not slept
+    w.fake.fail_next(*[Fault(503, {"Retry-After": "119"})] * 2)
+    assert failing(lambda: w.port.pull(w.token, REPO, w.number)).status == 503
+    assert w.calls(PULLS_GET) == 2 and w.fake.faulted() == 1  # woke late: no second try
+    w.fake.fail_next()
+
+
+def test_case3_secondary_limits_and_the_longer_wait(w: World) -> None:
+    # A 403 with Retry-After (GitHub's secondary limit) is waited out; a plain 403 is not.
+    w.fake.fail_next(Fault(403, {"Retry-After": "7", "x-ratelimit-remaining": "40"}))
+    assert w.port.pull(w.token, REPO, w.number).number == w.number
+    assert w.sleeps == [7.0] and w.calls(PULLS_GET) == 2
+    # With the limit spent, the longer of the reset and Retry-After is waited.
+    w.sleeps.clear()
+    limited = {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": str(int(w.now[0]) + 10),
+        "Retry-After": "45",
+    }
+    w.fake.fail_next(Fault(429, limited))
+    assert w.port.pull(w.token, REPO, w.number).number == w.number
+    assert w.sleeps == [45.0] and w.calls(PULLS_GET) == 4
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Retry-After": "NaN"},
+        {"Retry-After": "inf"},
+        {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "nan"},
+    ],
+)
+def test_case2_a_wait_that_is_no_number_is_the_backoff(w: World, headers: dict[str, str]) -> None:
+    w.fake.fail_next(Fault(429 if "x-ratelimit-reset" in headers else 503, headers))
+    assert w.port.pull(w.token, REPO, w.number).number == w.number
+    assert len(w.sleeps) == 1 and 0 < w.sleeps[0] <= 5 and w.calls(PULLS_GET) == 2

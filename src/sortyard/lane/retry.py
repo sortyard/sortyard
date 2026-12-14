@@ -2,8 +2,9 @@
 
 An attempt that may be tried again raises `Retryable`, carrying the error to raise once the
 budget is spent and, when the service said how long to wait, that wait. Every other exception
-passes through at once. Waits grow exponentially, with jitter, and no wait runs past the budget:
-a longer wait the service asks for is cut to what is left of it.
+passes through at once. Waits grow exponentially, with jitter, and no try starts past the budget:
+when the wait (the service's, if it asked for one) would end at or past it, or a sleep wakes
+past it, the last error is raised at once. A wait that is no finite number is the backoff's.
 
 The sleep, the clock and the jitter are injectable, so tests run without waiting.
 """
@@ -11,6 +12,7 @@ The sleep, the clock and the jitter are injectable, so tests run without waiting
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from collections.abc import Callable
@@ -25,7 +27,7 @@ T = TypeVar("T")
 @dataclass(frozen=True)
 class Policy:
     """At most `attempts` tries; the n-th wait is `first * 2**(n-1)`, plus up to a quarter of
-    it as jitter, and no wait ends later than `budget` seconds after the first try began.
+    it as jitter, and no try starts `budget` seconds or more after the first try began.
     The defaults wait about 4, 8, 16 and 32 seconds: five tries over about two minutes."""
 
     attempts: int = 5
@@ -68,11 +70,17 @@ def retry(
             return attempt()
         except Retryable as failed:
             last = failed
-        wait = policy.delay(tried, jitter()) if last.wait is None else max(last.wait, 0.0)
+        asked = last.wait
+        if asked is None or not math.isfinite(asked):  # no wait asked, or one that is no number
+            wait = policy.delay(tried, jitter())
+        else:
+            wait = max(asked, 0.0)
         left = policy.budget - (clock() - began)
-        if tried >= policy.attempts or left <= 0:
+        # A wait that would end at or past the budget is not slept: no try is left after it.
+        if tried >= policy.attempts or wait >= left:
             raise last.error from None
-        wait = min(wait, left)
         # The line names the call and its error only: never a credential or a reply body.
         log.info("try %d of %s failed (%s); again in %.1fs", tried, last.what, last.error, wait)
         sleep(wait)
+        if clock() - began >= policy.budget:  # the sleep woke late: no try past the budget
+            raise last.error from None
