@@ -142,6 +142,17 @@ def test_an_ask_is_refused_where_the_table_has_no_spec_stage(tmp_path: pathlib.P
             refused = w.admit("ASK-3", spec=ASK)
             assert refused.status == 422, refused.body
             assert "no-spec-stage" in json.dumps(refused.body)
+            # The workspace follows the default with the spec stage (no copy that can drift):
+            # the same ask is admitted, and the table it is pinned to has the stage.
+            body = {"follow": "spec-stage", "reason": "asks get a spec of record"}
+            made = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
+            assert made.status == 201, made.body
+            resolved = w.api.ws("GET", "/definitions/state-table", "viewer").body
+            assert "[states.specifying]" in resolved["text"]
+            assert resolved["followed_by"]["version"] == made.body["version"]
+            assert w.admit("ASK-3", spec=ASK).status == 201
+            policy = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
+            assert policy.status == 422, policy.body  # only a state table has a spec stage
 
     asyncio.run(scenario())
 

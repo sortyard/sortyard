@@ -25239,6 +25239,7 @@
             ],
             "enum": [
               "default",
+              "spec-stage",
               null
             ],
             "description": "On a version that holds no text (`text` empty): what its scope follows, `default` (sy-definitions-follow-default). Null otherwise."
