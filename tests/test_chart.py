@@ -1831,6 +1831,12 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     assert "[agents]" in json.dumps(render(*kernel_values(tmp_path, worker=only)))
     empty = {"agents": AGENTS, "providers": {"codex": {"argv": []}}}
     assert "providers.codex.argv" in render_fails(*kernel_values(tmp_path, worker=empty))
+    # The spec stage's command (SY-DEC-045) renders when given, and only then.
+    assert "spec = " not in json.dumps(base)
+    spec = {"agents": {**AGENTS, "spec": ["estate-agent", "spec"]}}
+    assert 'spec = [\\"estate-agent\\",\\"spec\\"]' in json.dumps(
+        render(*kernel_values(tmp_path, worker=spec))
+    )
     none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
 

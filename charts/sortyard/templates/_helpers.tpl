@@ -180,6 +180,10 @@ doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{ $mode }} = {{ toJson $argv }}
 {{- end }}
 {{- end }}
+{{- /* The spec stage's command (SY-DEC-045): optional; a project with no spec stage needs none */}}
+{{- with index $w.agents "spec" }}
+spec = {{ toJson . }}
+{{- end }}
 
 {{- range $name, $p := $w.providers }}
 
