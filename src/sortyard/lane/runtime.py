@@ -74,7 +74,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import asks, drain
+from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
@@ -133,10 +133,13 @@ from sortyard.lane.traces import JobTraces, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
     BUILD,
+    DESIGN_REVIEWER_OWNER,
+    DESIGNER_OWNER,
     EXECUTOR_OWNER,
     FIX_DIFF_REVERSE,
     FIX_DIFF_RULE,
     REVIEWER_OWNER,
+    SPEC_OWNER,
     Launcher,
     Work,
     WorkerConfig,
@@ -302,6 +305,23 @@ def build(
             spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
         )
 
+    def write_spec(tenant: str, item: str, spec: Mapping[str, Any]) -> int | None:
+        """The spec stage's spec of record, as the item's next input version (SY-DEC-045)."""
+        with connect() as conn:
+            return admission.specified(
+                conn, tenant, item, spec, {"stage": "specifying"}, "the spec stage's spec of record"
+            )
+
+    def write_design(
+        tenant: str, item: str, design: Mapping[str, Any], based_on: Mapping[str, Any]
+    ) -> int | None:
+        """The design workflow's design, on the item's spec as its next input version
+        (SY-DEC-046)."""
+        with connect() as conn:
+            return admission.designed(
+                conn, tenant, item, design, based_on, {"stage": "designing"}, "the item's design"
+            )
+
     launcher = Launcher(
         choose=choose,
         jobs=jobs,
@@ -327,6 +347,8 @@ def build(
         ),
         collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
         gate=gate,
+        write_spec=write_spec,
+        write_design=write_design,
     )
     merged = merged_states(table)
 
@@ -465,6 +487,9 @@ def build(
         # item's table does not take for the state then ends the stay as a failure.
         EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
         REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        SPEC_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        DESIGNER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        DESIGN_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: collecting(
             lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
         ),
@@ -551,6 +576,10 @@ def build(
         if (
             stage_run
             and transition["state"] in worker.MODES
+            # The spec stage is no model stage of the credential precedence (SY-DEC-045): it
+            # reads and answers on the review's choice, and binds no run of its own; nor do the
+            # design workflow's two stages (SY-DEC-046).
+            and worker.MODES[str(transition["state"])] not in worker.UNBOUND
             and transition["state_kind"] != "terminal"
         ):
             transition = bound(tenant, item, transition)

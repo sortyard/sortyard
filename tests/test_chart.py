@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Iterator
 from typing import Any
 
@@ -1258,6 +1259,16 @@ def test_feeder_enabled_renders_the_feeder_and_nothing_else_new(tmp_path: pathli
         if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "sy-sortyard-feeder"
     ]
     assert "take-filed = true" in config["data"]["feeder.toml"]
+    # Asks only when a lane says so, and no key otherwise: a feeder before SY-DEC-045 (an image
+    # rolled back) refuses a key it does not know.
+    assert "take-asks" not in config["data"]["feeder.toml"]
+    asking = render(*feeder_values(tmp_path, lanes=[{**FED, "takeAsks": True}]))
+    (config,) = [
+        d
+        for d in asking
+        if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "sy-sortyard-feeder"
+    ]
+    assert "take-asks = true" in config["data"]["feeder.toml"]
     assert not [d for d in render(*kernel_values(tmp_path)) if "feeder" in d["metadata"]["name"]]
 
 
@@ -1821,6 +1832,34 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     assert "[agents]" in json.dumps(render(*kernel_values(tmp_path, worker=only)))
     empty = {"agents": AGENTS, "providers": {"codex": {"argv": []}}}
     assert "providers.codex.argv" in render_fails(*kernel_values(tmp_path, worker=empty))
+    # The spec stage's command (SY-DEC-045) renders when given, and only then.
+    assert "spec = " not in json.dumps(base)
+    # The argv reaches the kernel as given, a DEL in it too (escaped, so the TOML parses).
+    spec = {"agents": {**AGENTS, "spec": ["estate-agent", "spec", "x\x7fy"]}}
+    (worker_config,) = [
+        d
+        for d in render(*kernel_values(tmp_path, worker=spec))
+        if d["kind"] == "ConfigMap" and "worker.toml" in d.get("data", {})
+    ]
+    parsed = tomllib.loads(worker_config["data"]["worker.toml"])
+    assert parsed["agents"]["spec"] == ["estate-agent", "spec", "x\x7fy"]
+    # The design workflow's two commands (SY-DEC-046) likewise: only when given, as given.
+    assert "design" not in parsed["agents"] and "design = " not in json.dumps(base)
+    design = {
+        "agents": {
+            **AGENTS,
+            "design": ["estate-agent", "design"],
+            "design-review": ["estate-agent", "design-review"],
+        }
+    }
+    (worker_config,) = [
+        d
+        for d in render(*kernel_values(tmp_path, worker=design))
+        if d["kind"] == "ConfigMap" and "worker.toml" in d.get("data", {})
+    ]
+    parsed = tomllib.loads(worker_config["data"]["worker.toml"])
+    assert parsed["agents"]["design"] == ["estate-agent", "design"]
+    assert parsed["agents"]["design-review"] == ["estate-agent", "design-review"]
     none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
 

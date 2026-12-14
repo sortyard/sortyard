@@ -7215,3 +7215,146 @@ a build entry settles is listed as its open points; this record does not settle 
   the cluster pulls it with no credential.
 - **To reverse:** remove the dispatch from the follower; it holds worker-touching pins again,
   and the workflow can stay for builds by hand.
+
+## SY-DEC-045 — The spec stage: an ask becomes a spec of record, in the item's slot, before any build (2026-12-14)
+
+- **Context:** the design of record is docs/decisions/spec-stage.md (SORTYARD-283, sortyard#327).
+  Owner intent I127 (no person in the loop for work to start) and the 12-13 registry rebuild:
+  of 129 open backlog entries only 4 had a spec the queue could build, so the lead's own spec
+  writing was the factory's limit.
+- **Choice:**
+  1. A project adopts the table `states.spec_stage_text()` gives: the shipped table with a
+     `specifying` state, owned by the spec writer (`spec-writer`), between the scheduler's grant
+     and the build. It holds the item's lane slot: the spec Job is real work, and Pegasus's
+     limit is its processor, so it is bounded by the lane's slots like a build.
+  2. An item admitted with a spec of record passes the stage at once, with no Job. An ask
+     (`runner = "ask"`: an outcome and nothing else) is admitted only under a table with the
+     stage (else `no-spec-stage`), and gets a read-only spec Job (mode `spec`): the clone at the
+     base, the agent command's `spec` mode on Codex like a review (I74), on the review stage's
+     provider and credential (`CHOICE_STAGE`). Its answer is `{"spec": {..}}` or
+     `{"needs-spec": "<why>"}`; a spec too big for the termination message is printed whole to
+     the Job's log and read back by its digest, as a review's findings are.
+  3. The kernel, not the Job, holds the written spec to admission's three checks
+     (`admission.spec_of_record_reasons`: `spec_reasons`, `feasibility_reasons`,
+     `consistency_reasons` with its case-contradicts-scope rule) as a platform spec. One that
+     passes is written as the item's next input version (`admission.specified`, idempotent),
+     with `runner = "platform"` and the ask beside it; the build reads the latest version, so it
+     never sees the ask. One that fails ends the stay `infeasible` (it names what is not there)
+     or `needs-spec`, with the checks' reasons: a person decides (`change-spec`, `withdraw`,
+     `wait`), and nothing is built on the ask.
+  4. The feeder takes asks for a lane whose feeder entry says `take-asks = true`.
+- **Differs from the design doc:** the doc put `specifying` before planning with
+  `slot = "release"`. Here it follows the grant and holds the slot, so a person's `change-spec`
+  goes to the build through the existing `@fix` rule with its slot, and asks are never started
+  faster than the lane builds. The spec stage binds no credential-precedence run of its own.
+- **Rollback:** a release before this one does not know the `spec-writer` owner, nor the
+  follow value `spec-stage`. Before such a rollback, a project that follows or adopted the
+  spec-stage table goes back to its earlier table, and every item pinned to the spec-stage table
+  that has not passed `specifying` (queued ones too) is withdrawn first; the feeder file names
+  `take-asks` only for a lane that takes asks, so an image-only rollback of a deployment with
+  none is unaffected.
+- **Guards (from the one review):** a build or fix Job is never made while the item's spec is
+  still an ask (`UNRUNNABLE`), whatever answer sent it there (restart, say); a person's spec for an
+  item admitted as an ask (change-spec, amendItem) is held to the same three checks; the stage
+  writes only while the latest input is still the ask (a stale result never overwrites a
+  person's), and only when its stay is still open; `takes_asks` holds only for a table whose
+  grant leads to the spec writer; the written acceptance tests lose the user-flow flag, so the
+  build writes the user-flow test that fails on the base (I123) rather than trust a test the
+  model named; a spec Job takes no stored credential (its use would have no stage to be
+  recorded under, SY-DEC-028).
+- **To reverse:** adopt the project's earlier table again; asks are then refused at admission.
+
+## SY-DEC-046 — The design workflow: a risky item is designed and its design reviewed, in its slot, before any build (2026-12-14)
+
+- **Context:** the design of record is docs/decisions/design-workflow.md (SORTYARD-284,
+  sortyard#329; FIX-CHECKLIST class 2). Risky items (credentials, evidence, chart, RBAC) looped
+  through fix rounds, each closing one named instance while the next review found a narrower
+  one; they converged only when a person supplied a single-rule design. Until now they were kept
+  off the queue by a person's `runner: local-agent` tag.
+- **Choice:**
+  1. A project adopts the table `states.design_stage_text()` gives, or follows it
+     (`follow: "design-stage"`, the image's default with the design workflow, so it never
+     drifts): the shipped table with two states between the scheduler's grant and the build,
+     `designing` (owner `designer`) and `design-review` (owner `design-reviewer`). Both hold
+     the item's lane slot, as the build they precede does.
+  2. **Routing by one rule** (`admission.declared_holds`): an item is risky when its spec
+     declares a doctrine hold, R1 to R10, in its `holds` field (any shape) or on a `Holds:` line
+     at the start of a line of any other text of the spec (RUNNER-DOCTRINE: "Holds: R1, R4" next
+     to the cases). Prose that mentions a rule is not a hold, and "Holds: none" holds none. The
+     designer sends an item that holds none on to its build at once, with no Job (`not-risky`);
+     a risky one gets a read-only design Job.
+  3. The design Job (agent mode `design`) answers `{"design": {rule, place, covers, doctrine,
+     unchanged}}` or `{"needs-direction": "<why>"}`. The kernel holds the design to
+     `admission.design_reasons`: one rule and the one place it lives (each one string), the
+     cases it covers, the doctrine rules it touches (every rule the item holds among them) and
+     what it does not change. One that passes is written onto the item's spec (`design`, with
+     its `round`) as the next input version; one that fails ends the stay `needs-direction`.
+  4. The design review Job (mode `design-review`) answers `approved` (to the build), `revise`
+     (to the designer, which is told the review's reason) or `to-doctrine` (the design needs a
+     rule the doctrine lacks: a person). One revision round, as the change workflow has one fix
+     round: a `revise` of the second design is `unagreed`, a person's.
+  5. `needs-direction`, `to-doctrine` and `unagreed` are never answered by the table; a person
+     answers `continue` (the stage asked again: the designer after amending the spec, the review
+     once the lead has added the rule to RUNNER-DOCTRINE), `withdraw` or `wait`. Doctrine is
+     never amended by the workflow itself.
+  6. Every design-workflow outcome names its phase (`designing`, `design-review`) and the rules
+     the item holds (`holds`); the item's `stop` already names the phase and the pinned table
+     version (I112).
+  7. Both Jobs run read-only on the review's provider (Codex, I74), like the spec stage
+     (SY-DEC-045): a read-only token, the clone at the base, nothing pushed, no stored credential
+     and no credential-precedence run. The build and its fixes are briefed on the agreed design.
+  8. The chart renders `kernel.worker.agents.design` and `agents.design-review` when given; a
+     deployment with no design workflow needs neither.
+- **Guards (from the one review):** a spec's `design` is the workflow's alone: admission and
+  amendments refuse a spec that carries one (`reserved-design`), so its round, its dispatch and
+  its approval are never a caller's. A review's approval is stamped on the design it approved
+  (`approved`, the review's dispatch) as the next input version, and a build or fix is told it
+  builds an agreed design only when that stamp is there. An approval must say what it checked;
+  a design is bounded (texts, lists, the whole; no NUL) before it is written; a `Holds:` line
+  with rules in code marks (`R1`) declares them. A design-workflow stay reads the spec when its
+  Job ends: an amendment cannot land meanwhile (amendItem refuses an item in work), and a
+  decision closes the stay first.
+- **Differs from the design doc:** the doc made the design workflow a second workflow kind, with
+  the registry generalized to accept a table that is not the change table. Here, as the spec
+  stage did, it is the change table with two states before the build (I112: one family,
+  customized per project), so the registry and pinning are unchanged. The doc routed risky items
+  at admission once #280's refuse gate existed; that gate is not built, so routing is the
+  designer's, by the declared holds, and admission is unchanged. `admission.designs_risky(table)`
+  says whether a table routes risky items into the design workflow: the refuse gate
+  (sy-route-risky-to-local-v2) refuses only under a table where it does not. The design
+  workflow is not composed with the spec stage: a project follows one or the other.
+- **Nothing changes** for a project that does not adopt it: the shipped table, admission and the
+  feeder are as they were.
+- **Rollback:** a release before this one does not know the `designer` or `design-reviewer`
+  owners, nor the follow value `design-stage`. Before such a rollback, a project that follows or
+  adopted the design table goes back to its earlier table, and every item pinned to the design
+  table that has not passed `design-review` (queued ones too) is withdrawn first.
+- **To reverse:** adopt the project's earlier table again; risky items are then built as before.
+
+## SY-DEC-047 — The repository is licensed Apache-2.0 again; the FSL-1.1-ALv2 versions are also available under Apache-2.0 (2026-12-14)
+
+- **Owner direction:** owner intent I130 (2026-12-14, meta-harness company/INTENTS.md):
+  relicense sortyard/sortyard from FSL-1.1-ALv2 back to Apache-2.0.
+- **Context:** the repository was Apache-2.0 until commit c68a500d (sortyard#15, 2026-11-23,
+  SY-LICENSE-FSL), which licensed it FSL-1.1-ALv2 from that change on, keeping spec/ and earlier
+  versions Apache-2.0. NONCE LOGIC LLC is the sole copyright holder of Sortyard's own work, so
+  it can relicense that work alone.
+- **Decision:**
+  1. Sortyard's own work in the repository, spec/ included, is licensed under the Apache
+     License, Version 2.0. Third-party files keep their own licences as their provenance records
+     state (the vendored A2UI schemas in spec/a2ui, Apache-2.0; the console's bundled
+     dependencies, listed in its third-party notices).
+     `LICENSE` is the Apache 2.0 text (byte for byte the text kept as `LICENSE-APACHE` and
+     `spec/LICENSE`); `LICENSE.md` (the FSL text) and `LICENSE-APACHE` are removed.
+  2. Versions from commit c68a500d up to this change, published under FSL-1.1-ALv2, are now also
+     available under the Apache License, Version 2.0; spec/ stayed Apache-2.0 throughout.
+     Versions before c68a500d remain Apache-2.0. `NOTICE` and the README's Licence section say
+     so.
+  3. Distributions declare `License-Expression: Apache-2.0` and ship `LICENSE` and `NOTICE`
+     (`pyproject.toml`); the image copies the same files. tests/test_license.py checks the sdist
+     and the wheel built from it for those files, that metadata and that statement.
+- **Supersedes:** the FSL-1.1-ALv2 terms introduced by c68a500d (SY-LICENSE-FSL), which had no
+  decision record of its own. The catalog's licence requirement (Apache-2.0, DCO, licence scan)
+  is unchanged and holds again as written.
+- **To reverse:** a further relicensing needs a new owner decision and its own record; versions
+  published under Apache-2.0 stay available under it.

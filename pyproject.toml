@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sortyard"
 version = "0.1.0"
-description = "Sortyard: a source-available delivery harness (conductor, control plane, task manager)."
+description = "Sortyard: an open-source delivery harness (conductor, control plane, task manager)."
 readme = "README.md"
-license = "FSL-1.1-ALv2"
-license-files = ["LICENSE.md", "LICENSE-APACHE", "NOTICE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 # psycopg: the services' Postgres driver.
 # jsonschema: the API validates every document against its full §3 JSON Schema before storing.

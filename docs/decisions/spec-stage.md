@@ -1,6 +1,7 @@
 # Design: the spec stage (SORTYARD-283, `sy-spec-stage`)
 
-- **Status:** design of record for review (design-first ticket; local-agent, I120).
+- **Status:** built (2026-12-14, DECISIONS.md SY-DEC-045). The build differs in one place:
+  `specifying` follows the scheduler's grant and holds the lane slot (see SY-DEC-045).
 - **Component:** PLATFORM-VISION #12, Planner. "Specs are written by the lead or a builder by
   hand" today.
 - **Source:** FIX-CHECKLIST line 8 — "A spec stage turns an ask into a spec of record with named
