@@ -9,7 +9,7 @@ Sortyard and is published with it.
 
 | File | What it is |
 |---|---|
-| `Dockerfile` | `ARG BASE` (the published Sortyard image, by digest), one layer with the toolchain, the Claude Code CLI (build, fix) and the Codex CLI (review), then the agent command as `/usr/local/bin/estate-agent`. Runs as uid 10001. No credential in any layer. |
+| `Dockerfile` | `ARG BASE` (the published Sortyard image, by digest), one layer with the toolchain, the Claude Code CLI (build, fix) and the Codex CLI (review), Chromium's system libraries (no browser: a repository's own `playwright install` downloads that as uid 10001; test `BrowserInTheImage`), then the agent command as `/usr/local/bin/estate-agent`. Runs as uid 10001. No credential in any layer. |
 | `tools/package.json`, `tools/package-lock.json` | Claude Code, Codex (with its linux-x64 binary package) and pnpm at exact versions, with the integrity hash of every package. The image installs them with `npm ci`, which refuses a package that does not match its hash. |
 | `agent.py` | The agent command. Standard library Python, plus `AttestedOutput` of the Sortyard worker entry point (in the base image), through which it reads Claude Code's and Codex's answers. |
 | `sandbox.py` | `/usr/local/bin/estate-sandbox`: every command Claude Code starts runs through it, in a sandbox the agent processes are outside of (below, "Sandbox"). Standard library Python. |

@@ -189,7 +189,8 @@ jobs:
           done
           SORTYARD_SRC="$PWD" pytest -q -rs -p no:cacheprovider \
             "worker/tests/test_worker_agent.py::JobShapedContainer" \
-            "worker/tests/test_worker_agent.py::CiServicesInTheImage"
+            "worker/tests/test_worker_agent.py::CiServicesInTheImage" \
+            "worker/tests/test_worker_agent.py::BrowserInTheImage"
           # The CI services helper's own tests (concurrent starts, a taken port, the cleanup when
           # the agent exits) inside the image, on its Postgres 16 and helm, as the image's user;
           # they fail rather than skip there.
