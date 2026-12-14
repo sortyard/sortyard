@@ -17,9 +17,13 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import re
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
+from sortyard import definitions
 from sortyard.kernel.states import shipped
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
@@ -162,3 +166,51 @@ def test_a_table_with_no_refused_route_takes_a_refusal_as_a_failed_review(
         _no_finding_recorded(w)
 
     asyncio.run(_run(tmp_path, 5, check, adopted=older))
+
+
+@requires_postgres
+def test_a_table_taking_refused_gets_it_whatever_other_routes_its_reviewing_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4 on an adopted table whose reviewing state names `refused` but not
+    `unanswered-after-fix` (so its stay is sent no list of outcomes): the workflow checks the
+    pinned table itself, and the refusal reaches the decision as `refused`, with its reason."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    route = ' unanswered-after-fix = "decision",'
+    adopted = text.replace(route, "", 1)
+    assert adopted != text and 'refused = "decision" }' in adopted
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        (refused,) = [m for m in _moves(w) if m.get("outcome") == "refused"]
+        assert refused["to"] == "decision" and refused.get("cause") != "owner-failed", refused
+        (asked,) = _questions(w)
+        assert asked["outcome"] == "refused" and asked["detail"]["reason"] == WHY, asked
+        _no_finding_recorded(w)
+
+    asyncio.run(_run(tmp_path, 1, check, adopted=adopted))
+
+
+@pytest.mark.parametrize(
+    "outcome", ["refused", "capacity", "moved", "unrunnable", "result-unreadable", "findings"]
+)
+def test_no_review_outcome_but_approved_may_lead_to_the_merge_adapter(outcome: str) -> None:
+    """CASE 6 at adoption: a table whose reviewing state sends a refusal (or any way a review
+    ends other than an approval) to the merge adapter is refused, its merging state's
+    `unreviewed` route taken out or not: the adapter would merge a head no review approved."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    start = text.index("[states.reviewing]")
+    line = text.index("\nnext = {", start)
+    end = text.index("}", line)
+    routes = text[line:end]
+    for unreviewed in (True, False):
+        table = text[:line] + re.sub(rf'\b{outcome} = "\w+"', f'{outcome} = "merging"', routes)
+        table += text[end:]
+        if not unreviewed:
+            table = table.replace(', unreviewed = "reviewing" }', " }")
+        assert table.count(f'{outcome} = "merging"') == 1
+        errors, record = definitions.check(definitions.STATE_TABLE, table)
+        assert record is None, (outcome, unreviewed)
+        assert any("only approved leads to the merge adapter" in e for e in errors), errors
+    errors, record = definitions.check(definitions.STATE_TABLE, text)
+    assert record is not None, errors

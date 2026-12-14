@@ -45,6 +45,7 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
+from sortyard.lane.github import MERGE_OWNER
 from sortyard.lane.worker import DESIGN_OWNERS, MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -376,6 +377,17 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
                 errors.append(
                     f"state {name!r}: the running workflow reports {verdict!r} from a "
                     "verify round; next must handle it"
+                )
+        # Only an approval authorizes a merge: no other way a review ends (a refusal, a
+        # capacity wait, a result that cannot be read...) may lead to the merge adapter, which
+        # would take that outcome's head for the commit the review approved (R9; CASE 6 of
+        # sy-review-refusal-outcome).
+        for outcome, target in nexts.items():
+            to = body.get(target) if isinstance(target, str) else None
+            if outcome != "approved" and isinstance(to, Mapping) and to.get("owner") == MERGE_OWNER:
+                errors.append(
+                    f"state {name!r}: only approved leads to the merge adapter; next "
+                    f"{outcome!r} = {target!r} would merge a head no review approved"
                 )
     return errors, (record if not errors else None)
 

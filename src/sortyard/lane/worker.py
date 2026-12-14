@@ -2634,15 +2634,9 @@ class Launcher:
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
         if reply["outcome"] == REFUSED:
-            # A refused review: only a stay whose table takes `refused` gets it (the outcomes
-            # it was sent); any other ends as a review that failed does, by the failure route.
-            detail = stay.get("detail")
-            takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-            if REFUSED not in (takes if isinstance(takes, list) else ()):
-                return _ended(
-                    f"the Job {name} ended with a refused review, which {state} does not take",
-                    "failure",
-                )
+            # A refused review, as data (no verdict, no findings): it is given marked as from a
+            # Job that has ended, so the workflow checks the item's pinned table itself, and a
+            # reviewing state that names no refused ends the stay by its failure route.
             return reply
         if MODES.get(state) == SPEC and reply["outcome"] == SPECIFIED:
             return self._spec_of_record(stay, name, reply)  # checked and written, or stale: none
