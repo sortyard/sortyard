@@ -1722,6 +1722,89 @@ def get_item_throughput(req: Request) -> Reply:
     )
 
 
+# --- lane rate (I119): merges per busy lane-hour, computed on each call, never stored -------
+#
+# Per lane, over [since, until): the items of the lane (its item_spec.lane) that entered one of
+# their merged states in the window, those that entered any other terminal state in it, and the
+# busy lane-hours: the sum over the lane's items of each non-terminal stay's time inside the
+# window (a slot is held by an item until it ends, so two items open at once count both slots'
+# time; a stay still open at `until` counts up to `until`). One statement, one snapshot.
+_LANE_RATE = (
+    "WITH r AS ("
+    "  SELECT r.item_id, r.state, r.state_kind, r.entered_at, r.left_at, s.lane,"
+    "    {merged} AS merged_states"
+    "  FROM sortyard.item_run AS r"
+    "  JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (r.workspace_id, r.item_id)"
+    "  WHERE r.workspace_id = %(ws)s AND r.entered_at < %(until)s"
+    ")"
+    " SELECT lane,"
+    "   count(DISTINCT item_id) FILTER (WHERE entered_at >= %(since)s"
+    "     AND state = ANY(merged_states)) AS merged,"
+    "   count(DISTINCT item_id) FILTER (WHERE entered_at >= %(since)s"
+    "     AND state_kind = 'terminal' AND NOT state = ANY(merged_states)) AS ended,"
+    "   coalesce(sum(extract(epoch FROM"
+    "     least(coalesce(left_at, %(until)s), %(until)s) - greatest(entered_at, %(since)s)"
+    "   )) FILTER (WHERE state_kind <> 'terminal' AND NOT state = ANY(merged_states)"
+    "     AND coalesce(left_at, %(until)s) > %(since)s), 0)::float8 AS seconds"
+    " FROM r GROUP BY lane"
+)
+
+
+def _instant(req: Request, name: str) -> datetime:
+    raw = req.query.get(name)
+    if raw is None:
+        raise store.bad_request(f"{name} is required")
+    try:
+        at = datetime.fromisoformat(raw)
+    except ValueError:
+        raise store.bad_request(f"{name} is an ISO 8601 date-time with an offset") from None
+    if at.tzinfo is None:
+        raise store.bad_request(f"{name} is an ISO 8601 date-time with an offset")
+    return at.astimezone(UTC)
+
+
+@handles("getLaneRate")
+def get_lane_rate(req: Request) -> Reply:
+    """Per lane over [since, until): items merged, items ended otherwise, busy lane-hours, and
+    merges per busy lane-hour, computed from sortyard.item_run on this call."""
+    workspace_wide(req.principal, "a lane's rate")
+    since, until = _instant(req, "since"), _instant(req, "until")
+    if until <= since:
+        raise store.bad_request("until is after since")
+    merged = (
+        "COALESCE(s.merged_states, %(merged)s)" if pins_ready(req.conn) else "%(merged)s::text[]"
+    )
+    args = {"ws": req.workspace_id, "since": since, "until": until, "merged": merged_states()}
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_LANE_RATE.format(merged=merged), args).fetchall()
+    found_rows = {row["lane"]: row for row in rows}
+    names = set(found_rows)
+    if req.kernel is not None:
+        names |= set(req.kernel.lanes)
+    names |= {
+        lane
+        for (lane,) in req.conn.execute(
+            "SELECT DISTINCT lane FROM sortyard.item_spec WHERE workspace_id = %s",
+            (req.workspace_id,),
+        ).fetchall()
+    }
+    lanes = []
+    for name in sorted(names):
+        row = found_rows.get(name)
+        merges = int(row["merged"]) if row else 0
+        busy = _hours(row["seconds"]) if row else 0.0
+        lanes.append(
+            {
+                "lane": name,
+                "merged": merges,
+                "ended_otherwise": int(row["ended"]) if row else 0,
+                "busy_hours": busy,
+                "merges_per_busy_hour": round(merges / busy, 4) if busy else 0.0,
+            }
+        )
+    return Reply(200, {"since": since.isoformat(), "until": until.isoformat(), "lanes": lanes})
+
+
 def load_item(req: Request) -> str:
     """The item this request names, checked to exist in the workspace and the caller's scope."""
     item_id = req.params["item_id"]

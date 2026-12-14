@@ -46,6 +46,10 @@
   ],
   "getItemTimeline": [],
   "getLane": [],
+  "getLaneRate": [
+   "since",
+   "until"
+  ],
   "getMilestone": [],
   "getMirror": [],
   "getOperator": [],

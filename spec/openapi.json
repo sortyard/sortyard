@@ -16598,6 +16598,144 @@
         "x-sortyard-mcp-tool": "get_item_throughput"
       }
     },
+    "/v1/workspaces/{workspace_id}/lane-rate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getLaneRate",
+        "summary": "Merges per busy lane-hour per lane over a window, computed on the call",
+        "tags": [
+          "Work"
+        ],
+        "description": "Computed from sortyard.item_run of the workspace on every call; nothing is stored or cached. The window is [since, until). Every lane is listed, sorted by name: the lanes this deployment runs and every lane an item of the workspace was admitted to; a lane with nothing in the window is listed with zeros. Per lane (an item's lane is the one it was admitted to): `merged` counts the items that entered one of their merged states in the window, `ended_otherwise` the items that entered any other terminal state in it, `busy_hours` the sum over the lane's items of the hours each spent in a non-terminal state inside the window (items open at the same time each count, as each holds a slot; a stay still open at `until` counts up to `until`), and `merges_per_busy_hour` is `merged` / `busy_hours` (0 when `busy_hours` is 0). A project-confined token is refused (403).",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": true,
+            "description": "The window's start, an ISO 8601 date-time with an offset.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": true,
+            "description": "The window's end (exclusive), after since.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "since",
+                    "until",
+                    "lanes"
+                  ],
+                  "properties": {
+                    "since": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "until": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "lanes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "lane",
+                          "merged",
+                          "ended_otherwise",
+                          "busy_hours",
+                          "merges_per_busy_hour"
+                        ],
+                        "properties": {
+                          "lane": {
+                            "type": "string"
+                          },
+                          "merged": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "ended_otherwise": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "busy_hours": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "merges_per_busy_hour": {
+                            "type": "number",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "x-sortyard-mcp-tool": "get_lane_rate"
+      }
+    },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog": {
       "parameters": [
         {
