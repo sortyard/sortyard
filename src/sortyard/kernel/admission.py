@@ -288,6 +288,45 @@ def feasibility_reasons(spec: Mapping[str, Any], known: Known | None = None) -> 
 
 #: The runner whose specs must name their cases and their out-of-scope boundary.
 PLATFORM_RUNNER = "platform"
+#: The runner of an ask: an outcome a person wants, not yet a spec of record. Only a table with a
+#: spec stage (a state its spec writer owns) admits one, and the stage writes its spec of record
+#: before any build (docs/decisions/spec-stage.md, SY-DEC-045).
+ASK_RUNNER = "ask"
+#: The owner of the spec stage's state (`specifying` in a table that has one).
+SPEC_OWNER = "spec-writer"
+
+
+def takes_asks(table: StateTable | None) -> bool:
+    """Whether items under `table` go through a spec stage first: every way out of each queue
+    state (the scheduler's grant) leads to a state the spec writer owns, so no item's first work
+    is a build. Only then is an ask admitted without a spec of record."""
+    if table is None:
+        return False
+    queued = [state for state in table.states.values() if state.queue]
+    return bool(queued) and all(
+        target in table.states and table.states[target].owner == SPEC_OWNER
+        for state in queued
+        for target in state.next.values()
+    )
+
+
+def ask_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """Every reason an ask is not one the spec stage can work from: it states no outcome."""
+    outcome = spec.get("outcome")
+    if not isinstance(outcome, str) or not outcome.strip():
+        return ["no-outcome: the ask states no outcome"]
+    return []
+
+
+def spec_of_record_reasons(spec: Mapping[str, Any], known: Known | None = None) -> list[str]:
+    """Every reason a spec the spec stage wrote is not a spec of record: the three admission
+    checks, run as for a platform spec (the one shape, SY-DEC-045), whatever runner it names."""
+    platform = {**spec, "runner": PLATFORM_RUNNER}
+    return [
+        *spec_reasons(platform),
+        *feasibility_reasons(platform, known),
+        *consistency_reasons(platform),
+    ]
 
 
 def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
@@ -376,7 +415,16 @@ def check(
             ).fetchone()
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
-    reasons.extend(spec_reasons(asked.spec))
+    if asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
+        if takes_asks(table):
+            reasons.extend(ask_reasons(asked.spec))
+        else:
+            reasons.append(
+                "no-spec-stage: an ask (runner ask) is admitted only under a state table with a"
+                " spec stage; give a spec of record instead"
+            )
+    else:
+        reasons.extend(spec_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
@@ -599,3 +647,51 @@ def relinked(conn: Conn, tenant: str, item: str, by: Mapping[str, Any], reason: 
             reason,
         ),
     )
+
+
+def specified(
+    conn: Conn, tenant: str, item: str, spec: Mapping[str, Any], by: Mapping[str, Any], reason: str
+) -> int | None:
+    """Append the spec of record the spec stage wrote as `item`'s next input version, its other
+    inputs (scope, links, priority) as the latest version has them, and return that version; the
+    build reads the latest version (`latest_input`), never the ask. The same spec written again
+    (the outcome observed twice) appends nothing and gives its version; a latest version that is
+    no longer the ask (a person's spec replaced it) is never overwritten: None. A concurrent
+    writer of the same version number fails the insert (the key). None for an item admitted
+    without a spec, or before migration 0022 (no input versions: no spec stage runs there)."""
+    if not inputs_ready(conn):
+        return None
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"spec-stage:{tenant}:{item}",))
+    row = conn.execute(
+        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec),"
+        f" {scope_of('s', scope_ready(conn))}, v.priority,"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (s.workspace_id, s.item_id) ORDER BY 1)"
+        " FROM sortyard.item_spec AS s"
+        f"{latest_input('s', True)}"
+        " WHERE s.workspace_id = %s AND s.item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    if row is None:
+        return None
+    version, latest, scope, priority, links = row
+    if latest == dict(spec):  # written already (the stay's outcome looked at again): the same one
+        return int(version)
+    if not isinstance(latest, Mapping) or latest.get("runner") != ASK_RUNNER:
+        return None  # the ask was replaced meanwhile (a person's change-spec): never overwritten
+    conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item,
+            version + 1,
+            Jsonb(dict(spec)),
+            Jsonb(scope) if scope is not None else None,
+            list(links),
+            priority,
+            Jsonb(dict(by)),
+            reason,
+        ),
+    )
+    return int(version) + 1

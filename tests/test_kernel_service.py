@@ -30,7 +30,7 @@ from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
-from sortyard.kernel.states import shipped
+from sortyard.kernel.states import load, shipped, spec_stage_text
 from sortyard.kernel.store import Items
 from sortyard.lane.github import RepositoryProbe
 from sortyard.lane.runtime import build as runtime_build
@@ -72,9 +72,12 @@ cluster-api = "http://cluster-api.test/healthz"
 SHIPPED_OWNERS = sorted(
     {state.owner for state in shipped().states.values() if state.owner and not state.decision}
 )
+# The spec stage's writer is registered too, for a project table with a spec stage (SY-DEC-045).
 TABLE_OWNERS = sorted(
     {state.owner for state in verify_table().states.values() if state.owner and not state.decision}
     | set(SHIPPED_OWNERS)
+    | {state.owner for state in load(spec_stage_text()).states.values() if state.owner}
+    - {state.owner for state in shipped().states.values() if state.decision}
 )
 
 

@@ -21,8 +21,9 @@ export interface Definition {
   adopted_by: { kind?: string; id?: string } | null;
   adopted_at: string | null;
   reason: string | null;
-  /** On a version that holds no text: what its scope follows ("default"). */
-  follow?: "default" | null;
+  /** On a version that holds no text: what its scope follows ("default", or "spec-stage": the
+   * default table with the spec stage, SY-DEC-045). */
+  follow?: "default" | "spec-stage" | null;
   /** On the default as a scope resolves to it: the version that chose to follow it. */
   followed_by?: {
     scope: "project" | "workspace";
@@ -462,8 +463,11 @@ export function Workflows({ session }: { session: Session }) {
                         <span className="font-medium">
                           Version {v.version}
                           {v.follow === "default" && <Badge variant="outline" className="ml-2">Follows the default</Badge>}
+                          {v.follow === "spec-stage" && (
+                            <Badge variant="outline" className="ml-2">Follows the default, with the spec stage</Badge>
+                          )}
                         </span>
-                        {v.follow !== "default" && (
+                        {!v.follow && (
                           <Button
                             variant="outline"
                             size="sm"

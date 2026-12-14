@@ -7215,3 +7215,51 @@ a build entry settles is listed as its open points; this record does not settle 
   the cluster pulls it with no credential.
 - **To reverse:** remove the dispatch from the follower; it holds worker-touching pins again,
   and the workflow can stay for builds by hand.
+
+## SY-DEC-045 — The spec stage: an ask becomes a spec of record, in the item's slot, before any build (2026-12-14)
+
+- **Context:** the design of record is docs/decisions/spec-stage.md (SORTYARD-283, sortyard#327).
+  Owner intent I127 (no person in the loop for work to start) and the 12-13 registry rebuild:
+  of 129 open backlog entries only 4 had a spec the queue could build, so the lead's own spec
+  writing was the factory's limit.
+- **Choice:**
+  1. A project adopts the table `states.spec_stage_text()` gives: the shipped table with a
+     `specifying` state, owned by the spec writer (`spec-writer`), between the scheduler's grant
+     and the build. It holds the item's lane slot: the spec Job is real work, and Pegasus's
+     limit is its processor, so it is bounded by the lane's slots like a build.
+  2. An item admitted with a spec of record passes the stage at once, with no Job. An ask
+     (`runner = "ask"`: an outcome and nothing else) is admitted only under a table with the
+     stage (else `no-spec-stage`), and gets a read-only spec Job (mode `spec`): the clone at the
+     base, the agent command's `spec` mode on Codex like a review (I74), on the review stage's
+     provider and credential (`CHOICE_STAGE`). Its answer is `{"spec": {..}}` or
+     `{"needs-spec": "<why>"}`; a spec too big for the termination message is printed whole to
+     the Job's log and read back by its digest, as a review's findings are.
+  3. The kernel, not the Job, holds the written spec to admission's three checks
+     (`admission.spec_of_record_reasons`: `spec_reasons`, `feasibility_reasons`,
+     `consistency_reasons` with its case-contradicts-scope rule) as a platform spec. One that
+     passes is written as the item's next input version (`admission.specified`, idempotent),
+     with `runner = "platform"` and the ask beside it; the build reads the latest version, so it
+     never sees the ask. One that fails ends the stay `infeasible` (it names what is not there)
+     or `needs-spec`, with the checks' reasons: a person decides (`change-spec`, `withdraw`,
+     `wait`), and nothing is built on the ask.
+  4. The feeder takes asks for a lane whose feeder entry says `take-asks = true`.
+- **Differs from the design doc:** the doc put `specifying` before planning with
+  `slot = "release"`. Here it follows the grant and holds the slot, so a person's `change-spec`
+  goes to the build through the existing `@fix` rule with its slot, and asks are never started
+  faster than the lane builds. The spec stage binds no credential-precedence run of its own.
+- **Rollback:** a release before this one does not know the `spec-writer` owner, nor the
+  follow value `spec-stage`. Before such a rollback, a project that follows or adopted the
+  spec-stage table goes back to its earlier table, and every item pinned to the spec-stage table
+  that has not passed `specifying` (queued ones too) is withdrawn first; the feeder file names
+  `take-asks` only for a lane that takes asks, so an image-only rollback of a deployment with
+  none is unaffected.
+- **Guards (from the one review):** a build or fix Job is never made while the item's spec is
+  still an ask (`UNRUNNABLE`), whatever answer sent it there (restart, say); a person's spec for an
+  item admitted as an ask (change-spec, amendItem) is held to the same three checks; the stage
+  writes only while the latest input is still the ask (a stale result never overwrites a
+  person's), and only when its stay is still open; `takes_asks` holds only for a table whose
+  grant leads to the spec writer; the written acceptance tests lose the user-flow flag, so the
+  build writes the user-flow test that fails on the base (I123) rather than trust a test the
+  model named; a spec Job takes no stored credential (its use would have no stage to be
+  recorded under, SY-DEC-028).
+- **To reverse:** adopt the project's earlier table again; asks are then refused at admission.

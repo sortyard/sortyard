@@ -5,7 +5,7 @@ The Sortyard worker entry point (`sortyard-worker agent`, sortyard/sortyard
 src/sortyard/services/worker.py) runs this in the item's clone with the brief text on standard
 input, with no GitHub token:
 
-    estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
+    estate-agent build|fix|review|spec [--limit SECONDS] [--model MODEL]
 
 build, fix   Claude Code works on the brief. Whatever it left uncommitted is committed on the
              checked-out branch; nothing is pushed (the worker's `push` container does that).
@@ -30,6 +30,11 @@ review       Codex (`codex exec`, model gpt-6.2-sol at reasoning effort high, re
              that moved HEAD or changed a tracked file also exits non-zero. An approve or a
              verify answer gets one more evidence entry, written here and never taken from the
              model: "reviewer: codex gpt-6.2-sol effort high".
+spec         The spec stage (sortyard SY-DEC-045): Codex, as for review (read-only, I74), gets
+             the brief (an ask) with the clone at the base, and answers with the item's spec of
+             record. Its last line must be {"spec":{"outcome":..,"cases":[..],"acceptance":[..]}}
+             or {"needs-spec":"<why>"}; anything else, or a moved HEAD or changed tracked file,
+             exits non-zero. The worker's kernel holds the spec to admission's checks.
 
 In build and fix Claude Code loads only its user settings (from the agent home), none from the
 repository, and no MCP server: those are programs Claude Code would start itself. Every command
@@ -1705,6 +1710,57 @@ def review(brief: str, auth: str, limit: float) -> int:
     return 0
 
 
+def spec(brief: str, auth: str, limit: float) -> int:
+    """Run Codex on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
+    answers with the item's spec of record, or why the ask needs a person; read-only, like a
+    review (I74)."""
+    head = git("rev-parse", "--verify", "HEAD^{commit}")
+    tracked = git("status", "--porcelain", "--untracked-files=no")
+    prompt = "\n".join(
+        [
+            brief.rstrip(),
+            "",
+            f"The clone is checked out, detached, at the base ({head}).",
+            "You may read any file and run the tests. Do not edit, create or delete files, "
+            "do not commit, and do not check out anything else.",
+            "The LAST line of your answer must be exactly one JSON object on one line, with no "
+            'code fence and nothing after it: {"spec":{"outcome":"...","cases":["CASE 1. ...",'
+            '"OUT OF SCOPE: ..."],"acceptance":[{"test":"...","name":"..."}]}} '
+            'or {"needs-spec":"<why>"}.',
+            "",
+        ]
+    )
+    keep_git()
+    answer = run_codex(prompt, auth, limit)
+    seal_git()
+    if (
+        git("rev-parse", "--verify", "HEAD^{commit}") != head
+        or git("status", "--porcelain", "--untracked-files=no") != tracked
+    ):
+        raise AgentError("the spec writer changed the repository; its answer is not used")
+    if reason := spec_error(answer):
+        print(answer, file=sys.stderr, flush=True)
+        raise AgentError(reason)
+    print(answer, flush=True)
+    return 0
+
+
+def spec_error(answer: str) -> str:
+    """Why the worker would not read a spec answer from `answer`; "" when it would."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        return "the spec answer does not end with a JSON object"
+    if isinstance(said.get("needs-spec"), str) and said["needs-spec"].strip():
+        return ""
+    if not isinstance(said.get("spec"), dict):
+        return 'the spec answer is neither {"spec": {..}} nor {"needs-spec": "<why>"}'
+    return ""
+
+
 def with_reviewer(answer: str) -> str:
     """`answer` (a valid review answer); an approve's or a verify answer's evidence ends with
     who reviewed, as this command ran it: the model and effort are this command's, never the
@@ -1746,7 +1802,7 @@ def worker_limit(given: int, mode: str) -> float:
     """Claude Code's (or Codex's) limit from the seconds the worker gives the agent: for a build
     or a fix COMMIT_MARGIN fewer (half of a figure too short for that), so its work is committed
     before the worker stops this command; a review commits nothing, and has them all."""
-    return float(given) if mode == "review" else max(given - COMMIT_MARGIN, given / 2)
+    return float(given) if mode in ("review", "spec") else max(given - COMMIT_MARGIN, given / 2)
 
 
 # A stop (SIGTERM, SIGINT) is raised as `Stopped` while Claude Code runs; once it has ended (its
@@ -1766,7 +1822,7 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # a locale that cannot print a character
     parser = argparse.ArgumentParser(prog="estate-agent", description=__doc__.split("\n\n")[0])
-    parser.add_argument("mode", choices=("build", "fix", "review"))
+    parser.add_argument("mode", choices=("build", "fix", "review", "spec"))
     parser.add_argument("--limit", type=seconds, default=None, help="seconds Claude Code may run")
     parser.add_argument("--model", default=os.environ.get("ESTATE_AGENT_MODEL", ""))
     given = list(sys.argv[1:] if argv is None else argv)
@@ -1792,19 +1848,24 @@ def main(argv: list[str] | None = None) -> int:
         # Claude model): it is refused, not run on Codex in that template's name, so a Codex quota
         # error never marks a stored Claude subscription out of quota (SY-DEC-031). Reviews run
         # on Codex at their fixed model (I74), from `agents.review`, which names none.
-        if args.mode == "review" and any(a == "--model" or a.startswith("--model=") for a in given):
+        # The spec stage reads and answers as a review does: on Codex only (SY-DEC-045, I74).
+        codex = args.mode in ("review", "spec")
+        if codex and any(a == "--model" or a.startswith("--model=") for a in given):
             raise AgentError(
-                "review runs on Codex only (I74): set the review stage to codex in Settings > Providers"
+                f"{args.mode} runs on Codex only (I74): set the review stage to codex in"
+                " Settings > Providers"
             )
-        if args.mode == "review" and not codex_login(auth):
+        if codex and not codex_login(auth):
             raise AgentError(f"{CODEX_AUTH_ENV} is not set or is not a Codex ChatGPT login")
-        if args.mode != "review" and not token:
+        if not codex and not token:
             raise AgentError(f"{TOKEN_ENV} is not set")
         brief = sys.stdin.buffer.read().decode("utf-8", "replace")
         if not brief.strip():
             raise AgentError("no brief on standard input")
         if args.mode == "review":
             return review(brief, auth, args.limit)
+        if args.mode == "spec":
+            return spec(brief, auth, args.limit)
         return work(args.mode, brief, args.model, args.limit)
     except AgentError as error:
         print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)

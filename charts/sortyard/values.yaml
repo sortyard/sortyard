@@ -362,6 +362,8 @@ feeder:
   #     roleBinding: rb-sortyard-feeder
   #     onBehalfOf: lead
   #     takeFiled: false   # optional: also take entries a filer (role filer) created
+  #     takeAsks: false    # optional: also take asks (runner ask); the project's state table
+  #                        # must have the spec stage (SY-DEC-045), else admission refuses them
   lanes: []
   resources:
     requests:

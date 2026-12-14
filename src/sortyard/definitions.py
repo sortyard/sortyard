@@ -45,7 +45,7 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import MODES
+from sortyard.lane.worker import MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
@@ -98,7 +98,11 @@ NAME = "item"
 OBJECT_KIND = "workflow"
 #: What a version that holds no text may follow instead: the image's default.
 FOLLOW_DEFAULT = "default"
-FOLLOWS = (FOLLOW_DEFAULT,)
+#: Or, for a state table, the image's default with the spec stage (SY-DEC-045,
+#: `states.spec_stage_text`): a project whose asks get a spec of record before any build, on
+#: the shipped table as the running release ships it, so it never drifts from the default.
+FOLLOW_SPEC_STAGE = "spec-stage"
+FOLLOWS = (FOLLOW_DEFAULT, FOLLOW_SPEC_STAGE)
 #: The kinds a scope can follow the default of: the table and the policy. The image's dependency
 #: set is no set at all (the lane's file), which no stored text says to an earlier release.
 FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
@@ -306,8 +310,12 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # The preflight's owner, which the planning stage replaced in the image table (G3): every
     # lane runtime still registers it, for items and tables that keep preflight.
     workers.add(CHECKER_OWNER)
+    # The spec stage's writer (SY-DEC-045): every lane runtime registers it, for a project table
+    # with a spec stage (`states.spec_stage_text`); the shipped table has none.
+    workers.add(SPEC_OWNER)
     decider = next(s.owner for s in image.states.values() if s.decision)
-    modes = {name: ("reviewer" if mode == "review" else "executor") for name, mode in MODES.items()}
+    owner_of = {"review": "reviewer", "spec": SPEC_OWNER}
+    modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
             continue
@@ -425,6 +433,16 @@ def definition_id(kind: str, workspace: str, project: str | None) -> str:
     return f"{kind}/project/{project}" if project is not None else f"{kind}/workspace/{workspace}"
 
 
+def followed(kind: str, follow: str) -> Definition:
+    """What a version that follows `follow` resolves to now: the image's default, or (a state
+    table only) the image's default with the spec stage."""
+    now = default(kind)
+    if follow != FOLLOW_SPEC_STAGE:
+        return now
+    text = states.spec_stage_text(now.text)
+    return dataclasses.replace(now, text=text, record=states.to_record(states.load(text)))
+
+
 def _stored(kind: str, text: str, record: Doc, follow: str | None) -> Doc:
     """What a version's row keeps of its text. A version that follows the default keeps, beside
     `follow`, the default's text and record as they are when it is adopted: a release before
@@ -433,7 +451,7 @@ def _stored(kind: str, text: str, record: Doc, follow: str | None) -> Doc:
     This release resolves such a version to the default as it is now and never reads the copy."""
     if follow is None:
         return {"text": text, "record": record}
-    now = default(kind)
+    now = followed(kind, follow)
     return {"text": now.text, "record": dict(now.record), "follow": follow}
 
 
@@ -495,8 +513,8 @@ def resolve(conn: Conn, workspace: str, kind: str, project: str | None) -> Defin
         found = latest(conn, workspace, kind)
     if found is None:
         return default(kind)
-    if found.follow == FOLLOW_DEFAULT:
-        return dataclasses.replace(default(kind), via=found)
+    if found.follow in FOLLOWS:
+        return dataclasses.replace(followed(kind, found.follow), via=found)
     return found
 
 
@@ -530,6 +548,8 @@ def adopt(
             )
         if kind not in FOLLOWABLE:
             raise Refused([f"a {kind} does not follow the default: {list(FOLLOWABLE)} do"])
+        if follow == FOLLOW_SPEC_STAGE and kind != STATE_TABLE:
+            raise Refused([f"only a {STATE_TABLE} follows {FOLLOW_SPEC_STAGE!r}"])
         text, record = "", {}
     else:
         if text is None:
