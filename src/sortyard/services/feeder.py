@@ -46,7 +46,9 @@ table, and issues itself a short-lived break-glass operator token for each fed l
 binding, naming the accountable human the feeder file gives (SY-DEC-028 (4).3).
 
 Configuration (environment and mounted files). A required setting that is missing exits with
-status 2 and names it.
+status 2 and names it, and so does a fed lane whose role binding could not admit its project's
+entries (missing, not admin or operator, scoped elsewhere, its operator disabled): the pod
+restarts, so its rollout fails where a person looks.
 
   SORTYARD_FEEDER_CONFIG            required  the feeder file (TOML, below)
   SORTYARD_LANES_DIR                required  the lane capability files (*.toml), as the API's
@@ -89,6 +91,7 @@ from typing import Any
 
 import psycopg
 
+from sortyard.api import auth
 from sortyard.kernel import scheduler
 from sortyard.kernel.admission import PLATFORM_RUNNER
 from sortyard.kernel.capabilities import Lane
@@ -254,6 +257,18 @@ class Feeder:
     ) -> None:
         self.connect, self.workspace, self.apis, self.fed = connect, workspace, apis, fed
 
+    def binding_problems(self) -> list[str]:
+        """Why a fed lane's role binding could not admit the lane's entries (estate-gitops#389
+        review): missing, not an admin or operator binding, scoped to another project or to
+        none, or its operator disabled. A feeder whose binding cannot admit would feed nothing
+        while its pod looks healthy."""
+        with self.connect() as conn:
+            found = (
+                auth.admission_binding_problem(conn, self.workspace, fed.role_binding, fed.project)
+                for fed in self.fed
+            )
+            return [problem for problem in found if problem is not None]
+
     def run_once(self) -> list[Admitted]:
         """One pass over every fed lane. A lane that fails (its token cannot be issued, the
         database is gone) is logged and the next lane is still fed."""
@@ -399,6 +414,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    try:
+        problems = feeder.binding_problems()
+    except psycopg.Error as error:
+        print(f"sortyard-feeder: the database: {error}", file=sys.stderr)
+        return 2
+    if problems:
+        # Exit, so the pod restarts and its rollout fails where a person looks, rather than a
+        # feeder that looks healthy and feeds nothing. Apply the lane's bootstrap file first.
+        print("sortyard-feeder: a fed lane cannot admit: " + "; ".join(problems), file=sys.stderr)
+        return 2
     log.info("feeding lanes %s", [f.lane.name for f in feeder.fed])
     while not stop.is_set():
         try:

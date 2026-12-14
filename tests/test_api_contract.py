@@ -830,7 +830,10 @@ def listed_revision(api: Api, role: str, path: str) -> str:
 
 
 @requires_postgres
-def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
+def test_every_operation_succeeds_as_the_spec_says(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")  # chart drain.enabled: startDrain runs
     flow = claude = ""
     for op_id, role, expect in SCENARIO:
         method, _, op = SPEC_OPS[op_id]
