@@ -180,6 +180,41 @@ def test_case6_a_reply_that_echoes_a_minted_token_is_redacted(
     assert all(leaked not in line for line in said)
 
 
+def test_case6_a_mint_echo_of_stateless_and_embedded_tokens_is_redacted(
+    w: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No part of a token reaches the retry log or the error: a stateless token (`ghs_` and a
+    dotted web token) whole, and a legacy token right after `_` or any other character; both
+    those this port minted and, by their shape, those it never saw."""
+    caplog.set_level(logging.DEBUG)
+    legacy = w.token.value  # minted before, legacy-shaped
+    w.fake.stateless = True
+    stateless = w.port.token(REPO, {"contents": "read"}).value
+    assert stateless.startswith("ghs_eyJ") and stateless.count(".") == 2
+    # Tokens this port never minted: only their shape gives them away.
+    other_stateless = "ghs_eyJhbGciOiJSUzI1NiJ9.eyJpaWQiOjQyfQ.c2lnbmF0dXJlLWJ5dGVz"
+    other_legacy = "ghs_" + "0123456789abcdef" * 2 + "0123"
+    echoes = [
+        f"token {stateless} is bad",
+        f"token id_{legacy}, x{legacy} and {legacy}.",
+        f"tokens {other_stateless}; key_{other_legacy}|a{other_legacy}",
+    ]
+    secret = {
+        part
+        for token in (legacy, stateless, other_stateless, other_legacy)
+        for part in (token, *token.removeprefix("ghs_").split("."))
+    }
+    said: list[str] = []
+    for echo in echoes:
+        w.fake.fail_next(*[Fault(502, message=echo)] * 5, operation=MINT)
+        error = failing(lambda: w.port.token(REPO, {"contents": "read"}))
+        assert error.status == 502 and "[credential]" in error.said
+        said += [str(error), error.said]
+    said += [record.getMessage() for record in caplog.records]
+    assert any(record.getMessage().startswith("try ") for record in caplog.records)
+    assert [part for part in secret for line in said if part in line] == []
+
+
 def test_case7_no_try_starts_past_the_budget(w: World) -> None:
     late = w.port._sleep
 

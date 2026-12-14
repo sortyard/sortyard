@@ -368,6 +368,9 @@ class FakeGitHub:
         self.short_logs = False  # a download that ends before its Content-Length
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
+        # Installation tokens minted from then on are stateless-shaped: `ghs_` and a dotted
+        # web token (header.claims.signature), as GitHub's newer ones are.
+        self.stateless = False
         # Faults for the next requests (`fail_next`): a dropped connection, or a status with
         # headers, each answered in place of the request (which is still kept in `requests`).
         self._faults: list[tuple[str | None, Fault]] = []
@@ -766,7 +769,14 @@ class FakeGitHub:
             LEVELS[level] > LEVELS.get(granted.get(name, ""), 0) for name, level in asked.items()
         ):
             raise Refused(422, "The permissions requested are not granted to this installation.")
-        value = "ghs_" + hashlib.sha256(f"token {len(self.tokens)}".encode()).hexdigest()[:36]
+        seed = hashlib.sha256(f"token {len(self.tokens)}".encode())
+        if self.stateless:
+            parts = (b'{"alg":"RS256","typ":"JWT"}', b'{"iid":%d}' % installation, seed.digest())
+            value = "ghs_" + ".".join(
+                base64.urlsafe_b64encode(part).rstrip(b"=").decode() for part in parts
+            )
+        else:
+            value = "ghs_" + seed.hexdigest()[:36]
         expires = self._clock() + 3600
         self.tokens[value] = (names, dict(asked), expires)
         self.minted_by[value] = app

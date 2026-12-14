@@ -55,7 +55,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -310,19 +311,31 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
 MINT = re.compile(r"/app/installations/[0-9]+/access_tokens")
 
 
-# A credential GitHub's text may carry: a token of any of GitHub's kinds (an installation
-# token is `ghs_...`), or a JSON Web Token (an App's).
+# A credential GitHub's text may carry, wherever it starts (after a letter or `_` too, so no
+# word boundary): a token of any of GitHub's kinds, whole, its dotted parts included (an
+# installation token is `ghs_...`; a stateless one is `ghs_` and a dotted web token), a legacy
+# `v1.` installation token, or a JSON Web Token (an App's). A backstop: the values the caller
+# knows are taken out first, exactly.
+_PART = r"[A-Za-z0-9_-]+"
 CREDENTIAL = re.compile(
-    r"\b(?:gh[a-z]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+)"
+    rf"(?:gh[a-z]_{_PART}(?:\.{_PART})*"
+    rf"|github_pat_{_PART}(?:\.{_PART})*"
+    rf"|v1\.[0-9a-f]{{40}}"
+    rf"|eyJ{_PART}(?:\.{_PART})+)"
 )
 
+# How many minted tokens an `HttpGitHub` remembers, to take out of what GitHub says: more than
+# live at once (each lives an hour).
+KNOWN_TOKENS = 512
 
-def _redacted(said: str, bearer: str) -> str:
-    """`said` with the request's bearer and anything shaped like a credential taken out: a
-    reply's text may echo a token other than the one the request carried (a mint's reply, a
-    token minted before)."""
-    if bearer:
-        said = said.replace(bearer, "[credential]")
+
+def _redacted(said: str, known: Iterable[str]) -> str:
+    """`said` with every credential taken out: the `known` values (the request's bearer, the
+    tokens minted) exactly, longest first, then anything shaped like a credential. A reply's
+    text may echo a token other than the one the request carried (a mint's reply, a token
+    minted before), whole or inside other text."""
+    for value in sorted({value for value in known if value}, key=len, reverse=True):
+        said = said.replace(value, "[credential]")
     return CREDENTIAL.sub("[credential]", said)
 
 
@@ -362,6 +375,8 @@ class HttpGitHub:
         self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
+        # The tokens this port minted, the newest `KNOWN_TOKENS`: never in an error or a log.
+        self._minted: deque[str] = deque(maxlen=KNOWN_TOKENS)
 
     def _app_token(self) -> str:
         """The App's JSON web token (RS256), valid nine minutes; GitHub allows ten."""
@@ -451,7 +466,9 @@ class HttpGitHub:
                 said = json.loads(error.read())["message"]
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
-            refused = GitHubError(error.code, method, path, _redacted(str(said), bearer)[:300])
+            refused = GitHubError(
+                error.code, method, path, _redacted(str(said), (bearer, *self._minted.copy()))[:300]
+            )
             wait = self._wait(error.code, error.headers)
             # A 403 is a rate limit (to wait out) when it says the limit is spent, or when it
             # asks for a wait (GitHub's secondary limits); a plain 403 is a refusal.
@@ -498,6 +515,7 @@ class HttpGitHub:
             value, expires = reply["token"], reply["expires_at"]
             if not (isinstance(value, str) and value and isinstance(expires, str)):
                 raise TypeError
+            self._minted.append(value)
             return Token(value, expires, dict(reply.get("permissions") or {}))
 
         try:
