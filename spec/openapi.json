@@ -23479,6 +23479,579 @@
           "operator"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "project_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getProjectHandActions",
+        "summary": "Hand actions per item of a project that ended in a window, and hands per merged item",
+        "tags": [
+          "Work"
+        ],
+        "description": "The count sortyard-exit-report makes (one function): a hand is a request (one per request, the decision answering it included), or an act of a person on the item after admission (an audit entry other than its creation or a read). Admission is no hand. For each item that ended in [since, until) (merged or not), its id, end state, end time and hands, each with its time and kind; totals over those items: merged items, hands (on every listed item) and hands per merged item (null with no merge).",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Defaults to now."
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "The project's hand actions in the window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "project_id",
+                    "since",
+                    "until",
+                    "items",
+                    "totals"
+                  ],
+                  "properties": {
+                    "project_id": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "type": "string"
+                    },
+                    "until": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "item_id",
+                          "state",
+                          "merged",
+                          "ended_at",
+                          "hand_count",
+                          "hands"
+                        ],
+                        "properties": {
+                          "item_id": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "merged": {
+                            "type": "boolean"
+                          },
+                          "ended_at": {
+                            "type": "string"
+                          },
+                          "hand_count": {
+                            "type": "integer"
+                          },
+                          "hands": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "ts",
+                                "kind"
+                              ],
+                              "properties": {
+                                "ts": {
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "request",
+                                    "operator"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "totals": {
+                      "type": "object",
+                      "required": [
+                        "merged",
+                        "hands",
+                        "hands_per_merged_item"
+                      ],
+                      "properties": {
+                        "merged": {
+                          "type": "integer"
+                        },
+                        "hands": {
+                          "type": "integer"
+                        },
+                        "hands_per_merged_item": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "x-sortyard-mcp-tool": "get_project_hand_actions"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/drain": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getDrain",
+        "summary": "Read the operator drain",
+        "tags": [
+          "Work"
+        ],
+        "description": "Whether an operator drain is in force, who started it, when and why, and whether the workspace is quiet: no worker Job active and none still being collected, as the kernel last looked after the drain started. The Jobs not done yet are named.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "drained",
+                    "quiet",
+                    "jobs"
+                  ],
+                  "properties": {
+                    "drained": {
+                      "type": "boolean",
+                      "description": "Whether a drain is in force in the workspace."
+                    },
+                    "started_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "started_by": {
+                      "type": "object",
+                      "description": "Who started it: the actor, with the role the token carried."
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "quiet": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "While drained: true once the kernel looked after the drain started and found no worker Job active and none being collected; false otherwise (not looked yet included). null when no drain is in force."
+                    },
+                    "checked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "When the kernel last looked, since the drain started; null when it has not."
+                    },
+                    "jobs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "job",
+                          "item",
+                          "state"
+                        ],
+                        "properties": {
+                          "job": {
+                            "type": "string",
+                            "description": "The Job's name."
+                          },
+                          "item": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "active",
+                              "collecting"
+                            ],
+                            "description": "active: not ended; collecting: ended, and its outcome not taken or its log not read to its end yet."
+                          }
+                        }
+                      },
+                      "description": "The worker Jobs of the workspace not done yet, as the kernel last looked."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      },
+      "post": {
+        "operationId": "startDrain",
+        "summary": "Start an operator drain",
+        "tags": [
+          "Work"
+        ],
+        "description": "Start an operator drain in the workspace, with a reason (sy-operator-drain). From now on the kernel makes no new worker Job here: Jobs already running finish, and their collection and audit complete as usual; items whose next stage would dispatch wait in their state, neither failed, withdrawn nor charged the drained time against their stage limits; queued items keep their places. Admitting items is still allowed. The drain ends only on resumeDrain: no limit, restart or install ends it. The role must be one the workspace's decision policy grants the answer `start-drain` (cause `drain`), else 403 (`decision_policy`, naming in `roles` the roles it takes); a drain already in force is 409 (`drained`). Written to the audit log with who, when and the reason.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Why: recorded with the drain and in the audit log.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created: the drain is in force.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "drained",
+                    "quiet",
+                    "jobs"
+                  ],
+                  "properties": {
+                    "drained": {
+                      "type": "boolean",
+                      "description": "Whether a drain is in force in the workspace."
+                    },
+                    "started_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "started_by": {
+                      "type": "object",
+                      "description": "Who started it: the actor, with the role the token carried."
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "quiet": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "While drained: true once the kernel looked after the drain started and found no worker Job active and none being collected; false otherwise (not looked yet included). null when no drain is in force."
+                    },
+                    "checked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "When the kernel last looked, since the drain started; null when it has not."
+                    },
+                    "jobs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "job",
+                          "item",
+                          "state"
+                        ],
+                        "properties": {
+                          "job": {
+                            "type": "string",
+                            "description": "The Job's name."
+                          },
+                          "item": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "active",
+                              "collecting"
+                            ],
+                            "description": "active: not ended; collecting: ended, and its outcome not taken or its log not read to its end yet."
+                          }
+                        }
+                      },
+                      "description": "The worker Jobs of the workspace not done yet, as the kernel last looked."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the workspace's drain in force",
+          "status": "409"
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/drain/resume": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "resumeDrain",
+        "summary": "Resume from an operator drain",
+        "tags": [
+          "Work"
+        ],
+        "description": "End the workspace's drain, with a reason: waiting items dispatch again in their usual order. The role must be one the decision policy grants the answer `resume-drain` (cause `drain`), else 403 (`decision_policy`); no drain in force is 409 (`not_drained`). Written to the audit log with who, when and the reason.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Why: recorded with the drain and in the audit log.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK: the drain is ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "drained",
+                    "resumed",
+                    "reason"
+                  ],
+                  "properties": {
+                    "drained": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "resumed": {
+                      "type": "object",
+                      "description": "The drain that ended: started_at, started_by, reason."
+                    },
+                    "reason": {
+                      "type": "string",
+                      "description": "Why it was resumed."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "no drain in force in the workspace",
+          "status": "409"
+        }
+      }
     }
   },
   "components": {

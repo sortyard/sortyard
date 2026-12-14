@@ -22,6 +22,7 @@ import psycopg
 
 from sortyard.api import auth, credentials, handlers, permissions, signin, store
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
+from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
@@ -32,7 +33,7 @@ log = logging.getLogger("sortyard.api")
 PROBLEM = "application/problem+json"
 #: Operations whose handlers see a query parameter given with an empty value (`?since=`) as
 #: given, so they refuse it as malformed (400) instead of reading it as absent.
-KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput"})
+KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput", "getProjectHandActions"})
 JSON = "application/json"
 BODY_TYPES = {"application/json", "application/merge-patch+json"}
 
@@ -277,5 +278,5 @@ _BODY_REQUIRED = {
     "requestItemChange", "amendItem", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
-    "updateStageCredentialSetting", "updateItemCredentialSetting",
+    "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
 }  # fmt: skip

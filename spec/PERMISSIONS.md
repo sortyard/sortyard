@@ -210,6 +210,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listProjectAsks` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/asks` | implemented | `list_project_asks` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `listItems` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/items` | implemented | `list_items` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `getItemThroughput` | GET | `/v1/workspaces/{workspace_id}/item-throughput` | implemented | `get_item_throughput` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `getProjectHandActions` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions` | implemented | `get_project_hand_actions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | implemented | `list_backlog` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | implemented | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |  |
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | implemented | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
@@ -225,6 +226,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `admitBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `getDrain` | GET | `/v1/workspaces/{workspace_id}/drain` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `startDrain` | POST | `/v1/workspaces/{workspace_id}/drain` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `resumeDrain` | POST | `/v1/workspaces/{workspace_id}/drain/resume` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `amendItem` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/inputs` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | implemented | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
