@@ -479,3 +479,70 @@ def test_object_history_is_the_ordered_ledger_of_one_object(db: Database) -> Non
     assert [h["seq"] for h in history] == sorted(h["seq"] for h in history)
     for h in history:
         models.Event.from_dict(h)
+
+
+@requires_postgres
+def test_0038_keeps_an_operator_token_written_before_0033(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """0038 re-adds `operator_token_names_a_human` NOT VALID: a database holding an operator
+    row the release before 0033 wrote (no on_behalf_of, not break-glass) migrates with exit 0,
+    the row is not rewritten, and it still authenticates, read as the reserved legacy operator;
+    a new row like it is refused."""
+    from sortyard.api import auth, store
+
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0038":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    workspace = schema("workspace")["examples"][0]["id"]
+    principal = {"kind": "operator", "id": "op-legacy"}
+    binding = {
+        "id": "rb-legacy",
+        "workspace_id": workspace,
+        "principal": principal,
+        "role": "operator",
+        "scope": {"kind": "workspace"},
+    }
+    token = auth.TOKEN_PREFIX + "legacy-operator-token"
+    # The release before 0033's INSERT: neither on_behalf_of nor break_glass.
+    old_row = (
+        "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id, role_binding_id,"
+        " principal, role, capabilities, expires_at) VALUES (%s, %s, %s, 'rb-legacy', %s,"
+        " 'operator', '{}', now() + interval '1 hour')"
+    )
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute("INSERT INTO sortyard.role_binding (doc) VALUES (%s)", [Jsonb(binding)])
+        conn.execute(old_row, ["tok-legacy", auth.hash_token(token), workspace, Jsonb(principal)])
+        before = conn.execute(
+            "SELECT to_jsonb(t) FROM sortyard.api_token AS t WHERE id = 'tok-legacy'"
+        ).fetchone()
+
+    shutil.copy(MIGRATIONS / "0038_operator_token_names_a_human_again.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0038_operator_token_names_a_human_again" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        after = conn.execute(
+            "SELECT to_jsonb(t) FROM sortyard.api_token AS t WHERE id = 'tok-legacy'"
+        ).fetchone()
+        assert after == before  # not rewritten
+        authed = auth.authenticate(conn, token)
+        assert authed is not None
+        assert authed.on_behalf_of is None and authed.break_glass is False
+        assert auth.on_behalf_of(conn, authed) == dict(store.LEGACY_OPERATOR)
+        # Every new row holds the rule again.
+        with pytest.raises(psycopg.errors.CheckViolation, match="operator_token_names_a_human"):
+            conn.execute(
+                old_row,
+                ["tok-new", auth.hash_token(token + "-new"), workspace, Jsonb(principal)],
+            )
+        assert conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE id = 'tok-new'"
+        ).fetchone() == (0,)
