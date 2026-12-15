@@ -733,6 +733,41 @@ class JobLogs:
             )
             return len(kept)
 
+    def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
+        """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
+        on the dispatch's log, after what its Jobs printed: what a person reading the item's
+        log needs from the result (a design review's objection, SY-DEC-046). Once: the same
+        line again keeps nothing; nor does a log cut at the cap. Whether it was kept."""
+        key = (tenant, item, dispatch)
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return False
+            _open_log(conn, *key)
+            row = conn.execute(
+                f"SELECT lines, bytes, truncated FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
+                key,
+            ).fetchone()
+            assert row is not None
+            count, size, truncated = row
+            said = conn.execute(
+                f"SELECT 1 FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
+                " AND text = %s",
+                (*key, LOG_SELF, text),
+            ).fetchone()
+            if truncated or said is not None or size + len(text.encode()) > self._cap:
+                return False
+            conn.execute(
+                "INSERT INTO sortyard.job_log_line"
+                " (workspace_id, item_id, dispatch, seq, container, at, text)"
+                " VALUES (%s, %s, %s, %s, %s, now(), %s)",
+                (*key, count + 1, LOG_SELF, text),
+            )
+            conn.execute(
+                f"UPDATE sortyard.job_log SET lines = %s, bytes = %s WHERE {_KEY}",
+                (count + 1, size + len(text.encode()), *key),
+            )
+            return True
+
     def drained(self, tenant: str, item: str, dispatch: int, job: str) -> None:
         """The Job had ended and its log was read to its end."""
         with self._connect() as conn:

@@ -379,3 +379,105 @@ def test_a_design_is_written_once_with_its_round_and_a_second_revise_is_a_person
         }
     assert launched.written[-1]["approved"] == 7 and len(launched.written) == 3
     assert stop["detail"]["holds"] == ["R1"] and stop["detail"]["rounds"] == 2
+
+
+async def _unagreed(w: World, service: Service, item: str) -> None:
+    """Drive `item` to the person's stop its one revision round ends on (unagreed)."""
+    assert w.admit(item, spec=RISKY).status == 201
+    await drive(w, service, lambda: w.states().get(item) == "escalated", "asked")
+    assert "unagreed" in outcomes(w, item)
+
+
+def _decided(w: World, item: str, answer: str) -> dict[str, Any]:
+    """The facts of the decision that took a person's `answer`, as the item's timeline shows."""
+    found = [
+        event
+        for event in w.timeline(item)
+        if json.dumps(event).count(f'"answer": "{answer}"') and event["transition"]["from"]
+    ]
+    assert found, w.timeline(item)
+    return dict(found[-1])
+
+
+@requires_postgres
+def test_a_person_directs_an_unagreed_design_back_to_its_designer(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 (user flow): an item stopped unagreed in design-review takes a person's direct
+    with a reason: it goes back to designing (not to its review), the design's rounds start
+    again, and the designer's brief carries the person's words as direction. The new design is
+    reviewed, agreed, built and merged."""
+
+    async def scenario() -> None:
+        second = {**DESIGN, "place": "src/widget/job.py: job()"}
+        third = {**DESIGN, "place": "src/widget/env.py: environment() and nothing else"}
+        actions = {
+            "design": each({"design": DESIGN}, {"design": second}, {"design": third}),
+            "design-review": each(REVISE, REVISE, APPROVED),
+        }
+        said = "Keep the rule in env.py alone; job.py only calls it."
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _unagreed(w, service, "RISKY-7")
+                sent = {"answer": "direct", "reason": said}
+                reply = w.api.ws("POST", "/items/RISKY-7/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: w.states().get("RISKY-7") == "merged", "merged")
+            finally:
+                await service.kill()
+            modes = [b["mode"] for b in w.ran]
+            assert modes == ["design", "design-review"] * 3 + ["build", "review"], modes
+            path = w.path("RISKY-7")
+            after = path[path.index("escalated") :]
+            # Back to the designer, not to a review of the same design.
+            assert next(s for s in after if s in ("designing", "design-review")) == "designing"
+            directed = w.ran[4]
+            assert "A person's direction for this design" in directed["text"]
+            assert json.dumps(said) in directed["text"]
+            # Under the spec and the doctrine, as data: after both, never in the spec.
+            assert directed["text"].index(said) > directed["text"].index("The item's spec:")
+            assert said not in json.dumps(directed["spec"])
+            # The rounds start again: the directed design is round 1, reviewed as such.
+            assert w.ran[5]["spec"]["design"]["round"] == 1
+            assert latest_spec(w, "RISKY-7")["design"]["place"] == third["place"]
+            decided = _decided(w, "RISKY-7", "direct")
+            assert "designing again" in json.dumps(decided)
+            w.verify()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_continue_on_an_unagreed_design_reviews_the_same_design_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: continue on unagreed keeps today's behaviour, a new design review of the same
+    design, and the decision record says so."""
+
+    async def scenario() -> None:
+        second = {**DESIGN, "place": "src/widget/job.py: job()"}
+        actions = {
+            "design": each({"design": DESIGN}, {"design": second}),
+            "design-review": each(REVISE, REVISE, APPROVED),
+        }
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _unagreed(w, service, "RISKY-8")
+                sent = {"answer": "continue", "reason": "review it again"}
+                reply = w.api.ws("POST", "/items/RISKY-8/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: w.states().get("RISKY-8") == "merged", "merged")
+            finally:
+                await service.kill()
+            modes = [b["mode"] for b in w.ran]
+            assert modes == ["design", "design-review"] * 2 + ["design-review", "build", "review"]
+            again = w.ran[4]
+            assert again["spec"]["design"]["place"] == second["place"]
+            assert again["spec"]["design"]["round"] == 2
+            decided = _decided(w, "RISKY-8", "continue")
+            assert "design-review again, of the same design" in json.dumps(decided)
+            w.verify()
+
+    asyncio.run(scenario())

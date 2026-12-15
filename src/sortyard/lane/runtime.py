@@ -73,6 +73,7 @@ from typing import Any
 
 import psycopg
 
+from sortyard import redaction
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
@@ -349,6 +350,9 @@ def build(
         gate=gate,
         write_spec=write_spec,
         write_design=write_design,
+        note=lambda tenant, item, dispatch, text: JobLogs(connect).note(
+            tenant, item, dispatch, (mask or redaction.masked)(text)
+        ),
     )
     merged = merged_states(table)
 

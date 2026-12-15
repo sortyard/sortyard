@@ -768,10 +768,20 @@ unagreed = "decision", capacity = "waiting" }
 #: The design workflow's outcomes a person answers (SY-DEC-046): the designer needs direction,
 #: the design needs a doctrine rule the lead adds before it is built (doctrine is never
 #: self-amended), or its one revision round did not agree a design.
-DESIGN_CAUSES = ("needs-direction", "to-doctrine", "unagreed")
+UNAGREED = "unagreed"
+DESIGN_CAUSES = ("needs-direction", "to-doctrine", UNAGREED)
 #: What a person may answer them: go on where it was asked (the designer again, after amending
-#: the spec; the review again, once the doctrine has the rule), withdraw, or wait.
+#: the spec or with a person's words as direction; the review again, once the doctrine has the
+#: rule, or of the same design), withdraw, or wait.
 DESIGN_ANSWERS = ("continue", "withdraw", "wait")
+#: And, on a design its one revision round did not agree (`unagreed`), `direct`: a person's
+#: words send the item back to its designer (not to its review), as direction for a new design
+#: whose rounds start again (`item.fix_state`).
+DESIGN_ANSWERS_BY_CAUSE: Mapping[str, tuple[str, ...]] = {
+    "needs-direction": DESIGN_ANSWERS,
+    "to-doctrine": DESIGN_ANSWERS,
+    UNAGREED: ("continue", "direct", "withdraw", "wait"),
+}
 
 
 def design_stage_text(text: str | None = None) -> str:
@@ -789,8 +799,8 @@ def design_stage_text(text: str | None = None) -> str:
     causes = "".join(f', "{cause}"' for cause in DESIGN_CAUSES)
     text = text.replace(person, f'"result-unreadable"{causes}], causes')
     answers = "[states.decision.answers]\n"
-    words = ", ".join(f'"{answer}"' for answer in DESIGN_ANSWERS)
-    asked = "".join(f"{cause} = [{words}]\n" for cause in DESIGN_CAUSES)
+    words = {c: ", ".join(f'"{a}"' for a in DESIGN_ANSWERS_BY_CAUSE[c]) for c in DESIGN_CAUSES}
+    asked = "".join(f"{cause} = [{words[cause]}]\n" for cause in DESIGN_CAUSES)
     text = text.replace(answers, answers + asked, 1)
     reasons = "\n[reasons]\n"
     said = (
