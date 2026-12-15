@@ -71,14 +71,24 @@ def test_each_broken_rule_is_named_by_signature_index() -> None:
     assert errors[3] == "signature 5: the same test and pattern as signature 1"
 
 
-def test_limits_and_patterns_that_match_on_the_test_id_alone_are_refused() -> None:
+def test_limits_are_refused_and_patterns_are_compiled_never_run() -> None:
     long_pattern = signature(pattern="x" * (d.PATTERN_LIMIT + 1))
     long_evidence = signature(evidence="y" * (d.EVIDENCE_LIMIT + 1))
-    empty_match = signature(pattern="a*")
     assert d.check(d.FLAKE_SIGNATURES, signature(pattern="x" * d.PATTERN_LIMIT))[0] == []
     assert "longer than 512" in d.check(d.FLAKE_SIGNATURES, long_pattern)[0][0]
     assert "longer than 2000" in d.check(d.FLAKE_SIGNATURES, long_evidence)[0][0]
-    assert "test id alone" in d.check(d.FLAKE_SIGNATURES, empty_match)[0][0]
+    # A pattern with an empty alternative is checked by compiling it, not by running it: the
+    # matcher, not the check, keeps it from matching on the test id alone.
+    assert d.check(d.FLAKE_SIGNATURES, signature(pattern="^$|ConnectionResetError"))[0] == []
+    # A pattern that would take exponential time on its input is compiled and never run.
+    assert d.check(d.FLAKE_SIGNATURES, signature(pattern="(a*)*b|^(x+x+)+y$"))[0] == []
+    # Evidence that prints the text \u0000 holds no NUL character and is adopted; an escape
+    # that decodes to one is refused.
+    head = f"[[signature]]\ntest = '{TEST}'\npattern = 'Timeout'\n"
+    printed = head + "evidence = 'saw \\u0000 in it'\n"
+    assert d.check(d.FLAKE_SIGNATURES, printed)[0] == []
+    decoded = head + 'evidence = "a\\u0000b"\n'
+    assert "NUL" in d.check(d.FLAKE_SIGNATURES, decoded)[0][0]
     assert d.check(d.FLAKE_SIGNATURES, "[[signature]]\ntest = 'a'\n")[0][0].startswith(
         "signature 1: pattern"
     )
@@ -210,4 +220,11 @@ def test_match_never_matches_on_a_test_id_alone() -> None:
     held = {"signatures": [{"test": TEST, "pattern": "", "evidence": "x"}]}
     assert flakes.match(held, TEST, OUTPUT) is None
     held = {"signatures": [{"test": TEST, "pattern": ".*", "evidence": "x"}]}
-    assert flakes.match(held, TEST, OUTPUT) is None
+    assert flakes.match(held, TEST, "") is None
+    held = {"signatures": [{"test": TEST, "pattern": "a*", "evidence": "x"}]}
+    assert flakes.match(held, TEST, "Timeout\n") is None
+    # An empty alternative never matches alone; the pattern's real alternative still does.
+    either = signature(pattern="^$|ConnectionResetError")
+    assert flakes.match(record(either), TEST, OUTPUT) is not None
+    assert flakes.match(record(either), TEST, "") is None
+    assert flakes.match(record(either), TEST, "AssertionError: 1 != 2\n") is None

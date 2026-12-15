@@ -29,7 +29,6 @@ held to by `item.register`).
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
 import pathlib
 import re
@@ -432,16 +431,13 @@ def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         elif len(pattern) > PATTERN_LIMIT:
             errors.append(f"{where}: pattern is longer than {PATTERN_LIMIT} characters")
         else:
+            # Compiled only, never run: an operator's pattern is not evaluated in the API
+            # process (a pattern can cost unbounded time even on empty input). The matcher, not
+            # the check, keeps a test id alone from matching (`sortyard.flakes`).
             try:
-                compiled = re.compile(pattern)
+                re.compile(pattern)
             except (re.error, RecursionError, OverflowError) as error:
                 errors.append(f"{where}: pattern does not compile: {error}")
-            else:
-                if compiled.search("") is not None:
-                    errors.append(
-                        f"{where}: pattern matches empty output, so it would match on the test"
-                        " id alone"
-                    )
         if not isinstance(evidence, str) or not evidence.strip():
             errors.append(f"{where}: evidence is missing: say what made it known-flaky")
         elif len(evidence) > EVIDENCE_LIMIT:
@@ -453,6 +449,18 @@ def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         if isinstance(test, str) and isinstance(pattern, str) and isinstance(evidence, str):
             signatures.append({"test": test, "pattern": pattern, "evidence": evidence})
     return errors, (None if errors else {"signatures": signatures})
+
+
+def _holds_nul(value: Any) -> bool:
+    """Whether a checked record holds an actual NUL character in any string, key or value, at
+    any depth (a TOML escape decodes to one; the printed text `\\u0000` is not one)."""
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, Mapping):
+        return any(_holds_nul(k) or _holds_nul(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_holds_nul(v) for v in value)
+    return False
 
 
 def check(
@@ -480,7 +488,7 @@ def check(
     else:
         found = policy.errors(text)
         record = None if found else _policy_record(policy.load(text))
-    if record is not None and "\\u0000" in json.dumps(record):
+    if record is not None and _holds_nul(record):
         return ["the definition holds a NUL character (\\u0000), which cannot be stored"], None
     return found, record
 
