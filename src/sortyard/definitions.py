@@ -38,7 +38,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
-from typing import Any
+from typing import Any, TypeGuard
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -460,7 +460,96 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
                     f"state {name!r}: only approved leads to the merge adapter; next "
                     f"{outcome!r} = {target!r} would merge a head no review approved"
                 )
+    # At rules level 9 on, a merge is bound to the head the last review gave its verdict on only
+    # where the merge adapter's own next takes unreviewed (`item.merge_bound`, applied to each
+    # adapter alone). A review's failure route (its default: retries spent, then on) may lead
+    # through checks, fixes and decision answers to any such adapter, which would otherwise read
+    # the stay's own head as the reviewed one and merge what no review approved (R9). Every
+    # adapter is held to it; reachability names one route as the witness.
+    if isinstance(level, int) and not isinstance(level, bool) and level > 8:
+        reviewers = [
+            name
+            for name, state in body.items()
+            if isinstance(state, Mapping)
+            and ("review" in state or REVIEWER_OWNER in (modes.get(name), state.get("owner")))
+        ]
+        for name, state in body.items():
+            if not isinstance(state, Mapping) or state.get("owner") != MERGE_OWNER:
+                continue
+            if item.merge_bound(level, [state.get("next")]):
+                continue
+            witness = next(
+                (w for r in reviewers if (w := _failure_route(body, r, name)) is not None), None
+            )
+            via = ""
+            if witness is not None:
+                via = f"; the failure route of review state {witness[0]!r} reaches it: " + (
+                    _route_text(witness)
+                )
+            errors.append(
+                f"state {name!r}: at rules level 9 or later every {MERGE_OWNER} state's next "
+                f"takes {UNREVIEWED!r}, so a merge is bound to the head a review approved "
+                f"(R9){via}"
+            )
     return errors, (record if not errors else None)
+
+
+def _edges(state: Mapping[str, Any]) -> list[tuple[str, object]]:
+    """A state's transitions in stable order, each with its label: its next map's outcomes (a
+    decision state's answers) as the table writes them, then its default's to and then."""
+    found: list[tuple[str, object]] = []
+    nexts = state.get("next")
+    if isinstance(nexts, Mapping):
+        found += [(str(outcome), target) for outcome, target in nexts.items()]
+    default = state.get("default")
+    if isinstance(default, Mapping):
+        found += [(f"default.{key}", default[key]) for key in ("to", "then") if key in default]
+    return found
+
+
+def _failure_route(body: Mapping[str, Any], review: str, goal: str) -> list[str] | None:
+    """The first route, breadth first, from review state `review`'s declared failure route
+    (default.to or default.then) to state `goal`: [review, label, state, label, ..., goal], or
+    None when its failure route never reaches it. Only named states are followed (`_named`)."""
+    state = body.get(review)
+    default = state.get("default") if isinstance(state, Mapping) else None
+    if not isinstance(default, Mapping):
+        return None
+    queue: list[list[str]] = []
+    seen: set[str] = set()
+    for key in ("to", "then"):
+        target = default.get(key)
+        if _named(target, body) and target not in seen:
+            seen.add(target)
+            queue.append([review, f"default.{key}", target])
+    while queue:
+        route = queue.pop(0)
+        at = route[-1]
+        if at == goal:
+            return route
+        here = body.get(at)
+        if not isinstance(here, Mapping):
+            continue
+        for label, target in _edges(here):
+            if _named(target, body) and target not in seen:
+                seen.add(target)
+                queue.append([*route, label, target])
+    return None
+
+
+def _named(target: object, body: Mapping[str, Any]) -> TypeGuard[str]:
+    """Whether a transition target is a declared state the item goes to as written: never a
+    target the workflow resolves (`@origin`, `@asked`, `@fix`), even where a state bears its
+    name, since the item goes where the workflow resolves it, not to that state."""
+    return isinstance(target, str) and target not in states.RESOLVED and target in body
+
+
+def _route_text(route: list[str]) -> str:
+    """A witness route as text: `reviewing -default.then-> checking-after-fix -green-> ...`."""
+    text = route[0]
+    for index in range(1, len(route), 2):
+        text += f" -{route[index]}-> {route[index + 1]}"
+    return text
 
 
 def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
