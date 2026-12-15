@@ -8,9 +8,15 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
+import psycopg
+
 from sortyard.kernel import states
+from sortyard.kernel.store import LOG_TRUNCATED, NOTE_CAP, JobLogs
+from tests.api_harness import ITEM, WS, running_api
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
@@ -70,3 +76,26 @@ def test_the_design_reviews_objection_is_in_the_item_log(tmp_path: pathlib.Path)
             w.verify()
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_the_objection_is_kept_on_a_log_its_jobs_filled_to_the_cap() -> None:
+    """A design review whose Job printed past the dispatch's cap: the log is cut (its marker),
+    and the objection the workflow goes on from is still kept after it, bounded by itself,
+    masked text as given, once, and readable through GET /items/{item}/log."""
+    for api in running_api():
+        logs = JobLogs(partial(psycopg.connect, api.conninfo), cap=40)
+        t0 = datetime(2026, 12, 15, tzinfo=UTC)
+        printed = [(t0 + timedelta(seconds=n), f"printed line {n}") for n in range(8)]
+        logs.keep(WS, ITEM, 3, "j", "agent", None, printed, (t0, 1))
+        objection = f"design-review asked for a revision: {FIRST}"
+        assert logs.note(WS, ITEM, 3, objection) is True
+        assert logs.note(WS, ITEM, 3, objection) is False  # once
+        long = "design-review asked for a revision: " + "x" * (2 * NOTE_CAP)
+        assert logs.note(WS, ITEM, 3, long) is True
+        reply = api.ws("GET", f"/items/{ITEM}/log?dispatch=3", "viewer")
+        assert reply.status == 200, reply.body
+        texts = [str(line["text"]) for line in reply.body["lines"]]
+        assert LOG_TRUNCATED in texts and texts.count(objection) == 1, texts
+        assert texts.index(objection) > texts.index(LOG_TRUNCATED)
+        assert len(texts[-1].encode()) == NOTE_CAP and texts[-1].startswith(long[:40])

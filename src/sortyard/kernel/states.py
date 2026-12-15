@@ -784,6 +784,24 @@ DESIGN_ANSWERS_BY_CAUSE: Mapping[str, tuple[str, ...]] = {
 }
 
 
+def decision_answers(table: StateTable) -> dict[str, tuple[str, ...]]:
+    """The answers by cause the table's decision state lists (D3), with those a later release
+    gave a design stop the table was pinned before: an item whose design review's `unagreed`
+    goes to that decision takes `DESIGN_ANSWERS_BY_CAUSE[unagreed]` (`direct` among them) where
+    its pin lists fewer, its pinned states unchanged (`direct` there is `@fix`, which sends an
+    unagreed design back to its designer, `item.fix_state`). Empty: no decision lists answers."""
+    decider = next((s for s in table.states.values() if s.decision and s.answers), None)
+    if decider is None:
+        return {}
+    found = {cause: tuple(offered) for cause, offered in decider.answers.items()}
+    reviewed = [s for s in table.states.values() if s.next.get(UNAGREED) == decider.name]
+    if reviewed and any(s.next.get("revise") in table.states for s in reviewed):
+        had = found.get(UNAGREED, ())
+        added = [a for a in DESIGN_ANSWERS_BY_CAUSE[UNAGREED] if a in decider.next]
+        found[UNAGREED] = (*had, *(a for a in added if a not in had))
+    return found
+
+
 def design_stage_text(text: str | None = None) -> str:
     """`text` (the shipped table when None) with the design workflow: the scheduler's grant leads
     to `designing`; a risky item's design goes to `design-review`, whose `approved` leads to the

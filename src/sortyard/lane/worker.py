@@ -2579,7 +2579,12 @@ class Launcher:
             rounds = earlier.get("round")
             return {"outcome": DESIGNED, "detail": {**said, "round": rounds}}
         held = earlier.get("round")
-        if _directed(stay.get("detail")):  # a person's direct on an unagreed design: rounds anew
+        # A person's direct on an unagreed design: the rounds start again. Pending until the new
+        # design is written: after the rounds ran out only a person's answer sends an item back
+        # to its designer, so a design after the last round starts them again however many
+        # answers came between (a needs-direction, then a continue, replaces the direct's detail).
+        spent = isinstance(held, int) and held >= DESIGN_ROUNDS
+        if spent or _directed(stay.get("detail")):
             held = 0
         design.update(round=(held if isinstance(held, int) else 0) + 1, dispatch=dispatch)
         if self._write_design is None:

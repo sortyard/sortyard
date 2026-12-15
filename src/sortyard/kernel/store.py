@@ -546,6 +546,9 @@ LOG_CAP = 2 * 1024 * 1024
 LOG_TRUNCATED = f"[log truncated: the dispatch printed more than {LOG_CAP // 1024 // 1024} MiB]"
 #: The container a line Sortyard itself wrote is filed under (the truncation marker).
 LOG_SELF = "sortyard"
+#: The most bytes of one line the kernel itself notes on a dispatch's log (`JobLogs.note`): kept
+#: past the cap, beside what the dispatch printed, so it is bounded on its own.
+NOTE_CAP = 4096
 #: The most lines one read of a log (getItemLog) answers.
 LOG_PAGE = 1000
 #: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer).
@@ -737,24 +740,27 @@ class JobLogs:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
         on the dispatch's log, after what its Jobs printed: what a person reading the item's
         log needs from the result (a design review's objection, SY-DEC-046). Once: the same
-        line again keeps nothing; nor does a log cut at the cap. Whether it was kept."""
+        line again keeps nothing. Kept whatever the Jobs printed: a log cut at the cap still
+        keeps it (after its marker), bounded by itself to `NOTE_CAP` bytes, so what the
+        workflow acts on is readable however much the Jobs printed. Whether it was kept."""
+        text = text.encode()[:NOTE_CAP].decode(errors="ignore")
         key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn):
                 return False
             _open_log(conn, *key)
             row = conn.execute(
-                f"SELECT lines, bytes, truncated FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
+                f"SELECT lines, bytes FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
                 key,
             ).fetchone()
             assert row is not None
-            count, size, truncated = row
+            count, size = row
             said = conn.execute(
                 f"SELECT 1 FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
                 " AND text = %s",
                 (*key, LOG_SELF, text),
             ).fetchone()
-            if truncated or said is not None or size + len(text.encode()) > self._cap:
+            if said is not None:
                 return False
             conn.execute(
                 "INSERT INTO sortyard.job_log_line"
