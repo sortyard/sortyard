@@ -19,6 +19,11 @@ through blocked_by links, transitively (through any project's items), and their 
 an ask shows is read in the scope of its project, which the list's caller is admitted to. The list
 of a project's open asks is ranked by that count, most first, then by how long each has waited.
 
+An ask of an item in a state a person owns says who must act (`acting`, sortyard.kernel.policy
+`acting`, by its recorded question's cause): `needs-intervention` for a hiccup of the factory
+(unanswered-after-fix, unrelated-failure), `person-must-answer` for any other question. The other
+asks name none.
+
 Delivery to a channel is not here (SY-DEC-034's notifier); until it ships the API's list is the
 ask. Nothing here is read by the item workflow, so running workflows replay unchanged.
 """
@@ -30,6 +35,7 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
+from sortyard.kernel import policy as policies
 from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import merged_states
@@ -95,6 +101,13 @@ def resolver_of(detail: Any) -> str | None:
     return to if isinstance(to, str) and to else None
 
 
+def acting_of(detail: Any) -> str:
+    """Who must act on a person's ask (`policy.acting`): the question its stay recorded (the
+    need "a different answer"), by its cause; a stay that recorded none is a person's answer."""
+    question = detail.get("question") if isinstance(detail, dict) else None
+    return policies.acting(question if isinstance(question, dict) else None)
+
+
 def held(conn: Conn, tenant: str, item: str) -> list[str]:
     """The ids of the items of `item`'s project not ended that wait on it, transitively, sorted."""
     rows = conn.execute(
@@ -129,14 +142,14 @@ _OPEN = (
     "       (SELECT r.detail FROM sortyard.item_run AS r"
     "         WHERE (r.workspace_id, r.item_id, r.sequence)"
     "             = (i.workspace_id, i.id, i.sequence)) AS detail,"
-    "       NULL::text AS kind, ARRAY[]::text[] AS blockers"
+    "       NULL::text AS kind, ARRAY[]::text[] AS blockers, true AS person"
     " FROM sortyard.item AS i"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s AND i.owner = %(person)s"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       NULL::text, ARRAY[]::text[]"
+    "       NULL::text, ARRAY[]::text[], false"
     " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " JOIN sortyard.event AS e"
@@ -149,7 +162,7 @@ _OPEN = (
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       NULL::text, ARRAY[]::text[]"
+    "       NULL::text, ARRAY[]::text[], false"
     " FROM sortyard.item AS i JOIN sortyard.event AS e"
     "   ON (e.workspace_id, e.object_kind, e.object_id) = (i.workspace_id, 'item', i.id)"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
@@ -159,7 +172,7 @@ _OPEN = (
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(b.entered_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       %(withdrawn)s, array_agg(b.id ORDER BY b.id)"
+    "       %(withdrawn)s, array_agg(b.id ORDER BY b.id), false"
     " FROM sortyard.item AS i JOIN sortyard.item_link AS l"
     "   ON (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
     " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
@@ -211,6 +224,8 @@ def open_asks(
             "blockers": list(row["blockers"]),
             # The blocker ask's own cause; None for the others, whose cause is their question's.
             "cause": row["kind"],
+            # Who must act on a person's ask, by its question's cause; other asks name none.
+            **({"acting": acting_of(row["detail"])} if row["person"] else {}),
         }
         for row in rows
     ]
