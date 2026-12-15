@@ -546,3 +546,62 @@ def test_0038_keeps_an_operator_token_written_before_0033(
         assert conn.execute(
             "SELECT count(*) FROM sortyard.api_token WHERE id = 'tok-new'"
         ).fetchone() == (0,)
+
+
+@requires_postgres
+def test_0039_widens_the_workflow_kind_check_to_flake_signatures(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """0039 (sy-concierge-routine-stops): a database before it refuses a workflow row of kind
+    flake-signatures; after it, it accepts one, and every state-table, decision-policy and
+    dependency-set row stored before still passes the check."""
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0039":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    example = schema("workflow")["examples"][0]
+    workspace = example["workspace_id"]
+
+    def row(kind: str, version: int = 1) -> dict[str, Any]:
+        doc = {k: v for k, v in example.items() if k != "project_id"}
+        return {**doc, "kind": kind, "id": f"{kind}/workspace/{workspace}", "version": str(version)}
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        for kind in ("state-table", "decision-policy", "dependency-set"):
+            conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row(kind))])
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("flake-signatures"))]
+            )
+
+    shutil.copy(MIGRATIONS / "0039_flake_signatures.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0039_flake_signatures" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("flake-signatures"))]
+        )
+        # The constraint was added validated: every row before passes it, checked again here.
+        conn.execute("ALTER TABLE sortyard.workflow VALIDATE CONSTRAINT workflow_registry_document")
+        kinds = conn.execute(
+            "SELECT doc ->> 'kind' FROM sortyard.workflow ORDER BY doc ->> 'kind'"
+        ).fetchall()
+        assert [k for (k,) in kinds] == [
+            "decision-policy",
+            "dependency-set",
+            "flake-signatures",
+            "state-table",
+        ]
+        for kind in ("state-table", "decision-policy", "dependency-set", "flake-signatures"):
+            conn.execute(
+                "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row(kind, version=2))]
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("other"))])

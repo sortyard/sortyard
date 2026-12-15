@@ -22350,7 +22350,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           }
         }
@@ -22431,7 +22432,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           }
         }
@@ -22501,7 +22503,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           }
         }
@@ -22696,7 +22699,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           }
         },
@@ -22785,7 +22789,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           }
         }
@@ -25184,7 +25189,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "flake-signatures"
             ]
           },
           "scope": {
