@@ -105,6 +105,7 @@ from sortyard.kernel.store import (
     ItemSpec,
     JobLogs,
     PgGapRegistry,
+    StoredReruns,
     merged_of,
     pins_ready,
     read_log,
@@ -400,6 +401,7 @@ def build(
             durations=lambda repository, base, head, runs: items.record_durations(
                 repository, base, head, runs
             ),
+            reruns=StoredReruns(connect),
         ),
         MergeAdapter(
             github,

@@ -70,6 +70,7 @@ INFRASTRUCTURE = {
     "credential_capacity",
     "check_run_read",
     "check_run_duration",
+    "check_rerun",
     "principal",
     "workspace_member",
     "acting_identity",

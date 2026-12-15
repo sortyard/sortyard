@@ -14,16 +14,22 @@ re-run. A failed run is never re-run.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import Any
+
+import psycopg
 
 from sortyard.kernel.item import LIMIT_STATUS
 from sortyard.kernel.states import load, shipped_text
-from sortyard.lane.github import RERUNS, CiAdapter, Observation
-from tests.fake_github import Fault
+from sortyard.kernel.store import StoredReruns
+from sortyard.lane.github import RERUNS, CiAdapter, MemoryReruns, Observation, Reruns
+from tests.fake_github import DROP, Fault
+from tests.pg import migrated_database, requires_postgres
 from tests.test_item_workflow import Fakes, kernel, until
 from tests.test_lane_github import TENANT, World, world
 from tests.test_red_carries_failure import Looks
@@ -77,19 +83,22 @@ def look(ci: CiAdapter, saved: Saved, *, dispatch: int = 4) -> Observation:
 
 
 @contextmanager
-def cancelled(*more: tuple[str, str]) -> Iterator[tuple[World, CiAdapter, Saved, str]]:
+def cancelled(
+    *more: tuple[str, str | None], reruns: Reruns | None = None
+) -> Iterator[tuple[World, CiAdapter, Saved, str]]:
     """A pull request whose base requires `test` (and the names of `more`), with `test`'s
-    latest run cancelled and each of `more` concluded as it says; the App may write Actions."""
+    latest run cancelled and each of `more` concluded as it says (None: queued); the App may
+    write Actions. The CI adapter keeps its re-runs in `reruns` (in memory when None)."""
     with world() as w:
         w.fake.granted["walwarden"]["actions"] = "write"
         w.fake.protect(w.repo, "main", ["test", *(name for name, _ in more)])
         head = w.open().head
         w.fake.check(w.repo, head, "test", "cancelled")
         for name, conclusion in more:
-            w.fake.check(w.repo, head, name, conclusion)
+            w.fake.check(w.repo, head, name, conclusion, queued=conclusion is None)
         saved = Saved()
         # The CI provider reads operational: a look at the limit reads the head.
-        ci = CiAdapter(w.port, w.target_of, lambda: False, count=saved.count)
+        ci = CiAdapter(w.port, w.target_of, lambda: False, count=saved.count, reruns=reruns)
         yield w, ci, saved, head
 
 
@@ -253,3 +262,111 @@ def test_case_6_a_re_run_github_refuses_is_named_and_not_retried() -> None:
         seen = look(ci, saved)
         assert seen.outcome is None and "no token to re-run" in seen.detail["waiting"]
         assert rerun_paths(w) == []
+
+
+# The re-run ledger holds across looks at once, lost answers, a retried stay (a new dispatch whose
+# detail starts empty), a kernel restart, and every check of the head together (findings
+# duplicate-rerun-post, rerun-history-lost-on-restart, rerun-cap-per-check of round 1).
+
+
+def test_looks_at_once_ask_one_re_run_of_a_run() -> None:
+    """The observer's look and the checking limit's look of the same stay overlap: the second
+    starts while the first is asking GitHub; GitHub is asked once."""
+    with cancelled() as (w, ci, saved, head):
+        w.fake.slow_reruns = True
+        first, inner = run_id(w, head), list[Observation]()
+        asking = w.port.rerun_job
+
+        def overlapping(token: Any, repository: str, run: int) -> None:
+            if not inner:  # the other look, while this one's POST is in flight
+                thread = threading.Thread(target=lambda: inner.append(look(ci, saved)))
+                thread.start()
+                thread.join()
+            asking(token, repository, run)
+
+        w.port.rerun_job = overlapping  # type: ignore[method-assign,assignment]
+        outer = look(ci, saved)
+        assert outer.detail["waiting"] == ASKED and inner[0].outcome is None
+        assert "not asked again" in inner[0].detail["waiting"]
+        assert w.repo.reruns == [first] and len(rerun_paths(w)) == 1
+
+
+def test_a_re_run_whose_answer_is_lost_is_not_asked_again() -> None:
+    with cancelled() as (w, ci, saved, _):
+        w.fake.fail_next(DROP, operation=RERUN)
+        seen = look(ci, saved)  # nothing raises, never red
+        assert seen.outcome is None and "not asked again" in seen.detail["waiting"]
+        again = look(ci, saved)
+        assert again.outcome is None and "not asked again" in again.detail["waiting"]
+        assert len(rerun_paths(w)) == 1
+
+
+def cancelled_twice_then_restarted(reruns: Callable[[], Reruns]) -> None:
+    """Two re-runs in the first stay; then a new CI adapter (a kernel restart, its ledger read
+    anew) looks in the retried stay (a new dispatch, empty detail): no third re-run."""
+    with cancelled(reruns=reruns()) as (w, ci, saved, head):
+        ids = [run_id(w, head)]
+        assert look(ci, saved).detail["waiting"] == ASKED
+        w.fake.check(w.repo, head, "test", "cancelled")
+        ids.append(run_id(w, head))
+        assert look(ci, saved).detail["waiting"] == ASKED
+        w.fake.check(w.repo, head, "test", "cancelled")
+        restarted = CiAdapter(w.port, w.target_of, lambda: False, reruns=reruns())
+        seen = look(restarted, Saved(), dispatch=5)
+        assert seen.outcome is None and "not re-run again" in seen.detail["waiting"]
+        assert w.repo.reruns == ids and len(rerun_paths(w)) == 2
+
+
+def test_a_retried_stay_after_a_restart_does_not_re_run_a_third_time() -> None:
+    shared = MemoryReruns()  # what a store keeps across the restart
+    cancelled_twice_then_restarted(lambda: shared)
+
+
+@contextmanager
+def database() -> Iterator[Callable[[], psycopg.Connection[Any]]]:
+    """A migrated database (with 0041's ledger): how to connect to it."""
+    for db in migrated_database():
+        yield partial(psycopg.connect, dbname=db.name, autocommit=True)
+
+
+@requires_postgres
+def test_a_retried_stay_after_a_restart_does_not_re_run_a_third_time_on_postgres() -> None:
+    with database() as connect:
+        cancelled_twice_then_restarted(lambda: StoredReruns(connect))
+
+
+@requires_postgres
+def test_looks_at_once_on_postgres_claim_a_run_once_and_a_head_twice() -> None:
+    with database() as connect:
+        claims: list[tuple[int, str]] = []
+
+        def claim(run: int) -> None:
+            claims.append((run, StoredReruns(connect).claim("o/r", "abc", run, "test", 2)))
+
+        threads = [threading.Thread(target=claim, args=(run,)) for run in (1, 1, 2, 2, 3, 4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        won = [run for run, said in claims if said == "claimed"]
+        assert len(won) == 2 and len(set(won)) == 2  # a run once, the head twice
+        kept = StoredReruns(connect).kept("o/r", "abc")
+        assert sorted(kept) == sorted(won)
+        StoredReruns(connect).settle("o/r", won[0], "refused")
+        assert StoredReruns(connect).kept("o/r", "abc")[won[0]] == ("test", "refused")
+        # A claim outlives every look: asked again, the run is taken.
+        assert StoredReruns(connect).claim("o/r", "abc", won[1], "test", 2) == "taken"
+
+
+def test_a_head_is_re_run_twice_whichever_checks_were_cancelled() -> None:
+    """`test` cancelled twice while `lint` is queued, then `lint` cancelled after `test` passed:
+    the third cancelled run is not re-run, and the look waits for the stay's default."""
+    with cancelled(("lint", None)) as (w, ci, saved, head):
+        assert look(ci, saved).detail["waiting"] == ASKED
+        w.fake.check(w.repo, head, "test", "cancelled")
+        assert look(ci, saved).detail["waiting"] == ASKED
+        w.fake.check(w.repo, head, "test", "success")
+        w.fake.check(w.repo, head, "lint", "cancelled")
+        seen = look(ci, saved)
+        assert seen.outcome is None and "not re-run again" in seen.detail["waiting"]
+        assert len(w.repo.reruns) == 2 and len(rerun_paths(w)) == 2
