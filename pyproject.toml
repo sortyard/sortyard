@@ -77,7 +77,7 @@ token = "sortyard.auth.token:from_settings"
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "environment_default.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "environment_default.toml", "layer_stack.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

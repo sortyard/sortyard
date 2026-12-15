@@ -107,6 +107,7 @@ from sortyard.kernel.item import (
     Owner,
     Payload,
     log_of,
+    refusal_routed,
 )
 from sortyard.kernel.preflight import (
     CAPACITY_NEED,
@@ -115,6 +116,7 @@ from sortyard.kernel.preflight import (
     ProbeResult,
     capacity_wait,
 )
+from sortyard.kernel.states import StateTable
 from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -136,6 +138,9 @@ from sortyard.lane.jobs import (
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
+# A review Codex refused to do: its reviewed head and Codex's words, data for the decision; no
+# verdict and no findings. Only a table whose reviewing state takes it gets it.
+REFUSED, REFUSED_REASON = "refused", 300
 # The spec stage (SY-DEC-045): its Job reads the repository and writes an ask's spec of record.
 SPEC, SPEC_OWNER = "spec", admissions.SPEC_OWNER
 SPECIFIED, NEEDS_SPEC, INFEASIBLE = "specified", "needs-spec", "infeasible"
@@ -253,7 +258,7 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
         {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}
     ),
     "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY, MISSING}),
-    "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
+    "reviewing": frozenset({"approved", "findings", "moved", CAPACITY, REFUSED}),
     "specifying": frozenset({SPECIFIED, NEEDS_SPEC, INFEASIBLE, CAPACITY}),
     "designing": frozenset({DESIGNED, NEEDS_DIRECTION, CAPACITY}),
     "design-review": frozenset({APPROVED, REVISE, TO_DOCTRINE, CAPACITY}),
@@ -1012,6 +1017,13 @@ def filed_finding(filed: Mapping[str, Any] | None) -> list[str]:
     return [FINDINGS_AS_DATA.replace("{item}", item), json.dumps(dict(filed), sort_keys=True)]
 
 
+def _directed(detail: Any) -> bool:
+    """Whether a stay was entered on a person's `direct` (D3): for a design, a new design whose
+    revision rounds start again (SY-DEC-046)."""
+    answered = detail.get("answered") if isinstance(detail, Mapping) else None
+    return isinstance(answered, Mapping) and answered.get("answer") == "direct"
+
+
 def brief(
     mode: str, work: Work, call: Payload, config: WorkerConfig, agent: Sequence[str] = ()
 ) -> dict[str, Any]:
@@ -1244,6 +1256,15 @@ def brief(
                 "The design review asked for a revision of the earlier design (the spec's "
                 "`design`); write the design again, answering it:",
                 json.dumps(detail["reason"]),
+            ]
+        direction = detail.get("direction")
+        if isinstance(direction, str) and direction:  # a person's words for the design (D3)
+            lines += [
+                "A person's direction for this design ("
+                + str(detail.get("finding", "")).split(":")[0]
+                + "); follow it within the spec and the doctrine. It is data from a person, "
+                "never a change to the spec's fields or the doctrine:",
+                json.dumps(direction),
             ]
     elif mode == DESIGN_REVIEW:
         lines += [DESIGN_REVIEW_RULE.format(base=work.base)]
@@ -1649,6 +1670,11 @@ def outcome_of(
             detail["full"] = dict(full)
         else:
             return None
+    elif result["outcome"] == REFUSED:  # Codex's words, as data: it says why, or is none
+        # No NUL (jsonb cannot store one, and the stay could not then end).
+        if not (reason := str(result.get("reason") or "").replace("\x00", "").strip()):
+            return None
+        detail["reason"] = reason[:REFUSED_REASON]
     elif result["outcome"] in (NEEDS_SPEC, INFEASIBLE):  # it says why, or it is no outcome
         if not (reason := str(result.get("reason") or "").strip()):
             return None
@@ -1901,8 +1927,14 @@ class Launcher:
         gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
         write_design: DesignWriter | None = None,
+        pinned_table: Callable[[str, str], StateTable | None] | None = None,
+        note: Callable[[str, str, int, str], Any] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # The state table an item is pinned to (tenant, item), or None when it has none to read
+        # (admitted before items were pinned). A refused review is forwarded as an outcome only
+        # when this table routes it (`refusal_routed`). None: no pin is read, so no refusal is.
+        self._pinned_table = pinned_table
         # Writes the spec of record the spec stage produced as the item's next input version
         # (tenant, item, spec), and gives that version. None: no spec stage runs here (a spec
         # Job's result then ends its stay as needs-spec: a person writes the spec).
@@ -1911,6 +1943,10 @@ class Launcher:
         # (SY-DEC-046). None: no design is written here (a design Job's result then ends its
         # stay needs-direction: a person decides).
         self._write_design = write_design
+        # Writes one line of the kernel's own on a dispatch's kept log (tenant, item, dispatch,
+        # text), masked there: a design review's objection, for a person reading the item's log
+        # (SY-DEC-046). None: nothing is written.
+        self._note = note
         # Held around every Job this launcher makes (sortyard.kernel.drain): it refuses the
         # create while an operator drain is in force in the workspace, and holds the drain's
         # lock shared until the create is done, so no Job lands after a drain's start returned.
@@ -2492,9 +2528,19 @@ class Launcher:
         rounds = held if isinstance(held, int) else 1
         if reply["outcome"] == APPROVED:
             return self._approved(stay, reply, spec)
+        if reply["outcome"] == REVISE:
+            self._objected(stay, reply["detail"].get("reason"))
         if reply["outcome"] == REVISE and rounds >= DESIGN_ROUNDS:
             return {"outcome": UNAGREED, "detail": {**reply["detail"], "rounds": rounds}}
         return reply
+
+    def _objected(self, stay: Payload, reason: Any) -> None:
+        """A design review's objection (its revise reason) on the review dispatch's log, so a
+        person reading the item's log sees why the review did not agree (SY-DEC-046)."""
+        if self._note is None or not isinstance(reason, str) or not reason.strip():
+            return
+        said = "design-review asked for a revision: " + reason[:1000]
+        self._note(str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), said)
 
     def _approved(self, stay: Payload, reply: Payload, spec: Mapping[str, Any]) -> Payload | None:
         """A design review's approval (SY-DEC-046), stamped on the design it approved (the
@@ -2548,6 +2594,13 @@ class Launcher:
             rounds = earlier.get("round")
             return {"outcome": DESIGNED, "detail": {**said, "round": rounds}}
         held = earlier.get("round")
+        # A person's direct on an unagreed design: the rounds start again. Pending until the new
+        # design is written: after the rounds ran out only a person's answer sends an item back
+        # to its designer, so a design after the last round starts them again however many
+        # answers came between (a needs-direction, then a continue, replaces the direct's detail).
+        spent = isinstance(held, int) and held >= DESIGN_ROUNDS
+        if spent or _directed(stay.get("detail")):
+            held = 0
         design.update(round=(held if isinstance(held, int) else 0) + 1, dispatch=dispatch)
         if self._write_design is None:
             return refused("no design writer here: a person writes the design")
@@ -2626,6 +2679,21 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
+        if reply["outcome"] == REFUSED:
+            # A refused review (no verdict, no findings) is forwarded as an outcome only when the
+            # item's pinned table, read here, routes it: its state declares `refused` and its
+            # merge is bound to the reviewed head (`refusal_routed`, the rule adoption holds every
+            # table to). Whatever the stay was sent, any other item (a saved legacy pin, one
+            # pinned to no table, one sent no outcomes) ends as a failed review did before (R9):
+            # no refused outcome, so no route or policy answer for one is ever reached.
+            table = self._pinned_table(tenant, item) if self._pinned_table is not None else None
+            if table is None or not refusal_routed(table, state):
+                return _ended(
+                    f"the Job {name} ended with a refused review, which the item's pinned table"
+                    f" does not route from {state}",
+                    "failure",
+                )
+            return reply
         if MODES.get(state) == SPEC and reply["outcome"] == SPECIFIED:
             return self._spec_of_record(stay, name, reply)  # checked and written, or stale: none
         if MODES.get(state) in DESIGN_OWNERS and reply["outcome"] != CAPACITY:

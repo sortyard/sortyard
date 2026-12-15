@@ -52,7 +52,9 @@ def test_entry_point_resolves_to_a_callable_main(name: str) -> None:
     assert callable(main)
 
 
-@pytest.mark.parametrize("name", sorted(set(SERVICE_MODULES) - {"api"}))
+# The API and the Eval Runner (sy-eval-runner-v2) have work loops of their own; the rest are
+# still stubs.
+@pytest.mark.parametrize("name", sorted(set(SERVICE_MODULES) - {"api", "eval-runner"}))
 def test_stub_service_runs_one_cycle_and_exits_cleanly(
     name: str, caplog: pytest.LogCaptureFixture
 ) -> None:

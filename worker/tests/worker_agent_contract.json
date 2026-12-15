@@ -380,5 +380,69 @@
       },
       "agent_error": "a new finding's kind is not security, data-loss or other"
     }
+  ],
+  "refusal_what": "The message of Codex's terminal turn.failed event in a review, and whether estate-agent reads it as Codex's refusal (exit 76, the refused line last). Codex 0.172.0 fails a turn it flags with the cyber-policy error (codex-rs protocol/src/error.rs at rust-v0.172.0); its message opens with one of two sentences, matched exactly: 'This content was flagged for possible cybersecurity risk.' or the pinned fallback 'This request has been flagged for possible cybersecurity risk.' Anything else, a message that only mentions a policy or quotes the sentence later on, is an ordinary failure (exit 1). worker/tests/test_worker_agent.py plays each through the strict Codex stand-in.",
+  "refusal_source": {
+    "repository": "openai/codex",
+    "tag": "rust-v0.172.0",
+    "file": "codex-rs/protocol/src/error.rs",
+    "seen": "ANALYSIS-2026-12-09"
+  },
+  "refusal_cases": [
+    {
+      "name": "the recorded refusal",
+      "message": "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
+      "refused": true
+    },
+    {
+      "name": "the refusal alone",
+      "message": "This content was flagged for possible cybersecurity risk.",
+      "refused": true
+    },
+    {
+      "name": "the pinned fallback",
+      "message": "This request has been flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
+      "refused": true
+    },
+    {
+      "name": "a policy mentioned",
+      "message": "This request violates our usage policy.",
+      "refused": false
+    },
+    {
+      "name": "the sentence quoted later",
+      "message": "stream error: This content was flagged for possible cybersecurity risk.",
+      "refused": false
+    },
+    {
+      "name": "flagged for something else",
+      "message": "This content was flagged for possible policy risk.",
+      "refused": false
+    },
+    {
+      "name": "no full stop",
+      "message": "This content was flagged for possible cybersecurity risk",
+      "refused": false
+    },
+    {
+      "name": "the sentence run on",
+      "message": "This content was flagged for possible cybersecurity risk.Retry",
+      "refused": false
+    },
+    {
+      "name": "lower case",
+      "message": "this content was flagged for possible cybersecurity risk.",
+      "refused": false
+    },
+    {
+      "name": "an ordinary failure",
+      "message": "stream disconnected before completion: error sending request",
+      "refused": false
+    },
+    {
+      "name": "unauthorized",
+      "message": "unexpected status 401 Unauthorized: Your authentication token has expired.",
+      "refused": false
+    }
   ]
 }

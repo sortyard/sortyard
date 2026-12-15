@@ -209,6 +209,22 @@ def api() -> Iterator[Api]:
                     " VALUES (%s, %s, %s)",
                     [WS, principal, member_role],
                 )
+        # An eval and a recorded run of it, for the eval reads (sy-eval-runner-v2): a run is
+        # recorded by the Eval Runner, never through the API.
+        running.insert("eval", {**BODIES["createEval"], "id": "eval-1"})
+        running.insert(
+            "eval_run",
+            {
+                "id": "er-1",
+                "workspace_id": WS,
+                "eval": {"id": "eval-1", "version": "1.0.0"},
+                "subject_ref": "item-1",
+                "verdict": "absent",
+                "evidence": [],
+                "absent_reason": "not-ended",
+                "ran_at": "2026-12-14T00:00:00Z",
+            },
+        )
         yield running
 
 
@@ -238,6 +254,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "name": "contract",
         "view_id": "board",
         "kind": "state-table",
+        "eval_id": "eval-1",
+        "eval_run_id": "er-1",
     }
     if op_id == "getDefinitionVersion":
         ids = {**ids, "version": "1"}
@@ -336,6 +354,31 @@ BODIES: dict[str, Any] = {
         "max_concurrent_chains": 1,
     },
     "updateLane": {"max_concurrent_chains": 2},
+    "createEval": {
+        "id": "eval-new",
+        "workspace_id": WS,
+        "version": "1.0.0",
+        "name": "merged with no one in the loop",
+        "subject": "chain",
+        "method": "deterministic",
+        "check": "merged-unattended",
+        "criteria": ["the item merged with no person-owned stay"],
+        "absent_state": {"behaviour": "record"},
+        "posture": "advisory",
+    },
+    "proposeEvalVersion": {
+        "id": "eval-1",
+        "workspace_id": WS,
+        "version": "2.0.0",
+        "name": "merged with no one in the loop",
+        "subject": "chain",
+        "method": "deterministic",
+        "check": "merged-unattended",
+        "criteria": ["the item merged with no person-owned stay"],
+        "absent_state": {"behaviour": "record"},
+        "posture": "advisory",
+    },
+    "createEvalRun": {"subject_ref": "item-1"},
     "createPolicy": {
         "id": "pol-new",
         "workspace_id": WS,
@@ -498,6 +541,15 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getSequencingPolicy", "conductor", 200),
     ("listSequencingPolicyVersions", "viewer", 200),
     ("getSequencingPolicyVersion", "viewer", 200),
+    ("listEvals", "conductor", 200),
+    ("getEval", "viewer", 200),
+    ("listEvalVersions", "viewer", 200),
+    ("getEvalVersion", "conductor", 200),
+    ("createEval", "operator", 201),
+    ("proposeEvalVersion", "admin", 201),
+    ("createEvalRun", "conductor", 202),
+    ("listEvalRuns", "viewer", 200),
+    ("getEvalRun", "conductor", 200),
     ("listDecisionLog", "grooming-agent", 200),
     ("getDecisionLogEntry", "viewer", 200),
     ("listDecisions", "viewer", 200),

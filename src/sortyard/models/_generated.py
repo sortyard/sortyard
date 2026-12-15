@@ -674,6 +674,9 @@ class Eval(Model):
     criteria: list[str]
     absent_state: AbsentState
     posture: Literal["advisory", "gating"]
+    #: The check the Eval Runner runs for a deterministic eval: the name of a check the runner ships
+    #: (`merged-unattended`). Required when method is deterministic.
+    check: str | None = None
     #: Heavy evals run one at a time per host.
     heavy: bool | None = None
     #: Eval pack (Extension) this eval ships in.
@@ -1720,12 +1723,14 @@ class Workflow(Model):
     its evidence; migration 0039, never pinned at admission), or the environment its jobs run in
     (`environment`: toolchain, services, network and sandbox-profile, never a credential and
     never a profile weaker than the agent container's floor; docs/decisions/environments-per-job-
-    class.md, migration 0040), in the scope of a workspace or, with project_id, of one project.
-    `text` is the TOML as adopted; `record` is the checked record the item workflow runs on.
-    Versions are numbered per scope and kind from 1 and are never changed. A project resolves to
-    its latest version, else its workspace's, else the image's file. An item pins the state table
-    it was admitted under for its whole life. The pre-kernel stage-list shape of this object had
-    no reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain objects' `workflow`
+    class.md, migration 0040), or the ordered layer stack a Job's context is composed from
+    (`layer-stack`, the format of src/sortyard/layer_stack.toml; sy-layered-persistence,
+    migration 0041), in the scope of a workspace or, with project_id, of one project. `text` is
+    the TOML as adopted; `record` is the checked record the item workflow runs on. Versions are
+    numbered per scope and kind from 1 and are never changed. A project resolves to its latest
+    version, else its workspace's, else the image's file. An item pins the state table it was
+    admitted under for its whole life. The pre-kernel stage-list shape of this object had no
+    reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain objects' `workflow`
     references (versioned_ref) belong to the Task surface SY-DEC-039 retires and are not resolved
     against this store; the design-only /workflows operations that materialised the stage list
     from git are replaced by the registry's /definitions operations.
@@ -1742,7 +1747,7 @@ class Workflow(Model):
     content_hash: str | None = None
     #: Where the version was materialised from (§5.1: git mode or DB-only mode).
     source: Literal["git", "db"] | None = None
-    kind: Literal["state-table", "decision-policy", "dependency-set", "flake-signatures", "environment"]
+    kind: Literal["state-table", "decision-policy", "dependency-set", "flake-signatures", "environment", "layer-stack"]
     #: What the definition is of. The first slice has one: `item`, the delivery item's state table
     #: and its decision policy.
     name: str | None = None
