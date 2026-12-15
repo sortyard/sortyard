@@ -63,7 +63,7 @@ from sortyard.services.check_output import (
     field,
 )
 from sortyard.services.check_output import entry as entry_of
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, File, serving
 from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
@@ -603,22 +603,40 @@ def test_a_signed_merge_of_the_base_merges_only_when_its_tree_is_the_reviewed_he
 ):
     """GitHub signs a merge it made for a person too (a conflict resolved in its web editor).
     CASE 1: a signed merge whose tree is the reviewed head merged with the base merges, as a
-    branch update's does. CASE 2: a signed merge with a change outside the reviewed diff (an
-    extra file, or a path of the reviewed diff or of the base's changed further) is unreviewed,
-    back to review, and is not merged (R9: nothing merges without review of the exact head)."""
+    branch update's does: edits of both sides to different lines of one file merged as git
+    merges them, and a base that adds more files than GitHub's compare lists (300), included.
+    CASE 2: a signed merge with a change outside the reviewed diff (an extra file, a path of
+    the reviewed diff or of the base's changed further, a file's mode flipped, a file both
+    sides edited merged with more in it) is unreviewed, back to review, and is not merged (R9:
+    nothing merges without review of the exact head)."""
     takes = ["conflict", "merged", "moved", "unreviewed"]
+    lib = "".join(f"line {n}\n" for n in range(1, 9))
+    ours, theirs = lib.replace("line 2", "reviewed 2"), lib.replace("line 7", "base 7")
+    both = lib.replace("line 2", "reviewed 2").replace("line 7", "base 7")  # git's clean merge
+    many = {f"src/gen/{n}.py": f"generated {n}" for n in range(320)}  # GitHub compares 300
 
-    def look(extra: Mapping[str, str | None] | None) -> tuple[World, Mapping[str, Any]]:
+    def look(
+        extra: Mapping[str, File] | None, base: Mapping[str, File] | None = None
+    ) -> tuple[World, Mapping[str, Any]]:
         with world() as w:
-            w.fake.push(w.repo, "main", files={"README": "one", "lib.py": "base", "old": "x"})
-            w.fake.push(w.repo, BRANCH, files={"app.py": "reviewed", "lib.py": "reviewed"})
+            w.fake.push(
+                w.repo,
+                "main",
+                files={"README": "one", "lib.py": lib, "old": "x", "src/core.py": "core"},
+            )
+            w.fake.push(
+                w.repo, BRANCH, files={"app.py": "reviewed", "src/app.py": "app", "lib.py": ours}
+            )
             token = w.port.token(REPO, {"pull_requests": "write", "contents": "read"})
             w.port.open_pull(token, REPO, branch=BRANCH, base="main", title=ITEM)
             pull = w.repo.pull_of(BRANCH)
             reviewed = pull.head
-            # The base moves on: a path of its own changed, another removed, one added.
-            w.fake.push(w.repo, "main", files={"README": "two", "old": None, "new.py": "base"})
-            w.fake.land(w.repo, pull, files=extra)
+            # The base moves on: a path of its own changed, another removed, two added, and a
+            # line of a file the reviewed work also changed.
+            moved = {"README": "two", "old": None, "new.py": "base", "src/base.py": "base"}
+            w.fake.push(w.repo, "main", files={**moved, "lib.py": theirs, **(base or {})})
+            # GitHub merges the file both sides edited line by line; the fake takes paths whole.
+            w.fake.land(w.repo, pull, files={"lib.py": both, **(extra or {})})
             assert pull.head in w.repo.signed and pull.head != reviewed
             w.fake.check(w.repo, pull.head, "test")
             adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, i: reviewed)
@@ -626,19 +644,33 @@ def test_a_signed_merge_of_the_base_merges_only_when_its_tree_is_the_reviewed_he
         assert reply is not None
         return w, reply
 
-    w, reply = look(None)  # CASE 1
-    assert reply["outcome"] == "merged", reply
-    assert w.repo.pull_of(BRANCH).merges == 1
-    tree = w.repo.trees[w.repo.pull_of(BRANCH).head]
-    assert {"app.py", "lib.py", "README", "new.py"} == tree.keys()
-    for extra in (  # CASE 2
-        {"backdoor.py": "unreviewed"},
-        {"app.py": "changed after review"},
-        {"README": "three"},
-        {"new.py": None},
-        {"old": "restored"},
+    for base in (None, many):  # CASE 1
+        w, reply = look(None, base)
+        assert reply["outcome"] == "merged", reply
+        assert w.repo.pull_of(BRANCH).merges == 1
+        tree = w.repo.trees[w.repo.pull_of(BRANCH).head]
+        assert {"app.py", "lib.py", "README", "new.py", "src/app.py", "src/base.py"} <= tree.keys()
+        assert w.repo.blobs[tree["lib.py"][1]] == both.encode()
+        assert w.fake.violations == []
+    for extra, base in (  # CASE 2
+        ({"backdoor.py": "unreviewed"}, None),
+        ({"src/backdoor.py": "unreviewed"}, None),
+        ({"app.py": "changed after review"}, None),
+        ({"src/app.py": "changed after review"}, None),
+        ({"README": "three"}, None),
+        ({"new.py": None}, None),
+        ({"old": "restored"}, None),
+        ({"lib.py": both + "unreviewed\n"}, None),
+        ({"lib.py": ours}, None),
+        # The same content with its mode flipped: a file the base added, one the reviewed work
+        # added, and one in a directory, made executable or a link.
+        ({"new.py": ("base", "100755")}, None),
+        ({"app.py": ("reviewed", "100755")}, None),
+        ({"src/base.py": ("base", "120000")}, None),
+        ({"lib.py": (both, "100755")}, None),
+        ({"src/gen/7.py": ("generated 7", "100755")}, many),
     ):
-        w, reply = look(extra)
+        w, reply = look(extra, base)
         pull = w.repo.pull_of(BRANCH)
         assert reply["outcome"] == "unreviewed", extra
         assert reply["detail"]["since"] == reply["detail"]["reviewed"] != pull.head

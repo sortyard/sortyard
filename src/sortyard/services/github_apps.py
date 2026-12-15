@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from sortyard.kernel.item import Payload
-from sortyard.lane.github import Check, Pull, Ref, Token
+from sortyard.lane.github import Check, Entry, Pull, Ref, Token
 from sortyard.services.check_output import CheckOutput
 
 ENV = "SORTYARD_GITHUB_APPS"
@@ -163,10 +163,17 @@ class Apps(Generic[C]):
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         return self.of(repository).on_branch(token, repository, branch, sha)
 
-    def changes(
-        self, token: Token, repository: str, base: str, head: str
-    ) -> dict[str, str | None] | None:
-        return self.of(repository).changes(token, repository, base, head)
+    def merge_base(self, token: Token, repository: str, base: str, head: str) -> str | None:
+        return self.of(repository).merge_base(token, repository, base, head)
+
+    def tree_of(self, token: Token, repository: str, sha: str) -> str:
+        return self.of(repository).tree_of(token, repository, sha)
+
+    def tree(self, token: Token, repository: str, sha: str) -> dict[str, Entry] | None:
+        return self.of(repository).tree(token, repository, sha)
+
+    def blob(self, token: Token, repository: str, sha: str) -> bytes:
+        return self.of(repository).blob(token, repository, sha)
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         return self.of(repository).refs(token, repository, prefix)

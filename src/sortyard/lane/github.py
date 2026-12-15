@@ -61,6 +61,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from difflib import SequenceMatcher
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -154,8 +155,8 @@ WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "che
 REVOKED = frozenset({401, 404})
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
-# GitHub lists at most this many files in a comparison; a list that long may be cut short.
-COMPARE_FILES = 300
+# A symbolic link's mode in a git tree: its target is not merged line by line.
+SYMLINK = "120000"
 _Read = TypeVar("_Read")
 
 
@@ -249,6 +250,16 @@ class Ref:
     sha: str
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One entry of a git tree, whole: its mode (the executable bit, a link), its kind
+    (`blob`, `tree` or `commit`, a submodule) and its object."""
+
+    mode: str
+    kind: str
+    sha: str
+
+
 class GitHub(Protocol):
     """What a lane asks of GitHub. `repository` is always `owner/name`."""
 
@@ -302,12 +313,18 @@ class GitHub(Protocol):
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
 
-    def changes(
-        self, token: Token, repository: str, base: str, head: str
-    ) -> dict[str, str | None] | None:
-        """The files `head` changed since its merge base with `base`: each path with its blob
-        at `head`, None for a path it removed (a rename removes the old path). None when
-        GitHub lists too many files to say they are all of them."""
+    def merge_base(self, token: Token, repository: str, base: str, head: str) -> str | None:
+        """The commit `base` and `head` last had in common; None when they share none."""
+
+    def tree_of(self, token: Token, repository: str, sha: str) -> str:
+        """The root tree of the commit."""
+
+    def tree(self, token: Token, repository: str, sha: str) -> dict[str, Entry] | None:
+        """One level of the tree: each name with its whole entry. None when GitHub cuts the
+        listing short."""
+
+    def blob(self, token: Token, repository: str, sha: str) -> bytes:
+        """The blob's content."""
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         """The refs whose name starts with `refs/<prefix>`."""
@@ -721,24 +738,40 @@ class HttpGitHub:
         status = self._read(lambda r: r["status"], "GET", path, token, query={"per_page": 1})
         return status in ("identical", "behind")
 
-    def changes(
-        self, token: Token, repository: str, base: str, head: str
-    ) -> dict[str, str | None] | None:
+    def merge_base(self, token: Token, repository: str, base: str, head: str) -> str | None:
         path = f"/repos/{repository}/compare/{base}...{head}"
 
-        def shape(reply: Any) -> dict[str, str | None] | None:
-            files = reply.get("files") or []
-            if not isinstance(files, list) or len(files) >= COMPARE_FILES:
-                return None
-            changed: dict[str, str | None] = {}
-            for entry in files:
-                if entry.get("status") == "renamed" and entry.get("previous_filename"):
-                    changed[str(entry["previous_filename"])] = None
-                removed = entry.get("status") == "removed" or entry.get("sha") is None
-                changed[str(entry["filename"])] = None if removed else str(entry["sha"])
-            return changed
+        def shape(reply: Any) -> str | None:
+            found = (reply.get("merge_base_commit") or {}).get("sha")
+            return str(found) if found else None
 
-        return self._read(shape, "GET", path, token)
+        return self._read(shape, "GET", path, token, query={"per_page": 1})
+
+    def tree_of(self, token: Token, repository: str, sha: str) -> str:
+        path = f"/repos/{repository}/git/commits/{sha}"
+        return self._read(lambda r: str(r["tree"]["sha"]), "GET", path, token)
+
+    def tree(self, token: Token, repository: str, sha: str) -> dict[str, Entry] | None:
+        def shape(reply: Any) -> dict[str, Entry] | None:
+            if reply["truncated"] is not False:
+                return None
+            return {
+                str(each["path"]): Entry(str(each["mode"]), str(each["type"]), str(each["sha"]))
+                for each in reply["tree"]
+            }
+
+        return self._read(shape, "GET", f"/repos/{repository}/git/trees/{sha}", token)
+
+    def blob(self, token: Token, repository: str, sha: str) -> bytes:
+        def shape(reply: Any) -> bytes:
+            content, encoding = reply["content"], reply["encoding"]
+            if encoding == "base64":
+                return base64.b64decode(content)
+            if encoding == "utf-8":
+                return str(content).encode()
+            raise TypeError
+
+        return self._read(shape, "GET", f"/repos/{repository}/git/blobs/{sha}", token)
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         def shape(reply: Any) -> tuple[Ref, ...]:
@@ -1407,6 +1440,95 @@ def observe_external_merge(
     ).reply()
 
 
+def _merged_trees(
+    port: GitHub, token: Token, repository: str, was: str, ours: str, theirs: str, made: str
+) -> bool:
+    """Whether the tree `made` is exactly the three-way merge of `ours` and `theirs` from their
+    merge base `was` (tree shas). Every entry is compared whole: its object and its mode, so
+    a flipped executable bit or a file turned into a link is a change. An entry only one side
+    changed must come out as that side has it; one both sides changed alike, as both have it;
+    a directory both changed is compared inside; a file both changed must be the clean line
+    merge of the two (`_merge_lines`). Anything else (a conflict, a rename git followed,
+    a tree GitHub cuts short) is not the merge: what cannot be shown to be one goes back to
+    review."""
+
+    def listed(sha: str | None) -> dict[str, Entry]:
+        if sha is None:
+            return {}
+        found = port.tree(token, repository, sha)
+        if found is None:
+            raise LookupError(sha)
+        return found
+
+    def level(was: str | None, ours: str, theirs: str, made: str) -> bool:
+        w, o, t, m = listed(was), listed(ours), listed(theirs), listed(made)
+        names = w.keys() | o.keys() | t.keys() | m.keys()
+        return all(entry(w.get(n), o.get(n), t.get(n), m.get(n)) for n in sorted(names))
+
+    def entry(w: Entry | None, o: Entry | None, t: Entry | None, m: Entry | None) -> bool:
+        if o == t or w == t:
+            return m == o
+        if w == o:
+            return m == t
+        if o is None or t is None or m is None:
+            return False  # removed on one side, changed on the other: a conflict
+        if o.kind == t.kind == m.kind == "tree":
+            return level(w.sha if w and w.kind == "tree" else None, o.sha, t.sha, m.sha)
+        if not o.kind == t.kind == m.kind == "blob" or (w is not None and w.kind != "blob"):
+            return False
+        before = w.mode if w else None  # the modes merge as the entries do
+        mode = t.mode if o.mode == before else o.mode  # the side that changed it, if one did
+        if t.mode not in (before, mode) or m.mode != mode:
+            return False
+        if SYMLINK in (o.mode, t.mode, m.mode):
+            return False  # a link's target is not merged line by line
+        text = _merge_lines(
+            port.blob(token, repository, w.sha) if w else b"",
+            port.blob(token, repository, o.sha),
+            port.blob(token, repository, t.sha),
+        )
+        return text is not None and text == port.blob(token, repository, m.sha)
+
+    try:
+        return level(was, ours, theirs, made)
+    except LookupError:
+        return False
+
+
+def _merge_lines(was: bytes, ours: bytes, theirs: bytes) -> bytes | None:
+    """The clean three-way merge of a file's lines, as diff3 makes it; None on a conflict
+    (both sides changed the same lines, or lines with none unchanged between them)."""
+    o, a, b = (each.splitlines(keepends=True) for each in (was, ours, theirs))
+    kept_a = SequenceMatcher(None, o, a, autojunk=False).get_matching_blocks()
+    kept_b = SequenceMatcher(None, o, b, autojunk=False).get_matching_blocks()
+    # The runs of `was` lines both sides kept: (start in was, in ours, in theirs, length).
+    stable: list[tuple[int, int, int, int]] = []
+    i = j = 0
+    while i < len(kept_a) and j < len(kept_b):
+        (ao, aa, al), (bo, bb, bl) = kept_a[i], kept_b[j]
+        start, end = max(ao, bo), min(ao + al, bo + bl)
+        if start < end:
+            stable.append((start, aa + start - ao, bb + start - bo, end - start))
+        if ao + al < bo + bl:
+            i += 1
+        else:
+            j += 1
+    stable.append((len(o), len(a), len(b), 0))
+    merged: list[bytes] = []
+    po = pa = pb = 0
+    for so, sa, sb, length in stable:
+        was_part, ours_part, theirs_part = o[po:so], a[pa:sa], b[pb:sb]
+        if ours_part == theirs_part or theirs_part == was_part:
+            merged += ours_part
+        elif ours_part == was_part:
+            merged += theirs_part
+        else:
+            return None
+        merged += o[so : so + length]
+        po, pa, pb = so + length, sa + length, sb + length
+    return b"".join(merged)
+
+
 class MergeAdapter(_Adapter):
     """The `merge-adapter` owner of `merging`.
 
@@ -1488,20 +1610,14 @@ class MergeAdapter(_Adapter):
     ) -> bool:
         """Whether the merge's tree is its first parent merged with its second (the base) and
         nothing else. GitHub signs a merge it made for a person too (a conflict resolved on the
-        web), and that can hold any change. The files the merge changed against its first
-        parent must be exactly the base's own changes since the two parted, on paths the first
-        parent did not change; a path both sides changed must have come out the same."""
+        web), and that can hold any change. The trees are compared whole, entry by entry with
+        its mode (`_merged_trees`); what cannot be read whole is a change (back to review)."""
         ours, theirs = parents[0], parents[1]
-        made = self._port.changes(token, repository, ours, merge)
-        base = self._port.changes(token, repository, ours, theirs)
-        branch = self._port.changes(token, repository, theirs, ours)
-        if made is None or base is None or branch is None:
+        was = self._port.merge_base(token, repository, ours, theirs)
+        if was is None:
             return False
-        for path in base.keys() & branch.keys():
-            if base[path] != branch[path]:
-                return False  # a conflict: no merge of the two without a choice in it
-        expected = {path: blob for path, blob in base.items() if path not in branch}
-        return made == expected
+        roots = [self._port.tree_of(token, repository, sha) for sha in (was, ours, theirs, merge)]
+        return _merged_trees(self._port, token, repository, *roots)
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]

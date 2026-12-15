@@ -469,6 +469,43 @@
     "title": "Basic Error",
     "type": "object"
    },
+   "blob": {
+    "properties": {
+     "content": {
+      "type": "string"
+     },
+     "encoding": {
+      "type": "string"
+     },
+     "highlighted_content": {
+      "type": "string"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "sha": {
+      "type": "string"
+     },
+     "size": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     }
+    },
+    "required": [
+     "sha",
+     "url",
+     "node_id",
+     "size",
+     "content",
+     "encoding"
+    ],
+    "title": "Blob",
+    "type": "object"
+   },
    "branch-protection": {
     "properties": {
      "allow_deletions": {
@@ -2507,6 +2544,59 @@
      "object"
     ],
     "title": "Git Reference",
+    "type": "object"
+   },
+   "git-tree": {
+    "properties": {
+     "sha": {
+      "type": "string"
+     },
+     "tree": {
+      "items": {
+       "properties": {
+        "mode": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "sha": {
+         "type": "string"
+        },
+        "size": {
+         "type": "integer"
+        },
+        "type": {
+         "type": "string"
+        },
+        "url": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "path",
+        "mode",
+        "type",
+        "sha"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "truncated": {
+      "type": "boolean"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     }
+    },
+    "required": [
+     "sha",
+     "tree",
+     "truncated"
+    ],
+    "title": "Git Tree",
     "type": "object"
    },
    "installation": {
@@ -7799,6 +7889,53 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/git/blobs/{file_sha}": {
+   "get": {
+    "operationId": "git/get-blob",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "file_sha",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/blob"
+     },
+     "403": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "404": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "409": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/git/commits/{commit_sha}": {
    "get": {
     "operationId": "git/get-commit",
@@ -7963,6 +8100,57 @@
       "$ref": "#/components/schemas/basic-error"
      },
      "422": null
+    }
+   }
+  },
+  "/repos/{owner}/{repo}/git/trees/{tree_sha}": {
+   "get": {
+    "operationId": "git/get-tree",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "tree_sha",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "recursive",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/git-tree"
+     },
+     "404": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "409": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
+     }
     }
    }
   },
