@@ -172,7 +172,7 @@ class StructureTest(unittest.TestCase):
         )
         self.assertEqual(
             load("workflow")["properties"]["kind"]["enum"],
-            ["state-table", "decision-policy", "dependency-set"],
+            ["state-table", "decision-policy", "dependency-set", "environment"],
         )
         self.assertEqual(set(load("policy")["properties"]["kind"]["enum"]), POLICY_KINDS)
         self.assertEqual(

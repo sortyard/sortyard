@@ -29,13 +29,16 @@ held to by `item.register`).
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import json
 import os
 import pathlib
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import resources
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -45,7 +48,7 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import DESIGN_OWNERS, MODES, SPEC_OWNER
+from sortyard.lane.worker import AGENT_SECURITY, DESIGN_OWNERS, MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
@@ -54,8 +57,13 @@ STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: item pins the default, the lane file itself (an empty record). A row a release before stored
 #: is never read.
 DEPENDENCY_SET = "dependency-set"
+#: The box a job runs in (docs/decisions/environments-per-job-class.md, build step 1; migration
+#: 0039): its toolchain, the services it may reach, its network stance and its sandbox profile.
+#: Adopted per workspace or project like the state table and pinned at admission; never a
+#: credential (R1), and never a profile that weakens the agent container's floor (R10).
+ENVIRONMENT = "environment"
 #: The kinds the registry API serves and a scope adopts.
-KINDS = (STATE_TABLE, DECISION_POLICY)
+KINDS = (STATE_TABLE, DECISION_POLICY, ENVIRONMENT)
 #: Every kind admission pins: a dependency set always as the default (the lane file).
 ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: Why a dependency set is refused adoption.
@@ -395,6 +403,8 @@ def check(
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
         found, record = _table_errors(text, levels)
+    elif kind == ENVIRONMENT:
+        found, record = environment_errors(text)
     elif kind == DEPENDENCY_SET:
         try:
             found, record = [], capabilities.set_record(text)
@@ -408,6 +418,142 @@ def check(
     return found, record
 
 
+#: The environment's four sections (the design's fields).
+ENVIRONMENT_SECTIONS = ("toolchain", "services", "network", "sandbox-profile")
+#: The kinds a toolchain entry declares: the in-worker need kinds without the credential
+#: (`capabilities.IN_WORKER` less CREDENTIAL): a credential is never an environment's (R1).
+TOOLCHAIN_KINDS = ("tool", "data")
+#: The dependency set's own keys (`capabilities.set_record`): the lane file's, never an
+#: environment's (one rule each, the design's "Relationship to #291").
+DEPENDENCY_SET_KEYS = ("defaults", "repositories", "secrets", "check-limit", "needs", "lane")
+#: A key that names a credential or a Secret, at any depth (R1).
+_CREDENTIAL_KEY = re.compile(
+    r"credential|secret|token|passw|api[-_]?key|private[-_]?key|auth(?!or)|bearer|cookie"
+    r"|envfrom|valuefrom",
+    re.IGNORECASE,
+)
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/@-]{0,127}")
+_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+
+
+def environment_shipped_text() -> str:
+    """The text of the environment this package ships."""
+    return resources.files("sortyard").joinpath("environment_default.toml").read_text()
+
+
+def _credential_paths(value: Any, path: str) -> list[str]:
+    """Every field path under `value` whose key names a credential or a Secret."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            where = f"{path}.{key}" if path else str(key)
+            if _CREDENTIAL_KEY.search(str(key)):
+                found.append(where)
+            found += _credential_paths(inner, where)
+    elif isinstance(value, list):
+        for index, inner in enumerate(value):
+            found += _credential_paths(inner, f"{path}[{index}]")
+    return found
+
+
+def _closed(table: Any, where: str, allowed: tuple[str, ...], errors: list[str]) -> bool:
+    if not isinstance(table, dict):
+        errors.append(f"{where} is a table")
+        return False
+    errors += [
+        f"{where}.{key} is not a field of an environment"
+        for key in table
+        if key not in allowed and not _CREDENTIAL_KEY.search(str(key))  # named above as such
+    ]
+    return True
+
+
+def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Every broken rule of `text` as an environment, and its record when it breaks none. The one
+    loader of the kind: the shipped file, a check and an adoption all go through it. Closed: every
+    table refuses a key it does not declare. Refused: a credential or Secret-bearing field at any
+    depth, a toolchain entry of kind credential (R1), a sandbox-profile that sets a floor key
+    (AGENT_SECURITY) to anything but the floor's value (R10), and the dependency set's keys."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return [f"the environment is not TOML: {error}"], None
+    errors = [
+        f"{path} is a credential or Secret-bearing field: an environment holds no credential (R1)"
+        for path in _credential_paths(doc, "")
+    ]
+    for key in doc:
+        if key in DEPENDENCY_SET_KEYS:
+            errors.append(f"{key} is a dependency-set key, not an environment's")
+        elif key not in ENVIRONMENT_SECTIONS and not _CREDENTIAL_KEY.search(key):
+            errors.append(f"{key} is not a field of an environment: {list(ENVIRONMENT_SECTIONS)}")
+    record: dict[str, Any] = {}
+    toolchain = doc.get("toolchain", [])
+    if not isinstance(toolchain, list):
+        errors.append("toolchain is a list of {kind, name} entries")
+        toolchain = []
+    record["toolchain"] = []
+    for index, entry in enumerate(toolchain):
+        where = f"toolchain[{index}]"
+        if not _closed(entry, where, ("kind", "name"), errors):
+            continue
+        kind, name = entry.get("kind"), entry.get("name")
+        if kind == "credential":
+            errors.append(
+                f"{where}.kind is credential: an environment's toolchain holds no credential (R1)"
+            )
+        elif kind not in TOOLCHAIN_KINDS:
+            errors.append(f"{where}.kind is one of {list(TOOLCHAIN_KINDS)}")
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            errors.append(f"{where}.name is the tool's or data's name")
+        record["toolchain"].append({"kind": kind, "name": name})
+    services = doc.get("services", [])
+    if not isinstance(services, list):
+        errors.append("services is a list of {host, port} entries")
+        services = []
+    record["services"] = []
+    for index, entry in enumerate(services):
+        where = f"services[{index}]"
+        if not _closed(entry, where, ("host", "port"), errors):
+            continue
+        host, port = entry.get("host"), entry.get("port")
+        if not isinstance(host, str) or not _HOST.fullmatch(host):
+            errors.append(f"{where}.host is a host name or address")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            errors.append(f"{where}.port is a port, 1 to 65535")
+        record["services"].append({"host": host, "port": port})
+    network = doc.get("network", {})
+    record["network"] = {"egress": []}
+    if _closed(network, "network", ("egress",), errors):
+        egress = network.get("egress", [])
+        if not isinstance(egress, list):
+            errors.append("network.egress is a list of CIDR blocks")
+            egress = []
+        for index, block in enumerate(egress):
+            try:
+                if not isinstance(block, str):
+                    raise ValueError(block)
+                record["network"]["egress"].append(str(ipaddress.ip_network(block)))
+            except ValueError:
+                errors.append(f"network.egress[{index}] is a CIDR block")
+    profile = doc.get("sandbox-profile", {})
+    record["sandbox-profile"] = {}
+    if _closed(profile, "sandbox-profile", (*AGENT_SECURITY, "runAsUser"), errors):
+        for key, value in profile.items():
+            if key in AGENT_SECURITY:
+                if value is not AGENT_SECURITY[key]:
+                    errors.append(
+                        f"sandbox-profile.{key} must be {str(AGENT_SECURITY[key]).lower()}: a"
+                        " profile never weakens the agent container's floor (R10)"
+                    )
+                record["sandbox-profile"][key] = value
+            elif key == "runAsUser":
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    errors.append("sandbox-profile.runAsUser is a positive user id (not root)")
+                record["sandbox-profile"][key] = value
+    return errors, (record if not errors else None)
+
+
 def image_text(kind: str) -> str:
     """The default text of `kind`: the image's state table; the deployment's decision policy
     (`SORTYARD_DECISION_POLICY`, the chart's kernel.decisionPolicy, which the kernel reads too),
@@ -416,6 +562,8 @@ def image_text(kind: str) -> str:
         return states.shipped_text()
     if kind == DEPENDENCY_SET:  # the item's lane file is the set: nothing of the registry's
         return ""
+    if kind == ENVIRONMENT:
+        return environment_shipped_text()
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
     if configured:
         return pathlib.Path(configured).read_text()
@@ -428,6 +576,11 @@ def default(kind: str) -> Definition:
     text = image_text(kind)
     if kind == DEPENDENCY_SET:
         return Definition(kind, "default", None, None, text, {})
+    if kind == ENVIRONMENT:
+        errors, checked = environment_errors(text)
+        if errors or checked is None:  # the image's own file: a test holds it to the loader
+            raise ValueError(f"the shipped environment is refused: {errors}")
+        return Definition(kind, "default", None, None, text, checked)
     record = (
         states.to_record(states.load(text))
         if kind == STATE_TABLE

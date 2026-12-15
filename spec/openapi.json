@@ -22350,7 +22350,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           }
         }
@@ -22431,7 +22432,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           }
         }
@@ -22501,7 +22503,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           }
         }
@@ -22696,7 +22699,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           }
         },
@@ -22785,7 +22789,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           }
         }
@@ -25166,7 +25171,7 @@
       "Definition": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A definition of the registry (SY-DEC-040): the item state table or the decision policy, as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
+        "description": "A definition of the registry (SY-DEC-040): the item state table, the decision policy or the environment (toolchain, services, network and sandbox profile; never a credential), as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
         "required": [
           "kind",
           "scope",
@@ -25184,7 +25189,8 @@
             "type": "string",
             "enum": [
               "state-table",
-              "decision-policy"
+              "decision-policy",
+              "environment"
             ]
           },
           "scope": {
@@ -25310,7 +25316,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other. `environment` (docs/decisions/environments-per-job-class.md) is the environment the item's jobs run in, as admission resolved it (the project's latest version, else the workspace's, else the image's); absent for an item admitted before environments.",
         "additionalProperties": false,
         "required": [
           "state-table",
@@ -25335,7 +25341,8 @@
                 "enum": [
                   "state-table",
                   "decision-policy",
-                  "dependency-set"
+                  "dependency-set",
+                  "environment"
                 ]
               },
               "scope": {
@@ -25378,7 +25385,8 @@
                 "enum": [
                   "state-table",
                   "decision-policy",
-                  "dependency-set"
+                  "dependency-set",
+                  "environment"
                 ]
               },
               "scope": {
@@ -25421,7 +25429,52 @@
                 "enum": [
                   "state-table",
                   "decision-policy",
-                  "dependency-set"
+                  "dependency-set",
+                  "environment"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "workspace",
+                  "default"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          },
+          "environment": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "scope",
+              "project_id",
+              "version"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "state-table",
+                  "decision-policy",
+                  "dependency-set",
+                  "environment"
                 ]
               },
               "scope": {
