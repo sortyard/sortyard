@@ -364,11 +364,19 @@ PUSH = (
     "Commit your work. What you committed is pushed to the work branch when you end, and the "
     "repository's CI on the pull request is the evidence."
 )
+# A build never waits on a file in its own clone (sy-build-own-clone-not-dependency): a build
+# waited 2h+ on missing-dependency for the spec's own acceptance test, which it was to write.
+OWN_TESTS = (
+    "Acceptance test files named in the spec are written by the build: a file inside your "
+    "clone is never a missing dependency."
+)
 BUILD_STEPS = (
     "Work in four steps. 1. Build what the spec asks. 2. Test: "
     + LOCAL_TESTS
     + " 3. Write the item's acceptance test: "
     + ACCEPTANCE
+    + " "
+    + OWN_TESTS
     + " 4. "
     + PUSH
 )
@@ -500,9 +508,11 @@ def _named_steps(mode: str, checks: Sequence[str]) -> str:
     """The build's or the fix's four steps when the spec names its own user-flow check: step 3
     runs that check instead of writing an acceptance test (I123's step for any other spec)."""
     named = (
-        "the spec names it, and the repository already has it: "
+        "the spec names it: "
         + ", ".join(checks)
-        + ". Run it here against your change and make it pass; add no other test for it."
+        + ". When the repository does not have it yet, write it. "
+        + OWN_TESTS
+        + " Run it here against your change and make it pass; add no other test for it."
     )
     first = "Build what the spec asks." if mode == BUILD else "Fix what the findings ask."
     return (
@@ -1644,6 +1654,22 @@ def _ended(reason: str, route: str) -> Payload:
     return {"outcome": ENDED, "detail": {"reason": reason[:500], "route": route}}
 
 
+def _failed_reason(message: str) -> str:
+    """What a worker's failed result (`{"outcome":"failed","reason":...}`) says failed, so the
+    item's next build or fix is told (sy-build-own-clone-not-dependency: a need inside the
+    clone names the path to write); none for any other message."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return ""
+    if not isinstance(result, dict) or result.get("outcome") != "failed":
+        return ""
+    reason = result.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return ""
+    return ": " + reason.strip()[:300]
+
+
 def _parses(message: str) -> bool:
     try:
         json.loads(message)
@@ -2770,6 +2796,7 @@ class Launcher:
             why = (
                 f"the Job {name} ended {status.phase} (exit statuses {exits})"
                 f" with no result {state} can use ({size} bytes{said})"
+                + _failed_reason(status.message)
             )
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
