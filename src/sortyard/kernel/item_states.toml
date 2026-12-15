@@ -356,7 +356,7 @@ review = { blocking = ["security", "data-loss"] }
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", refused = "decision", repeat-finding = "decision" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", repeat-finding = "decision", refused = "decision" }
 
 [states.fixing]
 owner = "executor"

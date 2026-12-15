@@ -135,7 +135,6 @@ from sortyard.lane.jobs import (
     Uncollected,
     result_line,
 )
-from sortyard.redaction import masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -1331,9 +1330,7 @@ def brief(
                 "after the fix rounds; every one is yours to answer), and the findings each fix "
                 "round was sent:",
                 json.dumps(
-                    masked(
-                        {"raised-again": detail.get("findings"), "history": detail.get("history")}
-                    ),
+                    {"raised-again": detail.get("findings"), "history": detail.get("history")},
                     indent=2,
                     sort_keys=True,
                 ),
@@ -1693,6 +1690,7 @@ def repeat_finding(
     rounds: Sequence[Mapping[str, Any]],
     takes: object,
     bounded: Payload | None = None,
+    mask: Callable[[Any], Any] | None = None,
 ) -> Payload | None:
     """CASE 1 of sy-repeat-finding-redesign on the reply of a review of a fix's diff: a finding
     it raises (or notices) again whose key `REPEAT_ROUNDS` or more of the item's fix rounds
@@ -1701,7 +1699,9 @@ def repeat_finding(
     when the stay takes that outcome. None otherwise: fewer rounds, or a table without the
     route, behave as before. None too where rule fix-diff-review (`bounded`, what it made of the
     same reply) holds the item for a person for anything the redesign would not answer (R9): a
-    security or data-loss finding whose key is not one raised again, or a report cut to fit."""
+    security or data-loss finding whose key is not one raised again, or a report cut to fit.
+    `mask` is the runtime's one redaction (sortyard.redaction.masked, R7); without it the
+    findings go as their keys and kinds alone, their text withheld."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return None
     if not isinstance(takes, list) or REPEAT_FINDING not in takes:
@@ -1753,11 +1753,22 @@ def repeat_finding(
             "rule": REPEAT_FINDING,
             # By place in `findings`, never by key: a reviewer's key is served nowhere (R7).
             "repeated": [n for n, f in enumerate(found) if f["repeated"]],
-            "findings": masked(found),
-            "history": masked(history),
+            "findings": _redact(found, mask),
+            "history": _redact(history, mask),
             "reason": why,
         },
     }
+
+
+def _redact(value: Any, mask: Callable[[Any], Any] | None) -> Any:
+    """`value` (findings as data) through `mask`, or, with no mask, without any `text`."""
+    if mask is not None:
+        return mask(value)
+    if isinstance(value, list):
+        return [_redact(v, None) for v in value]
+    if isinstance(value, Mapping):
+        return {k: _redact(v, None) for k, v in value.items() if k != "text"}
+    return value
 
 
 def growth_accepted(
@@ -2197,6 +2208,7 @@ class Launcher:
         fix_rounds: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_growth: Callable[[str, str], list[dict[str, Any]]] | None = None,
         redesign: Callable[[str, str], dict[str, Any] | None] | None = None,
+        mask: Callable[[Any], Any] | None = None,
         resolved: ResolvedRun | None = None,
         used: CredentialUse | None = None,
         acted: WorkerActs | None = None,
@@ -2290,6 +2302,7 @@ class Launcher:
         self._fix_rounds = fix_rounds
         self._scope_growth = scope_growth
         self._redesign = redesign
+        self._mask = mask  # the one redaction (sortyard.redaction.masked): findings as data
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
@@ -3041,7 +3054,7 @@ class Launcher:
                 if found:  # only after a fix round: commits after an approval get a full verdict
                     rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
                     bounded = fix_diff_bounded(reply, found, takes)
-                    again = repeat_finding(reply, rounds, takes, bounded)
+                    again = repeat_finding(reply, rounds, takes, bounded, self._mask)
                     grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
         if reply is not None and reply["outcome"] == CAPACITY:

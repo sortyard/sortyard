@@ -597,6 +597,7 @@ def test_a_repeat_finding_never_drops_another_blocking_finding_or_a_cut_report()
     fix-diff-review's hold is kept); a report cut to fit is not redesigned from; every finding
     the review raised reaches the redesign, credential-shaped text masked (R7)."""
     from sortyard.lane.worker import fix_diff_bounded, repeat_finding
+    from sortyard.redaction import masked
 
     takes = ["approved", "findings", "repeat-finding", "unanswered-after-fix"]
     secret = "ghp_" + "a" * 36
@@ -611,10 +612,12 @@ def test_a_repeat_finding_never_drops_another_blocking_finding_or_a_cut_report()
     assert repeat_finding(cut, rounds, takes, fix_diff_bounded(cut, [old], takes)) is None
     minor = {"key": "m", "kind": "other", "text": "a nit"}
     alone = {"outcome": "findings", "detail": {"findings": [old, minor]}}
-    found = repeat_finding(alone, rounds, takes, fix_diff_bounded(alone, [old], takes))
+    found = repeat_finding(alone, rounds, takes, fix_diff_bounded(alone, [old], takes), masked)
     assert found is not None and found["detail"]["repeated"] == [0]
     assert [f["key"] for f in found["detail"]["findings"]] == ["k", "m"]
     assert secret not in json.dumps(found)
+    bare = repeat_finding(alone, rounds, takes, fix_diff_bounded(alone, [old], takes))
+    assert bare is not None and "leak" not in json.dumps(bare)  # no mask: no text
 
 
 def test_growth_the_scan_could_not_list_is_never_accepted() -> None:
