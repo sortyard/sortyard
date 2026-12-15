@@ -82,7 +82,7 @@ from itertools import pairwise
 from typing import Any, Protocol
 
 from sortyard.kernel import admission as admissions
-from sortyard.kernel import drain, trace_ids
+from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
@@ -115,7 +115,14 @@ from sortyard.kernel.preflight import (
     ProbeResult,
     capacity_wait,
 )
-from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
+from sortyard.lane.github import (
+    CHECKS_FAILED,
+    CONFLICTED,
+    MERGE_OWNER,
+    NO_RUN,
+    branch_of,
+    permissions_for,
+)
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
@@ -1908,8 +1915,13 @@ class Launcher:
         gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
         write_design: DesignWriter | None = None,
+        pinned_table: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # The state table record the item pinned at admission (tenant, item), or None for an
+        # item with no pin: where a refused review's route is read before it is given (R9).
+        # None: no pin is read, so a refusal ends as a failed review does.
+        self._pinned_table = pinned_table
         # Writes the spec of record the spec stage produced as the item's next input version
         # (tenant, item, spec), and gives that version. None: no spec stage runs here (a spec
         # Job's result then ends its stay as needs-spec: a person writes the spec).
@@ -2634,9 +2646,16 @@ class Launcher:
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
         if reply["outcome"] == REFUSED:
-            # A refused review, as data (no verdict, no findings): it is given marked as from a
-            # Job that has ended, so the workflow checks the item's pinned table itself, and a
-            # reviewing state that names no refused ends the stay by its failure route.
+            # A refused review, as data (no verdict, no findings): given only when the item's
+            # pinned table routes it, from this state, to a state that is not the merge
+            # adapter's (a pin made before adoption checked that included). Anything else, an
+            # item with no pin or a pin that cannot be read too, ends as a failed review does.
+            if not self._refusal_routed(tenant, item, state):
+                return _ended(
+                    f"the Job {name} ended with a refused review, which {state} of the item's"
+                    " pinned table does not take to a state other than merging",
+                    "failure",
+                )
             return reply
         if MODES.get(state) == SPEC and reply["outcome"] == SPECIFIED:
             return self._spec_of_record(stay, name, reply)  # checked and written, or stale: none
@@ -2657,6 +2676,22 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _refusal_routed(self, tenant: str, item: str, state: str) -> bool:
+        """Whether the item's pinned table takes a refusal in `state` to a state that cannot
+        merge: one that is neither the merge adapter's nor a merged state (R9: a refusal never
+        reads as an approval). False when no pin is read, or the pin names no such route."""
+        if self._pinned_table is None:
+            return False
+        try:
+            record = self._pinned_table(tenant, item)
+            table = states.from_record(record) if isinstance(record, Mapping) else None
+        except Exception:  # an unreadable pin routes nothing: the failure route
+            return False
+        here = None if table is None else table.states.get(state)
+        target = None if here is None else here.next.get(REFUSED)
+        to = None if table is None or target is None else table.states.get(target)
+        return to is not None and to.owner != MERGE_OWNER and to.lifecycle != "merged"
 
     def _audit(
         self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus
