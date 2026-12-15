@@ -41,8 +41,10 @@ optional credentials.
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
   OTEL_EXPORTER_OTLP_ENDPOINT                 an OTLP/HTTP collector (SigNoz): each item's
                                               trace goes to <it>/v1/traces (sortyard.telemetry;
-                                              chart observability.otlpEndpoint). Unset: none
+                                              chart observability.otlpEndpoint), its metrics
+                                              to <it>/v1/metrics. Unset: none
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT          the traces URL in full, instead
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT         the metrics URL in full, instead
   OTEL_EXPORTER_OTLP_HEADERS                  headers sent with each export (k=v,k=v)
   SORTYARD_OTLP_PROXY                         an HTTP proxy the exports alone go through (chart
                                               observability.otlpProxy)
