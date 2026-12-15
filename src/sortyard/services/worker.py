@@ -38,7 +38,7 @@ GitHub token:
   (reading the workspace as data, with no token), and pushes from the bare clone, whose
   configuration the agent never touched. A head with no commit beyond where the agent started
   is `no-change`, except for a build that continued earlier work: that work is its build, and
-  it is `built` at the head it started from. Otherwise the branch `sortyard/<item id>` is
+  it is `built` at the head it started from. Otherwise the brief's branch (`sortyard/<item id>-a<admission>`) is
   pushed with a lease on the head `clone` saw (nothing that moved since is replaced), the
   remote is read back, and the result is `built` or `fixed` only when the remote branch is at
   that head. A build or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has

@@ -86,7 +86,7 @@ served but write a lane document store the kernel does not read: lanes come from
 | `workflow` kind `dependency-set` | [0023](../../../charts/sortyard/migrations/0023_dependency_sets.sql#L11) | earlier support: 0023 widened the store's kind check so a lane's defaults, repositories, secrets, services and check-limit could be adopted as a definition. Today no row of this kind is written or read: adoption returns 422 ([`adopt_definition_version`](../../../src/sortyard/api/definitions.py#L118), [`LANE_FILE_ONLY`](../../../src/sortyard/definitions.py#L62)) and [`resolve`](../../../src/sortyard/definitions.py#L491) returns the default. The lane file is the only source |
 
 The workspace itself is not stored: `/work`, the state volume and scratch are `emptyDir`
-volumes that go with the pod. What survives a Job is the pushed branch `sortyard/<item>`, the
+volumes that go with the pod. What survives a Job is the pushed branch `sortyard/<item>-a<admission>`, the
 stay's recorded detail (findings, history), and the kept log.
 
 ### The pod's environment, as `manifest` builds it
