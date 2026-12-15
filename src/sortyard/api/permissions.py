@@ -179,6 +179,7 @@ _OPERATIONS = [
     # Console views (owner intent I96): the workspace's stored views and the built-in ones.
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
+    _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
     # The definition registry (SY-DEC-040): the item state table and the decision policy of
     # the workspace or a project. Read by viewers; checked and adopted by operators; the
     # image's default has no write.

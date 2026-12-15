@@ -1,6 +1,7 @@
 """The field-check rule for console views, as one shared check (sy-console-view-delivery's review).
 
-Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json:
+Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json
+(read from the packaged bundle, console/schemas.json, so the API runs it with no checkout):
 one the schema declares directly or through any part of an "allOf". The check walks every message
 of the view's a2ui list that carries components (createSurface and updateComponents), not only
 the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
@@ -10,22 +11,20 @@ Chart's x and y of each point). Every view test uses this one walker, so no two 
 
 from __future__ import annotations
 
-import functools
-import json
 import pathlib
 from collections.abc import Iterator
 from typing import Any
 
-from sortyard.console.views import SPEC
+from sortyard.console import views
 
 VIEWS_DIR = pathlib.Path(__file__).with_name("views")
 
 
-@functools.cache
 def _document(name: str) -> dict[str, Any]:
     """A spec document by its file name under spec/ (openapi.json or a *.schema.json it
-    references), read when first needed (a checkout's: the check is run by its tests)."""
-    out: dict[str, Any] = json.loads((SPEC / name).read_text())
+    references), from the packaged bundle (``views.bundle()``'s responses): the API runs this
+    check on every saved view, in an image with no spec/ directory."""
+    out: dict[str, Any] = views.bundle()["responses"][name]
     return out
 
 

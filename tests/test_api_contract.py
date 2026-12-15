@@ -23,6 +23,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard.api import permissions
+from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
@@ -323,6 +324,8 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    # The workspace's own board: a fork of the built-in one, its spec as shipped.
+    "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
     "adoptDefinitionVersion": {
         "text": states.shipped_text().replace('limit = "10m"', 'limit = "30m"', 1),
         "project_id": "proj-a",
@@ -479,6 +482,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listCredentials", "viewer", 200),
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
+    ("saveView", "operator", 201),
     ("getDefaultDefinition", "viewer", 200),
     ("checkDefinition", "operator", 200),
     ("adoptDefinitionVersion", "operator", 201),

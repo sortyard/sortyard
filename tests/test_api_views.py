@@ -412,6 +412,213 @@ def test_views_are_read_by_admin_operator_and_viewer_only(api: Api) -> None:
         assert api.ws("GET", "/views/board", role).status == 403, role
 
 
+# --- saveView (sy-user-views; SY-DEC-023: the API checks a view before storing it) ---------
+
+
+def board_spec(*keys: str) -> dict[str, Any]:
+    """A view that binds listItems and shows a Table of its items' fields (or `keys`)."""
+    return {
+        "route": "/projects/{project_id}/my-board",
+        "a2ui": [
+            {"version": "1.0", "createSurface": {"surfaceId": "board", "catalogId": CATALOG}},
+            {
+                "version": "1.0",
+                "updateComponents": {
+                    "surfaceId": "board",
+                    "components": [
+                        {"id": "root", "component": "Column", "children": ["items"]},
+                        {
+                            "id": "items",
+                            "component": "Table",
+                            "rows": {"@path": "/items/items"},
+                            "columns": [
+                                {"key": k, "header": k, "kind": "text"}
+                                for k in (keys or ("title", "state"))
+                            ],
+                        },
+                    ],
+                },
+            },
+        ],
+        "bindings": [
+            {"path": "/items", "operation": "listItems", "params": {"project_id": "{project_id}"}}
+        ],
+    }
+
+
+@pytest.fixture(scope="module")
+def save_api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def stored_versions(api: Api, view_id: str) -> list[int]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT version FROM sortyard.console_view_version"
+            " WHERE workspace_id = %s AND view_id = %s ORDER BY version",
+            [WS, view_id],
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def view_audits(api: Api, view_id: str) -> list[dict[str, Any]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+            " AND doc -> 'object' ->> 'kind' = 'console_view' AND doc -> 'object' ->> 'id' = %s"
+            " ORDER BY doc ->> 'ts'",
+            [WS, view_id],
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def view_events(api: Api, view_id: str) -> int:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.event"
+            " WHERE object_kind = 'console_view' AND object_id = %s",
+            [view_id],
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+@requires_postgres
+def test_save_case_1_a_new_view_is_stored_at_version_1(save_api: Api) -> None:
+    doc = board_spec()
+    assert view_fields.unbound_values(doc) == [] and views.errors(doc) == []
+    r = save_api.ws("PUT", "/views/my-board", "operator", {"title": "My board", "spec": doc})
+    assert r.status == 201, r.body
+    assert (r.body["id"], r.body["version"], r.body["builtin"]) == ("my-board", 1, False)
+    assert "forked_from" not in r.body
+    got = save_api.ws("GET", "/views/my-board", "viewer")
+    assert got.status == 200, got.body
+    assert (got.body["builtin"], got.body["version"]) == (False, 1)
+    assert (got.body["title"], got.body["spec"]) == ("My board", doc)
+    assert got.body["route"] == doc["route"]
+    assert stored_versions(save_api, "my-board") == [1]
+
+
+@requires_postgres
+def test_save_case_2_a_save_carries_the_version_it_read_else_409(save_api: Api) -> None:
+    doc = board_spec()
+    first = save_api.ws("PUT", "/views/case-2", "operator", {"title": "Two", "spec": doc})
+    assert first.status == 201, first.body
+    again = save_api.ws(
+        "PUT", "/views/case-2", "admin", {"title": "Two again", "spec": doc, "version": 1}
+    )
+    assert again.status == 200, again.body
+    assert again.body["version"] == 2 and again.body["title"] == "Two again"
+    stale = save_api.ws(
+        "PUT", "/views/case-2", "operator", {"title": "Stale", "spec": doc, "version": 1}
+    )
+    assert stale.status == 409, stale.body
+    # A save that carries no version over a stored view is the same stale write.
+    blind = save_api.ws("PUT", "/views/case-2", "operator", {"title": "Blind", "spec": doc})
+    assert blind.status == 409, blind.body
+    got = save_api.ws("GET", "/views/case-2", "viewer")
+    assert (got.body["version"], got.body["title"]) == (2, "Two again")
+    assert stored_versions(save_api, "case-2") == [1, 2]
+    assert len(view_audits(save_api, "case-2")) == 2
+
+
+@requires_postgres
+def test_save_case_3_a_column_not_a_field_of_the_response_is_refused(save_api: Api) -> None:
+    doc = board_spec("title", "colour")
+    expected = view_fields.unbound_values(doc)
+    assert expected and views.errors(doc) == []
+    r = save_api.ws("PUT", "/views/case-3", "operator", {"title": "Three", "spec": doc})
+    assert r.status == 422, r.body
+    for reason in expected:
+        assert reason in r.body["detail"], (reason, r.body)
+    assert any(reason in got for reason in expected for got in r.body["reasons"])
+    # It names the component, the path and the operation.
+    assert "items/columns/1/key" in r.body["detail"]
+    assert "/items/items/0/colour" in r.body["detail"]
+    assert "listItems" in r.body["detail"]
+    assert save_api.ws("GET", "/views/case-3", "viewer").status == 404
+    assert stored_versions(save_api, "case-3") == []
+    assert view_audits(save_api, "case-3") == []
+
+
+@requires_postgres
+def test_save_case_4_the_view_rules_refuse_with_their_reasons(save_api: Api) -> None:
+    outside = board_spec()
+    outside["a2ui"][1]["updateComponents"]["components"].append(
+        {"id": "x", "component": "Marquee", "text": "hello"}
+    )
+    hidden = board_spec()
+    hidden_op = next(
+        op
+        for op, o in permissions.OPERATIONS.items()
+        if o.method == "GET" and "viewer" not in o.roles
+    )
+    hidden["bindings"].append({"path": "/hidden", "operation": hidden_op})
+    for name, doc in (("case-4a", outside), ("case-4b", hidden)):
+        expected = views.errors(doc)
+        assert expected, name
+        r = save_api.ws("PUT", f"/views/{name}", "operator", {"title": "Four", "spec": doc})
+        assert r.status == 422, (name, r.body)
+        assert r.body["reasons"] == expected, name
+        for reason in expected:
+            assert reason in r.body["detail"]
+        assert stored_versions(save_api, name) == []
+        assert view_audits(save_api, name) == []
+
+
+@requires_postgres
+def test_save_case_5_a_save_under_a_builtin_id_forks_it(save_api: Api) -> None:
+    assert "board" in views.builtin_views()
+    doc = board_spec()
+    r = save_api.ws("PUT", "/views/board", "operator", {"title": "Our board", "spec": doc})
+    assert r.status == 201, r.body
+    assert r.body["forked_from"] == "board" and r.body["version"] == 1
+    listed = save_api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    boards = [v for v in listed.body["items"] if v["id"] == "board"]
+    assert len(boards) == 1
+    assert (boards[0]["builtin"], boards[0]["title"], boards[0]["spec"]) == (
+        False,
+        "Our board",
+        doc,
+    )
+    got = save_api.ws("GET", "/views/board", "viewer")
+    assert (got.body["builtin"], got.body["version"], got.body["spec"]) == (False, 1, doc)
+    # A later version replaces the stored view, not a built-in: no fork to name.
+    later = save_api.ws(
+        "PUT", "/views/board", "operator", {"title": "Our board", "spec": doc, "version": 1}
+    )
+    assert later.status == 200, later.body
+    assert "forked_from" not in later.body
+
+
+@requires_postgres
+def test_save_case_6_a_viewer_is_refused_and_each_save_is_audited_once(save_api: Api) -> None:
+    doc = board_spec()
+    for role in ("viewer", "filer", "conductor"):
+        r = save_api.ws("PUT", "/views/case-6", role, {"title": "Six", "spec": doc})
+        assert r.status == 403, (role, r.body)
+    assert stored_versions(save_api, "case-6") == []
+    first = save_api.ws("PUT", "/views/case-6", "operator", {"title": "Six", "spec": doc})
+    assert first.status == 201, first.body
+    second = save_api.ws(
+        "PUT", "/views/case-6", "admin", {"title": "Six", "spec": doc, "version": 1}
+    )
+    assert second.status == 200, second.body
+    refused = save_api.ws(
+        "PUT", "/views/case-6", "admin", {"title": "Six", "spec": doc, "version": 1}
+    )
+    assert refused.status == 409
+    audits = view_audits(save_api, "case-6")
+    assert len(audits) == 2
+    assert [a["action"] for a in audits] == ["create", "update"]
+    assert audits[0]["actor"] == first.body["created_by"]
+    assert all(a["actor"].get("id") for a in audits)
+    assert audits[1]["after"]["version"] == 2
+    assert view_events(save_api, "case-6") == 2
+    assert stored_versions(save_api, "case-6") == [1, 2]
+
+
 # --- the Pickup Preview view (sy-console-view-pickup; owner intent I96) ----------------------
 #
 # A built-in view that holds no data: the console fills it from getPickupPreview. These cases
