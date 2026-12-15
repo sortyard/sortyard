@@ -322,21 +322,7 @@ def build(
                 conn, tenant, item, design, based_on, {"stage": "designing"}, "the item's design"
             )
 
-    def pinned_table(tenant: str, item: str) -> Any:
-        """The state table record the item pinned at admission (SY-DEC-040), or None for an
-        item admitted before items pinned one (a database not yet migrated to pins holds none)."""
-        with connect() as conn:
-            if not pins_ready(conn):
-                return None
-            row = conn.execute(
-                "SELECT table_record FROM sortyard.item_pin"
-                " WHERE workspace_id = %s AND item_id = %s",
-                (tenant, item),
-            ).fetchone()
-        return row[0] if row is not None else None
-
     launcher = Launcher(
-        pinned_table=pinned_table,
         choose=choose,
         jobs=jobs,
         lookup=work,

@@ -51,7 +51,6 @@ from sortyard.lane.worker import (
     MODES,
     REVIEWER_OWNER,
     SPEC_OWNER,
-    merge_reachable,
 )
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -399,16 +398,6 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
                     f"state {name!r}: only approved leads to the merge adapter; next "
                     f"{outcome!r} = {target!r} would merge a head no review approved"
                 )
-        # A refusal may not reach merging by any path either (checking-after-fix and a green
-        # check, say) before a fresh review gives a verdict: the rule the lane holds every pin
-        # to before it gives a refusal (`sortyard.lane.worker.merge_reachable`).
-        candidate = states.from_record(record) if record is not None else None
-        refused = nexts.get("refused")
-        if candidate and isinstance(refused, str) and merge_reachable(candidate, name, refused):
-            errors.append(
-                f"state {name!r}: next 'refused' = {refused!r} can reach merging before a fresh "
-                "review approves; a refusal would merge a head no review approved"
-            )
     return errors, (record if not errors else None)
 
 

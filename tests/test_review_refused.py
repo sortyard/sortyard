@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from sortyard import definitions
+from sortyard.kernel import policy as policies
 from sortyard.kernel.states import shipped
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
@@ -38,9 +39,17 @@ async def _run(
     refusals: int,
     check: Callable[[World, list[str]], None],
     adopted: str | None = None,
+    policy: str = "",
 ) -> None:
     actions = {"build": "commit:feature.txt", "review": f"review-refuse:{refusals}:{WHY}"}
     async with world(tmp_path, adopted=adopted, actions=actions) as w:
+        if policy:  # adopted before the item, which pins it: the shipped rules after these
+            shipped_policy = policies.shipped_text()
+            at = shipped_policy.index("\n[[rules]]") + 1
+            text = shipped_policy[:at] + policy.lstrip() + "\n" + shipped_policy[at:]
+            body = {"text": text, "reason": "a policy that answers a refusal itself"}
+            reply = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
+            assert reply.status == 201, reply.body
         admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
         assert admitted.status == 201, admitted.body
         service = Service(w)
@@ -248,60 +257,72 @@ def test_no_review_outcome_but_approved_may_lead_to_the_merge_adapter(outcome: s
     assert record is not None, errors
 
 
+# An automatic answer, for a refusal, that sends the item to its checks and on to merge: the
+# waive route through checking-after-fix. Only a refused outcome could ever match it.
+WAIVE_REFUSALS = """
+[[rules]]
+state = "reviewing"
+cause = "outcome"
+outcome = "refused"
+answer = "waive"
+reverse = "Send the item a decision request with a different answer."
+"""
+
+
 @requires_postgres
-@pytest.mark.parametrize("route", ["merging", "checking-after-fix"])
-def test_a_pin_made_before_the_merge_route_check_never_merges_a_refusal(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+@pytest.mark.parametrize("outcomes", ["sent", "none"])
+def test_an_old_pin_takes_a_refusal_as_a_failed_review_whatever_its_routes_and_policy(
+    tmp_path: pathlib.Path, outcomes: str
 ) -> None:
-    """CASE 6 (R9) on an item pinned before adoption refused merge routes out of a review: its
-    pinned reviewing state sends `refused` to merging, or to checking-after-fix, whose green
-    check leads to merging; and its merging state has no `unreviewed` route back, so the merge
-    adapter would take the refused head as reviewed. The lane checks, over the whole pinned
-    table, that the refusal's route cannot reach merging before a fresh review: one that can
-    ends the stay as a failed review does, so the refusal never reaches the merge adapter."""
+    """CASE 6 and 7 (R9) on an item pinned to a table from before this change: its reviewing
+    state declares no `refused`, its decision waives to checking-after-fix, its merging state
+    has no `unreviewed` route back (so the merge adapter would take a green head as reviewed),
+    and the decision policy answers a refusal `waive`. The stay is sent its outcomes (the table
+    names `unanswered-after-fix`) or none at all. Either way the refusal ends the stay as
+    owner-failed, as before this change: no `refused` outcome, so the policy's answer for one
+    is never applied and the item never reaches checking-after-fix or merging."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
-    older = text.replace(', refused = "decision" }', f', refused = "{route}" }}')
+    older = text.replace(', refused = "decision" }', " }").replace("\nrefused = [", "\n# [")
     older = older.replace(', unreviewed = "reviewing" }', " }")
-    assert older.count(f'refused = "{route}"') == 1 and 'unreviewed = "reviewing"' not in older
-    assert definitions.check(definitions.STATE_TABLE, older)[1] is None  # refused today
-    # Adopted and pinned as a release before the check did: no state is the merge adapter's,
-    # and no route is followed further than its first state.
-    monkeypatch.setattr(definitions, "MERGE_OWNER", "no-such-owner")
-    monkeypatch.setattr(definitions, "merge_reachable", lambda *_: False)
-    assert definitions.check(definitions.STATE_TABLE, older)[1] is not None
+    if outcomes == "none":
+        older = older.replace(' unanswered-after-fix = "decision",', "", 1)
+    assert 'refused = "' not in older and 'unreviewed = "reviewing"' not in older
+    assert 'waive = "checking-after-fix"' in older
 
     def check(w: World, path: list[str]) -> None:
-        with w.connect() as conn:
-            row = conn.execute(
-                "SELECT table_record FROM sortyard.item_pin WHERE item_id = 'ITEM-1'"
-            ).fetchone()
-        assert row is not None
-        pinned = row[0]
-        assert shipped().states["reviewing"].next["refused"] == "decision"
-        assert "refused" in json.dumps(pinned) and '"unreviewed"' not in json.dumps(pinned)
-        assert "merging" not in path and path[-1] != "merged", path
-        assert path.index("checking") < path.index("reviewing"), path  # its check was green
+        assert "merging" not in path and "checking-after-fix" not in path, path
+        assert path[-1] != "merged", path
         moves = _moves(w)
         assert not [m for m in moves if m.get("outcome") == "refused"], moves
-        assert not [m for m in moves if m.get("to") == "merging"], moves
+        assert "waive" not in json.dumps([m for m in moves if m.get("from") == "decision"])
         (left,) = [m for m in moves if m.get("from") == "reviewing"][:1]
         assert left["to"] == "decision" and left.get("cause") == "owner-failed", left
+        assert all(q.get("outcome") != "refused" for q in _questions(w))
         _no_finding_recorded(w)
 
-    asyncio.run(_run(tmp_path, 5, check, adopted=older))
+    asyncio.run(_run(tmp_path, 5, check, adopted=older, policy=WAIVE_REFUSALS))
 
 
-@pytest.mark.parametrize("route", ["checking-after-fix", "fixing", "waiting-after-fix"])
-def test_a_table_whose_refused_route_can_reach_merging_by_any_path_is_not_adopted(
-    route: str,
+@requires_postgres
+def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
+    tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 6 (R9): adoption holds a table to the lane's rule. A refusal whose route reaches
-    merging by any path (a green check after a fix, a fix and its check, a wait that returns to
-    them) before a fresh review is refused; the shipped route, the decision whose own answers
-    resume the review or ask a person, is adopted."""
+    """CASE 4 on a pin adopted with this change, with a policy rule for a refusal: the
+    reviewing state declares `refused = "decision"`, so the refusal is given as `refused` and
+    routed as declared, and the policy's answer is the decision's. The shipped merging state
+    sends the head no review approved back to a review (`unreviewed`), which approves."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
-    assert definitions.check(definitions.STATE_TABLE, text)[1] is not None
-    other = text.replace(', refused = "decision" }', f', refused = "{route}" }}')
-    assert other.count(f'refused = "{route}"') == 1
-    errors, record = definitions.check(definitions.STATE_TABLE, other)
-    assert record is None and any("'refused'" in e and "merging" in e for e in errors), errors
+    assert 'refused = "decision" }' in text and 'unreviewed = "reviewing" }' in text
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        (refused,) = [m for m in _moves(w) if m.get("outcome") == "refused"]
+        assert refused["to"] == "decision" and refused.get("cause") != "owner-failed", refused
+        (answered,) = [m for m in _moves(w) if m.get("from") == "decision"]
+        assert answered["to"] == "checking-after-fix" and "waive" in json.dumps(answered), _moves(w)
+        # The merge adapter takes the green head no review approved back to a review first.
+        at = path.index("checking-after-fix")
+        assert path[at:] == ["checking-after-fix", "merging", "reviewing", "merging", "merged"]
+        _no_finding_recorded(w)
+
+    asyncio.run(_run(tmp_path, 1, check, adopted=text, policy=WAIVE_REFUSALS))

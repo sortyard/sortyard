@@ -342,6 +342,8 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+# A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
+REFUSED = "refused"
 FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail carries
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
@@ -731,6 +733,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # A review whose table names unanswered-after-fix is told so (rule fix-diff-review): only
         # a table that names it sends it, so an item on an older table replays unchanged.
         offers = offers or UNANSWERED_AFTER_FIX in state.next
+        # A review whose table declares refused (sy-review-refusal-outcome) is told so: the lane
+        # gives a refusal only to a stay sent it, so an item on an older table replays unchanged.
+        offers = offers or REFUSED in state.next
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
