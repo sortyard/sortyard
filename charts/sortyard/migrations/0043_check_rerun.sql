@@ -1,4 +1,4 @@
--- 0042 — the cancelled check runs the CI adapter asked GitHub to re-run (sy-hiccups-cancelled-rerun,
+-- 0043 — the cancelled check runs the CI adapter asked GitHub to re-run (sy-hiccups-cancelled-rerun,
 -- owner intent I128 and its addendum).
 --
 -- A cancelled run is not a result of the change: the CI adapter re-runs it rather than read it as

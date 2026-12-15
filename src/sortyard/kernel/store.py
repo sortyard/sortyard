@@ -244,7 +244,7 @@ _RERUNS_READY = False
 
 
 def reruns_ready(conn: Conn) -> bool:
-    """Whether the database keeps the re-run ledger (migration 0042); once seen, kept."""
+    """Whether the database keeps the re-run ledger (migration 0043); once seen, kept."""
     global _RERUNS_READY
     if not _RERUNS_READY:
         row = conn.execute("SELECT to_regclass('sortyard.check_rerun') IS NOT NULL").fetchone()
@@ -254,9 +254,9 @@ def reruns_ready(conn: Conn) -> bool:
 
 class StoredReruns:
     """The CI adapter's re-run ledger (`sortyard.lane.github.Reruns`) in sortyard.check_rerun
-    (migration 0042): it holds across looks at once, stays and kernel restarts. A claim is one
+    (migration 0043): it holds across looks at once, stays and kernel restarts. A claim is one
     transaction under the head's advisory lock, so two looks at once never both claim a run, nor
-    claim past the head's limit. Before 0042 nothing is claimed (`unkept`): nothing is re-run."""
+    claim past the head's limit. Before 0043 nothing is claimed (`unkept`): nothing is re-run."""
 
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
