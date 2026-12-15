@@ -56,7 +56,7 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     fake.protect(repo, "main", ["test"], strict=True)
     token = port.token(REPO, ALL)
     assert port.find_pull(token, REPO, "sortyard/ITEM-1") is None
-    head = fake.push(repo, "sortyard/ITEM-1")
+    head = fake.push(repo, "sortyard/ITEM-1", files={"app.py": "one", "bin/run": ("go", "100755")})
     opened = port.open_pull(token, REPO, branch="sortyard/ITEM-1", base="main", title="ITEM-1")
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
@@ -111,6 +111,19 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     assert port.on_branch(token, REPO, "sortyard/ITEM-1", head)
     assert refused(lambda: port.parents(token, REPO, "0" * 40)) == 404
     assert refused(lambda: port.on_branch(token, REPO, "main", "0" * 40)) == 404
+    # The trees the reviewed-head check compares: the merge base, a root tree, its entries
+    # with their modes, a blob's content.
+    assert port.merge_base(token, REPO, head, base) == repo.commits[head][0]
+    root = port.tree_of(token, REPO, updated.head)
+    entries = port.tree(token, REPO, root)
+    assert entries is not None and entries.keys() == {"app.py", "bin"}
+    assert (entries["app.py"].mode, entries["app.py"].sha) == repo.trees[updated.head]["app.py"]
+    inside = port.tree(token, REPO, entries["bin"].sha)
+    assert entries["bin"].kind == "tree" and inside is not None
+    assert (inside["run"].mode, inside["run"].sha) == repo.trees[updated.head]["bin/run"]
+    assert inside["run"].mode == "100755" and port.blob(token, REPO, inside["run"].sha) == b"go"
+    assert refused(lambda: port.tree(token, REPO, "0" * 40)) == 404
+    assert refused(lambda: port.blob(token, REPO, "0" * 40)) == 404
     fake.check(repo, updated.head, "test")
     merge_sha = port.merge(token, REPO, opened.number, updated.head, "squash")
     assert repo.refs["refs/heads/main"] == merge_sha
