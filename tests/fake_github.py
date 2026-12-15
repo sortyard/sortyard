@@ -288,6 +288,8 @@ class FakePull:
     merges: int = 0  # merge calls GitHub carried out
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
+    # When it was opened (GitHub's created_at, whole seconds): now, unless a test says earlier.
+    created: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
 
 @dataclass
@@ -1450,7 +1452,7 @@ class FakeGitHub:
                 **side,
             },
             "merge_commit_sha": pull.merge_sha,
-            "created_at": WHEN,
+            "created_at": pull.created,
             "updated_at": WHEN,
             "closed_at": None if pull.open else WHEN,
             "merged_at": WHEN if pull.merged else None,

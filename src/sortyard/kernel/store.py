@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -210,6 +211,8 @@ class ItemSpec:
     spec: Mapping[str, Any]
     #: The repositories and paths it may change of now (plan item X1), never None.
     scope: Mapping[str, Any] = field(default_factory=dict)
+    #: When it was admitted (item_spec.admitted_at); None: not known.
+    admitted: datetime | None = None
 
 
 class Hold:
@@ -317,7 +320,7 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}"
+                f" {scope_of('s', scope_ready(conn))}, s.admitted_at"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -327,7 +330,9 @@ class Items:
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
         scope = scopes.of(row[6], row[2])
-        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope)
+        return ItemSpec(
+            tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope, row[7]
+        )
 
     def open_stays(self) -> list[dict[str, Any]]:
         """Every open stay, oldest item first, shaped as the owner's call was: tenant, item,

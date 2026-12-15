@@ -16,6 +16,9 @@ Three things happen here that no single adapter owns:
   before the outcome is sent. Finding it first, and looking again when GitHub refuses the
   create, keeps that to one pull request however often it runs. One found closed unmerged in
   checking or merging is opened again in that pass, once; closed again or refused, a finding.
+  The branch is the item's for its admission (`PushAdapter.branch`), never one an earlier
+  admission's pull request (merged, closed or open) is on; and a checking or merging look that
+  finds no pull request for it opens one, or ends the stay naming the missing pull request.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
   stopped between closing the gap item and telling the item) still returns to planning (to
@@ -122,6 +125,7 @@ from sortyard.lane.github import (
     MergeAdapter,
     Observation,
     Outage,
+    PushAdapter,
     RepositoryProbe,
     Target,
     base_green,
@@ -167,26 +171,20 @@ def _ended_job(reply: Payload | None) -> Payload | None:
     return None if reply is None else {**reply, JOB_ENDED: True}
 
 
-def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
-    """Open the item's pull request unless its branch has one that is open or merged."""
+def pull_body(spec: ItemSpec) -> str:
+    """The body of the item's pull request: it names the item."""
+    return f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
+
+
+def ensure_pull(port: GitHub, spec: ItemSpec, push: PushAdapter | None = None) -> None:
+    """Open the item's pull request unless its branch (for this admission: `PushAdapter.branch`)
+    has one that is open or merged."""
+    push = push or PushAdapter(port)
     token = port.token(spec.repository, {"pull_requests": "write", "contents": "read"})
-    branch = branch_of(spec.item)
-
-    def there() -> bool:
-        found = port.find_pull(token, spec.repository, branch)
-        return found is not None and (found.open or found.merged)
-
-    if there():
-        return
-    body = f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
-    try:
-        port.open_pull(
-            token, spec.repository, branch=branch, base=spec.base, title=spec.title, body=body
-        )
-    except GitHubError as error:
-        # Refused because another pass opened it a moment ago: then it is there now.
-        if error.status != 422 or not there():
-            raise
+    branch = push.branch(spec.repository, spec.item, spec.admitted, token)
+    push.ensure(
+        spec.repository, branch, base=spec.base, title=spec.title, body=pull_body(spec), token=token
+    )
 
 
 @dataclass(frozen=True)
@@ -285,6 +283,7 @@ def build(
     the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
     project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
+    push = PushAdapter(github)  # the item's branch for its admission, and its pull request
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
     # Held around every worker Job's create (the launcher's and the planner's probes): refused
@@ -303,15 +302,20 @@ def build(
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         found = None if filed is None else filed(tenant, item)
-        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found)
+
+        def branch() -> str:  # read only for a brief: the branch for this admission
+            return push.branch(spec.repository, item, spec.admitted)
+
+        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
+        branch = push.branch(spec.repository, item, spec.admitted)
         return Target(
-            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
+            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver, branch
         )
 
     def write_spec(tenant: str, item: str, spec: Mapping[str, Any]) -> int | None:
@@ -446,16 +450,21 @@ def build(
                 raise ValueError(
                     f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
                 )
-            ensure_pull(github, spec)
+            ensure_pull(github, spec, push)
         return reply
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
-        if not (now := adapter.observe(stay)).detail.get("closed"):
+        tenant, item = str(stay["tenant"]), str(stay["item"])
+        spec = items.spec(tenant, item)
+        # A pushed head with no pull request is never left waiting: one is opened, or the stay
+        # ends naming the missing pull request (sy-branch-reuse-after-merge).
+        now = push.look(adapter, stay, target(tenant, item), title=spec.title, body=pull_body(spec))
+        if not now.detail.get("closed"):
             return now.reply()
         why = "pull request closed unmerged again"  # opened again once only: no third one
         try:
             if now.detail["closed"] < 2:  # closed unmerged: opened again for the next pass
-                ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
+                ensure_pull(github, spec, push)
                 return None
         except GitHubError as error:  # 422: GitHub will not open one (its branch is gone, say)
             if error.status != 422:
@@ -511,7 +520,8 @@ def build(
         head = (stay.get("detail") or {}).get("head")
         if not isinstance(head, str) or (checked := items.last_green_check(tenant, item)) is None:
             return None
-        return observe_external_merge(github, target(tenant, item), branch_of(item), head, checked)
+        to = target(tenant, item)
+        return observe_external_merge(github, to, to.branch_of(item), head, checked)
 
     looks: dict[str, Look] = {
         # No slot is granted while drained: queued items keep their places (their usual order).
@@ -663,13 +673,15 @@ def build(
                 ledger.escalate(transition, {**wait, "lane": lane}, f"{lane}@{end}")
             return None
         try:
-            spec, branch = items.spec(tenant, item), branch_of(item)
+            spec = items.spec(tenant, item)
         except LookupError:  # not admitted with a spec: no branch, no Job
             return ledger.record(transition)
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
+        branch = branch_of(item)  # recorded as the name when GitHub cannot be read
         try:
             token = github.token(spec.repository, {"pull_requests": "read"})
+            branch = push.branch(spec.repository, item, spec.admitted, token)
             found = github.find_pull(token, spec.repository, branch)
             pull: Any = found.number if found is not None and found.open else None
         except GitHubError as error:  # the item ends all the same; the record says why not

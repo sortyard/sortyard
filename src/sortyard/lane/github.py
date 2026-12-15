@@ -36,7 +36,9 @@ nothing and the stay stays open. `observe` is the same look for a poller: it ret
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
 dispatch: nothing is remembered between calls (what must be, the merge adapter saves on the
 stay), and the pull request of an item is found each
-time by its branch name, `sortyard/<item id>`.
+time by its branch name: `sortyard/<item id>`, or, when a pull request of an earlier admission
+is on that one, the next of `sortyard/<item id>+2`, `+3`, ... that has none (`PushAdapter`,
+which also opens the pull request of a pushed head: sy-branch-reuse-after-merge).
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
 `GitHubError` carries only the status, the method, the path and GitHub's own message.
@@ -70,6 +72,7 @@ from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,
+    ENDED,
     HEAD,
     LIMIT_STATUS,
     OUTPUT_UNAVAILABLE,
@@ -200,6 +203,7 @@ class Pull:
     head_ref: str | None = None
     head_repository: str | None = None
     base_repository: str | None = None
+    created: str = ""  # when it was opened (GitHub's created_at); empty: not known
 
 
 @dataclass(frozen=True)
@@ -331,6 +335,7 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
         head_ref=raw["head"].get("ref"),
         head_repository=(raw["head"].get("repo") or {}).get("full_name"),
         base_repository=(raw["base"].get("repo") or {}).get("full_name"),
+        created=str(raw.get("created_at") or ""),
     )
 
 
@@ -740,6 +745,11 @@ class Target:
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
     resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
+    #: The item's branch for this admission (`PushAdapter.branch`); None: `branch_of(item)`.
+    branch: str | None = None
+
+    def branch_of(self, item: str) -> str:
+        return self.branch or branch_of(item)
 
 
 # From (tenant, item) to the item's repository and base branch.
@@ -814,9 +824,117 @@ class MemoryReruns:
 Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
-def branch_of(item: str) -> str:
-    """The branch an item's change is pushed to. Its pull request is found by this name."""
-    return f"sortyard/{item}"
+def branch_of(item: str, round: int = 1) -> str:
+    """The branch name of an item's change, for the `round`-th admission that could not take
+    the ones before it (`PushAdapter.branch`). `+` is in no item id, so a name with a suffix is
+    never another item's."""
+    return f"sortyard/{item}" if round <= 1 else f"sortyard/{item}+{round}"
+
+
+#: The detail key of a look that found no pull request for the item's branch (its name).
+NO_PULL = "no_pull"
+#: How many branch names `PushAdapter.branch` tries for one admission before it gives up.
+BRANCH_ROUNDS = 50
+
+
+def _opened_before(pull: Pull, admitted: datetime) -> bool:
+    """Whether the pull request was opened before the second the item was admitted in: then it
+    is an earlier admission's (GitHub keeps whole seconds; one opened in the same second, or
+    whose time is unknown, counts as this admission's)."""
+    try:
+        created = datetime.fromisoformat(pull.created.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if created.tzinfo is None or admitted.tzinfo is None:
+        return False
+    return created < admitted.replace(microsecond=0)
+
+
+class PushAdapter:
+    """The item's branch and its pull request (sy-branch-reuse-after-merge).
+
+    A build never pushes to a branch whose pull request belongs to an earlier admission (one
+    merged, closed, or left open): `branch` names the item's branch for its admission, the first
+    of `sortyard/<item>`, `sortyard/<item>+2`, ... with no pull request opened before the item was
+    admitted. The answer never changes for an admission (no pull request is opened in the past),
+    so it is kept once found. `ensure` opens the branch's pull request unless it has one open or
+    merged, and `look` makes sure a checking stay never waits on a pushed head with no pull
+    request: it opens one, or ends the stay with a reason naming the missing pull request."""
+
+    def __init__(self, port: GitHub) -> None:
+        self._port = port
+        self._known: dict[tuple[str, str, datetime], str] = {}
+        self._lock = threading.Lock()
+
+    def branch(
+        self, repository: str, item: str, admitted: datetime | None, token: Token | None = None
+    ) -> str:
+        if admitted is None:  # admitted before this was recorded: the one name there was
+            return branch_of(item)
+        key = (repository, item, admitted)
+        with self._lock:
+            if key in self._known:
+                return self._known[key]
+        token = token or self._port.token(repository, {"pull_requests": "read"})
+        for round in range(1, BRANCH_ROUNDS + 1):
+            name = branch_of(item, round)
+            found = self._port.find_pull(token, repository, name)
+            if found is None or not _opened_before(found, admitted):
+                with self._lock:
+                    self._known[key] = name
+                return name
+        raise ValueError(f"every branch name of {item} has an earlier admission's pull request")
+
+    def ensure(
+        self,
+        repository: str,
+        branch: str,
+        *,
+        base: str,
+        title: str,
+        body: str,
+        token: Token | None = None,
+    ) -> None:
+        """Open the branch's pull request unless it has one that is open or merged. Finding it
+        first, and looking again when GitHub refuses the create, keeps that to one."""
+        token = token or self._port.token(
+            repository, {"pull_requests": "write", "contents": "read"}
+        )
+
+        def there() -> bool:
+            found = self._port.find_pull(token, repository, branch)
+            return found is not None and (found.open or found.merged)
+
+        if there():
+            return
+        try:
+            self._port.open_pull(
+                token, repository, branch=branch, base=base, title=title, body=body
+            )
+        except GitHubError as error:
+            # Refused because another pass opened it a moment ago: then it is there now.
+            if error.status != 422 or not there():
+                raise
+
+    def look(
+        self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
+    ) -> Observation:
+        """The adapter's look at the stay, and when it found no pull request for the item's
+        branch, one opened for it: the stay waits for the next look. When GitHub will not open
+        one (no such branch, say), the stay ends now, by its table's failure route, with a reason
+        naming the missing pull request; it never waits out its limit for one."""
+        seen = adapter.observe(call)
+        branch = seen.detail.get(NO_PULL)
+        if seen.outcome is not None or not isinstance(branch, str):
+            return seen
+        try:
+            self.ensure(target.repository, branch, base=target.base, title=title, body=body)
+        except GitHubError as error:
+            if error.status not in (404, 422):
+                raise
+            why = f"no pull request for branch {branch}, and GitHub would not open one: {error}"
+            return Observation(ENDED, {"reason": why[:500], "route": "failure", NO_PULL: branch})
+        return _waiting(f"pull request opened for branch {branch}", **{NO_PULL: branch})
 
 
 @dataclass(frozen=True)
@@ -855,10 +973,10 @@ class _Adapter:
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
-        branch = branch_of(call["item"])
+        branch = target.branch_of(call["item"])
         pull = self._port.find_pull(token, target.repository, branch)
         if pull is None:
-            return self._stuck(f"no pull request for branch {branch}")
+            return self._stuck(f"no pull request for branch {branch}", **{NO_PULL: branch})
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
             return self._stuck(f"pull request targets {pull.base}, not {target.base}", **seen)
@@ -1103,7 +1221,7 @@ class CiAdapter(_Adapter):
             # GitHub refused the update (422): nothing to update, a conflict, or a head that
             # moved. The pull request read before is not evidence of which (its mergeable may be
             # stale, or not computed yet), so it is read again now.
-            again = self._port.find_pull(token, target.repository, branch_of(call["item"]))
+            again = self._port.find_pull(token, target.repository, target.branch_of(call["item"]))
             if again is None or again.head != pull.head or again.base != pull.base:
                 return _waiting("red: the pull request moved while it was read", **seen)
             if again.mergeable is None:
@@ -1513,7 +1631,7 @@ class MergeAdapter(_Adapter):
                 raise
             # GitHub would not. Look again before saying why: it may be merged by now (this
             # call delivered twice), or the head moved under the call.
-            now = self._port.find_pull(token, repository, branch_of(call["item"]))
+            now = self._port.find_pull(token, repository, target.branch_of(call["item"]))
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if now is None or now.head != pull.head:

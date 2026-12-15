@@ -17,9 +17,10 @@ What a Job gets:
   `agent` mounts neither it nor any path to it, and alone gets the lane's declared secrets,
   by reference (`secretKeyRef`): the launcher never reads one;
 - its **brief** (`brief`), mounted as a file: the item spec, the repository, the base branch,
-  the branch `sortyard/<item id>`, for a fix the finding and the item's earlier rounds (table
-  version 7, SY-DEC-034), for a review the head checking found green and in a verify round the
-  recorded findings (SY-DEC-024), and the agent command;
+  the item's branch (`sortyard/<item id>`, suffixed for a later admission: `PushAdapter`), for a
+  fix the finding and the item's earlier rounds (table version 7, SY-DEC-034), for a review the
+  head checking found green and in a verify round the recorded findings (SY-DEC-024), and the
+  agent command;
 - a GitHub **token** minted for this Job and scoped to the item's one repository
   (`TokenSource`), in a per-job secret that the Job owns. `observe` replaces the token while
   the Job runs once it is older than `WorkerConfig.token_age`, and deletes the secret when the
@@ -640,6 +641,9 @@ class Work:
     #: For an item admitted from a filed review finding: its references and the finding as the
     #: source item's redacted findings path serves it (sortyard.services.findings_filed).
     filed: Mapping[str, Any] | None = None
+    #: The item's branch for its admission (`github.PushAdapter.branch`), read for a brief
+    #: only; None: `branch_of(item)`.
+    branch: Callable[[], str] | None = None
 
 
 # From (tenant, item) to the item's work.
@@ -1074,7 +1078,8 @@ def brief(
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        "branch": branch_of(item),  # the one the adapters find the pull request by
+        # The one the adapters find the pull request by: never an earlier admission's.
+        "branch": work.branch() if work.branch is not None else branch_of(item),
         "spec": dict(work.spec),
         "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
