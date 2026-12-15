@@ -53,6 +53,7 @@ from sortyard.lane.worker import (
     SPEC_OWNER,
 )
 
+REFUSED, UNREVIEWED = item.REFUSED, item.UNREVIEWED
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
 #: repositories, secrets, services and check-limit. The lane's capability file is its only source
@@ -397,6 +398,29 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
                 errors.append(
                     f"state {name!r}: only approved leads to the merge adapter; next "
                     f"{outcome!r} = {target!r} would merge a head no review approved"
+                )
+        # A refused review reaches the decision, whose answers (a person's, or a pinned policy's
+        # automatic one: waive...) can lead on to merging by any route. Only a merge bound to the
+        # head the last review gave its verdict on keeps that from merging what no review
+        # approved: every merging state takes `unreviewed` (T2) and the stay is sent its
+        # outcomes (level 9 on), so the merge adapter never reads the stay's own head as the
+        # reviewed one. A table on the legacy merge path declares no refused at all, whatever
+        # its policy answers; its refusals end as a failed review did (R9; CASE 6, 7 of
+        # sy-review-refusal-outcome).
+        if REFUSED in nexts:
+            legacy = sorted(
+                n
+                for n, s in body.items()
+                if isinstance(s, Mapping)
+                and s.get("owner") == MERGE_OWNER
+                and not (isinstance(s.get("next"), Mapping) and UNREVIEWED in s["next"])
+            )
+            if legacy or not (isinstance(level, int) and level > 8):
+                errors.append(
+                    f"state {name!r}: next {REFUSED!r} is declared only by a table whose merge "
+                    f"is bound to the reviewed head: every {MERGE_OWNER} state's next takes "
+                    f"{UNREVIEWED!r}, at rules level 9 or later (legacy merge path: "
+                    f"{legacy or [f'level {level!r}']})"
                 )
     return errors, (record if not errors else None)
 

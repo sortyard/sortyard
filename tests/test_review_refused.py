@@ -326,3 +326,77 @@ def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
         _no_finding_recorded(w)
 
     asyncio.run(_run(tmp_path, 1, check, adopted=text, policy=WAIVE_REFUSALS))
+
+
+def _legacy_refusing(text: str) -> str:
+    """The shipped table on the legacy merge path: reviewing still routes `refused` to the
+    decision, whose waive leads through checking-after-fix to merging, but merging takes no
+    `unreviewed`, so the merge adapter would read the stay's green head as the reviewed one."""
+    legacy = text.replace(', unreviewed = "reviewing" }', " }")
+    assert 'refused = "decision" }' in legacy and 'unreviewed = "reviewing"' not in legacy
+    assert 'waive = "checking-after-fix"' in legacy
+    return legacy
+
+
+def test_a_legacy_merge_table_may_not_declare_refused_at_check() -> None:
+    """CASE 6 at check (R9): a table that declares `refused` on a review stay is refused unless
+    every merging state binds the merge to the reviewed head (`unreviewed`, rules level 9 on),
+    whatever its decision answers; the same table without `refused` is accepted, and its
+    refusals end as a failed review did."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    legacy = _legacy_refusing(text)
+    errors, record = definitions.check(definitions.STATE_TABLE, legacy)
+    assert record is None
+    assert any("next 'refused' is declared only by a table whose merge" in e for e in errors)
+    # Without the optional review rules, the reviewing state still runs review Jobs.
+    start = legacy.index("[states.reviewing]")
+    meta = legacy.index("\nreview = { blocking", start)
+    bare = legacy[:meta] + legacy[legacy.index("\n", meta + 1) :]
+    errors, record = definitions.check(definitions.STATE_TABLE, bare)
+    assert record is None
+    assert any("next 'refused' is declared only by a table whose merge" in e for e in errors)
+    # A level-8 table is on the legacy merge path whatever its merging state names: its stays
+    # are sent no outcomes, so the merge adapter reads the stay's head.
+    old = text.replace("\nversion = 9\n", "\nversion = 8\n", 1)
+    assert old != text
+    errors, _ = definitions.check(definitions.STATE_TABLE, old)
+    assert any("next 'refused' is declared only by a table whose merge" in e for e in errors)
+    # Without refused, the legacy merge path is adopted as before.
+    older = legacy.replace(', refused = "decision" }', " }")
+    errors, record = definitions.check(definitions.STATE_TABLE, older)
+    assert record is not None, errors
+    errors, record = definitions.check(definitions.STATE_TABLE, text)
+    assert record is not None, errors
+
+
+@requires_postgres
+def test_a_legacy_merge_table_declaring_refused_is_refused_at_adoption_with_a_waiving_policy(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The regression of the class (R9): with a decision policy that answers a refusal `waive`
+    itself, a table routing `refused` to the decision on the legacy merge path is refused at
+    adoption, and nothing is adopted; the shipped table, which binds the merge, is adopted."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    legacy = _legacy_refusing(text)
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            shipped_policy = policies.shipped_text()
+            at = shipped_policy.index("\n[[rules]]") + 1
+            body = {
+                "text": shipped_policy[:at] + WAIVE_REFUSALS.lstrip() + "\n" + shipped_policy[at:],
+                "reason": "a policy that waives a refusal itself",
+            }
+            reply = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
+            assert reply.status == 201, reply.body
+            asked = {"text": legacy, "reason": "refused on the legacy merge path"}
+            refused = w.api.ws("POST", "/definitions/state-table/versions", "operator", asked)
+            assert refused.status == 422, refused.body
+            assert "next 'refused' is declared only by a table whose merge" in str(refused.body)
+            listed = w.api.ws("GET", "/definitions/state-table/versions", "operator")
+            assert legacy not in json.dumps(listed.body)
+            asked = {"text": text, "reason": "the shipped table binds the merge"}
+            made = w.api.ws("POST", "/definitions/state-table/versions", "operator", asked)
+            assert made.status == 201, made.body
+
+    asyncio.run(run())
