@@ -4015,8 +4015,18 @@ def admit(
         "workflow_id": workflow_id(req.workspace_id, asked.item),
     }
     if created:
-        store.audit(
-            req.conn, req.workspace_id, req.actor, "create", "item", asked.item, None, admitted
+        # Who admitted the item and for whom: the AuditLog entry and the ledger Event, with the
+        # same two parties (SY-DEC-028 (4).4). Admitting is no hand (exit_report.hands_of).
+        store.record(
+            req.conn,
+            req.workspace_id,
+            req.actor,
+            "item",
+            asked.item,
+            action="create",
+            transition="admit",
+            before=None,
+            after=admitted,
         )
     return created, admitted
 

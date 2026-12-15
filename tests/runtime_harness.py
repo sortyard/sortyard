@@ -158,8 +158,12 @@ class World:
         return events
 
     def path(self, item: str) -> list[str]:
-        """The states the item entered, in order."""
-        return [event["transition"]["to"] for event in self.timeline(item)]
+        """The states the item entered, in order (its admission's `admit` Event enters none)."""
+        return [
+            event["transition"]["to"]
+            for event in self.timeline(item)
+            if event["transition"]["name"] != "admit"
+        ]
 
     def _printed(self, job: str, step: str, line: str) -> None:
         """A container of the Job's pod printed `line`: the kubelet keeps it."""

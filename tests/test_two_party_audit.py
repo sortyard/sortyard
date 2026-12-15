@@ -364,3 +364,135 @@ def test_case_6_an_empty_party_is_refused_and_nothing_is_written(
                 )
         after = conn.execute(COUNTS).fetchone()
     assert after == before
+
+
+# Admission (SY-DEC-028 (4).4): admitting an item leaves the AuditLog entry and an `admit` Event
+# with the same two parties, through admitItem and admitBacklogEntry alike.
+
+
+def item_body(iid: str, **over: Any) -> dict[str, Any]:
+    return {
+        "id": iid,
+        "project_id": "proj-a",
+        "title": f"Item {iid}",
+        "lane": LANE.name,
+        "repository": "example/app",
+        "spec": SPEC,
+        **over,
+    }
+
+
+def admission(api: Api, iid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The item's create entries and its admit Events."""
+    with api.db() as conn:
+        entries = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'item'"
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = 'create'",
+            [iid],
+        ).fetchall()
+        events = conn.execute(
+            "SELECT doc FROM sortyard.event WHERE object_kind = 'item' AND object_id = %s"
+            " AND transition = 'admit'",
+            [iid],
+        ).fetchall()
+    return [row[0] for row in entries], [row[0] for row in events]
+
+
+def admitted_once(api: Api, iid: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    entries, events = admission(api, iid)
+    assert len(entries) == 1 and len(events) == 1, (entries, events)
+    entry, event = entries[0], events[0]
+    assert entry["object"] == {"kind": "item", "id": iid}
+    assert entry["before"] is None and entry["after"]["id"] == iid
+    assert event["object"] == {"kind": "item", "id": iid}
+    assert event["transition"] == {"name": "admit", "from": None, "to": None}
+    assert f"audit-log:{entry['id']}" in event["refs"]
+    return entry, event
+
+
+def test_admit_case_1_a_signed_in_owner_admits_an_item_as_both_parties(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    status, answer = call(api, "POST", "/items", token, item_body("it-direct"))
+    assert status == 201, answer
+    entry, event = admitted_once(api, "it-direct")
+    expected = ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
+    assert parties(entry) == expected
+    assert parties(event) == expected
+
+
+def test_admit_case_2_through_an_acting_identity_both_record_the_identity(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    with api.db() as conn:
+        owner = p.member(conn, WS, pid)
+        assert owner is not None
+        twin = p.create_identity(conn, owner, "agent", "olivia-admitter", owner.rights)
+    status, answer = call(api, "POST", "/items", token, item_body("it-identity"), twin.id)
+    assert status == 201, answer
+    entry, event = admitted_once(api, "it-identity")
+    expected = ({"kind": "identity", "id": twin.id}, {"kind": "principal", "id": pid}, twin.id)
+    assert parties(entry) == expected
+    assert parties(event) == expected
+
+
+def test_admit_case_3_a_break_glass_operator_token_flags_the_admission(api: Api) -> None:
+    status, answer = call(api, "POST", "/items", api.tokens["operator"], item_body("it-breakglass"))
+    assert status == 201, answer
+    entry, event = admitted_once(api, "it-breakglass")
+    assert event["on_behalf_of"] == {"kind": "human", "id": "test-operator"}
+    assert entry["on_behalf_of"] == {"kind": "human", "id": "test-operator"}
+    assert event["facts"].get("break_glass") is True
+    assert entry.get("break_glass") is True
+
+
+def test_admit_case_4_an_identical_retry_writes_no_second_entry_or_event(
+    api: Api, person: tuple[str, str]
+) -> None:
+    _, token = person
+    body = item_body("it-retry")
+    status, answer = call(api, "POST", "/items", token, body)
+    assert status == 201, answer
+    status, answer = call(api, "POST", "/items", token, body)
+    assert status == 200, answer
+    admitted_once(api, "it-retry")
+
+
+def test_admit_case_5_admitting_a_backlog_entry_records_the_items_admit_event(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    body = {
+        "id": "it-backlog",
+        "project_id": "proj-a",
+        "title": "From the backlog",
+        "spec": SPEC,
+        "lane": LANE.name,
+        "repository": "example/app",
+    }
+    status, answer = call(api, "POST", "/backlog", token, body)
+    assert status == 201, answer
+    status, answer = call(api, "POST", "/backlog/it-backlog/admit", token, {})
+    assert status == 201, answer
+    entry, event = admitted_once(api, "it-backlog")
+    expected = ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
+    assert parties(entry) == expected
+    assert parties(event) == expected
+    # The backlog entry's own admit Event is written as before.
+    with api.db() as conn:
+        found = conn.execute(
+            "SELECT doc FROM sortyard.event WHERE object_kind = 'backlog_entry'"
+            " AND object_id = 'it-backlog' AND transition = 'admit'"
+        ).fetchall()
+    assert len(found) == 1 and parties(found[0][0]) == expected
+
+
+def test_admit_case_6_a_refused_admission_writes_no_entry_and_no_event(
+    api: Api, person: tuple[str, str]
+) -> None:
+    _, token = person
+    status, answer = call(api, "POST", "/items", token, item_body("it-refused", spec={}))
+    assert status == 422, answer
+    assert admission(api, "it-refused") == ([], [])

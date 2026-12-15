@@ -252,3 +252,34 @@ def test_the_window_is_half_open_at_the_ledgers_precision_and_bad_bounds_are_ref
         ("2026-12-07", None),
     ):
         assert _window(api, since, until).status == 400, (since, until)
+
+
+@requires_postgres
+def test_case_7_an_admit_event_is_no_hand_an_update_after_it_is_one(api: Api) -> None:
+    """Admission as admitItem records it (SY-DEC-028 (4).4): the item's create entry and its
+    `admit` Event by a person. Neither is a hand, in the exit report and the API alike; a
+    person's update of the item after admission is still one hand (its entry and Event one)."""
+    seed = Seed(api)
+    seed.item("admitted-only", STRAIGHT)
+    seed.item("updated", STRAIGHT)
+    with seed.connect() as conn:
+        for item in ("admitted-only", "updated"):
+            store.record(
+                conn, WS, OPERATOR, "item", item,
+                action="create", transition="admit", before=None, after={"id": item},
+            )  # fmt: skip
+        store.record(
+            conn, WS, OPERATOR, "item", "updated",
+            action="update", transition="update", before=None, after={"title": "renamed"},
+        )  # fmt: skip
+        found = report(conn, WS, PROJECT, START, UNTIL)
+    reply = hand_actions(api)
+    assert reply.status == 200, reply.body
+    items = by_id(reply.body)
+    assert items["admitted-only"]["hand_count"] == 0
+    assert items["updated"]["hand_count"] == 1
+    assert [hand["kind"] for hand in items["updated"]["hands"]] == ["operator"]
+    reported = {entry["item"]: entry for entry in found["items"]}
+    assert reported["admitted-only"]["hands"] == [] and reported["admitted-only"]["hands_off"]
+    assert len(reported["updated"]["hands"]) == 1
+    assert found["hand_count"] == reply.body["totals"]["hands"] == 1
