@@ -163,7 +163,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sortyard import telemetry
+from sortyard import layers, telemetry
 from sortyard.kernel import scope as scopes
 from sortyard.redaction import masked
 
@@ -175,6 +175,15 @@ SEAL_DIR_ENV = "SORTYARD_SEAL_DIR"
 # Where `clone` leaves push its own copy of the key (memory-backed, clone and push only); a Job
 # from before keeps it in the state record, as it did.
 VERIFY_DIR_ENV = "SORTYARD_VERIFY_DIR"
+# The project agent layer (sy-project-agent-layer): the directory `clone` writes the base's
+# conventions to (the agent mounts it read-only), the brief's key naming the layer's source, the
+# most bytes copied into it, and the log line its whole report is printed on.
+PROJECT_AGENT_ENV, PROJECT_AGENT_KEY = "SORTYARD_PROJECT_AGENT_DIR", "project_agent"
+PROJECT_AGENT_BYTES = 1024 * 1024
+PROJECT_AGENT_MARKER = "sortyard-worker: project-agent "
+# The most bytes the report's paths take on the clone's log: well within the kept log's cap.
+PROJECT_AGENT_LOG = 512 * 1024
+PROJECT_AGENT_REPORT = 1500  # the most bytes of its report the clone's result carries whole
 
 
 def _key_path(work: pathlib.Path) -> pathlib.Path:
@@ -791,6 +800,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
                 git("cat-file", "-e", f"{since}^{{commit}}", cwd=origin)
             except WorkerError as error:
                 raise WorkerError(f"the reviewed commit {since} cannot be read") from error
+    layer = _project_agent(brief, origin)
     # No hard links: the agent must not hold the bare clone's own object files.
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
@@ -832,7 +842,112 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         record["key"] = key
     (state / RECORD).write_text(json.dumps(record))
     _put(_key_path(work), key)
-    return {"outcome": "cloned", "head": before}
+    return {"outcome": "cloned", "head": before, **layer}
+
+
+_REGULAR = ("100644", "100755")
+
+
+def _project_agent(brief: Mapping[str, Any], origin: pathlib.Path) -> dict[str, Any]:
+    """Copy the project agent layer's paths, as the base commit's blobs in the trusted bare clone
+    holds them (never the branch, never the working tree), into the layer's directory, byte for
+    byte. A path missing at the base, a symlink, a submodule and what would pass the byte bound
+    are left out, each named with why; nothing here fails the clone. {} for a Job without the
+    layer. The whole report is printed on the clone's log; the result carries it when it fits,
+    else counts."""
+    source, target = brief.get(PROJECT_AGENT_KEY), os.environ.get(PROJECT_AGENT_ENV)
+    if not isinstance(source, str) or not target:
+        return {}
+    copied: list[str] = []
+    omitted: list[dict[str, str]] = []
+    try:
+        paths = layers.repo_base_paths(source)
+    except ValueError as error:  # an older pin's source: reported, the layer left empty
+        omitted.append({"path": source, "reason": f"unsupported source: {error}"})
+        paths = ()
+    base = f"refs/heads/{brief['base']}"
+    try:
+        commit = git("rev-parse", "--verify", f"{base}^{{commit}}", cwd=origin) if paths else ""
+    except WorkerError as error:
+        omitted += [{"path": path, "reason": f"no base commit: {error}"} for path in paths]
+        paths = ()
+    # Every selected path's entries, once each (a file selected directly and through its
+    # directory is charged and reported once), as Git's tree holds their names: raw bytes.
+    entries: dict[bytes, tuple[str, str, str, str, str]] = {}
+    for path in paths:
+        listed = _git_bytes(
+            "--literal-pathspecs", "ls-tree", "-r", "-l", "-z", commit, "--", path, cwd=origin
+        )
+        found = False
+        prefix = b"" if path == "." else path.encode() + b"/"
+        for line in filter(None, listed.split(b"\0")):
+            meta, _, listed_name = line.partition(b"\t")
+            if listed_name == path.encode() or listed_name.startswith(prefix):
+                found = True
+                mode, kind, blob, size = meta.decode().split()
+                entries.setdefault(listed_name, (mode, kind, blob, size, path))
+        if not found:
+            omitted.append({"path": path, "reason": "missing at the base"})
+    total, bounded, size_of = 0, False, 0
+    left: dict[str, int] = {}  # per selected path, the entries past the report's bound
+    for raw, (mode, _kind, blob, size, selected) in entries.items():
+        name = os.fsdecode(raw)  # the filename's own bytes, kept through the copy
+        size_of += len(json.dumps(name)) + 64
+        if size_of > PROJECT_AGENT_LOG:  # the report stays whole within the kept log (R9)
+            left[selected] = left.get(selected, 0) + 1
+        elif mode == "120000":
+            omitted.append({"path": name, "reason": "a symlink: never copied"})
+        elif mode not in _REGULAR:
+            omitted.append({"path": name, "reason": f"not a regular file (mode {mode})"})
+        elif bounded or total + int(size) > PROJECT_AGENT_BYTES:
+            bounded = True  # copying stops at the first file past the bound
+            omitted.append({"path": name, "reason": f"past the {PROJECT_AGENT_BYTES}-byte bound"})
+        else:
+            try:
+                _copy_blob(origin, blob, pathlib.Path(target), name)
+            except (OSError, WorkerError) as error:
+                omitted.append({"path": name, "reason": f"not copied: {error}"[:200]})
+                continue
+            total += int(size)
+            copied.append(name)
+    omitted += [
+        {"path": path, "reason": f"{count} more entries under it past the report's bound"}
+        for path, count in left.items()
+    ]
+    report = {"source": source, "copied": copied, "omitted": omitted, "bytes": total}
+    print(PROJECT_AGENT_MARKER + json.dumps(report, sort_keys=True), flush=True)
+    if len(json.dumps(report)) > PROJECT_AGENT_REPORT:  # the whole of it is on the log above
+        report = {
+            "source": source[:200],
+            "copied": len(copied),
+            "omitted": len(omitted),
+            "bytes": total,
+            "log": PROJECT_AGENT_MARKER.strip(),
+        }
+    return {PROJECT_AGENT_KEY: report}
+
+
+def _copy_blob(origin: pathlib.Path, blob: str, target: pathlib.Path, name: str) -> None:
+    """Write the blob `blob` of the bare clone to `name` under `target`, as raw bytes."""
+    parts = name.split("/")
+    if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", blob) or ".." in parts or "" in parts:
+        raise WorkerError(f"refused path {name!r}")
+    data = _git_bytes("cat-file", "blob", blob, cwd=origin)
+    path = target.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.parent.resolve() != target.resolve().joinpath(*parts[:-1]):
+        raise WorkerError(f"refused path {name!r}")
+    path.write_bytes(data)
+
+
+def _git_bytes(*args: str, cwd: pathlib.Path) -> bytes:
+    """Run git in `cwd` with no host or user configuration and no token; its output as bytes."""
+    env = _without_token()
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, check=False)
+    if done.returncode != 0:
+        raise WorkerError(f"git {args[0]} exited {done.returncode}")
+    return done.stdout
 
 
 def _ahead(origin: pathlib.Path, base: str, head: str) -> bool:
@@ -2147,7 +2262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
             raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
-        brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
+        brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text(encoding="utf-8"))
         if step == ["witness"]:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
             if said is not None:

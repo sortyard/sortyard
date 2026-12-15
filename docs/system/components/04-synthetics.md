@@ -57,7 +57,10 @@ the phase-1 exit report. Canaries and the 4-hourly report live outside this repo
 Built: traces per stay and Job in SigNoz, live progress lines, per-command-class time and
 failures, kept logs, red-main. Not built or not running:
 
-- **no metrics** (no Prometheus or OTLP metrics; SORTYARD-330 `sy-observability-export`);
+- **metrics, first slice only**: OTLP metrics beside the traces (`telemetry.Meter`:
+  `sortyard.stay.duration`, `sortyard.job.count`, `sortyard.agent.tokens`,
+  `sortyard.item.ended`); no Prometheus endpoint, and admission refusals, escalations, fix
+  rounds and hand-backs are not metrics yet (later slices of SY-DEC-036 item 13; SORTYARD-330);
 - **no exception reports** (SY-DEC-032's error-source port is a design);
 - **no event read API** (`listEvents`/`streamEvents` unserved);
 - the canary is run by hand; **the 4-hourly report has not run since 2026-12-09**;

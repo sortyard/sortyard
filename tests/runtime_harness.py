@@ -89,7 +89,17 @@ def spec(outcome: str = "the widget counts to ten") -> dict[str, Any]:
     }
 
 
-VERIFY_TABLE = verify_table_text()
+# The verify-round table as a fresh adoption has it (sy-review-failure-route-legacy-merge, R9):
+# at rules level 9 every merge-adapter state's next takes `unreviewed`, so the merge is bound to
+# the head a review approved. The historical fixture (tests/item_states_verify.toml) is kept
+# byte for byte; it is still the workflow's input where a test passes it as a pinned table.
+_MERGING_NEXT = 'next = { merged = "merged", conflict = "fixing", moved = "checking" }\n'
+assert verify_table_text().count(_MERGING_NEXT) == 1
+VERIFY_TABLE = verify_table_text().replace(
+    _MERGING_NEXT,
+    'next = { merged = "merged", conflict = "fixing", moved = "checking", '
+    'unreviewed = "reviewing" }\n',
+)
 
 
 @dataclass

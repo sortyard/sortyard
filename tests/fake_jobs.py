@@ -43,6 +43,9 @@ CONTRACT = pathlib.Path(__file__).parent / "contracts" / "kubernetes" / "openapi
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 STATUS = "io.k8s.apimachinery.pkg.apis.meta.v1.Status"
 PARTIAL = "PartialObjectMetadata"
+# What the API server lets an object hold: its annotations, all of them, and a Secret's or
+# ConfigMap's data (keys and values, in bytes).
+ANNOTATIONS, DATA = 262_144, 1_048_576
 # What the API server answers a pod's log to (observed; the README says why it is not
 # the operation's `produces`).
 LOG_ACCEPTED = frozenset({"*/*", "application/json"})
@@ -542,6 +545,14 @@ class FakeCluster:
             return self._status(422, "Invalid", "metadata.name: not a DNS label")
         if (resource, name) in self.objects:
             return self._status(409, "AlreadyExists", f'{resource}s "{name}" already exists')
+        # As the API server validates: an object's annotations, keys and values together, at
+        # most 256 KiB; a Secret's or ConfigMap's data at most 1 MiB.
+        noted = (body.get("metadata") or {}).get("annotations") or {}
+        if sum(len(k.encode()) + len(str(v).encode()) for k, v in noted.items()) > ANNOTATIONS:
+            return self._status(422, "Invalid", "metadata.annotations: Too long")
+        payload = {**(body.get("data") or {}), **(body.get("stringData") or {})}
+        if sum(len(k.encode()) + len(str(v).encode()) for k, v in payload.items()) > DATA:
+            return self._status(422, "Invalid", "data: Too long")
         stored = copy.deepcopy(body)
         self._serial += 1
         stored["metadata"].update(

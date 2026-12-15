@@ -130,7 +130,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
-from sortyard.lane.traces import JobTraces, Spans, TraceExporter
+from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
     BUILD,
@@ -247,11 +247,14 @@ def build(
     mask: Mask | None = None,
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
+    meter: Metrics | None = None,
     stage_run: StageRun | None = None,
     resolved_run: worker.ResolvedRun | None = None,
     credential_use: worker.CredentialUse | None = None,
     worker_acts: worker.WorkerActs | None = None,
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    compose: worker.Compose | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -263,7 +266,9 @@ def build(
     reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
     `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
     `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
-    `exporter` sends it once the item has ended; without it nothing is kept or sent.
+    `exporter` sends it once the item has ended; without it nothing is kept or sent. `meter`
+    takes the metric points the exporter counts as it sends each part (SY-DEC-036 item 13);
+    with either, Job attempts are kept and the exporter runs.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound. `filed` reads
@@ -275,7 +280,10 @@ def build(
     `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
     stay's run (`worker.WorkerActs`); none: none recorded.
     `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
-    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`).
+    `layer_stack` reads the record of the layer stack an item is pinned to (tenant, item; None:
+    the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
+    project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
@@ -351,7 +359,7 @@ def build(
         holding=items.holding_open,
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
-        traced=None if tracer is None else JobTraces(connect),
+        traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,
         acted=worker_acts,
@@ -364,6 +372,8 @@ def build(
         write_spec=write_spec,
         write_design=write_design,
         pinned_table=pinned_table,
+        layer_stack=layer_stack,
+        compose=compose,
         # Masked as every kept line is; without the mask no log is kept, nor this line.
         note=None
         if mask is None
@@ -764,7 +774,7 @@ def build(
             audit=launcher.audit_ended,
         )
     )
-    exporter = None if tracer is None else TraceExporter(tracer, connect)
+    exporter = None if tracer is None and meter is None else TraceExporter(tracer, connect, meter)
 
     def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]] | None:
         """A dispatch's log lines (container, text), for a review's whole result: the kept log,

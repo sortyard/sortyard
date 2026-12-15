@@ -661,6 +661,21 @@ def parts_ready(conn: Conn) -> bool:
     return _PARTS_READY
 
 
+_COUNTED_READY = False
+
+
+def counted_ready(conn: Conn) -> bool:
+    """Whether the database keeps which parts of an item the meter counted (migration 0044);
+    once seen, kept."""
+    global _COUNTED_READY
+    if not _COUNTED_READY:
+        row = conn.execute(
+            "SELECT to_regclass('sortyard.metric_part_counted') IS NOT NULL"
+        ).fetchone()
+        _COUNTED_READY = bool(row and row[0])
+    return _COUNTED_READY
+
+
 def _open_log(conn: Conn, tenant: str, item: str, dispatch: int) -> None:
     """The dispatch's log row, with the item's trace id from 0027 on (I123, traces)."""
     if traces_ready(conn):

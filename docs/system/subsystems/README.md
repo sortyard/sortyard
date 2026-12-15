@@ -44,7 +44,7 @@ Every operation these pages cite was checked against that set; the others are ma
 | 11 | [Budget and capacity](11-budget-and-capacity.md) | [15](../components/15-budget-and-capacity.md) | **Capacity only**: failover and wait; usage and budgets designed (SORTYARD-308–313) |
 | 12 | [Definitions registry](12-definitions-registry.md) | [18](../components/18-definitions-registry.md) | **Partial**: two kinds (state table, decision policy) with pins |
 | 13 | [Environment and workspace](13-environment-and-workspace.md) | [14](../components/14-environment-provisioning.md), [6](../components/06-layered-persistence.md) | **Partial**: one image per lane, need probes, checkout plus brief; layers designed |
-| 14 | [Infrastructure integrations](14-infrastructure-integrations.md) | [4](../components/04-synthetics.md) (part), [1](../components/01-job-runner.md) (k8s side), chart | **Partial**: Jobs, RBAC, chart, OTLP traces, kept logs; no metrics (SORTYARD-330) |
+| 14 | [Infrastructure integrations](14-infrastructure-integrations.md) | [4](../components/04-synthetics.md) (part), [1](../components/01-job-runner.md) (k8s side), chart | **Partial**: Jobs, RBAC, chart, OTLP traces and first metrics, kept logs (SORTYARD-330) |
 | 15 | [Console, concierge and views](15-console-concierge-views.md) | [11](../components/11-user-interface.md) | **Partial**: console and built-in views; user views and concierge designed (SORTYARD-338, 339) |
 
 Components [7 (memory)](../components/07-memory-systems.md), [8 (RPC)](../components/08-rpc.md),

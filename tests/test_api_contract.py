@@ -257,7 +257,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "eval_id": "eval-1",
         "eval_run_id": "er-1",
     }
-    if op_id == "getDefinitionVersion":
+    if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
         ids = {**ids, "version": "1"}
     if op_id == "amendItem":  # a queued item admitted with a spec
         ids = {**ids, "item_id": "item-admitted"}
@@ -277,6 +277,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "listRuns",
     ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
+    if op_id == "getDefinitionVersionOutcomes":
+        path += "?project_id=proj-a&eval_id=eval-1&eval_version=1.0.0"
     if op_id == "getItemThroughput":
         path += "?project_id=proj-a&days=3"
     if op_id == "getLaneRate":
@@ -550,6 +552,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("createEvalRun", "conductor", 202),
     ("listEvalRuns", "viewer", 200),
     ("getEvalRun", "conductor", 200),
+    ("getDefinitionVersionOutcomes", "conductor", 200),
     ("listDecisionLog", "grooming-agent", 200),
     ("getDecisionLogEntry", "viewer", 200),
     ("listDecisions", "viewer", 200),

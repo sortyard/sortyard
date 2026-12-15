@@ -191,6 +191,14 @@ _OPERATIONS = [
         "/definitions/{kind}/versions/{version}",
         "admin operator viewer",
     ),
+    # Outcomes per pinned version (sy-tuning-promotion-v2): the eval verdicts of the items
+    # pinned to one version, read by those who read evals and their runs.
+    _op(
+        "getDefinitionVersionOutcomes",
+        "GET",
+        "/definitions/{kind}/versions/{version}/outcomes",
+        "admin operator viewer conductor",
+    ),
     _op("adoptDefinitionVersion", "POST", "/definitions/{kind}/versions", "admin operator"),
     _op("checkDefinition", "POST", "/definitions/{kind}/check", "admin operator"),
     # Evals (§3.8; sy-eval-runner-v2): versioned definitions proposed by operators and read by

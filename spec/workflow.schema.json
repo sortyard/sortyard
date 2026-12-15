@@ -79,6 +79,16 @@
       "description": "Why it was adopted, as the adopter said.",
       "type": "string",
       "minLength": 1
+    },
+    "evidence": {
+      "description": "The eval runs (EvalRun ids) its adopter named as the evidence that justifies it (sy-tuning-promotion-v2): each a run of the workspace whose verdict is pass or fail, checked when it is adopted. Absent on a version adopted without evidence.",
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/ref"
+      },
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true
     }
   },
   "unevaluatedProperties": false,

@@ -94,6 +94,7 @@ flowchart LR
 | `trace_job` | [`0027_traces.sql`](../../../charts/sortyard/migrations/0027_traces.sql#L19) | one row per Job attempt: facts (mode, provider, model, effort, limits), end outcome, counts and stats; names and numbers only |
 | `trace_sent` | [0027 L34](../../../charts/sortyard/migrations/0027_traces.sql#L34) | items whose root span was sent |
 | `trace_part_sent` | [`0031_trace_parts.sql`](../../../charts/sortyard/migrations/0031_trace_parts.sql#L8) | each `stay:<seq>` or `job:<dispatch>:<attempt>` span sent while the item ran |
+| `metric_part_counted` | [`0044_metric_parts.sql`](../../../charts/sortyard/migrations/0044_metric_parts.sql#L9) | each `stay:<seq>`, `job:<dispatch>:<attempt>` or `item` the kernel's meter counted (apart from the spans sent) |
 
 ### Main path: one dispatch, from Job to trace and log
 
