@@ -481,6 +481,47 @@ class Items:
             if isinstance(f, dict) and f.get("key")
         ]
 
+    def fix_rounds(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The item's fix rounds of review findings since it last went back to its designer
+        from a review (sy-repeat-finding-redesign), oldest first: each fixing stay's sequence and
+        the findings it was handed (key, kind, text). What a review of a fix's diff counts a
+        re-raised finding's rounds by."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.sequence, r.detail->'findings' FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.state = 'fixing'"
+                "   AND r.sequence > COALESCE((SELECT max(d.sequence) FROM sortyard.item_run AS d"
+                "     WHERE d.workspace_id = %(w)s AND d.item_id = %(i)s"
+                "       AND d.state = 'designing' AND d.from_state = 'reviewing'), 0)"
+                " ORDER BY r.sequence",
+                {"w": tenant, "i": item},
+            ).fetchall()
+        return [
+            {
+                "sequence": int(sequence),
+                "findings": [
+                    {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+                    for f in (found if isinstance(found, list) else [])
+                    if isinstance(f, dict) and f.get("key")
+                ],
+            }
+            for sequence, found in rows
+        ]
+
+    def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The scope growth (sy-repeat-finding-redesign, CASE 2) the item's last fix round's
+        push found in that fix's diff, as its outcome recorded it; empty when none."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'fixing'"
+                "   AND r.cause = 'outcome'"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        found = row[0] if row else None
+        return [dict(e) for e in (found if isinstance(found, list) else []) if isinstance(e, dict)]
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

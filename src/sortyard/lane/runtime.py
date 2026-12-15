@@ -359,6 +359,8 @@ def build(
         holding=items.holding_open,
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
+        fix_rounds=getattr(items, "fix_rounds", None),
+        scope_growth=getattr(items, "last_scope_growth", None),
         traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,

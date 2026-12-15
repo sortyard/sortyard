@@ -11,6 +11,7 @@ item whose reviewer is never done ends in a bounded number of steps, with one fi
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -353,3 +354,198 @@ def test_a_persons_continue_on_a_stuck_fix_hands_the_next_fix_its_findings_whole
             assert "Fix this finding and nothing else" not in text
 
     asyncio.run(scenario())
+
+
+# sy-repeat-finding-redesign (the lead, 2026-12-15): a finding that survives two fix rounds stops
+# being patched edge by edge, and a fix that grows the item is flagged to its reviewer.
+DESIGNED = {
+    "rule": "No token reaches a log line.",
+    "place": "src/widget/log.py: redact()",
+    "covers": ["every log line the widget writes"],
+    "doctrine": [],
+    "unchanged": ["the widget's count"],
+}
+DESIGN_APPROVED = {"design-review": "approved", "checked": ["one rule, one place"]}
+
+
+def _follow_design(w: World) -> None:
+    body = {"follow": "design-stage", "reason": "the design workflow"}
+    made = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
+    assert made.status == 201, made.body
+
+
+@requires_postgres
+def test_a_finding_raised_again_after_two_fix_rounds_goes_to_designing_with_its_history(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: the first review's security finding is re-raised by the review of the first fix's
+    diff (held for a person, who directs a second fix), and again by the review of the second
+    fix's diff: the item goes to its designer, not a third fix, with the finding history as data
+    and the instruction to close the class with the smallest change or narrow the item."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-reraise-security",
+            "design": "say:" + json.dumps({"design": DESIGNED}),
+            "design-review": "say:" + json.dumps(DESIGN_APPROVED),
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            _follow_design(w)
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+
+            def designed() -> bool:
+                return any(b["mode"] == "design" for b in w.ran) and _state(w) in ENDED
+
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                held = w.path("ITEM-1")
+                assert held[-1] == "escalated" and held.count("fixing") == 1, held
+                sent = {"answer": "direct", "reason": "Log no token anywhere."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, designed, "the redesign")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path.count("fixing") == 2, path  # never a third fix round
+            second = path.index("fixing", path.index("fixing") + 1)
+            after = path[second:]
+            assert "designing" in after, path
+            assert after[after.index("designing") - 1] == "reviewing", path
+            (moved,) = [
+                e for e in w.timeline("ITEM-1") if e["facts"].get("outcome") == "repeat-finding"
+            ]
+            assert moved["transition"]["to"] == "designing", moved
+            (design,) = [b for b in w.ran if b["mode"] == "design"]
+            text = design["text"]
+            assert "survived 2 fix rounds" in text
+            assert "smallest change that closes the whole class" in text
+            assert "narrow the item" in text
+            # The history is data, in its own section, never in the spec's fields (R8).
+            assert "Findings as data" in text and '"token-in-log"' in text
+            assert "token-in-log" not in json.dumps(design["spec"])
+            history = text.split("Findings as data", 1)[1]
+            assert history.count('"round"') == 2, history
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_fix_that_grows_the_scope_is_reported_to_the_diff_reviewer_who_accepts_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: a fix adding a migration with a new table and a retry, none named in the spec, is
+    reported to the review of its diff as scope growth; accepted explicitly, the item merges."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        reviews = [b for b in w.ran if b["mode"] == "review"]
+        told = reviews[1]["text"]
+        assert "Scope growth" in told and "scope-growth-accepted" in told
+        ids = reviews[1]["scope_growth"]
+        kinds = {i.split(":", 1)[0] for i in ids}
+        assert kinds == {"migration", "new-table", "retry"}, ids
+        assert "scope_growth" not in reviews[0]  # the full review is told nothing of it
+        # What the review accepted is recorded on the item's run out of that review.
+        with w.connect() as conn:
+            row = conn.execute(
+                "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
+                " AND from_state = 'reviewing' AND detail ? 'scope_growth'"
+            ).fetchone()
+        assert row is not None
+        (kept,) = row
+        assert sorted(kept["accepted"]) == sorted(ids) == sorted(kept["reported"]), kept
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit-growth:migrations/0002_fix_attempts.sql",
+            "review": "review-growth-accept",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            check(w, w.path("ITEM-1"))
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_scope_growth_the_diff_reviewer_does_not_accept_holds_the_item_for_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: an approval of the fix's diff that does not accept the growth reported to it is
+    no acceptance: the item is held for a person, the growth as findings a direct would send."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit-growth:migrations/0002_fix_attempts.sql",
+            "review": "review-growth-silent",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "escalated" and path.count("fixing") == 1, path
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_finding_with_one_fix_round_behaves_as_before_on_the_design_table(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: on the table that routes repeat findings to the designer, a finding re-raised
+    after one fix round is recorded and the item merges, as before; no design Job runs."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-reraise",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            _follow_design(w)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged" and path.count("fixing") == 1, path
+            assert path.count("designing") == 1, path  # the first, not-risky pass only
+            assert not any(b["mode"] == "design" for b in w.ran)
+
+    asyncio.run(scenario())
+
+
+def test_repeat_finding_counts_the_fix_rounds_a_key_was_sent() -> None:
+    """CASE 1 and 3 by the rule alone: two rounds sent the key and the table routes it, a
+    redesign; one round, or a table without the route, as before."""
+    from sortyard.lane.worker import repeat_finding
+
+    reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [{"key": "k"}]}}
+    once = [{"findings": [{"key": "k"}]}]
+    twice = [*once, {"findings": [{"key": "k"}, {"key": "j"}]}]
+    takes = ["approved", "findings", "repeat-finding"]
+    assert repeat_finding(reply, once, takes) is None
+    assert repeat_finding(reply, twice, ["approved", "findings"]) is None
+    found = repeat_finding(reply, twice, takes)
+    assert found is not None and found["outcome"] == "repeat-finding"
+    assert found["detail"]["repeated"] == ["k"] and len(found["detail"]["history"]) == 2

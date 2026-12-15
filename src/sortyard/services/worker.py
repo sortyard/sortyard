@@ -2093,7 +2093,7 @@ def _report(
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
         scope = brief.get("scope")  # the item's (plan item X1): what is packed first
-        return _verdict(
+        verdict = _verdict(
             answer,
             before,
             brief.get("recorded"),
@@ -2101,6 +2101,10 @@ def _report(
             scope if isinstance(scope, Mapping) else None,
             str(brief.get("repository") or ""),
         )
+        accepted = _accepted_growth(answer) if brief.get("scope_growth") else None
+        if accepted is not None and verdict.get("outcome") in ("approved", "findings"):
+            return _with_accepted(verdict, accepted)
+        return verdict
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
@@ -2152,7 +2156,79 @@ def _report(
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
         return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    return {**fixed, "pushed": head}
+    grown = scope_growth(origin, before, head, brief.get("spec"))
+    return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
+
+
+#: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
+#: answering findings seldom needs, and that drew fresh findings in fix rounds of 12-14/15 (new
+#: state, retries, processes). Each kind: the words in the spec that name it (then it is the
+#: item's, not growth), and what in the diff shows it: an added path, or an added line.
+GROWTH_KINDS: tuple[tuple[str, tuple[str, ...], str | None, str | None], ...] = (
+    ("migration", ("migration",), r"(^|/)(migrations?|alembic|versions)/|migration", None),
+    ("new-table", ("table",), None, r"\bcreate\s+(unlogged\s+)?table\b"),
+    ("retry", ("retry", "retries", "retried"), None, r"\bretr(y|ies|ied|ying)\b"),
+    (
+        "agent-invocation",
+        ("agent invocation", "second agent", "invokes the agent", "agent job"),
+        None,
+        r"\b(run_claude|run_codex|run_attested|estate-agent|codex\s+exec|claude\s+-p)\b",
+    ),
+)
+GROWTH_LIMIT = 8  # entries reported, each with a path and a line or two of what was added
+
+
+def scope_growth(
+    origin: pathlib.Path, before: str, head: str, spec: object
+) -> list[dict[str, str]]:
+    """What the fix's diff (`before`..`head`, read in the trusted bare clone, never the agent's
+    workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
+    and path, `{"id", "kind", "path", "added"}`. Empty when none, or when the diff cannot be
+    read (the review then reads the diff as it always did)."""
+    named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
+    try:
+        diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
+    except WorkerError:
+        return []
+    kinds = [k for k in GROWTH_KINDS if not any(word in named for word in k[1])]
+    found: dict[tuple[str, str], dict[str, str]] = {}
+    path = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else ""
+            for kind, _, by_path, _ in kinds:
+                if by_path and path and re.search(by_path, path, re.IGNORECASE):
+                    found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
+            continue
+        if not line.startswith("+") or not path:
+            continue
+        for kind, _, _, by_line in kinds:
+            if by_line and re.search(by_line, line, re.IGNORECASE):
+                entry = found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
+                entry["added"] = entry["added"] or line[1:].strip()[:200]
+    entries = list(found.values())[:GROWTH_LIMIT]
+    return [
+        masked({"id": f"{e['kind']}:{e['path'][:150]}", **e, "path": e["path"][:150]})
+        for e in entries
+    ]
+
+
+def _accepted_growth(answer: str) -> list[str] | None:
+    """The scope growth a review of a fix's diff accepted explicitly: the ids its answer's
+    `scope-growth-accepted` lists. None when it lists none."""
+    said = _last_json(answer)
+    ids = said.get("scope-growth-accepted") if isinstance(said, Mapping) else None
+    if not isinstance(ids, list):
+        return None
+    return [entry[:200] for entry in ids[: GROWTH_LIMIT * 2] if isinstance(entry, str)]
+
+
+def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, Any]:
+    """`verdict` with the review's accepted scope growth beside it (its packed result, and its
+    whole one when it has one)."""
+    if isinstance(verdict, Whole):
+        return Whole({**verdict, "accepted_growth": accepted}, verdict.whole)
+    return {**verdict, "accepted_growth": accepted}
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
