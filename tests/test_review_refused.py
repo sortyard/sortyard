@@ -249,20 +249,25 @@ def test_no_review_outcome_but_approved_may_lead_to_the_merge_adapter(outcome: s
 
 
 @requires_postgres
+@pytest.mark.parametrize("route", ["merging", "checking-after-fix"])
 def test_a_pin_made_before_the_merge_route_check_never_merges_a_refusal(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     """CASE 6 (R9) on an item pinned before adoption refused merge routes out of a review: its
-    pinned reviewing state sends `refused` to merging, and its merging state has no `unreviewed`
-    route back. The lane reads the pin's route before it gives a refusal: one leading to the
-    merge adapter ends the stay as a failed review does, so the refusal never reaches it."""
+    pinned reviewing state sends `refused` to merging, or to checking-after-fix, whose green
+    check leads to merging; and its merging state has no `unreviewed` route back, so the merge
+    adapter would take the refused head as reviewed. The lane checks, over the whole pinned
+    table, that the refusal's route cannot reach merging before a fresh review: one that can
+    ends the stay as a failed review does, so the refusal never reaches the merge adapter."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
-    older = text.replace(', refused = "decision" }', ', refused = "merging" }')
+    older = text.replace(', refused = "decision" }', f', refused = "{route}" }}')
     older = older.replace(', unreviewed = "reviewing" }', " }")
-    assert older.count('refused = "merging"') == 1 and 'unreviewed = "reviewing"' not in older
+    assert older.count(f'refused = "{route}"') == 1 and 'unreviewed = "reviewing"' not in older
     assert definitions.check(definitions.STATE_TABLE, older)[1] is None  # refused today
-    # Adopted and pinned as a release before the check did: no state is the merge adapter's.
+    # Adopted and pinned as a release before the check did: no state is the merge adapter's,
+    # and no route is followed further than its first state.
     monkeypatch.setattr(definitions, "MERGE_OWNER", "no-such-owner")
+    monkeypatch.setattr(definitions, "merge_reachable", lambda *_: False)
     assert definitions.check(definitions.STATE_TABLE, older)[1] is not None
 
     def check(w: World, path: list[str]) -> None:
@@ -275,6 +280,7 @@ def test_a_pin_made_before_the_merge_route_check_never_merges_a_refusal(
         assert shipped().states["reviewing"].next["refused"] == "decision"
         assert "refused" in json.dumps(pinned) and '"unreviewed"' not in json.dumps(pinned)
         assert "merging" not in path and path[-1] != "merged", path
+        assert path.index("checking") < path.index("reviewing"), path  # its check was green
         moves = _moves(w)
         assert not [m for m in moves if m.get("outcome") == "refused"], moves
         assert not [m for m in moves if m.get("to") == "merging"], moves
@@ -283,3 +289,19 @@ def test_a_pin_made_before_the_merge_route_check_never_merges_a_refusal(
         _no_finding_recorded(w)
 
     asyncio.run(_run(tmp_path, 5, check, adopted=older))
+
+
+@pytest.mark.parametrize("route", ["checking-after-fix", "fixing", "waiting-after-fix"])
+def test_a_table_whose_refused_route_can_reach_merging_by_any_path_is_not_adopted(
+    route: str,
+) -> None:
+    """CASE 6 (R9): adoption holds a table to the lane's rule. A refusal whose route reaches
+    merging by any path (a green check after a fix, a fix and its check, a wait that returns to
+    them) before a fresh review is refused; the shipped route, the decision whose own answers
+    resume the review or ask a person, is adopted."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    assert definitions.check(definitions.STATE_TABLE, text)[1] is not None
+    other = text.replace(', refused = "decision" }', f', refused = "{route}" }}')
+    assert other.count(f'refused = "{route}"') == 1
+    errors, record = definitions.check(definitions.STATE_TABLE, other)
+    assert record is None and any("'refused'" in e and "merging" in e for e in errors), errors

@@ -1884,6 +1884,45 @@ def use_record(
     return None
 
 
+def merge_reachable(table: Any, origin: str, start: str) -> bool:
+    """Whether merging (the merge adapter's state or a merged one) can be reached in `table`
+    from `start`, the route a refusal in the review state `origin` takes, before a fresh review
+    gives a verdict (R9). Every route of every state counts, and its limit's default move, along
+    any path (checking, checking-after-fix, fixing or any other state). A state where a review
+    Job runs ends a path: its own result is judged afresh. A decision state follows only the
+    answers the table gives itself (its default and on-repeat answers): any other answer is a
+    person's, or the policy's or the item's that a person set. A target that is not a state
+    (@origin, @asked) is the state that asked, `origin`; @fix is any fix or build state."""
+    seen: set[str] = set()
+    todo = [start]
+    while todo:
+        name = todo.pop()
+        if name in (states.ORIGIN, states.ASKED):
+            name = origin
+        if name == states.FIX:
+            todo.extend(n for n in table.states if MODES.get(n) in (FIX, BUILD))
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        node = table.states.get(name)
+        if node is None:
+            return True  # a route to no state of the table: not known to be safe
+        if node.owner == MERGE_OWNER or node.lifecycle == "merged":
+            return True
+        if MODES.get(name) == REVIEW:
+            continue
+        default = node.default
+        if node.decision:
+            answers = () if default is None else (default.answer, default.on_repeat)
+            todo.extend(node.next[a] for a in answers if a is not None and a in node.next)
+            continue
+        todo.extend(node.next.values())
+        if default is not None and default.to is not None:
+            todo.append(default.to)
+    return False
+
+
 class Launcher:
     """The `executor` and `reviewer` owners and their observer. `clock` gives the time in
     seconds, for the age of a token."""
@@ -2678,9 +2717,9 @@ class Launcher:
         return reply
 
     def _refusal_routed(self, tenant: str, item: str, state: str) -> bool:
-        """Whether the item's pinned table takes a refusal in `state` to a state that cannot
-        merge: one that is neither the merge adapter's nor a merged state (R9: a refusal never
-        reads as an approval). False when no pin is read, or the pin names no such route."""
+        """Whether the item's pinned table takes a refusal in `state` only where merging cannot
+        be reached without a fresh review (R9: a refusal never reads as an approval). False when
+        no pin is read, or the pin names no refused route, or one that can reach merging."""
         if self._pinned_table is None:
             return False
         try:
@@ -2689,9 +2728,9 @@ class Launcher:
         except Exception:  # an unreadable pin routes nothing: the failure route
             return False
         here = None if table is None else table.states.get(state)
-        target = None if here is None else here.next.get(REFUSED)
-        to = None if table is None or target is None else table.states.get(target)
-        return to is not None and to.owner != MERGE_OWNER and to.lifecycle != "merged"
+        if table is None or here is None or REFUSED not in here.next:
+            return False
+        return not merge_reachable(table, state, here.next[REFUSED])
 
     def _audit(
         self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus
