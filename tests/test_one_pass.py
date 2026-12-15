@@ -55,7 +55,9 @@ def test_a_clean_change_is_built_checked_reviewed_once_and_merged() -> None:
                       "merged"]  # fmt: skip
 
 
-def test_findings_get_one_fix_round_then_checks_and_merge_with_no_second_review() -> None:
+def test_findings_get_one_fix_round_then_checks_and_a_review_of_the_fix_before_merge() -> None:
+    """sy-refusal-after-findings-waive (R9): the fix's head is reviewed before any merge stay
+    is entered for it; nothing merges without a review's approval of its exact head."""
     fakes = Fakes(
         script={
             "checking": [green()],
@@ -65,32 +67,33 @@ def test_findings_get_one_fix_round_then_checks_and_merge_with_no_second_review(
         }
     )
     states = walk(fakes)
-    assert states[3:] == ["checking", "reviewing", "fixing", "checking-after-fix", "merging",
-                          "merged"]  # fmt: skip
-    assert len(fakes.calls_for("reviewing")) == 1
+    assert states[3:] == ["checking", "reviewing", "fixing", "checking-after-fix", "reviewing",
+                          "merging", "merged"]  # fmt: skip
+    assert len(fakes.calls_for("reviewing")) == 2
     fix = fakes.calls_for("fixing")[0]
     assert "replied" in fix["detail"]["outcomes"]  # the fixer is asked for an answer per finding
     assert [f["key"] for f in fix["detail"]["findings"]] == ["naming", "leak"]
 
 
 def test_commits_after_the_review_get_one_review_of_their_diff_not_a_verify_round() -> None:
-    """Trust T2: the merge adapter finds the head is not the reviewed commit and answers
-    unreviewed, naming that commit; the item goes back to reviewing for that diff, a full verdict
-    (not a verify round of the earlier findings), and then merges."""
+    """Trust T2: the head is not the reviewed commit; the item goes to reviewing for that diff,
+    naming that commit, a full verdict (not a verify round of the earlier findings), and then
+    merges. The merge gate (R9) sends it there before any merge stay, as the merge adapter's
+    `unreviewed` would."""
     fakes = Fakes(
         script={
             "checking": [green()],
             "reviewing": [review(first("naming")), {"outcome": "approved", "detail": {"head": E}}],
             "fixing": [{"outcome": "fixed", "detail": {"head": E}}],
             "checking-after-fix": [green(E)],
-            "merging": [{"outcome": "unreviewed", "detail": {"head": E, "since": D}}],
         }
     )
     states = walk(fakes)
-    assert states[3:] == ["checking", "reviewing", "fixing", "checking-after-fix", "merging",
-                          "reviewing", "merging", "merged"]  # fmt: skip
+    assert states[3:] == ["checking", "reviewing", "fixing", "checking-after-fix", "reviewing",
+                          "merging", "merged"]  # fmt: skip
     second = fakes.calls_for("reviewing")[1]["detail"]
-    assert second["since"] == D and second["head"] == E
+    # Its diff since the head the findings were given on (the fix-diff baseline).
+    assert second["since"] == review(first("naming"))["detail"]["head"] and second["head"] == E
     assert second["recorded"] is None  # a full verdict on the diff, not a verify round
     assert "unreviewed" in fakes.calls_for("merging")[0]["detail"]["outcomes"]
 
@@ -109,8 +112,9 @@ def test_a_fix_that_answers_without_a_commit_goes_on_to_checks_and_merges() -> N
             "checking-after-fix": [green()],
         }
     )
-    assert walk(fakes)[-3:] == ["checking-after-fix", "merging", "merged"]
-    assert len(fakes.calls_for("reviewing")) == 1
+    # A head no review saw is reviewed before it merges (R9; sy-refusal-after-findings-waive).
+    assert walk(fakes)[-4:] == ["checking-after-fix", "reviewing", "merging", "merged"]
+    assert len(fakes.calls_for("reviewing")) == 2
 
 
 def test_a_red_check_after_the_fix_goes_to_a_fix_that_must_commit() -> None:

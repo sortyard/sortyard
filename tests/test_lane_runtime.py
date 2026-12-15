@@ -219,7 +219,6 @@ def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
                 *PLANNED[:5],
                 "fixing",
                 "checking-after-fix",
-                "merging",
                 "reviewing",
                 "merging",
                 "merged",
