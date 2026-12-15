@@ -129,7 +129,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
-from sortyard.lane.traces import JobTraces, Spans, TraceExporter
+from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
     BUILD,
@@ -246,6 +246,7 @@ def build(
     mask: Mask | None = None,
     log_jobs: Jobs | None = None,
     tracer: Spans | None = None,
+    meter: Metrics | None = None,
     stage_run: StageRun | None = None,
     resolved_run: worker.ResolvedRun | None = None,
     credential_use: worker.CredentialUse | None = None,
@@ -262,7 +263,9 @@ def build(
     reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
     `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
     `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
-    `exporter` sends it once the item has ended; without it nothing is kept or sent.
+    `exporter` sends it once the item has ended; without it nothing is kept or sent. `meter`
+    takes the metric points the exporter counts as it sends each part (SY-DEC-036 item 13);
+    with either, Job attempts are kept and the exporter runs.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound. `filed` reads
@@ -337,7 +340,7 @@ def build(
         holding=items.holding_open,
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
-        traced=None if tracer is None else JobTraces(connect),
+        traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,
         acted=worker_acts,
@@ -740,7 +743,7 @@ def build(
             audit=launcher.audit_ended,
         )
     )
-    exporter = None if tracer is None else TraceExporter(tracer, connect)
+    exporter = None if tracer is None and meter is None else TraceExporter(tracer, connect, meter)
 
     def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]] | None:
         """A dispatch's log lines (container, text), for a review's whole result: the kept log,

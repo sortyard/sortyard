@@ -12,6 +12,11 @@ What a trace is built from is recorded as the kernel works, and sent by a loop o
   (a typed `timed-out` for an agent the worker stopped at its limit, and for a Job Kubernetes
   ended at its deadline), the findings a review raised (a verify round's new ones only) and a
   fix answered, and the numbers of the result's `stats`;
+- metric points (SY-DEC-036 item 13), when the kernel service has a meter, are recorded where
+  each part is queued, so each stay, Job attempt and item is counted once:
+  `sortyard.stay.duration` (a stay's seconds), `sortyard.job.count` and `sortyard.agent.tokens`
+  (a Job attempt and its stats' tokens by kind), `sortyard.item.ended` (merged or not). With a
+  meter and no tracer, the parts are marked and counted all the same, and no span is built;
 - `TraceExporter`, a loop of the kernel service beside the observer (and a last pass as the
   service stops), sends each span once it has ended, while its item still runs (lead decision
   2026-12-08, I123: SigNoz shows every finished stay and Job, with its counts, before the item
@@ -75,6 +80,49 @@ class Spans(Protocol):
         parent: str | None = None,
         error: bool = False,
     ) -> None: ...
+
+
+class Metrics(Protocol):
+    """Where metric points go: `sortyard.telemetry.Meter`, handed in by the kernel service
+    beside the tracer (SY-DEC-036 item 13), for the same reason."""
+
+    def histogram(
+        self,
+        name: str,
+        value: float,
+        *,
+        unit: str,
+        start: datetime,
+        end: datetime,
+        attributes: Mapping[str, Any],
+    ) -> None: ...
+
+    def add(
+        self,
+        name: str,
+        value: int,
+        *,
+        unit: str,
+        start: datetime,
+        end: datetime,
+        attributes: Mapping[str, Any],
+    ) -> None: ...
+
+
+class _NoSpans:
+    """No tracer: the parts are still marked and counted for the meter, and no span is built."""
+
+    def span(self, name: str, **_: Any) -> None:
+        return None
+
+
+# The token counts of a Job's stats, by the kind `sortyard.agent.tokens` names.
+TOKENS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_tokens",
+    "cache_write": "cache_write_tokens",
+}
 
 
 def job_end(status: JobStatus) -> tuple[str, dict[str, Any]]:
@@ -184,10 +232,15 @@ _JOBS = (
 
 
 class TraceExporter:
-    """Sends the trace of each item that has ended, once, to `tracer`."""
+    """Sends the trace of each item that has ended, once, to `tracer`, and the metric points
+    of each stay, Job attempt and item as its part is sent, once, to `meter` (either may be
+    None: that half is not built)."""
 
-    def __init__(self, tracer: Spans, connect: Connect) -> None:
-        self._tracer, self._connect = tracer, connect
+    def __init__(
+        self, tracer: Spans | None, connect: Connect, meter: Metrics | None = None
+    ) -> None:
+        self._tracer: Spans = _NoSpans() if tracer is None else tracer
+        self._connect, self._meter = connect, meter
 
     def run_pass(self) -> int:
         """One pass; how many items' traces were sent whole (their root span with them). The
@@ -328,6 +381,15 @@ class TraceExporter:
         }
         if ended:
             self._root(trace, root, runs, klass, merged)
+            if self._meter is not None:  # the item is counted once, with its trace
+                self._meter.add(
+                    "sortyard.item.ended",
+                    1,
+                    unit="{item}",
+                    start=runs[0][5],
+                    end=runs[-1][5],
+                    attributes={"merged": merged, "lane": facts[1]},
+                )
         self._rest(tenant, item, trace, root, runs, jobs, ended, parts, common, klass, merged)
 
     def _root(
@@ -392,6 +454,21 @@ class TraceExporter:
                 },
                 error=cause in ("limit", "owner-failed"),
             )
+            if self._meter is not None:
+                self._meter.histogram(
+                    "sortyard.stay.duration",
+                    max(0.0, (after[5] - entered).total_seconds()),
+                    unit="s",
+                    start=entered,
+                    end=after[5],
+                    attributes={
+                        "state": state,
+                        "outcome": outcome,
+                        "cause": cause,
+                        "lane": klass["sortyard.lane"],
+                        "risk_tier": klass["sortyard.item.risk_tier"],
+                    },
+                )
         for dispatch, attempt, started, job, finished, outcome, result in jobs:
             if f"job:{dispatch}:{attempt}" not in parts:
                 continue
@@ -424,6 +501,40 @@ class TraceExporter:
                 attributes=attributes,
                 error=outcome in _FAILED,
             )
+            if self._meter is not None:
+                self._job_points(job, outcome, result, started, max(started, end))
+
+    def _job_points(
+        self,
+        job: Mapping[str, Any],
+        outcome: str,
+        result: Mapping[str, Any],
+        start: datetime,
+        end: datetime,
+    ) -> None:
+        """A Job attempt's points: one to `sortyard.job.count`, and its stats' token counts to
+        `sortyard.agent.tokens` by kind (none without stats)."""
+        assert self._meter is not None
+        mode, provider, model = job.get("mode"), job.get("provider"), job.get("model")
+        self._meter.add(
+            "sortyard.job.count",
+            1,
+            unit="{job}",
+            start=start,
+            end=end,
+            attributes={"mode": mode, "outcome": outcome, "provider": provider, "model": model},
+        )
+        stats = ids.clean_stats(result.get("stats"))
+        for kind, key in TOKENS.items():
+            if key in stats:
+                self._meter.add(
+                    "sortyard.agent.tokens",
+                    stats[key],
+                    unit="{token}",
+                    start=start,
+                    end=end,
+                    attributes={"kind": kind, "provider": provider, "model": model, "mode": mode},
+                )
 
 
 _SHIPPED = shipped().version
