@@ -212,9 +212,14 @@ def page(
         params.extend(extra[1])
     source: sql.Composable = _table(table)
     if latest_definitions:
+        # The current version of each definition of this workspace: the workspace is chosen
+        # before the newest version is, so another workspace's versions of the same id never
+        # hide this one's.
         source = sql.SQL(
-            "(SELECT DISTINCT ON (id) * FROM {} ORDER BY id, recorded_at DESC, version DESC) AS t"
+            "(SELECT DISTINCT ON (id) * FROM {} WHERE workspace_id = %s"
+            " ORDER BY id, recorded_at DESC, version DESC) AS t"
         ).format(_table(table))
+        params.insert(0, workspace_id)
     query = sql.SQL("SELECT doc FROM {} WHERE {} ORDER BY {} LIMIT %s OFFSET %s").format(
         source, sql.SQL(" AND ").join(where), sql.SQL(order)
     )

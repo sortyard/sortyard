@@ -6673,7 +6673,6 @@
       ],
       "get": {
         "operationId": "listEvalRuns",
-        "x-sortyard-status": "design",
         "summary": "List EvalRun records",
         "tags": [
           "Evidence"
@@ -6787,7 +6786,6 @@
       ],
       "get": {
         "operationId": "getEvalRun",
-        "x-sortyard-status": "design",
         "summary": "Get an EvalRun",
         "tags": [
           "Evidence"
@@ -6860,7 +6858,6 @@
       ],
       "post": {
         "operationId": "createEvalRun",
-        "x-sortyard-status": "design",
         "summary": "Run an Eval against a subject",
         "tags": [
           "Evidence"
@@ -12556,7 +12553,6 @@
       ],
       "get": {
         "operationId": "listEvals",
-        "x-sortyard-status": "design",
         "summary": "List Eval definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -12636,7 +12632,6 @@
       },
       "post": {
         "operationId": "createEval",
-        "x-sortyard-status": "design",
         "summary": "Propose a new Eval definition",
         "tags": [
           "Definitions"
@@ -12731,7 +12726,6 @@
       ],
       "get": {
         "operationId": "getEval",
-        "x-sortyard-status": "design",
         "summary": "Get the latest Eval version",
         "tags": [
           "Definitions"
@@ -12804,7 +12798,6 @@
       ],
       "get": {
         "operationId": "listEvalVersions",
-        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Eval",
         "tags": [
           "Definitions"
@@ -12884,7 +12877,6 @@
       },
       "post": {
         "operationId": "proposeEvalVersion",
-        "x-sortyard-status": "design",
         "summary": "Propose a new Eval version",
         "tags": [
           "Definitions"
@@ -12987,7 +12979,6 @@
       ],
       "get": {
         "operationId": "getEvalVersion",
-        "x-sortyard-status": "design",
         "summary": "Get one Eval version",
         "tags": [
           "Definitions"

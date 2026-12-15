@@ -6,7 +6,11 @@
   "x-sortyard-design-ref": "§3.8",
   "x-sortyard-store": "definition",
   "type": "object",
-  "allOf": [{"$ref": "common.schema.json#/$defs/definition_base"}],
+  "allOf": [
+    {"$ref": "common.schema.json#/$defs/definition_base"},
+    {"if": {"properties": {"method": {"const": "deterministic"}}, "required": ["method"]},
+     "then": {"required": ["check"]}}
+  ],
   "required": ["name", "subject", "method", "criteria", "absent_state", "posture"],
   "properties": {
     "name": {"type": "string", "minLength": 1},
@@ -15,13 +19,14 @@
     "criteria": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
     "absent_state": {"$ref": "common.schema.json#/$defs/absent_state"},
     "posture": {"enum": ["advisory", "gating"], "default": "advisory"},
+    "check": {"description": "The check the Eval Runner runs for a deterministic eval: the name of a check the runner ships (`merged-unattended`). Required when method is deterministic.", "type": "string", "minLength": 1},
     "heavy": {"description": "Heavy evals run one at a time per host.", "type": "boolean", "default": false},
     "pack_id": {"description": "Eval pack (Extension) this eval ships in.", "$ref": "common.schema.json#/$defs/ref"}
   },
   "unevaluatedProperties": false,
   "examples": [{
-    "id": "eval-deploy-green", "workspace_id": "ws-noncelogic", "version": "1.0.0", "name": "deployed head is green",
-    "subject": "product", "method": "deterministic", "criteria": ["current head has a green deploy"],
-    "absent_state": {"behaviour": "record", "reason_code": "no_deploy_observed"}, "posture": "advisory"
+    "id": "eval-merged-unattended", "workspace_id": "ws-noncelogic", "version": "1.0.0", "name": "merged with no one in the loop",
+    "subject": "chain", "method": "deterministic", "check": "merged-unattended", "criteria": ["the item merged and no stay on its timeline was a person's"],
+    "absent_state": {"behaviour": "record", "reason_code": "not_ended"}, "posture": "advisory"
   }]
 }

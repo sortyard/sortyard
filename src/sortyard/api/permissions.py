@@ -193,6 +193,23 @@ _OPERATIONS = [
     ),
     _op("adoptDefinitionVersion", "POST", "/definitions/{kind}/versions", "admin operator"),
     _op("checkDefinition", "POST", "/definitions/{kind}/check", "admin operator"),
+    # Evals (§3.8; sy-eval-runner-v2): versioned definitions proposed by operators and read by
+    # viewers and the conductor; a run is requested by an operator or the conductor and recorded
+    # by the Eval Runner (sortyard.services.eval_runner), never by the API.
+    _op("listEvals", "GET", "/evals", "admin operator viewer conductor"),
+    _op("createEval", "POST", "/evals", "admin operator"),
+    _op("getEval", "GET", "/evals/{eval_id}", "admin operator viewer conductor"),
+    _op("listEvalVersions", "GET", "/evals/{eval_id}/versions", "admin operator viewer conductor"),
+    _op("proposeEvalVersion", "POST", "/evals/{eval_id}/versions", "admin operator"),
+    _op(
+        "getEvalVersion",
+        "GET",
+        "/evals/{eval_id}/versions/{version}",
+        "admin operator viewer conductor",
+    ),
+    _op("createEvalRun", "POST", "/evals/{eval_id}/runs", "admin operator conductor", "eval.run"),
+    _op("listEvalRuns", "GET", "/eval-runs", "admin operator viewer conductor"),
+    _op("getEvalRun", "GET", "/eval-runs/{eval_run_id}", "admin operator viewer conductor"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),
