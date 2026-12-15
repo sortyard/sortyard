@@ -1,6 +1,6 @@
 """The notification outbox (SY-DEC-042 (5).6): reads and drains of sortyard.notify_outbox.
 
-A row is written by sortyard.record_item_transition (migration 0045) in the same transaction
+A row is written by the ledger's transition function (migration 0045) in the same transaction
 as the ledger Event that enters a person-owned state; it names only (kind, item, seq, state).
 Later entries read and drain it here: `undrained` lists what is waiting, `drain` marks one row
 (`prepared` when its notifications are prepared), and `drain_ended` is the terminal drain: every
