@@ -1198,7 +1198,9 @@ def authenticate_session(conn: Conn, token: str) -> Member | None:
 @_atomic
 def live_session(conn: Conn, token: str) -> Session | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
-    principal no longer a member. The role is read at each check, never cached in the token.
+    principal no longer a member, or begun with no second factor asserted and no waiver recorded
+    (the session cutover, SY-DEC-028 build entry 8; a session under the I114 waiver is accepted).
+    The role is read at each check, never cached in the token.
     The session and membership rows are read locked, so as stored now, not as a snapshot: under
     Read Committed a sign-out or removal committed since the snapshot is seen, and under
     Repeatable Read the read fails to serialize rather than trust the stale rows. Expiry is
@@ -1210,6 +1212,7 @@ def live_session(conn: Conn, token: str) -> Session | None:
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"
+        " AND (s.second_factor_asserted OR s.second_factor_waiver IS NOT NULL)"
         " FOR SHARE OF s, m",
         [_sha256(token)],
     ).fetchone()

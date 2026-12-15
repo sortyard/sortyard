@@ -1,0 +1,12 @@
+# The environment the image ships (docs/decisions/environments-per-job-class.md, build step 1):
+# what a job runs in when its project and workspace have adopted none. Each of the four sections
+# is declared and empty: no tool or data beyond the worker image, no service reach, no egress,
+# and no sandbox setting beyond the agent container's floor (AGENT_SECURITY), which no profile
+# can weaken. An environment never holds a credential (R1).
+toolchain = []
+services = []
+
+[network]
+egress = []
+
+[sandbox-profile]

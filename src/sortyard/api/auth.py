@@ -15,8 +15,12 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
 - **Sessions** — a person signed in through the auth adapter (``sortyard.api.signin``) holds a
   ``sys_`` session token (a cookie in the console): `authenticate_session` reads the member as
   stored now and maps its workspace role to a §7 role (`SESSION_ROLES`).
-- **Operator tokens** — the operator credential for machines and break-glass
-  (``sortyard-api --issue-operator-token <role-binding>``). The role is always the binding's
+- **Operator tokens** — the break-glass operator credential
+  (``sortyard-api --issue-operator-token <role-binding> --on-behalf-of <name>``): always flagged
+  ``break_glass`` and naming the accountable human it is issued for. Since the session cutover
+  (SY-DEC-028 build entry 8) a person reaches the API through a session or such a token only: a
+  human-role token that is not break-glass or names no one (an ordinary operator token from
+  before build entry 6) is refused. The role is always the binding's
   current role (admin, operator, viewer or filer); changing or deleting the binding takes
   effect on the next request. No token is issued for a disabled operator, and an operator's
   token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
@@ -213,10 +217,11 @@ def issue_operator_token(
     *,
     on_behalf_of: str,
 ) -> Issued:
-    """An operator credential for an admin/operator/viewer/filer RoleBinding: the interim
-    bootstrap and break-glass credential until the session cutover (SY-DEC-028 (1).6, build
-    entry 6). Every operator token names the accountable human it is issued for
-    (``on_behalf_of``, from ``--on-behalf-of``), required: one issued without it is refused here,
+    """An operator credential for an admin/operator/viewer/filer RoleBinding: the bootstrap and
+    break-glass credential (SY-DEC-028 (1).6, build entry 6); since the session cutover (build
+    entry 8) it is, with a session, the only way a person reaches the API. Every operator token
+    names the accountable human it is issued for (``on_behalf_of``, from ``--on-behalf-of``),
+    required: one issued without it is refused here,
     before any row is written. The token is flagged ``break_glass``, so every AuditLog entry and
     ledger Event of an action it takes carries both (SY-DEC-028 (4).3). Service-account tokens
     (conductor, worker, sensor, grooming) are not operator tokens and carry no ``--on-behalf-of``;
@@ -486,9 +491,9 @@ def _stage_run_project(conn: Conn, workspace_id: str, stage_run_id: str) -> str 
     return None if row is None else row[0]
 
 
-#: The kernel role a signed-in person's workspace role acts with on the §7 matrix, until the
-#: session cutover (SY-DEC-028 build entry 8) gives sessions their own checks: an owner or admin
-#: acts as ``admin``, ``role=member`` as ``operator`` (starts and changes work, no
+#: The kernel role a signed-in person's workspace role acts with on the §7 matrix. The session
+#: cutover (SY-DEC-028 build entry 8) kept this mapping (the 2026-12-05 application): an owner
+#: or admin acts as ``admin``, ``role=member`` as ``operator`` (starts and changes work, no
 #: administration), a viewer as ``viewer``. The member's project scope confines it as a
 #: project-scoped RoleBinding does (SY-DEC-021).
 SESSION_ROLES = {
@@ -501,8 +506,9 @@ SESSION_ROLES = {
 
 def authenticate_session(conn: Conn, token: str) -> Principal | None:
     """The person behind a session token (browser sign-in, `sortyard.api.signin`), as a
-    caller of the §7 matrix; None when the session is unknown, expired, revoked, or its
-    principal is no longer a member. The role is read at each request, never cached."""
+    caller of the §7 matrix; None when the session is unknown, expired, revoked, begun with no
+    second factor asserted and none waived (`principals.live_session`), or its principal is no
+    longer a member. The role is read at each request, never cached."""
     found = principals.live_session(conn, token)
     if found is None:
         return None
@@ -542,9 +548,9 @@ def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
     """The accountable party of an authenticated caller, from how it authenticated: a signed-in
     person's session is on behalf of that person, an acting identity of its principal, a
     break-glass operator token of the named human it was issued for (``--on-behalf-of``,
-    SY-DEC-028 (4).3), a human operator token with no such name of the workspace's
-    `store.LEGACY_OPERATOR` (a token from before build entry 6), and a service account of the
-    workspace's `store.SYSTEM_PRINCIPAL`."""
+    SY-DEC-028 (4).3; a pre-entry-6 token renewed before the cutover names
+    `store.LEGACY_OPERATOR`, and `authenticate` refuses one that names no one), and a service
+    account of the workspace's `store.SYSTEM_PRINCIPAL`."""
     kind, oid = principal.actor.get("kind"), str(principal.actor.get("id") or "")
     if kind == "identity":
         identity = principals.get_identity(conn, principal.workspace_id, oid)
@@ -624,6 +630,12 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
     else:
         role = binding.get("role")
         if role not in permissions.HUMAN_ROLES:
+            return None
+        # The session cutover (SY-DEC-028 build entry 8): a person reaches the API through a
+        # signed-in session, or through a break-glass operator token naming the accountable
+        # human. An ordinary human-role token from before build entry 6 (not break-glass, or
+        # naming no one) is refused, whatever its role.
+        if not break_glass or not behalf:
             return None
         scope = binding.get("scope") or {}
         if scope.get("kind") == "project":

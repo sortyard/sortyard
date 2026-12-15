@@ -487,9 +487,9 @@ def test_0038_keeps_an_operator_token_written_before_0033(
 ) -> None:
     """0038 re-adds `operator_token_names_a_human` NOT VALID: a database holding an operator
     row the release before 0033 wrote (no on_behalf_of, not break-glass) migrates with exit 0,
-    the row is not rewritten, and it still authenticates, read as the reserved legacy operator;
-    a new row like it is refused."""
-    from sortyard.api import auth, store
+    the row is not rewritten (the session cutover, SY-DEC-028 build entry 8, refuses it at
+    authentication instead); a new row like it is refused."""
+    from sortyard.api import auth
 
     upto = tmp_path / "migrations"
     upto.mkdir()
@@ -533,10 +533,9 @@ def test_0038_keeps_an_operator_token_written_before_0033(
             "SELECT to_jsonb(t) FROM sortyard.api_token AS t WHERE id = 'tok-legacy'"
         ).fetchone()
         assert after == before  # not rewritten
-        authed = auth.authenticate(conn, token)
-        assert authed is not None
-        assert authed.on_behalf_of is None and authed.break_glass is False
-        assert auth.on_behalf_of(conn, authed) == dict(store.LEGACY_OPERATOR)
+        # Spared by the migration, but refused since the session cutover (SY-DEC-028 build
+        # entry 8): a human token that is not break-glass and names no one authenticates as no one.
+        assert auth.authenticate(conn, token) is None
         # Every new row holds the rule again.
         with pytest.raises(psycopg.errors.CheckViolation, match="operator_token_names_a_human"):
             conn.execute(
@@ -546,6 +545,129 @@ def test_0038_keeps_an_operator_token_written_before_0033(
         assert conn.execute(
             "SELECT count(*) FROM sortyard.api_token WHERE id = 'tok-new'"
         ).fetchone() == (0,)
+
+
+@requires_postgres
+def test_0039_widens_the_workflow_kind_check_to_flake_signatures(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """0039 (sy-concierge-routine-stops): a database before it refuses a workflow row of kind
+    flake-signatures; after it, it accepts one, and every state-table, decision-policy and
+    dependency-set row stored before still passes the check."""
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0039":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    example = schema("workflow")["examples"][0]
+    workspace = example["workspace_id"]
+
+    def row(kind: str, version: int = 1) -> dict[str, Any]:
+        doc = {k: v for k, v in example.items() if k != "project_id"}
+        return {**doc, "kind": kind, "id": f"{kind}/workspace/{workspace}", "version": str(version)}
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        for kind in ("state-table", "decision-policy", "dependency-set"):
+            conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row(kind))])
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("flake-signatures"))]
+            )
+
+    shutil.copy(MIGRATIONS / "0039_flake_signatures.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0039_flake_signatures" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("flake-signatures"))]
+        )
+        # The constraint was added validated: every row before passes it, checked again here.
+        conn.execute("ALTER TABLE sortyard.workflow VALIDATE CONSTRAINT workflow_registry_document")
+        kinds = conn.execute(
+            "SELECT doc ->> 'kind' FROM sortyard.workflow ORDER BY doc ->> 'kind'"
+        ).fetchall()
+        assert [k for (k,) in kinds] == [
+            "decision-policy",
+            "dependency-set",
+            "flake-signatures",
+            "state-table",
+        ]
+        for kind in ("state-table", "decision-policy", "dependency-set", "flake-signatures"):
+            conn.execute(
+                "INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row(kind, version=2))]
+            )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("other"))])
+
+
+@requires_postgres
+def test_0040_widens_the_registry_check_to_the_environment(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """CASE 6 (sy-environments-per-job-class): on a database migrated through 0039, 0040 applies,
+    and the widened `workflow_registry_document` CHECK accepts an `environment` row and still
+    refuses an otherwise identical row of an unknown kind, with its id and version checks kept."""
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0040":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    workspace = schema("workspace")["examples"][0]["id"]
+
+    def row(kind: str, version: str = "1", ident: str | None = None) -> dict[str, Any]:
+        return {
+            "id": ident or f"{kind}/workspace/{workspace}",
+            "workspace_id": workspace,
+            "version": version,
+            "source": "db",
+            "kind": kind,
+            "name": "item",
+            "text": "toolchain = []\n",
+            "record": {"toolchain": []},
+            "adopted_by": {"kind": "operator", "id": "op-1"},
+        }
+
+    insert = "INSERT INTO sortyard.workflow (doc) VALUES (%s)"
+    with (
+        psycopg.connect(dbname=empty_db.name, autocommit=True) as conn,
+        pytest.raises(psycopg.errors.CheckViolation),  # before 0040: not a kind yet
+    ):
+        conn.execute(insert, [Jsonb(row("environment"))])
+
+    shutil.copy(MIGRATIONS / "0040_environments.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0040_environments" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(insert, [Jsonb(row("environment"))])
+        for refused in (
+            row("toolbox", ident=f"toolbox/workspace/{workspace}"),  # an unknown kind
+            row("environment", version="0", ident=f"environment/workspace/{workspace}x"),
+            row("environment", version="2", ident=f"environment/project/{workspace}"),
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(insert, [Jsonb(refused)])
+
+
+#: The kinds the registry check took before 0041.
+BEFORE_0041 = (
+    "state-table",
+    "decision-policy",
+    "dependency-set",
+    "flake-signatures",
+    "environment",
+)
 
 
 def _registry_doc(workspace: str, kind: str, project: str | None = None) -> dict[str, Any]:
@@ -566,15 +688,15 @@ def _registry_doc(workspace: str, kind: str, project: str | None = None) -> dict
 
 
 @requires_postgres
-def test_0039_lets_a_layer_stack_be_stored(empty_db: Database, tmp_path: pathlib.Path) -> None:
-    """CASE 8. 0039 applied after the latest migration before it lets a sortyard.workflow row of
+def test_0041_lets_a_layer_stack_be_stored(empty_db: Database, tmp_path: pathlib.Path) -> None:
+    """CASE 8. 0041 applied after the latest migration before it lets a sortyard.workflow row of
     kind layer-stack be inserted, still refuses an unknown kind, and leaves the rows of the
-    three kinds before it valid."""
+    five kinds before it valid."""
     upto = tmp_path / "migrations"
     upto.mkdir()
     shutil.copy(MIGRATIONS / "migrate.sh", upto)
     for p in migration_files():
-        if p.name < "0039":
+        if p.name < "0041":
             shutil.copy(p, upto)
     first = empty_db.migrate(upto)
     assert first.returncode == 0, first.stderr
@@ -582,15 +704,15 @@ def test_0039_lets_a_layer_stack_be_stored(empty_db: Database, tmp_path: pathlib
     workspace = schema("workspace")["examples"][0]["id"]
     insert_row = "INSERT INTO sortyard.workflow (doc) VALUES (%s)"
     with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
-        for kind in ("state-table", "decision-policy", "dependency-set"):
+        for kind in BEFORE_0041:
             conn.execute(insert_row, [Jsonb(_registry_doc(workspace, kind))])
-        with pytest.raises(psycopg.errors.CheckViolation):  # before 0039: not yet a kind
+        with pytest.raises(psycopg.errors.CheckViolation):  # before 0041: not yet a kind
             conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "layer-stack"))])
 
-    shutil.copy(MIGRATIONS / "0039_layer_stacks.sql", upto)
+    shutil.copy(MIGRATIONS / "0041_layer_stacks.sql", upto)
     second = empty_db.migrate(upto)
     assert second.returncode == 0, second.stderr
-    assert "applying 0039_layer_stacks" in second.stdout
+    assert "applying 0041_layer_stacks" in second.stdout
 
     with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
         conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "layer-stack"))])
@@ -604,6 +726,8 @@ def test_0039_lets_a_layer_stack_be_stored(empty_db: Database, tmp_path: pathlib
         assert [k for (k,) in kinds] == [
             "decision-policy",
             "dependency-set",
+            "environment",
+            "flake-signatures",
             "layer-stack",
             "layer-stack",
             "state-table",

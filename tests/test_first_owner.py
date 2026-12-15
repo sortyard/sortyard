@@ -124,10 +124,12 @@ def test_an_on_behalf_of_token_still_issues_and_authenticates_through_the_api(ap
     assert session.body["role"] == "operator"
 
 
-def test_a_filer_token_from_before_0033_still_renews_as_the_legacy_operator(api: Api) -> None:
+def test_a_filer_token_from_before_0033_is_refused_and_does_not_renew(api: Api) -> None:
     """A filer token written before 0033 (no on_behalf_of; the constraint is NOT VALID, so the
-    row stays) still renews through the API: the fresh token is break-glass for the reserved
-    legacy operator, and it authenticates."""
+    row stays) is refused since the session cutover (SY-DEC-028 build entry 8): it names no
+    human, so it neither authenticates nor renews, and its row is left as it was."""
+    from psycopg.types.json import Jsonb
+
     # The database as it was before 0033: the old row is written with the check absent, then
     # the check comes back exactly as 0038 added it, sparing the row already there.
     with api.db() as conn, conn.transaction():
@@ -141,21 +143,17 @@ def test_a_filer_token_from_before_0033_still_renews_as_the_legacy_operator(api:
         conn.execute(
             "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human " + check[0]
         )
-    assert api.call("GET", "/v1/session", token=old).status == 200
-    renewed = api.call("POST", "/v1/session/renew", token=old)
-    assert renewed.status == 201, renewed.body
-    new = renewed.body["token"]
+    assert api.call("GET", "/v1/session", token=old).status == 401
+    assert api.call("POST", "/v1/session/renew", token=old).status == 401
     with api.db() as conn:
-        row = conn.execute(
-            "SELECT break_glass, on_behalf_of FROM sortyard.api_token WHERE token_sha256 = %s",
-            [auth.hash_token(new)],
-        ).fetchone()
-        assert row == (True, dict(store.LEGACY_OPERATOR))
-        # The old row was not rewritten.
+        # The old row was not rewritten, and no token was issued in its place.
         assert conn.execute(
             "SELECT break_glass, on_behalf_of FROM sortyard.api_token WHERE id = %s", [old_id]
         ).fetchone() == (False, None)
-    assert api.call("GET", "/v1/session", token=new).status == 200
+        assert conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE on_behalf_of = %s",
+            [Jsonb(dict(store.LEGACY_OPERATOR))],
+        ).fetchone() == (0,)
 
 
 def test_a_service_account_row_naming_a_human_is_refused(api: Api) -> None:

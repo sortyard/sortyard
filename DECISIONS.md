@@ -1541,6 +1541,26 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   declaration is refused (`claim_expired`), and a workspace with an owner gets no automatic
   claim.
 
+- **Amendment (2026-12-14, build entry 8 as built: `sy-session-cutover`, SORTYARD-319).** People
+  reach protected API routes only through a signed-in session or a named break-glass operator
+  token. Entry 8 as specced refused "ordinary human operator tokens"; entry 6 as built (#337,
+  migrations 0033/0034) narrowed what that means: every operator token issued since is
+  break-glass and names its accountable human (`issue_operator_token` always sets
+  `break_glass` and `on_behalf_of`, and `renewSession` renews as such). So the cutover refuses
+  only the unnamed ones: `auth.authenticate` answers no principal (401) for a human-role token
+  (admin, operator, viewer, filer) whose row is not `break_glass` or names no `on_behalf_of`,
+  the ordinary pre-entry-6 token. Issued and renewed break-glass tokens keep working, flagged
+  as before; service-account tokens are unchanged. A session is refused when its row has
+  `second_factor_asserted` false and no `second_factor_waiver` (`principals.live_session`); one
+  recorded under the I114 waiver above is accepted, and expired, revoked and non-member
+  sessions stay refused. Entry 8's open point, the mapping of existing accounts to principals
+  and project scopes, needed no new mapping: sessions keep the 2026-12-05 application's
+  `SESSION_ROLES` and the member's project scope, tokens keep entry 6's `on_behalf_of`. Not
+  done here: checks of sessions' own beyond `SESSION_ROLES`, re-adding
+  `operator_token_names_a_human` as a validated constraint, ending waived sessions when the
+  waiver comes off, moving the estate's day-to-day tokens to sessions or service accounts.
+  Deploy note: a live human-role token row that is not break-glass stops working on install.
+
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
 - **Context:** SORTYARD item `sy-spend-design-33` (design; origin: owner intent I99, Sortyard's
