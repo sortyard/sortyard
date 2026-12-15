@@ -675,15 +675,6 @@ class _Inputs:
                 return REQUESTED, request
 
 
-def _review_for(table: StateTable, merge: State, rules: Rules) -> str | None:
-    """The review state a head no review saw goes to before `merge` (the merge state's own
-    `unreviewed` route when it names one, else the table's first review state)."""
-    named = merge.next.get(UNREVIEWED)
-    if isinstance(named, str) and named in table.states:
-        return named
-    return next(iter(rules.review), None)
-
-
 def _admin_waived_held(
     question: Payload, detail: Mapping[str, Any], answer: str, source: str
 ) -> bool:
@@ -777,7 +768,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     gated = table.version > 8 and bool(rules.review) and bool(deciders)
     approved_heads: set[str] = set()
     judged_heads: set[str] = set()
-    gate_reviewed: set[str] = set()  # the heads the gate sent to a review before any merge
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -791,33 +781,23 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # must be one a review approved, exactly.
             candidate = detail.get("head")
             valid = isinstance(candidate, str) and HEAD.fullmatch(candidate) is not None
+            detail = {key: v for key, v in detail.items() if key != APPROVED}
             if valid and candidate in approved_heads:
                 detail = {**detail, APPROVED: candidate}
-            elif (
-                valid
-                and candidate not in judged_heads
-                and candidate not in gate_reviewed
-                and _review_for(table, state, rules)
-            ):
-                # A head no review gave a verdict on: reviewed first, before any merge stay, as
-                # the merge adapter's `unreviewed` would send it (its diff since the last
-                # verdict, against that review's findings: the lane's fix-diff baseline).
-                gate_reviewed.add(str(candidate))  # once: a review that did not approve it
-                state, recorded = table.state(_review_for(table, state, rules) or ""), None
-                continue
-            else:
+            elif valid and candidate in judged_heads:
+                # A review gave findings on this head and none approved it since (a refusal,
+                # a waive, a fix that left it as it was): a person decides; it never merges.
                 why = (
-                    f"no review approved head {candidate}: a review gave findings on it, or"
-                    " reviewed it and did not approve it, so it is not merged"
-                    if valid
-                    else "no head to merge that a review approved"
+                    f"no review approved head {candidate}: a review gave findings on it and"
+                    " none approved it since, so it is not merged"
                 )
-                detail = {key: v for key, v in detail.items() if key != APPROVED}
                 detail, move = {**detail, "reason": why}, {**move, "cause": UNAPPROVED}
                 if origin is None or origin.decision:
                     origin = state
                 state = deciders[0]
                 continue
+            # Any other head enters with no authorization: the merge adapter merges only the
+            # head a stay records as approved, and sends any other to a review (`unreviewed`).
         entered = ctx.now()
         sequence += 1
         resumed = resume is not None and resume[0] == state.name

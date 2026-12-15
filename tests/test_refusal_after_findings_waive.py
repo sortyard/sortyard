@@ -82,18 +82,19 @@ def test_case_1_findings_then_a_refusal_on_the_same_head_and_an_automatic_waive_
 def test_case_2_a_new_head_approved_by_its_own_review_merges_that_head() -> None:
     approval = {"outcome": "approved", "detail": {"head": H2}}
     fakes = _history([green(H2)], [approval])
+    # The merge adapter, given no approved head for H2, sends it to a review of its diff since
+    # H (the lane's fix-diff baseline: H and its findings).
+    fakes.script["merging"] = [{"outcome": "unreviewed", "detail": {"head": H2, "since": H}}]
     ended = stopped_or_merged(fakes, shipped())
     states = fakes.states()
     assert ended == "merged", states
     at = states.index("checking-after-fix")
-    # H2 is reviewed before any merge stay, then merged as the one approved head.
-    assert states[at:] == ["checking-after-fix", "reviewing", "merging", "merged"], states
-    (merging,) = fakes.calls_for("merging")
-    assert merging["detail"][item.APPROVED] == H2 and merging["detail"]["head"] == H2
-    # The review of H2 is of its diff since the last verdict (a full verdict, not a verify
-    # round): the lane gives it H and H's findings as the fix-diff baseline.
+    assert states[at:] == ["checking-after-fix", "merging", "reviewing", "merging", "merged"]
+    unauthorized, authorized = fakes.calls_for("merging")
+    assert item.APPROVED not in unauthorized["detail"], unauthorized
+    assert authorized["detail"][item.APPROVED] == H2 and authorized["detail"]["head"] == H2
     review = fakes.calls_for("reviewing")[-1]
-    assert review["detail"]["recorded"] is None and review["detail"]["head"] == H2
+    assert review["detail"]["recorded"] is None
 
 
 def test_holds_r9_the_merge_adapter_merges_only_the_recorded_approved_head() -> None:
@@ -118,6 +119,13 @@ def test_holds_r9_the_merge_adapter_merges_only_the_recorded_approved_head() -> 
         stay = call("merging", head=pull.head, outcomes=takes, **{item.APPROVED: pull.head})
         reply = adapter(stay)
         assert reply is not None and reply["outcome"] == "merged", reply
+    with world() as w:  # no approved head recorded for the stay: reviewed, never merged
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: pull.head)
+        reply = adapter(call("merging", head=pull.head, outcomes=takes))
+        assert reply is not None and reply["outcome"] == "unreviewed", reply
+        assert w.calls("pulls/merge") == 0
 
 
 def test_the_shipped_table_passes_the_definitions_check() -> None:

@@ -561,7 +561,10 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
             w.fake.check(w.repo, pull.head, "test")
             record = first if reviewed == "" else reviewed
             adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: record)
-            # The stay names the fix's head, as it does after checking-after-fix.
+            # The stay names the fix's head, as it does after checking-after-fix; an approved
+            # head given empty is the first (reviewed) commit, as the workflow records it.
+            if stay.get("approved_head") == "":
+                stay = {**stay, "approved_head": first}
             reply = adapter(call("merging", head=pull.head, **stay))
         assert reply is not None
         return reply
@@ -583,14 +586,16 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
     assert unreviewed["outcome"] == "unreviewed"
     assert unreviewed["detail"]["since"] == unreviewed["detail"]["reviewed"]
     assert unreviewed["detail"]["reviewed"] != unreviewed["detail"]["head"]
-    merged = look(base_merge, outcomes=takes)
-    assert (
-        merged["outcome"] == "merged" and merged["detail"]["reviewed"] != merged["detail"]["head"]
-    )
+    # sy-refusal-after-findings-waive (R9): the stay's recorded approved head is the merge's
+    # sole authorization; a base update's merge on top of it is a new head, reviewed first.
+    based = look(base_merge, outcomes=takes, approved_head="")
+    assert based["outcome"] == "unreviewed"
     # A merge of the base a worker pushed can hold any edit: it is reviewed (T2 review, P1).
     assert look(pushed_merge, outcomes=takes)["outcome"] == "unreviewed"
-    same = look(nothing, outcomes=takes)
+    same = look(nothing, outcomes=takes, approved_head="")
     assert same["outcome"] == "merged" and same["detail"]["reviewed"] == same["detail"]["head"]
+    # No approved head recorded for the stay: reviewed, though the last verdict was on it.
+    assert look(nothing, outcomes=takes)["outcome"] == "unreviewed"
     never = look(nothing, None, outcomes=takes)
     assert never["outcome"] == "unreviewed" and "since" not in never["detail"]
     # An older table: the stay's head stands for the review, as before T2.

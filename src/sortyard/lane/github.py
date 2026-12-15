@@ -1259,6 +1259,11 @@ class MergeAdapter(_Adapter):
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
+        if checked and not bound:
+            # A table bound to the reviewed head, and no approval recorded for the stay: the
+            # head is reviewed first, never merged (the last verdict may be findings).
+            since = {"since": reviewed} if isinstance(reviewed, str) else {}
+            return Observation(UNREVIEWED, {**seen, **since})
         if bound and pull.head != authorized:
             if not checked:  # a table whose merging takes no `unreviewed`: back to its checks
                 return Observation("moved", seen)
