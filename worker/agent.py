@@ -1361,7 +1361,54 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         limit_said(answer if isinstance(answer, str) else "", errors, plain_lines(said))
         shown = tail(str(answer if answer is not None else errors or result.get("subtype")))
         raise AgentError(f"Claude Code failed (exit {status}): {shown}")
+    if fix:
+        # Before the final message, for the worker to fall back on when that message's answers
+        # cannot be read (sortyard sy-fix-answers-reprompt); the final message stays last.
+        answer = "\n".join([*earlier_answers(said, answer), answer])
     return scrub(answer)
+
+
+# A fix's earlier messages whose answers lines are passed on to the worker, the latest kept, and
+# the longest such line passed on.
+EARLIER_KEPT, EARLIER_LINE = 3, 1 << 16
+
+
+def earlier_answers(said: str, final: str) -> list[str]:
+    """For a fix: one line `{"earlier-message": [...]}` for each of the last `EARLIER_KEPT` of
+    Claude Code's messages before its final one (`final`, the result) that held an answers
+    line, oldest first, with those lines. They are read from its attested events, as its
+    answer is: the worker reads them only for findings the final message left without a
+    well-formed answer (seen 12-15: a final message that referred to answers given above)."""
+    texts: list[str] = []
+    for line in said.split("\n"):
+        if '"assistant"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, Mapping) or event.get("type") != "assistant":
+            continue
+        message = event.get("message")
+        if not isinstance(message, Mapping):
+            continue
+        content = message.get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, Mapping) and block.get("type") == "text":
+                text = block.get("text")
+                texts.append(text if isinstance(text, str) else "")
+    while texts and texts[-1].strip() == final.strip():
+        texts.pop()  # the final message itself, which the worker reads as it is
+    kept = []
+    for text in texts:
+        lines = [
+            part.strip()
+            for part in text.splitlines()
+            if part.strip().startswith("{") and '"answers"' in part and len(part) <= EARLIER_LINE
+        ]
+        if lines:
+            kept.append(json.dumps({"earlier-message": lines}))
+    return kept[-EARLIER_KEPT:]
 
 
 def codex_env(home: pathlib.Path, codex_home: pathlib.Path) -> dict[str, str]:

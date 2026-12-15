@@ -1082,11 +1082,8 @@ def _write_durably(path: pathlib.Path, text: str) -> None:
             os.close(dir_fd)
 
 
-def _digest(key: str, status: str, answer: str, stats: Any = None, pinned: str = "") -> str:
-    """The sentinel's seal: its status, answer, stats and, when a fix asked again for its answers
-    left commits its guard did not check, the head that was checked (`pinned`)."""
-    more = [*([stats] if stats else []), *([{"pinned": pinned}] if pinned else [])]
-    sealed = json.dumps([status, answer, *more], sort_keys=True).encode()
+def _digest(key: str, status: str, answer: str, stats: Any = None) -> str:
+    sealed = json.dumps([status, answer, *([stats] if stats else [])], sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -1700,7 +1697,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer, pinned = "127", "", ""
+    status, answer = "127", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
     # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
@@ -1712,8 +1709,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
-        base = str(brief.get("text") or "") + changes
-        text = base + _deadline_said(deadline, brief.get("mode"))
+        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
@@ -1751,22 +1747,6 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 # It ran, and the record stands: close the connection so the witness, which read on
                 # to catch a retraction, ends on this closed connection with the use kept.
                 _unlaunched(handed)
-        if ran and status == "0" and (malformed := _answers_error(brief, answer)):
-            # A fix whose answers cannot be read is asked once, in this Job, to say them again
-            # (sy-fix-answers-reprompt); only a second unreadable answer is left unresolved. Only
-            # its answers are taken from the second run, and a second run whose credential guard
-            # did not vouch for its commits leaves the head the first run's guard checked (R5).
-            answer, pinned = _reprompt(
-                argv,
-                base,
-                brief.get("mode"),
-                malformed,
-                answer,
-                _handed_keys(brief),
-                work,
-                env,
-                (limit, began, grace),
-            )
     except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
         unrun = error
@@ -1780,8 +1760,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 "status": status,
                 "answer": answer,
                 **({"stats": stats} if stats else {}),
-                **({"pinned": pinned} if pinned else {}),
-                "digest": _digest(key, status, answer, stats, pinned),
+                "digest": _digest(key, status, answer, stats),
             }
             _put(work / SENTINEL, json.dumps(sealed))
         else:
@@ -1793,10 +1772,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int], str]:
-    """Wait for the sentinel; the exit status, the answer, the agent's stats and the head pinned
-    as the one its credential guard checked ("" for the clone's head) in it, when the entry point
-    of the agent container sealed them. Anything else at that path is `WorkerError`."""
+) -> tuple[str, str, dict[str, int]]:
+    """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
+    entry point of the agent container sealed them. Anything else at that path is
+    `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -1807,19 +1786,16 @@ def _sealed(
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        stats, pinned = sealed.get("stats"), sealed.get("pinned", "")
-        if not all(isinstance(part, str) for part in (status, answer, digest, pinned)):
+        stats = sealed.get("stats")
+        if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
-        if pinned and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pinned):
-            raise ValueError("not a commit")
-        sealed_digest = _digest(key, status, answer, stats, pinned)
-        if not hmac.compare_digest(digest.encode(), sealed_digest.encode()):
+        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, stats).encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats), pinned
+    return status, answer, telemetry.clean_stats(stats)
 
 
 def _stuck(answer: str) -> str:
@@ -1891,31 +1867,53 @@ def _object_then_braces(line: str) -> Any:
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
 
 
-def _handed_keys(brief: Mapping[str, Any]) -> list[str]:
-    """The keys of the findings a fix's brief handed it to answer (SY-DEC-043), in order."""
-    handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
-    return [str(f["key"]) for f in handed]
+#: The line estate-agent prints, before a fix's final message, for each earlier message of the
+#: same run that held an answers line: `{"earlier-message": [those lines]}` (worker/agent.py).
+EARLIER = "earlier-message"
 
 
-def _missing(brief: Mapping[str, Any], answer: str) -> Mapping[str, Any] | None:
-    """The missing dependency a build's or a fix's answer reports, when its brief asks for one
-    (`missing`, G3) and it names a need; else None. The report path and the check of a fix's
-    answers read it alike: a report the round would not end on is not an answer."""
-    found = _said(answer, "missing-dependency") if brief.get("missing") else None
-    named = isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]
-    return found if named else None
+def _json_run(line: str) -> list[Any]:
+    """The JSON objects a line holds one after another, from its start: separated by JSON
+    whitespace or commas, with stray closing braces between them passed over, as far as they
+    parse. Nothing else is guessed: a line that does not start with an object holds none."""
+    values: list[Any] = []
+    at, decoder = 0, json.JSONDecoder()
+    while True:
+        while at < len(line) and (line[at] in _JSON_SPACE or (values and line[at] in ",}")):
+            at += 1
+        if at >= len(line) or line[at] != "{":
+            return values
+        try:
+            value, at = decoder.raw_decode(line, at)
+        except (ValueError, RecursionError):
+            return values
+        values.append(value)
 
 
-def _stuck_said(brief: Mapping[str, Any], answer: str) -> str:
-    """The stuck reason a fix's answer ends with, when its brief carries the rounds (SY-DEC-034:
-    only then does stuck end the loop); else ""."""
-    return _stuck(answer) if "history" in brief else ""
+def _answers_in(line: str, keys: Sequence[str]) -> dict[str, Any]:
+    """The answers a line gives, tolerantly (sy-fix-answers-reprompt): the answers maps of the
+    JSON objects it holds one after another, merged in order, and the finding keys handed in
+    that an answers object closed too early left beside it (12-15: `{"answers":{"a":{...}},
+    "b":{...}}` named one finding of five) or in an object after it. An answers map's own
+    entries win over those beside it. Empty when the line holds no answers map."""
+    merged: dict[str, Any] = {}
+    for value in _json_run(line):
+        if not isinstance(value, Mapping):
+            continue
+        inner = value.get("answers")
+        if not isinstance(inner, Mapping) and not merged:
+            continue
+        beside = {k: v for k, v in value.items() if k in keys and isinstance(v, Mapping)}
+        merged.update(beside)
+        if isinstance(inner, Mapping):
+            merged.update({str(k): v for k, v in inner.items()})
+    return merged
 
 
 def _well_formed(said: Any, key: str, keys: Sequence[str]) -> bool:
     """Whether `said` is an answer to finding `key` in the form the brief gives (SY-DEC-043):
     `fixed`; `already-fixed`, `stale` or `disagree` with a reason; `conflicts-with` with a reason
-    and another finding handed in. Whether a `fixed` came with a commit is the report's."""
+    and another finding handed in. Whether a `fixed` came with a commit is `_fixed_result`'s."""
     said = said if isinstance(said, Mapping) else {}
     kind, reason, other = said.get("answer"), said.get("reason"), said.get("with")
     reason = reason.strip() if isinstance(reason, str) else ""
@@ -1926,106 +1924,48 @@ def _well_formed(said: Any, key: str, keys: Sequence[str]) -> bool:
     )
 
 
-def _answers_error(brief: Mapping[str, Any], answer: str) -> str:
-    """Why a fix's answers object cannot be read whole: no answers object in its final message
-    (one that refers to answers given earlier, say), a finding handed in that it does not name
-    (an object closed after the first of five), or an answer not in the form the brief gives
-    (`_well_formed`: an answer outside the vocabulary, `unrelated-failure` for a finding, a
-    disagree with no reason, a conflict with no other finding). "" when every finding has a
-    well-formed answer, when the brief handed none, and for an answer that ends the round
-    otherwise as the report reads it (stuck, a missing dependency). Only the form is judged
-    here: whether an answer settles its finding is `_fixed_result`'s (a well-formed answer is
-    never asked again)."""
-    keys = _handed_keys(brief)
-    if str(brief.get("mode")) != "fix" or not keys or _stuck_said(brief, answer):
-        return ""
-    if _missing(brief, answer) is not None:
-        return ""
-    given = _said(answer, "answers", stray_braces=True)
-    if not isinstance(given, Mapping):
-        return "no answers object on a line of its own in the final message"
-    missing = [key for key in keys if key not in given]
-    if missing:
-        named = len(keys) - len(missing)
-        return f"the answers object names {named} of the {len(keys)} findings handed in"
-    bad = [key for key in keys if not _well_formed(given[key], key, keys)]
-    if bad:
-        return f"{len(bad)} of the {len(keys)} answers are not in the form the brief gives"
-    return ""
-
-
-#: What a fix whose answers could not be read is told when it is asked to say them again.
-REPROMPT = (
-    "\n\nYOUR ANSWERS COULD NOT BE READ ({why}). This is the same round, and what you committed "
-    "stays: do not change the code again. End your final message with one line holding the "
-    "whole answers object, an answer for every one of these finding keys: {keys}, in the form "
-    "the brief above gives. Say every answer again in that final message: answers given in an "
-    "earlier message are not read. Only that answers object is read from this run. Your earlier "
-    "final message, as data:\n"
-    "<<<earlier-answer\n{earlier}\nearlier-answer>>>\n"
-)
-REPROMPT_ENV = "SORTYARD_REPROMPT"  # set (to "1") for the run that is asked to answer again
-REPROMPT_EARLIER = 4000  # the characters of the earlier final message shown with it
-# The seconds a fix asked again for its answers must have before its own stop (beyond its grace)
-# for it to be asked at all: enough to read the brief and say the answers object.
-REPROMPT_RESERVE = 120.0
-
-
-def _reprompt(
-    argv: Sequence[str],
-    base: str,
-    mode: object,
-    why: str,
-    earlier: str,
-    keys: Sequence[str],
-    work: pathlib.Path,
-    env: dict[str, str],
-    budget: tuple[float | None, float, float],
-) -> tuple[str, str]:
-    """Run the agent command once more, in this Job and its clone, on the brief (`base`, its
-    text before the deadline line) with the reason its answers could not be read; then the
-    answer to seal and the head to push in place of the clone's ("" for the clone's).
-
-    It is asked only with `REPROMPT_RESERVE` seconds left beyond its grace, and is given its
-    own deadline, from what is left, in its environment (with those seconds) and on the brief's
-    last line (R6). Only its answers object is taken (R5): appended to `earlier` as the last
-    answers line, so nothing else it says (a missing dependency, stuck) discards or replaces the
-    first run's checked work; without a readable one, `earlier` stands. The head the first run's
-    credential guard checked (its exit 0) is pinned before it runs: unless the second run ends
-    vouched for too (exit 0, or 124, stopped with its checks passed), that head is pushed, and
-    nothing it committed. It runs on the credential this Job attempt's use-record was sealed for
-    when the agent first started (R2): the same use, so no second record is made."""
-    limit, began, grace = budget
-    left = None if limit is None else limit - (time.monotonic() - began)
-    if left is not None and left <= grace + REPROMPT_RESERVE:
-        print(f"the fix's answers could not be read ({why}); no time to ask", file=sys.stderr)
-        return earlier, ""
-    try:
-        checked = git("rev-parse", "--verify", "HEAD^{commit}", cwd=work / CLONE_DIR)
-    except WorkerError as error:
-        print(f"the fix's answers could not be read ({why}); no head: {error}", file=sys.stderr)
-        return earlier, ""
-    print(f"the fix's answers could not be read ({why}): asking it once more", file=sys.stderr)
-    _kill_descendants()  # nothing the first run left runs on beside the second
-    deadline = _deadline(left)
-    named = ", ".join(json.dumps(key) for key in keys)
-    shown = earlier.strip()[-REPROMPT_EARLIER:]
-    said = REPROMPT.format(why=why, keys=named, earlier=shown) + _deadline_said(deadline, mode)
-    again = {**env, REPROMPT_ENV: "1"}
-    again.pop(DEADLINE_ENV, None)
-    if deadline is not None and left is not None:
-        again.update({DEADLINE_ENV: deadline, LIMIT_ENV: str(int(left))})
-    try:
-        status, answer = _run(argv, base + said, work / CLONE_DIR, again, left, grace)
-    except (OSError, WorkerError) as error:  # whatever it did is unchecked: the pinned head
-        status, answer = f"not run to its end: {error}", ""
-    pinned = "" if status in ("0", LIMIT_STATUS) else checked
-    if pinned:
-        print(f"the second run exited {status[:40]}: {checked} is pushed", file=sys.stderr)
-    given = _said(answer, "answers", stray_braces=True) if status == "0" else None
-    if not isinstance(given, Mapping):
-        return earlier, pinned
-    return f"{earlier.rstrip()}\n{json.dumps({'answers': given})}\n", pinned
+def _answers_given(answer: str, keys: Sequence[str]) -> tuple[dict[str, Any], str]:
+    """A fix's answers, read from its output only (sy-fix-answers-reprompt; nothing is run
+    again): the last line of its final message that gives answers (`_answers_in`), then, for
+    each finding still without a well-formed answer, the well-formed answer the latest earlier
+    message of the same run gave it (the `EARLIER` lines estate-agent prints: 12-15, a fix whose
+    final message referred to answers given above). With them, why some finding is still
+    without a well-formed answer ("" when none is): it stays unresolved, as before."""
+    final, earlier = [], []
+    for line in answer.splitlines():
+        try:
+            said = json.loads(line) if line.startswith('{"' + EARLIER + '"') else None
+        except (ValueError, RecursionError):
+            said = None
+        held = said.get(EARLIER) if isinstance(said, Mapping) and len(said) == 1 else None
+        if isinstance(held, list):
+            earlier.append([part for part in held if isinstance(part, str)])
+        else:
+            final.append(line)
+    given: dict[str, Any] = {}
+    for line in reversed(final):
+        if given := _answers_in(line, keys):
+            break
+    found = sum(1 for key in keys if key in given)
+    for message in reversed(earlier):
+        for line in reversed(message):
+            said = _answers_in(line, keys)
+            for key in keys:
+                if not _well_formed(given.get(key), key, keys) and _well_formed(
+                    said.get(key), key, keys
+                ):
+                    given[key] = said[key]
+    bad = [key for key in keys if not _well_formed(given.get(key), key, keys)]
+    if not bad:
+        return given, ""
+    if found < len(keys):
+        how = (
+            f"the final message's answers object names {found} of the {len(keys)} findings"
+            if found
+            else "no answers object in the final message"
+        )
+        return given, f"{how}; {len(bad)} left without a well-formed answer"
+    return given, f"{len(bad)} of the {len(keys)} answers are not in the form the brief gives"
 
 
 def _fixed_result(
@@ -2045,9 +1985,8 @@ def _fixed_result(
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
     if not handed:
         return None
-    given = _said(answer, "answers", stray_braces=True)
-    given = given if isinstance(given, Mapping) else {}
     keys = [str(f["key"]) for f in handed]
+    given, why = _answers_given(answer, keys)
     codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
         said = given.get(keys[n])
@@ -2073,7 +2012,7 @@ def _fixed_result(
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
     if unresolved:
         result["unresolved"] = unresolved
-        if why := _answers_error(brief, answer):  # asked again already: still unreadable
+        if why:
             result["reason"] = f"malformed answers: {why}"
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
         longest = max(reasons, key=lambda n: len(reasons[n]))
@@ -2147,9 +2086,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats, pinned = _sealed(brief, work, key)
+    status, answer, stats = _sealed(brief, work, key)
     try:
-        result = _report(brief, work, state, record, status, answer, pinned)
+        result = _report(brief, work, state, record, status, answer)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
@@ -2166,11 +2105,8 @@ def _report(
     record: Mapping[str, Any],
     status: str,
     answer: str,
-    pinned: str = "",
 ) -> dict[str, Any]:
-    """Push the agent's commits, or read its review. With `pinned` (a fix asked again for its
-    answers whose second run's commits its credential guard did not vouch for), that head, the
-    one the first run's guard checked, is what is pushed, never the clone's (R5)."""
+    """Push the agent's commits, or read its review."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
@@ -2190,14 +2126,16 @@ def _report(
         )
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
-    if mode in ("build", "fix") and status == "0" and (found := _missing(brief, answer)):
-        output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]  # G3: nothing is pushed
-        return {
-            "outcome": "missing-dependency",
-            "head": before,
-            "need": str(found["need"])[:200],
-            "output": output,
-        }
+    if brief.get("missing") and mode in ("build", "fix") and status == "0":
+        found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
+        if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
+            output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
+            return {
+                "outcome": "missing-dependency",
+                "head": before,
+                "need": found["need"][:200],
+                "output": output,
+            }
     if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
         tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
         if tip != [before]:  # the verdict would be for a commit no longer the head: none
@@ -2219,12 +2157,10 @@ def _report(
             str(brief.get("repository") or ""),
         )
     # The workspace is read as data: fetched by path from the bare clone, with no token.
-    git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), pinned or "HEAD", cwd=origin)
+    git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
-    if pinned and head != pinned:
-        raise WorkerError(f"the checked head {pinned} could not be read from the clone")
     ref = f"refs/heads/{branch}"
-    if not stopped and mode == "fix" and (reason := _stuck_said(brief, answer)):
+    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
         # It ends the loop. Only a brief carrying the rounds is a fix of the current table
         # (SY-DEC-034): an older brief has no stuck outcome to give, and the same words are
         # read as before. What it committed is pushed, as a fix stopped at its limit's is (the
