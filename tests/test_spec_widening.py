@@ -31,73 +31,49 @@ def test_every_text_is_read_but_the_ask() -> None:
     assert widening_reasons({"ask": ".github/workflows/a.yml"}, "count") == []
 
 
-def test_workflow_paths_are_under_workflows_or_actions_or_the_workflows_directory() -> None:
+def test_workflow_mentions_are_read_from_the_raw_text() -> None:
+    """Any word containing `.github/workflows` or `.github/actions/` (any case, `\\` as a
+    separator) is a reason, as written; `.github/CODEOWNERS` and `docs/.github.md` are not."""
     spec = {
         "outcome": "edit `.github/workflows/ci.yml`, .github/actions/setup/action.yml.",
         "cases": ["CASE 1. every file in .github/workflows/ is linted", "docs/.github.md"],
     }
     assert widening_reasons(spec, "count") == [
-        reason(".github/workflows/ci.yml"),
+        reason("`.github/workflows/ci.yml`"),
         reason(".github/actions/setup/action.yml"),
-        reason(".github/workflows"),
+        reason(".github/workflows/"),
     ]
     assert widening_reasons({"outcome": ".github/CODEOWNERS"}, "count") == []
-
-
-def test_the_ask_allows_a_path_by_name_by_directory_or_by_saying_workflow_files() -> None:
-    spec = {"outcome": ".github/workflows/ci.yml and .github/actions/setup/action.yml"}
-    assert widening_reasons(spec, "Edit .github/workflows/ci.yml") == [
-        reason(".github/actions/setup/action.yml")
-    ]
-    assert widening_reasons(spec, "Everything in .github/workflows and .github/actions") == []
-    assert widening_reasons(spec, "Touch .github/workflows/ only") == [
-        reason(".github/actions/setup/action.yml")
-    ]
-    assert widening_reasons(spec, "Fix the Workflow File") == []
-    assert widening_reasons(spec, "fix the WORKFLOW FILES") == []
-    # Naming one workflow file does not name its siblings.
-    other = {"outcome": ".github/workflows/release.yml"}
-    assert widening_reasons(other, "Edit .github/workflows/ci.yml") == [
-        reason(".github/workflows/release.yml")
-    ]
-
-
-def test_a_workflow_directory_is_matched_as_a_whole_directory_name() -> None:
-    """A longer directory name (`workflows-backup`, `workflows.bak`, `actions_old`) is not a
-    workflow directory: an ask naming one allows no workflow path, and a spec naming only one
-    widens nothing."""
-    ci = {"outcome": ".github/workflows/ci.yml"}
-    for near in (
-        ".github/workflows-backup/example.yml",
-        ".github/workflows.bak/example.yml",
-        ".github/workflows_old/example.yml",
-        ".github/actions-old/setup/action.yml",
-    ):
-        assert widening_reasons(ci, f"Restore {near}") == [reason(".github/workflows/ci.yml")]
-        assert widening_reasons({"outcome": f"Restore {near}"}, "count") == []
-
-
-def test_a_workflow_path_inside_markdown_or_a_longer_path_is_still_read() -> None:
-    """Markdown emphasis around a path, `./`, a `\\` separator or another case does not hide
-    it from the comparison (nor from the ask's allowance)."""
-    ci = ".github/workflows/ci.yml"
+    assert widening_reasons({"outcome": ".github/actions"}, "count") == []
     for written in (
-        f"Update __{ci}__",
-        f"Update **{ci}**, then",
-        f"Update _{ci}_.",
-        f"Update ~~{ci}~~",
-        f"Update *{ci}*",
-        f"Update ./{ci}",
-        "Update .github\\workflows\\ci.yml",
+        "__.github/workflows/ci.yml__",
+        "/__.github/workflows/ci.yml__",
+        "`.github/workflows_`",
+        ".github/workflows-backup/example.yml",
+        "tests/fixtures/.github/workflows/ci.yml",
+        ".github/workflows/CI.yml",
+        ".GITHUB/WORKFLOWS/ci.yml",
+        ".github\\workflows\\ci.yml",
+        "./.github/workflows/ci.yml",
     ):
-        assert widening_reasons({"outcome": written}, "count") == [reason(ci)], written
-        assert widening_reasons({"outcome": written}, f"Edit {ci}") == [], written
-    upper = ".GitHub/Workflows/ci.yml"
-    assert widening_reasons({"outcome": upper}, "count") == [reason(upper)]
-    assert widening_reasons({"outcome": upper}, f"Edit {ci}") == []
-    assert widening_reasons(
-        {"outcome": "__.github/workflows__ and .github/actions/a/x_y.yml"}, "count"
-    ) == [
-        reason(".github/workflows"),
-        reason(".github/actions/a/x_y.yml"),
+        assert widening_reasons({"outcome": f"Update {written} now"}, "count") == [
+            reason(written)
+        ], written
+
+
+def test_the_ask_authorizes_no_workflow_mention() -> None:
+    """Whatever the ask names (the path, its directory, `workflow files`), it allows nothing."""
+    spec = {"outcome": ".github/workflows/ci.yml and .github/actions/setup/action.yml"}
+    both = [reason(".github/workflows/ci.yml"), reason(".github/actions/setup/action.yml")]
+    for ask in (
+        "Edit .github/workflows/ci.yml and .github/actions/setup/action.yml",
+        "Everything in .github/workflows and .github/actions",
+        "fix the WORKFLOW FILES",
+    ):
+        assert widening_reasons(spec, ask) == both, ask
+    # Case variants are distinct mentions, each its own reason.
+    variants = {"outcome": ".github/workflows/ci.yml, .github/workflows/CI.yml"}
+    assert widening_reasons(variants, "count") == [
+        reason(".github/workflows/ci.yml"),
+        reason(".github/workflows/CI.yml"),
     ]
