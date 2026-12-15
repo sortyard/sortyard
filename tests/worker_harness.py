@@ -282,6 +282,24 @@ elif action == "review-introduce-security":
              if "fix-diff-review" in handed.get("text", "") else
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action == "review-introduce-security-until-secured":
+    # As review-introduce-security; a review the post-fix hold sends after a person's recheck
+    # (its brief hands the held findings as data) re-raises the held finding until the lead's
+    # own commit (secured.txt) is on the head, then approves.
+    handed = brief()
+    text = handed.get("text", "")
+    if "its one fix round is spent" in text:
+        if pathlib.Path("secured.txt").exists():
+            print(json.dumps({"verdict": "approve", "checked": ["leak: secured.txt"],
+                              "evidence": ["ls: secured.txt"]}))
+        else:
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "leak", "text": "The fix still logs a token.", "kind": "security"}]}))
+    else:
+        found = ({"key": "leak", "text": "The fix logs a token.", "kind": "security"}
+                 if "fix-diff-review" in text else
+                 {"key": "keep-me", "text": "Something to change.", "kind": "other"})
+        print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.

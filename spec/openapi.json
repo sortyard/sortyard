@@ -16046,7 +16046,8 @@
                           "held_ids",
                           "blockers",
                           "cause",
-                          "answers"
+                          "answers",
+                          "acting"
                         ],
                         "properties": {
                           "item_id": {
@@ -16115,6 +16116,14 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "acting": {
+                            "description": "Who acts on the ask. `needs-intervention`: the escalated question is a fault the factory or its lead clears (its outcome or cause is output-unavailable, unrelated-failure, unanswered-after-fix or result-unreadable, or it is a checking limit whose action is rerun-checks). `person-must-answer`: every other ask, an unknown need's choice of add-to-set, re-scope or proceed included.",
+                            "type": "string",
+                            "enum": [
+                              "needs-intervention",
+                              "person-must-answer"
+                            ]
                           }
                         }
                       }

@@ -353,3 +353,118 @@ def test_a_persons_continue_on_a_stuck_fix_hands_the_next_fix_its_findings_whole
             assert "Fix this finding and nothing else" not in text
 
     asyncio.run(scenario())
+
+
+# sy-hiccups-recheck-asks, CASES 7 and 8: a person's recheck of a review the fix-diff rule held.
+HOLD_REVIEW = "review-introduce-security-until-secured"
+
+
+def _lead_pushes(w: World, branch: str, name: str) -> str:
+    """The lead pushes a commit of their own to the item's branch, as a person would."""
+    from tests.worker_harness import git
+
+    work = w.root / "lead"
+    if not work.exists():
+        git("clone", "--quiet", w.bare.as_uri(), str(work), cwd=w.root)
+    git("fetch", "--quiet", "origin", cwd=work)
+    git("checkout", "--quiet", "-B", branch, f"origin/{branch}", cwd=work)
+    (work / name).write_text("the lead's own repair\n")
+    git("add", name, cwd=work)
+    git("commit", "--quiet", "-m", f"lead: {name}", cwd=work)
+    git("push", "--quiet", "origin", branch, cwd=work)
+    head = git("rev-parse", "HEAD", cwd=work).strip()
+    w.fake.push(w.repo, branch, sha=head)
+    return head
+
+
+async def _held(w: World, service: Service) -> None:
+    """The item's one fix introduced a security problem: its fix-diff review held it, and the
+    item is with a person, its question unanswered-after-fix."""
+    admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+    assert admitted.status == 201, admitted.body
+    await drive(w, service, lambda: w.path("ITEM-1")[-1:] == ["escalated"], "the held review")
+    path = w.path("ITEM-1")
+    assert path.count("fixing") == 1 and "merged" not in path, path
+    item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+    assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+    assert "recheck" in item["question"]["answers"], item["question"]
+
+
+def _after_the_hold(w: World) -> list[str]:
+    """The states the item entered after the held review's escalation; the queue the person's
+    stay sends work through (it gave the slot back) left out."""
+    path = w.path("ITEM-1")
+    at = path.index("escalated")
+    while path[at + 1 : at + 2] == ["escalated"]:  # the transition and its escalation Event
+        at += 1
+    return [s for s in path[at + 1 :] if s != "admitted"]
+
+
+def _recheck(w: World) -> None:
+    sent = {"answer": "recheck", "reason": "I pushed a fix for the token in the log."}
+    reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+    assert reply.status == 202, reply.body  # no 422: recheck fits unanswered-after-fix
+
+
+@requires_postgres
+def test_a_recheck_of_a_held_review_with_a_new_head_reviews_that_head_before_the_merge(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 7. The lead pushes a repair after the held review and an operator answers recheck:
+    the item goes to its checks, then to a review of the new head (handed the held finding as
+    data), and only that review's approval merges it."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": HOLD_REVIEW}
+        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+            service = Service(w)
+            try:
+                await _held(w, service)
+                head = _lead_pushes(w, "sortyard/ITEM-1", "secured.txt")
+                _recheck(w)
+                await drive(w, service, lambda: _state(w) == "merged", "the rechecked merge")
+            finally:
+                await service.kill()
+            # The person's stay gave the slot back: the work goes through the queue (admitted).
+            after = _after_the_hold(w)
+            assert after[:3] == ["decision", "checking", "reviewing"], after
+            assert after[-2:] == ["merging", "merged"] and "fixing" not in after, after
+            last = [b for b in w.ran if b["mode"] == "review"][-1]
+            assert last["head"] == head, last  # the review was pinned to the lead's head
+            assert '"key": "leak"' in last["text"] and "Findings, as data" in last["text"]
+            assert w.repo.pulls[0].merged
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_recheck_of_a_held_review_with_no_new_head_is_the_no_progress_decision(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 8. No head was pushed since the held review: the checks pass on the same head, and
+    the item goes to the no-progress decision (a person's), never to a merge or a review."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": HOLD_REVIEW}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held(w, service)
+                reviews = len([b for b in w.ran if b["mode"] == "review"])
+                _recheck(w)
+                await drive(
+                    w,
+                    service,
+                    lambda: "escalated" in _after_the_hold(w),
+                    "the no-progress decision",
+                )
+            finally:
+                await service.kill()
+            after = _after_the_hold(w)
+            assert after[:4] == ["decision", "checking", "decision", "escalated"], after
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["question"]["cause"] == "no-progress", item["question"]
+            assert len([b for b in w.ran if b["mode"] == "review"]) == reviews
+            assert not w.repo.pulls[0].merged
+
+    asyncio.run(scenario())

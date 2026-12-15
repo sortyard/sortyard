@@ -19,6 +19,11 @@ through blocked_by links, transitively (through any project's items), and their 
 an ask shows is read in the scope of its project, which the list's caller is admitted to. The list
 of a project's open asks is ranked by that count, most first, then by how long each has waited.
 
+Each ask says who acts (`acting`, sy-hiccups-recheck-asks): `needs-intervention` when the
+escalated question is a fault the factory or its lead clears (its outcome or cause is one of
+`INTERVENTION`, or a checking limit whose action is rerun-checks), else `person-must-answer`, as
+for every ask with no such question (an unknown need's choice among them).
+
 Delivery to a channel is not here (SY-DEC-034's notifier); until it ships the API's list is the
 ask. Nothing here is read by the item workflow, so running workflows replay unchanged.
 """
@@ -37,6 +42,15 @@ from sortyard.kernel.store import Conn, pins_ready
 
 #: The cause of the ask of a queued item whose blocker ended withdrawn.
 BLOCKER_WITHDRAWN = "blocker-withdrawn"
+
+#: Who acts on an ask: the factory or its lead clears a fault, or a person must answer.
+NEEDS_INTERVENTION, PERSON_MUST_ANSWER = "needs-intervention", "person-must-answer"
+#: The outcomes and causes of an escalated question that are such a fault.
+INTERVENTION = frozenset(
+    {OUTPUT_UNAVAILABLE, "unrelated-failure", "unanswered-after-fix", "result-unreadable"}
+)
+#: The action of a checking limit that is one too (its checks never reported: re-run them).
+RERUN_CHECKS = "rerun-checks"
 
 #: Who is asked, in order (SY-DEC-028's workspace roles).
 ROUTE = ("operator", "admin")
@@ -93,6 +107,19 @@ def resolver_of(detail: Any) -> str | None:
     said = question.get("detail")
     to = said.get("resolver") if isinstance(said, dict) else None
     return to if isinstance(to, str) and to else None
+
+
+def acting_of(detail: Any) -> str:
+    """Who acts on the ask whose stay has `detail`: `needs-intervention` when its escalated
+    question is a fault the factory or its lead clears, else `person-must-answer`."""
+    question = detail.get("question") if isinstance(detail, dict) else None
+    if not isinstance(question, dict):
+        return PERSON_MUST_ANSWER
+    if question.get("outcome") in INTERVENTION or question.get("cause") in INTERVENTION:
+        return NEEDS_INTERVENTION
+    if question.get("action") == RERUN_CHECKS and question.get("cause") == "limit":
+        return NEEDS_INTERVENTION
+    return PERSON_MUST_ANSWER
 
 
 def held(conn: Conn, tenant: str, item: str) -> list[str]:
@@ -211,6 +238,7 @@ def open_asks(
             "blockers": list(row["blockers"]),
             # The blocker ask's own cause; None for the others, whose cause is their question's.
             "cause": row["kind"],
+            "acting": acting_of(row["detail"]),
         }
         for row in rows
     ]

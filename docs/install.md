@@ -41,9 +41,11 @@ Every object is namespaced; nothing is cluster-wide.
 - **On your workstation:** `kubectl` and Helm 3.12 or newer, and a clone of this repository.
 - **A GitHub App** installed on every repository a lane works in, with the repository
   permissions *Contents: read and write*, *Pull requests: read and write*, *Checks: read*,
-  *Actions: read* (the red-main observer) and *Workflows: read and write* (only for a
-  repository a lane declares `workflow-files = true` for). Note its App id and download a
-  private key.
+  *Actions: read and write* (the red-main observer reads runs; re-running a cancelled check
+  writes) and *Workflows: read and write* (only for a repository a lane declares
+  `workflow-files = true` for). Note its App id and download a private key. An installation
+  that grants *Actions: read* only works too: GitHub refuses the re-run of a cancelled check,
+  and the item takes its checking limit as before (a person is asked).
 - **A worker image** for each lane: the Sortyard image plus your agent command (README,
   "Worker image"). The smoke test below uses the published replica worker, whose agent is a
   script.

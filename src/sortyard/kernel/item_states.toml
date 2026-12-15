@@ -453,8 +453,11 @@ limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "
 unanswered = ["withdraw", "wait"]
 unknown-need = ["add-to-set", "re-scope", "proceed", "withdraw"]
 # A review of a fix's diff the rule fix-diff-review held: a person sends one more fix (direct),
-# accepts the head as reviewed (waive: the item goes to its checks and merges), or withdraws.
-unanswered-after-fix = ["direct", "waive", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+# accepts the head as reviewed (waive: the item goes to its checks and merges), asks for the
+# checks again (recheck: a head pushed since the held review is checked, then reviewed in full
+# against the held findings before any merge; no new head is the no-progress decision), or
+# withdraws.
+unanswered-after-fix = ["recheck", "direct", "waive", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 # A review Codex refused to do (its refusal's words are the question's reason, as data): the
 # decision's default answers resume, one more review of the same head, and a second refusal
