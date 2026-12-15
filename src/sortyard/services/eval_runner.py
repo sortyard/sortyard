@@ -95,13 +95,18 @@ def merged_unattended(conn: psycopg.Connection[Any], workspace_id: str, item_id:
 
 #: The checks this runner ships, by the name a deterministic eval's `check` gives.
 CHECKS: Mapping[str, Check] = {"merged-unattended": merged_unattended}
+#: The subject each check reads its subject_ref as: an eval naming a check must declare it.
+CHECK_SUBJECTS: Mapping[str, str] = {"merged-unattended": "chain"}
 
 
 def _run(conn: psycopg.Connection[Any], definition: Mapping[str, Any], subject: str) -> Result:
     if definition.get("method") != "deterministic":
         return Result("absent", absent_reason=METHOD_NOT_RUN)
-    check = CHECKS.get(str(definition.get("check")))
-    if check is None:  # refused at definition time; a version written before is not run
+    name = str(definition.get("check"))
+    check = CHECKS.get(name)
+    # Refused at definition time; a version written before is not run, nor is a check run on
+    # a subject other than the one it reads (it would judge an unrelated item).
+    if check is None or definition.get("subject") != CHECK_SUBJECTS.get(name):
         return Result("absent", absent_reason=METHOD_NOT_RUN)
     return check(conn, str(definition["workspace_id"]), subject)
 
@@ -109,7 +114,8 @@ def _run(conn: psycopg.Connection[Any], definition: Mapping[str, Any], subject: 
 _TAKE = (
     "SELECT r.workspace_id, r.id, r.subject_ref, e.doc"
     " FROM sortyard.eval_request AS r"
-    " JOIN sortyard.eval AS e ON (e.id, e.version) = (r.eval_id, r.eval_version)"
+    " JOIN sortyard.eval AS e ON (e.workspace_id, e.id, e.version)"
+    "   = (r.workspace_id, r.eval_id, r.eval_version)"
     " ORDER BY r.requested_at, r.position LIMIT 1 FOR UPDATE OF r SKIP LOCKED"
 )
 

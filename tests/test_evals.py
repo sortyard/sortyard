@@ -13,6 +13,7 @@ it.
 from __future__ import annotations
 
 import functools
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import resources
@@ -21,10 +22,11 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard.api import auth
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load
 from sortyard.services import eval_runner
-from tests.api_harness import WS, Api, running_api
+from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
 
 TABLE: StateTable = load(
@@ -60,8 +62,8 @@ class Items:
         self.ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
         self.at = datetime.now(UTC) - timedelta(hours=1)
 
-    def item(self, item: str, *states: str) -> None:
-        self.ledger.create_item(tenant=WS, item=item, project="proj-a", title=f"Item {item}")
+    def item(self, item: str, *states: str, project: str = "proj-a") -> None:
+        self.ledger.create_item(tenant=WS, item=item, project=project, title=f"Item {item}")
         before = ""
         for sequence, state in enumerate(states, start=1):
             declared = TABLE.state(state)
@@ -305,3 +307,130 @@ def test_case_9_runs_filter_by_subject_and_verdict(api: Api) -> None:
     assert ids("verdict=absent") == [absent["id"]]
     assert ids("subject_ref=it-clean&verdict=fail") == []
     assert api.ws("GET", "/eval-runs?verdict=maybe", "viewer").status == 400
+
+
+def scoped_tokens(api: Api) -> None:
+    """Operator accounts confined to proj-a: an operator and a viewer."""
+    for role in ("operator", "viewer"):
+        api.insert(
+            "operator",
+            {
+                "id": f"op-a-{role}",
+                "workspace_id": WS,
+                "subject": f"oidc|a-{role}",
+                "display_name": f"a-{role}",
+                "state": "active",
+            },
+        )
+        rb = role_binding(f"rb-a-{role}", "operator", f"op-a-{role}", role)
+        rb["scope"] = {"kind": "project", "ref": "proj-a"}
+        api.insert("role_binding", rb)
+        with api.db() as conn:
+            api.tokens[f"a-{role}"] = auth.issue_operator_token(
+                conn, rb["id"], on_behalf_of="test-operator"
+            ).token
+
+
+@requires_postgres
+def test_project_scoped_callers_reach_runs_of_their_projects_items_only(api: Api) -> None:
+    """A project-confined token requests, lists and reads runs of its own project's items only,
+    as getItemTimeline serves their Events; a subject naming no item is no project's."""
+    scoped_tokens(api)
+    assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
+    assert api.ws("POST", "/evals", "a-operator", an_eval("eval-mine")).status == 403
+    items = Items(api)
+    items.item("it-a", "admitted", "building", "merging", "merged")
+    items.item("it-b", "admitted", "building", "merging", "merged", project="proj-b")
+    for subject in ("it-b", "it-nowhere"):
+        refused = api.ws(
+            "POST", "/evals/eval-unattended/runs", "a-operator", {"subject_ref": subject}
+        )
+        assert refused.status == 403, (subject, refused.body)
+    mine = run_eval(api, "it-a", role="a-operator")
+    theirs = run_eval(api, "it-b")
+    nowhere = run_eval(api, "it-nowhere")
+    assert runner_pass(api) == [mine, theirs, nowhere]
+    assert api.ws("GET", "/items/it-b/timeline", "a-viewer").status == 403
+    for role in ("a-viewer", "a-operator"):
+        assert api.ws("GET", f"/eval-runs/{mine}", role).status == 200
+        for other in (theirs, nowhere):
+            assert api.ws("GET", f"/eval-runs/{other}", role).status == 403, (role, other)
+        listed = api.ws("GET", "/eval-runs", role)
+        assert [r["id"] for r in listed.body["items"]] == [mine]
+        filtered = api.ws("GET", "/eval-runs?subject_ref=it-b", role)
+        assert filtered.status == 200 and filtered.body["items"] == []
+    everything = api.ws("GET", "/eval-runs", "viewer")
+    assert [r["id"] for r in everything.body["items"]] == [mine, theirs, nowhere]
+
+
+@requires_postgres
+def test_concurrent_version_writes_of_one_eval_are_serialised(api: Api) -> None:
+    """Racing writes of one eval id: exactly one is written, every other is 409 (never a
+    second 201, never a 500), with one ledger Event and one audit entry per version."""
+
+    def race(calls: list[tuple[str, dict[str, Any]]]) -> list[int]:
+        statuses: list[int] = [0] * len(calls)
+        start = threading.Barrier(len(calls))
+
+        def go(i: int, path: str, body: dict[str, Any]) -> None:
+            start.wait()
+            statuses[i] = api.ws("POST", path, "operator", body).status
+
+        threads = [
+            threading.Thread(target=go, args=(i, path, body))
+            for i, (path, body) in enumerate(calls)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return sorted(statuses)
+
+    created = race([("/evals", an_eval(version=f"1.{n}.0")) for n in range(6)])
+    assert created == [201, 409, 409, 409, 409, 409]
+    proposed = race(
+        [("/evals/eval-unattended/versions", an_eval(version="2.0.0")) for _ in range(6)]
+    )
+    assert proposed == [201, 409, 409, 409, 409, 409]
+    listed = api.ws("GET", "/evals/eval-unattended/versions", "viewer")
+    assert len(listed.body["items"]) == 2
+    assert len(events(api, "eval", "eval-unattended")) == 2
+    with api.db() as conn:
+        (audits,) = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'eval'"
+        ).fetchone()  # type: ignore[misc]
+    assert audits == 2
+
+
+@requires_postgres
+def test_another_workspaces_versions_neither_hide_nor_break_this_ones(api: Api) -> None:
+    """The same eval id in two workspaces: a newer version in the other workspace leaves this
+    one's eval in its list, and a version the other workspace holds is refused 409."""
+    assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
+    theirs = {**an_eval(version="9.0.0"), "workspace_id": OTHER_WS, "content_hash": "x"}
+    api.insert("eval", theirs)
+    listed = api.ws("GET", "/evals", "viewer")
+    assert [(e["id"], e["version"]) for e in listed.body["items"]] == [("eval-unattended", "1.0.0")]
+    taken = api.ws("POST", "/evals/eval-unattended/versions", "operator", an_eval(version="9.0.0"))
+    assert taken.status == 409, taken.body
+    api.insert("eval", {**an_eval("eval-theirs"), "workspace_id": OTHER_WS, "content_hash": "x"})
+    assert api.ws("POST", "/evals", "operator", an_eval("eval-theirs")).status == 409
+    assert api.ws("GET", "/evals", "viewer").body["items"] == listed.body["items"]
+
+
+@requires_postgres
+def test_a_check_is_refused_on_a_subject_it_does_not_read(api: Api) -> None:
+    """merged-unattended reads its subject_ref as an item id: an eval naming it on another
+    subject is refused (422), and nothing is written."""
+    for subject in ("product", "stage_output"):
+        refused = api.ws("POST", "/evals", "operator", an_eval(subject=subject))
+        assert refused.status == 422, (subject, refused.body)
+    assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
+    refused = api.ws(
+        "POST",
+        "/evals/eval-unattended/versions",
+        "operator",
+        an_eval(version="2.0.0", subject="product"),
+    )
+    assert refused.status == 422
+    assert len(events(api, "eval")) == 1

@@ -16,45 +16,73 @@ from __future__ import annotations
 
 from sortyard import models
 from sortyard.api import store
+from sortyard.api.auth import Principal
 from sortyard.api.handlers import (
     Reply,
     Request,
     closed,
     found,
     handles,
+    in_project_scope,
     listing,
     materialise,
     object_body,
 )
-from sortyard.api.store import conflict, not_found, unprocessable
-from sortyard.services.eval_runner import CHECKS
+from sortyard.api.store import Conn, conflict, not_found, unprocessable
+from sortyard.services.eval_runner import CHECK_SUBJECTS, CHECKS
 
 _TABLE = "eval"
 
 
 def _checked(body: object) -> None:
-    """A deterministic eval must name a check the runner ships (the schema requires one)."""
+    """A deterministic eval must name a check the runner ships (the schema requires one), on
+    the subject that check reads its subject_ref as."""
     if not isinstance(body, dict) or body.get("method") != "deterministic":
         return
     check = body.get("check")
-    if isinstance(check, str) and check and check not in CHECKS:
+    if not isinstance(check, str) or not check:
+        return  # the schema refuses it
+    if check not in CHECKS:
         raise unprocessable(
             f"check {check!r} is not one the Eval Runner ships: {sorted(CHECKS)}", "unknown_check"
         )
+    if body.get("subject") != CHECK_SUBJECTS[check]:
+        raise unprocessable(
+            f"check {check!r} reads subject {CHECK_SUBJECTS[check]!r}, not {body.get('subject')!r}",
+            "check_subject",
+        )
 
 
-def _create(req: Request) -> Reply:
+def _locked(conn: Conn, eid: str) -> None:
+    """Serialise every version write of one eval id, from its existence checks to its insert:
+    a transaction-scoped advisory lock. The (id, version) key is global, so the lock is too."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"eval:{eid}"])
+
+
+def _create(req: Request, eid: str) -> Reply:
     body = object_body(req)
     _checked(body)
+    version = body.get("version")
+    # An (id, version) another workspace holds: the key is global, so refused here, not by
+    # the insert's uniqueness violation.
+    if (
+        isinstance(version, str)
+        and req.conn.execute(
+            "SELECT 1 FROM sortyard.eval WHERE id = %s AND version = %s", [eid, version]
+        ).fetchone()
+    ):
+        raise conflict(f"eval {eid}@{version} exists; versions are immutable", "exists")
     return Reply(201, materialise(req, models.Eval, _TABLE))
 
 
 @handles("createEval")
 def create_eval(req: Request) -> Reply:
     body = object_body(req)
-    if store.get_definition(req.conn, _TABLE, req.workspace_id, str(body.get("id"))):
-        raise conflict(f"eval {body.get('id')!r} exists; propose a new version", "exists")
-    return _create(req)
+    eid = str(body.get("id"))
+    _locked(req.conn, eid)
+    if store.get_definition(req.conn, _TABLE, req.workspace_id, eid):
+        raise conflict(f"eval {eid!r} exists; propose a new version", "exists")
+    return _create(req, eid)
 
 
 @handles("proposeEvalVersion")
@@ -63,13 +91,9 @@ def propose_eval_version(req: Request) -> Reply:
     eid = req.params["eval_id"]
     if body.get("id") != eid:
         raise unprocessable("the version's id must be the eval in the path")
+    _locked(req.conn, eid)
     found(store.get_definition(req.conn, _TABLE, req.workspace_id, eid), "eval", eid)
-    version = body.get("version")
-    if isinstance(version, str) and store.get_definition(
-        req.conn, _TABLE, req.workspace_id, eid, version
-    ):
-        raise conflict(f"eval {eid}@{version} exists; versions are immutable", "exists")
-    return _create(req)
+    return _create(req, eid)
 
 
 @handles("listEvals")
@@ -100,11 +124,31 @@ def get_eval_version(req: Request) -> Reply:
     return Reply(200, found(doc, "eval version", f"{eid}@{version}"))
 
 
+def _subject_in_scope(conn: Conn, principal: Principal, workspace_id: str, subject: str) -> None:
+    """A run's subject is an item (the only subject a shipped check reads): a project-confined
+    caller requests and reads runs only of its own project's items, as getItemTimeline serves
+    their Events. A subject naming no item is no project's, so out of such a caller's reach."""
+    if principal.project_id is None:
+        return
+    row = conn.execute(
+        "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+        [workspace_id, subject],
+    ).fetchone()
+    in_project_scope(principal, None if row is None else row[0])
+
+
+#: For a project-confined caller, the runs whose subject is an item of its project.
+_PROJECT_RUNS = (
+    "subject_ref IN (SELECT id FROM sortyard.item WHERE workspace_id = %s AND project_id = %s)"
+)
+
+
 @handles("createEvalRun")
 def create_eval_run(req: Request) -> Reply:
     body = object_body(req)
     closed(body, {"subject_ref"}, ("subject_ref",))
     store.check_id(body["subject_ref"], "subject_ref is not a valid id")
+    _subject_in_scope(req.conn, req.principal, req.workspace_id, body["subject_ref"])
     eid = req.params["eval_id"]
     current = found(store.get_definition(req.conn, _TABLE, req.workspace_id, eid), "eval", eid)
     run_id = store.new_id("er")
@@ -138,12 +182,14 @@ def list_eval_runs(req: Request) -> Reply:
     if verdict is not None and verdict not in ("pass", "fail", "absent"):
         raise store.bad_request(f"unknown verdict {verdict!r}")
     filters = {"subject_ref": req.query.get("subject_ref"), "verdict": verdict}
-    return listing(req, "eval_run", filters, order="recorded_at, id")
+    project = req.principal.project_id
+    extra = None if project is None else (_PROJECT_RUNS, [req.workspace_id, project])
+    return listing(req, "eval_run", filters, order="recorded_at, id", extra=extra)
 
 
 @handles("getEvalRun")
 def get_eval_run(req: Request) -> Reply:
     rid = req.params["eval_run_id"]
-    return Reply(
-        200, found(store.get(req.conn, "eval_run", req.workspace_id, rid), "eval run", rid)
-    )
+    run = found(store.get(req.conn, "eval_run", req.workspace_id, rid), "eval run", rid)
+    _subject_in_scope(req.conn, req.principal, req.workspace_id, str(run.get("subject_ref")))
+    return Reply(200, run)

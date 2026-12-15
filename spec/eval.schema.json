@@ -25,8 +25,8 @@
   },
   "unevaluatedProperties": false,
   "examples": [{
-    "id": "eval-deploy-green", "workspace_id": "ws-noncelogic", "version": "1.0.0", "name": "deployed head is green",
-    "subject": "product", "method": "deterministic", "check": "deploy-green", "criteria": ["current head has a green deploy"],
-    "absent_state": {"behaviour": "record", "reason_code": "no_deploy_observed"}, "posture": "advisory"
+    "id": "eval-merged-unattended", "workspace_id": "ws-noncelogic", "version": "1.0.0", "name": "merged with no one in the loop",
+    "subject": "chain", "method": "deterministic", "check": "merged-unattended", "criteria": ["the item merged and no stay on its timeline was a person's"],
+    "absent_state": {"behaviour": "record", "reason_code": "not_ended"}, "posture": "advisory"
   }]
 }
