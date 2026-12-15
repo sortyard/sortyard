@@ -93,12 +93,13 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import credential_precedence, redaction, telemetry
+from sortyard import credential_precedence, definitions, layers, redaction, telemetry
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
 from sortyard.kernel.preflight import Probe, ProbeResult
+from sortyard.kernel.store import pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
@@ -406,6 +407,41 @@ async def credential_upkeep(
         await sleep(interval)
 
 
+_LAYER_PIN = (
+    "SELECT definitions -> %s FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s"
+)
+
+
+def pinned_layer_stack(
+    connect: Callable[[], Any],
+) -> Callable[[str, str], Mapping[str, Any] | None]:
+    """The record of the layer stack an item is pinned to (tenant, item), exactly as adopted;
+    None when it is pinned to the image's (scope default), has no pin, or its version cannot be
+    read: the launcher composes the image's stack then (sy-project-agent-layer)."""
+
+    def read(tenant: str, item: str) -> Mapping[str, Any] | None:
+        with connect() as conn:
+            if not pins_ready(conn):
+                return None
+            row = conn.execute(_LAYER_PIN, (definitions.LAYER_STACK, tenant, item)).fetchone()
+            ref = row[0] if row is not None else None
+            if not isinstance(ref, Mapping) or ref.get("scope") == "default":
+                return None
+            if not isinstance(ref.get("version"), int):
+                return None
+            found = definitions.version(
+                conn, tenant, definitions.LAYER_STACK, ref["version"], ref.get("project_id")
+            )
+        return None if found is None else dict(found.record)
+
+    return read
+
+
+def compose_layers(record: Mapping[str, Any] | None, mode: str) -> tuple[layers.Layer, ...]:
+    """The layers a Job of `mode` gets from a pinned stack's record (None: the image's)."""
+    return layers.compose(layers.to_record(layers.shipped()) if record is None else record, mode)
+
+
 def finding_filer(settings: Settings) -> FindingFiler:
     """Files the review findings an item merged with open in its project's backlog
     (sy-review-findings-filed), as references only: never a text the reviewer wrote."""
@@ -445,6 +481,9 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         ci_outage=github_actions_outage,
         tracer=tracer,
         filed=source_finding(connect),
+        # sy-project-agent-layer: each item's pinned layer stack, composed per Job mode.
+        layer_stack=pinned_layer_stack(connect),
+        compose=compose_layers,
     )
 
 

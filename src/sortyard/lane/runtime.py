@@ -252,6 +252,8 @@ def build(
     credential_use: worker.CredentialUse | None = None,
     worker_acts: worker.WorkerActs | None = None,
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    compose: worker.Compose | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -275,7 +277,10 @@ def build(
     `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
     stay's run (`worker.WorkerActs`); none: none recorded.
     `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
-    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`)."""
+    the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`).
+    `layer_stack` reads the record of the layer stack an item is pinned to (tenant, item; None:
+    the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
+    project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
@@ -364,6 +369,8 @@ def build(
         write_spec=write_spec,
         write_design=write_design,
         pinned_table=pinned_table,
+        layer_stack=layer_stack,
+        compose=compose,
         # Masked as every kept line is; without the mask no log is kept, nor this line.
         note=None
         if mask is None

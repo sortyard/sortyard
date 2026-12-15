@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from sortyard import layers
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
@@ -55,6 +56,7 @@ from sortyard.lane.worker import (
     FIX_STEPS,
     LIMIT_ENV,
     MIN_RUN,
+    PROJECT_AGENT_DIR,
     PUSH_MARGIN,
     STAGE_LABEL,
     STATE_DIR,
@@ -132,6 +134,10 @@ class World:
     collected: dict[tuple[str, str, int, str], bool] = field(default_factory=dict)
     collecting: bool = False  # whether a collector is wired at all (the `collected` callback)
     acted: list[tuple[Any, ...]] = field(default_factory=list)  # the deletion/result audit entries
+    #: The layer stack records items are pinned to (item -> record; absent: the image's), read
+    #: only when `composing` wires the layer stack into the launcher (sy-project-agent-layer).
+    stacks: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    composing: bool = False
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -154,6 +160,8 @@ class World:
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
+            layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
+            compose=_compose if self.composing else None,
             collected=(
                 (
                     lambda tenant, item, dispatch, job: self.collected.get(
@@ -175,6 +183,11 @@ class World:
 
     def job_secrets(self) -> list[str]:
         return [name for name in self.cluster.names("secret") if name.startswith("sy-")]
+
+
+def _compose(record: Mapping[str, Any] | None, mode: str) -> tuple[layers.Layer, ...]:
+    """As the kernel service composes: the pinned record, else the image's stack."""
+    return layers.compose(layers.to_record(layers.shipped()) if record is None else record, mode)
 
 
 @contextmanager
@@ -2716,3 +2729,105 @@ def test_a_design_brief_with_no_direction_says_none() -> None:
             w.cluster.get("configmap", job_name(TENANT, "ITEM-E", 2))["data"][BRIEF_KEY]
         )
         assert "A person's direction" not in brief["text"]
+
+
+# sy-project-agent-layer (CASE 2-3, 6): the Job carries the layer only when its stack composes it.
+def _pod(w: World, item: str, dispatch: int) -> dict[str, Any]:
+    pod: dict[str, Any] = w.cluster.get("job", job_name(TENANT, item, dispatch))["spec"][
+        "template"
+    ]["spec"]
+    return pod
+
+
+def _brief(w: World, item: str, dispatch: int) -> dict[str, Any]:
+    made: dict[str, Any] = json.loads(
+        w.cluster.get("configmap", job_name(TENANT, item, dispatch))["data"][BRIEF_KEY]
+    )
+    return made
+
+
+def _layer_mounts(container: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [m for m in container["volumeMounts"] if m["name"] == "project-agent"]
+
+
+def _build_and_fix_only() -> dict[str, Any]:
+    text = layers.image_text().replace(
+        'source = "repo-base:AGENTS.md,CLAUDE.md,.agents"\n',
+        'source = "repo-base:AGENTS.md,CLAUDE.md,.agents"\nmodes = ["build", "fix"]\n',
+        1,
+    )
+    return layers.to_record(layers.load(text))
+
+
+def test_a_build_job_of_a_stack_composing_the_project_agent_layer_mounts_it_read_only() -> None:
+    """CASE 2, 6. An emptyDir project-agent volume, writable in clone, read-only at
+    /layers/project-agent in the agent, in neither push nor witness; one brief line names it."""
+    with world() as w:
+        w.composing = True
+        w.stacks["ITEM-1"] = _build_and_fix_only()
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        pod = _pod(w, "ITEM-1", 1)
+        volumes = [v for v in pod["volumes"] if v["name"] == "project-agent"]
+        assert volumes == [{"name": "project-agent", "emptyDir": {}}]
+        (clone,) = pod["initContainers"]
+        agent, push, witness = pod["containers"]
+        assert _layer_mounts(clone) == [{"name": "project-agent", "mountPath": PROJECT_AGENT_DIR}]
+        assert _layer_mounts(agent) == [
+            {"name": "project-agent", "mountPath": PROJECT_AGENT_DIR, "readOnly": True}
+        ]
+        assert _layer_mounts(push) == [] and _layer_mounts(witness) == []
+        assert PROJECT_AGENT_DIR == "/layers/project-agent"
+        brief = _brief(w, "ITEM-1", 1)
+        assert brief["project_agent"] == "repo-base:AGENTS.md,CLAUDE.md,.agents"
+        named = [line for line in brief["text"].splitlines() if PROJECT_AGENT_DIR in line]
+        assert len(named) == 1, named
+        # No credential of any kind is written into the layer: only the clone holds it writable.
+        assert all(PROJECT_AGENT_DIR not in json.dumps(c["env"]) for c in (agent, push, witness))
+
+
+def test_a_review_job_of_a_stack_restricting_the_layer_to_build_and_fix_has_none() -> None:
+    """CASE 3, 6. modes = ["build", "fix"]: a review Job has no volume, mount or brief line."""
+    with world() as w:
+        w.composing = True
+        w.stacks["ITEM-1"] = _build_and_fix_only()
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        pod = _pod(w, "ITEM-1", 1)
+        assert all(v["name"] != "project-agent" for v in pod["volumes"])
+        for container in [*pod["initContainers"], *pod["containers"]]:
+            assert _layer_mounts(container) == []
+            assert all(e["name"] != "SORTYARD_PROJECT_AGENT_DIR" for e in container["env"])
+        brief = _brief(w, "ITEM-1", 1)
+        assert "project_agent" not in brief and PROJECT_AGENT_DIR not in brief["text"]
+
+
+def test_a_launcher_with_no_layer_stack_wired_gives_no_job_the_layer() -> None:
+    with world() as w:
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        assert all(v["name"] != "project-agent" for v in _pod(w, "ITEM-1", 1)["volumes"])
+        assert PROJECT_AGENT_DIR not in _brief(w, "ITEM-1", 1)["text"]
+
+
+def test_a_recovered_brief_keeps_the_layer_selection_of_the_job_that_exists() -> None:
+    """The brief put back for an existing Job names the layer that Job was made with, whatever
+    the stack composes now."""
+    with world() as w:
+        w.composing = True
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        kube = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        kube._delete(f"{kube._core}/configmaps/{job_name(TENANT, 'ITEM-1', 1)}")
+        image = layers.to_record(layers.shipped())  # now: a stack without the layer
+        kept = [layer for layer in image["layers"] if layer["name"] != "project-agent"]
+        w.stacks["ITEM-1"] = {**image, "layers": kept}
+        assert _compose(w.stacks["ITEM-1"], "build")  # composes, without project-agent
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        brief = _brief(w, "ITEM-1", 1)
+        assert brief["project_agent"] == "repo-base:AGENTS.md,CLAUDE.md,.agents"
+        assert len([ln for ln in brief["text"].splitlines() if PROJECT_AGENT_DIR in ln]) == 1
+
+
+def test_a_credential_path_in_the_project_agent_layer_is_refused() -> None:
+    """R1: the layer's path is never a credential's mount."""
+    for path in (PROJECT_AGENT_DIR, f"{PROJECT_AGENT_DIR}/key", "/layers"):
+        with pytest.raises(ValueError, match="outside"):
+            Provider.parse({"argv": ["a"], "credential-paths": {"k": path}})
+    assert Provider.parse({"argv": ["a"], "credential-paths": {"k": "/layers-x/k"}}).paths

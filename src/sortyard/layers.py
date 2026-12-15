@@ -32,6 +32,31 @@ VERSION = 1
 IMAGE = pathlib.Path(__file__).with_name("layer_stack.toml")
 
 _KEYS = {"name", "source", "writable", "modes"}
+#: The project agent layer (layer 2; sy-project-agent-layer) and the one source it takes: paths of
+#: the item's own repository at its base commit, `repo-base:<path>[,<path>...]`.
+PROJECT_AGENT, REPO_BASE = "project-agent", "repo-base:"
+
+
+def repo_base_paths(source: str) -> tuple[str, ...]:
+    """The repository paths a project-agent `source` names, in order; ValueError saying why it is
+    not `repo-base:<path>[,<path>...]` with each path relative, without `..` and not empty. The
+    one parser: `errors` checks a stack with it and the worker's clone reads the source with it."""
+    if not source.startswith(REPO_BASE):
+        raise ValueError(
+            f"source is {REPO_BASE}<path>[,<path>...] (the item's repository at its base), "
+            f"not {source!r}"
+        )
+    paths = tuple(source[len(REPO_BASE) :].split(","))
+    for path in paths:
+        if not path.strip() or path != path.strip():
+            raise ValueError(f"source {source!r} lists an empty path")
+        if path.startswith("/"):
+            raise ValueError(
+                f"source path {path!r} is absolute; each is relative to the repository"
+            )
+        if ".." in path.split("/"):
+            raise ValueError(f"source path {path!r} contains ..")
+    return paths
 
 
 @dataclass(frozen=True)
@@ -110,6 +135,11 @@ def errors(text: str) -> list[str]:
         source = layer.get("source")
         if not isinstance(source, str) or not source.strip():
             found.append(f"{label}: source is a non-empty string naming where the layer comes from")
+        elif name == PROJECT_AGENT:
+            try:
+                repo_base_paths(source)
+            except ValueError as error:
+                found.append(f"{label}: {error}")
         writable = layer.get("writable")
         if not isinstance(writable, bool):
             found.append(f"{label}: writable is true or false")

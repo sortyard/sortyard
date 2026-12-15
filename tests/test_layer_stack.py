@@ -11,6 +11,7 @@ import pytest
 
 from sortyard import definitions, layers
 
+PROJECT_AGENT_SOURCE = "repo-base:AGENTS.md,.agents"
 ORDER = ["org", "project-agent", "job-class", "workflow-phase", "item", "repo", "scratch"]
 
 
@@ -18,7 +19,8 @@ def stack(*entries: tuple[str, bool] | tuple[str, bool, list[str]], version: int
     text = f"version = {version}\n"
     for entry in entries:
         name, writable = entry[0], entry[1]
-        text += f'\n[[layer]]\nname = "{name}"\nsource = "{name}-src"\n'
+        source = PROJECT_AGENT_SOURCE if name == "project-agent" else f"{name}-src"
+        text += f'\n[[layer]]\nname = "{name}"\nsource = "{source}"\n'
         text += f"writable = {'true' if writable else 'false'}\n"
         if len(entry) == 3:
             text += f"modes = {entry[2]!r}\n".replace("'", '"')
@@ -126,3 +128,37 @@ def test_definitions_check_delegates_to_the_layer_validator() -> None:
     assert definitions.LAYER_STACK in definitions.KINDS
     assert definitions.LAYER_STACK in definitions.ALL_KINDS
     assert definitions.LAYER_STACK in definitions.FOLLOWABLE
+
+
+def test_a_project_agent_source_is_paths_of_the_repository_at_its_base() -> None:
+    """sy-project-agent-layer CASE 1: repo-base:AGENTS.md,.agents is accepted, and the image's
+    stack names the repository's conventions."""
+    loaded = layers.load(stack(*full()))
+    assert loaded.layers[1] == layers.StackLayer("project-agent", PROJECT_AGENT_SOURCE, False)
+    assert layers.repo_base_paths(PROJECT_AGENT_SOURCE) == ("AGENTS.md", ".agents")
+    image = {layer.name: layer.source for layer in layers.shipped().layers}
+    assert image["project-agent"] == "repo-base:AGENTS.md,CLAUDE.md,.agents"
+
+
+@pytest.mark.parametrize(
+    ("source", "why"),
+    [
+        ("repo-base:/etc/AGENTS.md", "absolute"),
+        ("repo-base:AGENTS.md,../secrets", ".."),
+        ("repo-base:docs/../../x", ".."),
+        ("repo-base:", "empty"),
+        ("repo-base:AGENTS.md,", "empty"),
+        ("project-agent-memory", "repo-base:"),
+        ("https://example.invalid/AGENTS.md", "repo-base:"),
+    ],
+    ids=["absolute", "dotdot", "dotdot-inside", "empty-list", "empty-entry", "memory", "scheme"],
+)
+def test_a_project_agent_source_of_another_shape_is_refused_naming_the_layer(
+    source: str, why: str
+) -> None:
+    """CASE 1: an absolute path, a path with .., an empty path list and another scheme."""
+    text = stack(*full()).replace(PROJECT_AGENT_SOURCE, source)
+    with pytest.raises(layers.StackError) as refused:
+        layers.load(text)
+    named = [r for r in refused.value.reasons if "layer 'project-agent'" in r]
+    assert named and why in named[0], refused.value.reasons

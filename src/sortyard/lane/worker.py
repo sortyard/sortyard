@@ -275,6 +275,12 @@ SEAL_DIR, SEAL_DIR_ENV = "/var/run/sortyard/seal", "SORTYARD_SEAL_DIR"
 # mounted in clone and push only (the agent's copy is removed once read).
 VERIFY_DIR, VERIFY_DIR_ENV = "/var/run/sortyard/verify", "SORTYARD_VERIFY_DIR"
 SCRATCH = (("tmp", "/tmp"), ("var-tmp", "/var/tmp"))
+# The project agent layer (sy-project-agent-layer): when the item's pinned layer stack composes it
+# for the Job's mode, `clone` copies the listed paths of the repository at its base into this
+# volume, which the agent mounts read-only (R10); push and witness never mount it. The choice
+# keeps the composed source under `PROJECT_AGENT_KEY` (None: no layer), and so does the brief.
+PROJECT_AGENT, PROJECT_AGENT_DIR = "project-agent", "/layers/project-agent"
+PROJECT_AGENT_ENV, PROJECT_AGENT_KEY = "SORTYARD_PROJECT_AGENT_DIR", "project_agent"
 AGENT_SECURITY = {
     "runAsNonRoot": True,
     "readOnlyRootFilesystem": True,
@@ -679,6 +685,8 @@ class Provider:
             raise ValueError("a provider's credentials are a list, its credential-paths a table")
         if any(not str(path).startswith("/") for path in paths.values()):
             raise ValueError("a provider's credential-paths are absolute file paths")
+        if any(_reserved(str(path)) for path in paths.values()):  # R1: never in the layer
+            raise ValueError(f"a provider's credential-paths are outside {PROJECT_AGENT_DIR}")
         return cls(
             [str(a) for a in argv],
             [str(x) for x in secrets],
@@ -699,6 +707,21 @@ class Provider:
             elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
                 out.pop()
         return out, self.secrets
+
+
+def _reserved(path: str) -> bool:
+    """Whether `path` is the project agent layer's mount, inside it, or holds it."""
+    path = "/" + path.strip("/")
+    return (
+        path == PROJECT_AGENT_DIR
+        or (path + "/").startswith(PROJECT_AGENT_DIR + "/")
+        or (PROJECT_AGENT_DIR.startswith(path.rstrip("/") + "/"))
+    )
+
+
+#: The layers a Job of a mode gets from an item's pinned layer stack record (None: the image's
+#: stack): `sortyard.layers.compose`, injected so the kernel imports no registry code.
+Compose = Callable[[Mapping[str, Any] | None, str], Sequence[Any]]
 
 
 class JobRecorder(Protocol):
@@ -1025,9 +1048,15 @@ def _directed(detail: Any) -> bool:
 
 
 def brief(
-    mode: str, work: Work, call: Payload, config: WorkerConfig, agent: Sequence[str] = ()
+    mode: str,
+    work: Work,
+    call: Payload,
+    config: WorkerConfig,
+    agent: Sequence[str] = (),
+    layer: str | None = None,
 ) -> dict[str, Any]:
-    """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
+    """The brief of one Job: what the entry point needs, and `text`, what the agent is told.
+    `layer`: the project agent layer's source when the Job gets it (`PROJECT_AGENT_KEY`)."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
@@ -1065,6 +1094,12 @@ def brief(
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
+    if layer is not None:  # sy-project-agent-layer: one line names it
+        made[PROJECT_AGENT_KEY] = layer
+        lines.append(
+            f"The repository's conventions at the base ({work.base}) are at {PROJECT_AGENT_DIR} "
+            "(read-only)."
+        )
     if config.doctrine.strip() and mode in DOCTRINE_SAID:
         lines += [DOCTRINE_SAID[mode] + DOCTRINE_PLACE, config.doctrine.strip()]
     if mode in (BUILD, FIX) and approved_design(work.spec) is not None:
@@ -1279,7 +1314,7 @@ def brief(
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
         again = detail | marker | ({"outcomes": given} if given is not None else {})
-        return brief(mode, work, {**call, "detail": again}, config, agent)
+        return brief(mode, work, {**call, "detail": again}, config, agent, layer)
     return made
 
 
@@ -1312,6 +1347,12 @@ def manifest(
     seal = {"name": "seal", "mountPath": SEAL_DIR}
     verify = {"name": "verify", "mountPath": VERIFY_DIR}
     scratch = [{"name": n, "mountPath": path} for n, path in SCRATCH]
+    # The project agent layer, when composed for the Job: written by clone, read by the agent.
+    layered = isinstance((chosen or {}).get(PROJECT_AGENT_KEY), str)
+    layer_volume = [{"name": PROJECT_AGENT, "emptyDir": {}} for _ in range(layered)]
+    layer_write = [{"name": PROJECT_AGENT, "mountPath": PROJECT_AGENT_DIR} for _ in layer_volume]
+    layer_read = [{**mount, "readOnly": True} for mount in layer_write]
+    layer_env = [{"name": PROJECT_AGENT_ENV, "value": PROJECT_AGENT_DIR} for _ in layer_volume]
 
     def envs(values: dict[str, str]) -> list[dict[str, str]]:
         return [{"name": name, "value": value} for name, value in values.items()]
@@ -1396,8 +1437,14 @@ def manifest(
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
     seal_env = {"name": SEAL_DIR_ENV, "value": SEAL_DIR}
     verify_env = {"name": VERIFY_DIR_ENV, "value": VERIFY_DIR}
-    clone = container(CLONE, [*holds_token, seal_env, verify_env], [*trusted, seal, verify])
-    agent = container(AGENT, [*lane_secrets, limit_env, seal_env], [*mounted, seal, *scratch])
+    clone = container(
+        CLONE,
+        [*holds_token, seal_env, verify_env, *layer_env],
+        [*trusted, seal, verify, *layer_write],
+    )
+    agent = container(
+        AGENT, [*lane_secrets, limit_env, seal_env], [*mounted, seal, *scratch, *layer_read]
+    )
     agent["securityContext"] = dict(AGENT_SECURITY)
     if env_from:  # listed before `env`, which wins on a name both give (the stored credential)
         agent["envFrom"] = env_from
@@ -1425,6 +1472,7 @@ def manifest(
             ),
             *({"name": n, "emptyDir": {}} for n, _ in SCRATCH),
             *credential_volume,
+            *layer_volume,
         ],
     }
     return {
@@ -1929,8 +1977,14 @@ class Launcher:
         write_design: DesignWriter | None = None,
         pinned_table: Callable[[str, str], StateTable | None] | None = None,
         note: Callable[[str, str, int, str], Any] | None = None,
+        layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+        compose: Compose | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # The record of the layer stack an item is pinned to (tenant, item; None: the image's),
+        # and the layers it composes for a Job mode (sy-project-agent-layer). No `compose`: no
+        # Job gets the project agent layer.
+        self._layer_stack, self._compose = layer_stack, compose
         # The state table an item is pinned to (tenant, item), or None when it has none to read
         # (admitted before items were pinned). A refused review is forwarded as an outcome only
         # when this table routes it (`refusal_routed`). None: no pin is read, so no refusal is.
@@ -2290,6 +2344,8 @@ class Launcher:
         # the Job's choice (an annotation the pod cannot read) and given to clone and push only.
         chosen = {**chosen, START_KEY: tokens.token_hex(32)}
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
+        if PROJECT_AGENT_KEY not in chosen:  # composed once; a failover keeps the first's
+            chosen[PROJECT_AGENT_KEY] = self._project_agent(tenant, item, MODES[state])
         detail = call.get("detail") or {}
         if MODES[state] == REVIEW and isinstance(detail.get("recorded"), list) and self._reviewed:
             head = str(detail.get("head") or "")
@@ -2301,7 +2357,8 @@ class Launcher:
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 earlier = self._last_findings(tenant, item) if self._last_findings else []
                 call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
-        made = brief(MODES[state], work, call, self._config, chosen["agent"])
+        layer = chosen[PROJECT_AGENT_KEY]
+        made = brief(MODES[state], work, call, self._config, chosen["agent"], layer)
         dispatch = int(call["dispatch"])
         first = job_name(tenant, item, dispatch)
         attempt = attempt_of(name, first)
@@ -2331,7 +2388,14 @@ class Launcher:
         # that Job's stored credential: its id and the scope captured when it was selected.
         def text(held: Mapping[str, Any]) -> str:
             kept = _kept(held)
-            given = {**made, "agent": kept.get("agent") or made["agent"]}
+            held_layer = kept.get(PROJECT_AGENT_KEY)  # the Job that is there: its own layer
+            if held_layer != layer:
+                agent = chosen["agent"]
+                again = brief(MODES[state], work, call, self._config, agent, held_layer)
+                again["trace"] = made["trace"]
+            else:
+                again = made
+            given = {**again, "agent": kept.get("agent") or made["agent"]}
             if (credential := kept.get("credential")) and credential.get("slot"):
                 given["credential_use"] = {
                     "credential_id": credential["slot"],
@@ -2357,6 +2421,16 @@ class Launcher:
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
             facts["agent_seconds"] = made["agent_seconds"]
             self._traced.started(tenant, item, dispatch, attempt, name, facts)
+
+    def _project_agent(self, tenant: str, item: str, mode: str) -> str | None:
+        """The project agent layer's source when the item's pinned stack composes it for `mode`."""
+        if self._compose is None:
+            return None
+        record = self._layer_stack(tenant, item) if self._layer_stack is not None else None
+        for layer in self._compose(record, mode):
+            if layer.name == PROJECT_AGENT:
+                return str(layer.source)
+        return None
 
     def _credential_files(self, held: Mapping[str, Any]) -> dict[str, bytes] | None:
         return chosen_value(getattr(self._credentials, "fetch", None), held)

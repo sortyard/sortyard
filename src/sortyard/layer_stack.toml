@@ -11,7 +11,8 @@ writable = false
 
 [[layer]]
 name = "project-agent"
-source = "project-agent-memory"
+# The repository's own conventions at the item's base commit, copied read-only into the Job.
+source = "repo-base:AGENTS.md,CLAUDE.md,.agents"
 writable = false
 
 [[layer]]
