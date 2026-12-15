@@ -200,7 +200,10 @@ so no finding is dropped at the 4 KiB message cap ([R9](../doctrine.md#r9-no-fin
 
 A `capacity` result on a stored credential marks it exhausted until the reset and, when another
 credential of the provider's kinds is usable and at least [`MIN_RUN`](../../../src/sortyard/lane/worker.py#L196)
-(120 s) is left, starts `<job>-f<n>` for the same dispatch, carrying the first Job's history.
+(120 s) is left, starts `<job>-f<n>` for the same dispatch, carrying the first Job's history,
+read back from that Job's own Secret `<job>-history` (owned by the Job, mounted by none of its
+containers; up to 1 MiB), never from its `sortyard.io/chosen` annotation, which with every other
+annotation holds 256 KiB, less than a build's or fix's bounded rounds can take.
 A Job on a stage run's resolved credential never moves to another: it waits. Up to
 [`FAILOVERS`](../../../src/sortyard/lane/worker.py#L456) (16) hand-offs.
 

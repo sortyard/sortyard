@@ -2262,7 +2262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
             raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
-        brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
+        brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text(encoding="utf-8"))
         if step == ["witness"]:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
             if said is not None:

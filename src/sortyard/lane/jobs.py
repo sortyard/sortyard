@@ -62,6 +62,10 @@ BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # may still be live at GitHub (a token lives an hour, and `WorkerConfig.token_age` can be far
 # less), so none is dropped. A Job's deadline bounds how many there are.
 REPLACED_KEY = "replaced"
+# The Secret `<job>-history` holds, under this key, the item's earlier rounds the Job's brief was
+# made with (a JSON list): owned by the Job, mounted by no container, read back only by a
+# failover in place. A Secret holds up to 1 MiB; a Job's annotations, all of them, 256 KiB.
+HISTORY_KEY = "history.json"
 # How many times a sweep of a per-job secret reads it again when a refresh changed it after the
 # read: a refresh holds the item's lock, so more than one in between is a fault.
 SWEEPS = 5
@@ -156,11 +160,14 @@ class Jobs(Protocol):
         token: Callable[[], str],
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
+        history: str | None = None,
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
         stamped with `stamp` as its token's mint time. ``credential``, given the Job the cluster
         holds, answers the stored credential's value it was chosen on (or None): copied into
         the Job's own immutable Secret `<job>-credential`, labelled as a credential Secret.
+        ``history`` (the item's earlier rounds the brief was made with, as JSON): kept in the
+        Job's own Secret `<job>-history` (`history`), never on the Job's annotations.
 
         True when this call created the Job, false when it was already there. A `brief` that is a
         function (Job -> str) is given the Job the cluster holds, so a call that lost the race
@@ -169,6 +176,10 @@ class Jobs(Protocol):
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         """The Job's manifest as the cluster holds it, or nothing when no Job has the name."""
+
+    def history(self, name: str) -> str | None:
+        """The rounds the Job was launched with (`launch`'s ``history``), or nothing when it
+        was given none, or the Secret there is not the Job's own."""
 
     def status(self, name: str) -> JobStatus | None:
         """The Job's status, or nothing when no Job has the name."""
@@ -422,6 +433,7 @@ class KubeJobs:
         token: Callable[[], str],
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
+        history: str | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
@@ -460,10 +472,28 @@ class KubeJobs:
             }
             copy["data"] = {k: base64.b64encode(v).decode() for k, v in files.items()}
             self._call("POST", f"{self._core}/secrets", copy, absent=409, accept=METADATA_ONLY)
+        if history is not None:
+            # The rounds the brief was made with, for a failover in place to brief its Job
+            # with again: in a Secret of their own (up to 1 MiB), owned by the Job and mounted
+            # by none of its containers, never on its annotations (256 KiB, all of them).
+            kept: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+            kept["immutable"] = True
+            kept["metadata"] = {**metadata, "name": f"{name}-history"}
+            kept["stringData"] = {HISTORY_KEY: history}
+            self._call("POST", f"{self._core}/secrets", kept, absent=409, accept=METADATA_ONLY)
         return created is not None
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+
+    def history(self, name: str) -> str | None:
+        found = self._call("GET", f"{self._core}/secrets/{name}-history", absent=404)
+        if found is None:
+            return None
+        owners = found["metadata"].get("ownerReferences") or ()
+        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+            return None
+        return _decoded((found.get("data") or {}).get(HISTORY_KEY)) or None
 
     def status(self, name: str) -> JobStatus | None:
         return self._status(name, containers=False)

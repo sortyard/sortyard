@@ -21,7 +21,7 @@ The repo checkout plus one brief. Nothing is layered.
 | 2 Project agent | Only what the repo itself contains (its `AGENTS.md`, if any). Sortyard adds nothing. |
 | 3 Job class | The mode's fixed text in the brief (build, fix or review steps). |
 | 4 Workflow phase | For a fix: the findings or failed check output, and the diffs of earlier rounds. |
-| 5 Item | The spec (latest input version), a person's direction or restart, and for fix states the round history. Builds get no history; a replacement item gets nothing from the item it replaces. |
+| 5 Item | The spec (latest input version), a person's direction or restart, and the round history for build and fix states (prior attempts and how each stopped, in the brief's data-marked block until the assembler mounts layer 5); a replacement item gets nothing from the item it replaces. |
 | 6 Repo working tree | The checkout (`clone`). |
 | 7 Scratch | `/tmp`, `/var/tmp` emptyDirs. |
 
