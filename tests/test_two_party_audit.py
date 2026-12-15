@@ -3,7 +3,7 @@
 Every AuditLog entry and its ledger Event say who acted (``actor``: the acting identity, or the
 principal itself acting directly) and for whom (``on_behalf_of``: the accountable human
 principal, the workspace's system principal for a pre-run machine action, or the reserved
-``legacy_operator`` for a human operator token), neither empty; and a read of a protected
+``legacy_operator`` for a renewed pre-entry-6 filer token), neither empty; and a read of a protected
 resource writes a ``read`` entry with both parties and none of the resource's content.
 
 CASES 1 to 5 act through the API and then read the audit log and the ledger; CASE 6 is at the
@@ -240,15 +240,15 @@ def test_case_4_a_break_glass_operator_token_records_its_named_human_and_the_fla
     assert event["facts"].get("break_glass") is True
 
 
-def test_case_4b_an_operator_token_with_no_named_human_still_records_legacy_operator(
+def test_case_4b_an_operator_token_with_no_named_human_is_refused_and_records_nothing(
     api: Api,
 ) -> None:
     """An operator token from before build entry 6 (a row written before this migration, so with
     no on_behalf_of and not break-glass; the NOT VALID constraint lets such a row stand until it
-    expires) is still attributed to the reserved legacy_operator, so no party is ever empty, and
-    its actions carry no break_glass flag. The row is inserted with the constraint deferred, as
-    only the migration's past can produce it."""
-    from sortyard.api import auth, store
+    expires) is refused since the session cutover (SY-DEC-028 build entry 8): it authenticates
+    as no one, so it acts for no party and nothing is written. The row is inserted with the
+    constraint deferred, as only the migration's past can produce it."""
+    from sortyard.api import auth
 
     with api.db() as conn:
         conn.execute(
@@ -280,22 +280,23 @@ def test_case_4b_an_operator_token_with_no_named_human_still_records_legacy_oper
                 "ALTER TABLE sortyard.api_token ADD CONSTRAINT operator_token_names_a_human "
                 + check[0]
             )
-        # The token's authenticated caller names the legacy operator, not an empty party.
-        principal = auth.authenticate(conn, token)
-        assert principal is not None
-        assert principal.break_glass is False and principal.on_behalf_of is None
-        assert auth.on_behalf_of(conn, principal) == dict(store.LEGACY_OPERATOR)
-    file_entry(api, "bl-legacy", token)
-    entry, event = trail(api, "backlog_entry", "bl-legacy")
-    expected = (
-        {"kind": "operator", "id": "op-operator"},
-        {"kind": "legacy_operator", "id": "legacy_operator"},
-        None,
+        # The token authenticates as no one.
+        assert auth.authenticate(conn, token) is None
+        before = conn.execute(COUNTS).fetchone()
+    status, _ = call(
+        api,
+        "POST",
+        "/backlog",
+        token,
+        {"id": "bl-legacy", "project_id": "proj-a", "title": "Entry bl-legacy", "spec": SPEC},
     )
-    assert parties(entry) == expected
-    assert "break_glass" not in entry
-    assert event is not None and parties(event) == expected
-    assert "break_glass" not in event["facts"]
+    assert status == 401
+    with api.db() as conn:
+        assert conn.execute(COUNTS).fetchone() == before
+        assert (
+            conn.execute("SELECT 1 FROM sortyard.backlog_entry WHERE id = 'bl-legacy'").fetchone()
+            is None
+        )
 
 
 def reads(api: Api, kind: str, oid: str) -> list[dict[str, Any]]:

@@ -2972,12 +2972,13 @@ def open_question(detail: Any) -> Doc | None:
 
 
 def item_answers(table_record: Any) -> Mapping[str, Any]:
-    """The answers by cause the decision state of the item's pinned table lists (D3); empty for
+    """The answers by cause the decision state of the item's pinned table lists (D3), with
+    `direct` on an unagreed design stop pinned before it (`states.decision_answers`); empty for
     an item on a table that lists none, or with no pinned table."""
     if not isinstance(table_record, dict):
         return {}
-    table = states.from_record(table_record)
-    return next((dict(s.answers) for s in table.states.values() if s.decision), {})
+    # Through the one place that also gives a design stop pinned before `direct` its answers.
+    return states.decision_answers(states.from_record(table_record))
 
 
 def question_answers(table_record: Any, detail: Any) -> Doc | None:

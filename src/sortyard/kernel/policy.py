@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-from sortyard.kernel.states import ADD_TO_SET_REQUEST, UNKNOWN_NEED
+from sortyard.kernel.states import ADD_TO_SET_REQUEST, UNAGREED, UNKNOWN_NEED
 
 MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
 #: What a request checked by requestItemChange against the item's question carries as `via`
@@ -47,6 +47,11 @@ FIX_DIFF_RULE = "fix-diff-review"
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
 ADD_TO_SET = "add-to-set"
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
+#: Where a person's answer to an unagreed design (SY-DEC-046) sends it, as its decision records.
+REDESIGN = {
+    "continue": "design-review again, of the same design",
+    "direct": "designing again, with the person's words as direction; the rounds start again",
+}
 #: The answer that starts the item's branch again from its base.
 RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
@@ -168,6 +173,10 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         return found
     found["finding"] = f"{answer}: {reason}"[:1000]
     found["direction"] = reason[:1000]
+    if asked.get("outcome") == UNAGREED and answer in REDESIGN:
+        # A design its one revision round did not agree (SY-DEC-046): the record says where the
+        # answer sends it, continue to a new review of the same design, direct to the designer.
+        found["redesign"] = REDESIGN[answer]
     carries = request.get("carries")
     # A re-scope of an undeclared need's question (G3) carries the findings the new scope keeps,
     # none among them too: the workflow then hands the fix none it left out.

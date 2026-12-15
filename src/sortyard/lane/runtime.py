@@ -363,6 +363,14 @@ def build(
         write_spec=write_spec,
         write_design=write_design,
         pinned_table=pinned_table,
+        # Masked as every kept line is; without the mask no log is kept, nor this line.
+        note=None
+        if mask is None
+        else (
+            lambda tenant, item, dispatch, text: JobLogs(connect).note(
+                tenant, item, dispatch, mask(text)
+            )
+        ),
     )
     merged = merged_states(table)
 
