@@ -683,10 +683,8 @@ class Provider:
             raise ValueError("a provider's argv (not empty) and secrets are lists")
         if not isinstance(kinds, list) or not isinstance(paths, Mapping):
             raise ValueError("a provider's credentials are a list, its credential-paths a table")
-        if any(not str(path).startswith("/") for path in paths.values()):
-            raise ValueError("a provider's credential-paths are absolute file paths")
-        if any(_reserved(str(path)) for path in paths.values()):  # R1: never in the layer
-            raise ValueError(f"a provider's credential-paths are outside {PROJECT_AGENT_DIR}")
+        for path in paths.values():  # R1: never in the layer, by any spelling
+            _credential_path(str(path))
         return cls(
             [str(a) for a in argv],
             [str(x) for x in secrets],
@@ -709,14 +707,19 @@ class Provider:
         return out, self.secrets
 
 
-def _reserved(path: str) -> bool:
-    """Whether `path` is the project agent layer's mount, inside it, or holds it."""
-    path = "/" + path.strip("/")
-    return (
-        path == PROJECT_AGENT_DIR
-        or (path + "/").startswith(PROJECT_AGENT_DIR + "/")
-        or (PROJECT_AGENT_DIR.startswith(path.rstrip("/") + "/"))
-    )
+def _credential_path(path: str) -> str:
+    """`path` when it may hold a mounted credential file; else ValueError. An allow-list: an
+    absolute path in its one canonical spelling (no `.` or `..` part, no empty part, no
+    trailing slash, no backslash), so no other spelling reaches the project agent layer, and
+    neither the layer's mount, a path inside it nor one holding it (R1)."""
+    parts = path.split("/")
+    if not path.startswith("/") or "\\" in path or path == "/":
+        raise ValueError(f"a provider's credential-paths are absolute file paths, not {path!r}")
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        raise ValueError(f"a provider's credential-path {path!r} is not in its canonical form")
+    if (path + "/").startswith(PROJECT_AGENT_DIR + "/") or PROJECT_AGENT_DIR.startswith(path + "/"):
+        raise ValueError(f"a provider's credential-paths are outside {PROJECT_AGENT_DIR}")
+    return path
 
 
 #: The layers a Job of a mode gets from an item's pinned layer stack record (None: the image's
@@ -1384,7 +1387,13 @@ def manifest(
             {"name": SEALED_ENV, "valueFrom": {"secretKeyRef": sealed}},
         ]
     mounted = (
-        [{"name": "credential", "mountPath": credential["path"], "subPath": credential["file"]}]
+        [
+            {
+                "name": "credential",
+                "mountPath": _credential_path(str(credential["path"])),  # R1: checked at use too
+                "subPath": credential["file"],
+            }
+        ]
         if credential and not as_env
         else []
     )

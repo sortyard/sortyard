@@ -181,6 +181,8 @@ VERIFY_DIR_ENV = "SORTYARD_VERIFY_DIR"
 PROJECT_AGENT_ENV, PROJECT_AGENT_KEY = "SORTYARD_PROJECT_AGENT_DIR", "project_agent"
 PROJECT_AGENT_BYTES = 1024 * 1024
 PROJECT_AGENT_MARKER = "sortyard-worker: project-agent "
+# The most bytes the report's paths take on the clone's log: well within the kept log's cap.
+PROJECT_AGENT_LOG = 512 * 1024
 PROJECT_AGENT_REPORT = 1500  # the most bytes of its report the clone's result carries whole
 
 
@@ -869,36 +871,49 @@ def _project_agent(brief: Mapping[str, Any], origin: pathlib.Path) -> dict[str, 
     except WorkerError as error:
         omitted += [{"path": path, "reason": f"no base commit: {error}"} for path in paths]
         paths = ()
-    total, bounded = 0, False
+    # Every selected path's entries, once each (a file selected directly and through its
+    # directory is charged and reported once), as Git's tree holds their names: raw bytes.
+    entries: dict[bytes, tuple[str, str, str, str, str]] = {}
     for path in paths:
-        listed = git(
+        listed = _git_bytes(
             "--literal-pathspecs", "ls-tree", "-r", "-l", "-z", commit, "--", path, cwd=origin
         )
-        entries = []
-        for line in filter(None, listed.split("\0")):
-            meta, _, name = line.partition("\t")
-            if name == path or name.startswith(path.rstrip("/") + "/"):
-                entries.append((meta.split(), name))
-        if not entries:
+        found = False
+        prefix = b"" if path == "." else path.encode() + b"/"
+        for line in filter(None, listed.split(b"\0")):
+            meta, _, listed_name = line.partition(b"\t")
+            if listed_name == path.encode() or listed_name.startswith(prefix):
+                found = True
+                mode, kind, blob, size = meta.decode().split()
+                entries.setdefault(listed_name, (mode, kind, blob, size, path))
+        if not found:
             omitted.append({"path": path, "reason": "missing at the base"})
-        for (mode, _kind, blob, size), name in entries:
-            if mode == "120000":
-                omitted.append({"path": name, "reason": "a symlink: never copied"})
-            elif mode not in _REGULAR:
-                omitted.append({"path": name, "reason": f"not a regular file (mode {mode})"})
-            elif bounded or total + int(size) > PROJECT_AGENT_BYTES:
-                bounded = True  # copying stops at the first file past the bound
-                omitted.append(
-                    {"path": name, "reason": f"past the {PROJECT_AGENT_BYTES}-byte bound"}
-                )
-            else:
-                try:
-                    _copy_blob(origin, blob, pathlib.Path(target), name)
-                except (OSError, WorkerError) as error:
-                    omitted.append({"path": name, "reason": f"not copied: {error}"[:200]})
-                    continue
-                total += int(size)
-                copied.append(name)
+    total, bounded, size_of = 0, False, 0
+    left: dict[str, int] = {}  # per selected path, the entries past the report's bound
+    for raw, (mode, _kind, blob, size, selected) in entries.items():
+        name = os.fsdecode(raw)  # the filename's own bytes, kept through the copy
+        size_of += len(json.dumps(name)) + 64
+        if size_of > PROJECT_AGENT_LOG:  # the report stays whole within the kept log (R9)
+            left[selected] = left.get(selected, 0) + 1
+        elif mode == "120000":
+            omitted.append({"path": name, "reason": "a symlink: never copied"})
+        elif mode not in _REGULAR:
+            omitted.append({"path": name, "reason": f"not a regular file (mode {mode})"})
+        elif bounded or total + int(size) > PROJECT_AGENT_BYTES:
+            bounded = True  # copying stops at the first file past the bound
+            omitted.append({"path": name, "reason": f"past the {PROJECT_AGENT_BYTES}-byte bound"})
+        else:
+            try:
+                _copy_blob(origin, blob, pathlib.Path(target), name)
+            except (OSError, WorkerError) as error:
+                omitted.append({"path": name, "reason": f"not copied: {error}"[:200]})
+                continue
+            total += int(size)
+            copied.append(name)
+    omitted += [
+        {"path": path, "reason": f"{count} more entries under it past the report's bound"}
+        for path, count in left.items()
+    ]
     report = {"source": source, "copied": copied, "omitted": omitted, "bytes": total}
     print(PROJECT_AGENT_MARKER + json.dumps(report, sort_keys=True), flush=True)
     if len(json.dumps(report)) > PROJECT_AGENT_REPORT:  # the whole of it is on the log above
@@ -917,18 +932,22 @@ def _copy_blob(origin: pathlib.Path, blob: str, target: pathlib.Path, name: str)
     parts = name.split("/")
     if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", blob) or ".." in parts or "" in parts:
         raise WorkerError(f"refused path {name!r}")
-    env = _without_token()
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    done = subprocess.run(
-        ["git", "cat-file", "blob", blob], cwd=origin, env=env, capture_output=True, check=False
-    )
-    if done.returncode != 0:
-        raise WorkerError(f"git cat-file exited {done.returncode}")
+    data = _git_bytes("cat-file", "blob", blob, cwd=origin)
     path = target.joinpath(*parts)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink() or path.parent.resolve() != target.resolve().joinpath(*parts[:-1]):
         raise WorkerError(f"refused path {name!r}")
-    path.write_bytes(done.stdout)
+    path.write_bytes(data)
+
+
+def _git_bytes(*args: str, cwd: pathlib.Path) -> bytes:
+    """Run git in `cwd` with no host or user configuration and no token; its output as bytes."""
+    env = _without_token()
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, check=False)
+    if done.returncode != 0:
+        raise WorkerError(f"git {args[0]} exited {done.returncode}")
+    return done.stdout
 
 
 def _ahead(origin: pathlib.Path, base: str, head: str) -> bool:

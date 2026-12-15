@@ -15,6 +15,7 @@ are writable, both are present, and every layer is known, named once and in the 
 from __future__ import annotations
 
 import pathlib
+import posixpath
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -56,7 +57,8 @@ def repo_base_paths(source: str) -> tuple[str, ...]:
             )
         if ".." in path.split("/"):
             raise ValueError(f"source path {path!r} contains ..")
-    return paths
+    # Each in the one spelling Git's tree uses (`./AGENTS.md` is `AGENTS.md`; `.` the root).
+    return tuple(posixpath.normpath(path) for path in paths)
 
 
 @dataclass(frozen=True)

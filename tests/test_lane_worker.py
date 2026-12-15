@@ -2831,3 +2831,31 @@ def test_a_credential_path_in_the_project_agent_layer_is_refused() -> None:
         with pytest.raises(ValueError, match="outside"):
             Provider.parse({"argv": ["a"], "credential-paths": {"k": path}})
     assert Provider.parse({"argv": ["a"], "credential-paths": {"k": "/layers-x/k"}}).paths
+    # Every other spelling of a path in the layer is refused too: an allow-list of the one
+    # canonical spelling, at parse and again where the manifest mounts the credential.
+    aliases = (
+        "/layers/./project-agent/auth.json",
+        "/layers//project-agent/auth.json",
+        "/layers/x/../project-agent/auth.json",
+        "//layers/project-agent/auth.json",
+        "/layers/project-agent/.",
+        "/layers/project-agent/",
+        "/layers/./",
+    )
+    for path in aliases:
+        with pytest.raises(ValueError, match="credential-path"):
+            Provider.parse({"argv": ["a"], "credential-paths": {"k": path}})
+    key = {"slot": "byos/claude/a", "secret": "s", "key": "a.json", "file": "a.json"}
+    for path in (*aliases, f"{PROJECT_AGENT_DIR}/auth.json"):
+        chosen = {"agent": ["claude"], "secrets": [], "credential": {**key, "path": path}}
+        with pytest.raises(ValueError, match="credential-path"):
+            manifest("j", LANE, WorkerConfig(agents=AGENTS), 60, chosen=chosen)
+    chosen = {"agent": ["claude"], "secrets": [], "credential": {**key, "path": "/home/a.json"}}
+    pod = manifest("j", LANE, WorkerConfig(agents=AGENTS), 60, chosen=chosen)["spec"]["template"]
+    (agent,) = [c for c in pod["spec"]["containers"] if c["name"] == "agent"]
+    assert {
+        "name": "credential",
+        "mountPath": "/home/a.json",
+        "subPath": "a.json",
+        "readOnly": True,
+    } in agent["volumeMounts"]

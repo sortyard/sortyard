@@ -2282,3 +2282,65 @@ def test_an_unsupported_source_or_no_layer_leaves_the_clone_as_before(
     _, plain, out, layer = run_clone(tmp_path / "plain", brief(bare, "build", ["true"]))
     assert "project_agent" not in plain and entry.PROJECT_AGENT_MARKER not in out
     assert layer_files(layer) == {}
+
+
+def test_the_clone_keeps_git_filenames_reads_each_source_spelling_and_charges_a_file_once(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A filename that is not UTF-8 or holds a carriage return is copied under its own bytes;
+    `./AGENTS.md` names AGENTS.md; a file selected directly and through its directory is
+    copied, charged and reported once, so the files after it still fit the bound."""
+    bare = make_remote(tmp_path)
+    odd, cr = os.fsdecode(b".agents/caf\xe9.md"), ".agents/a\rb.md"
+    big = b"\x02" * (entry.PROJECT_AGENT_BYTES * 2 // 3)
+    files: dict[str, bytes | str] = {
+        "AGENTS.md": b"rules\n",
+        ".agents/big.bin": big,
+        ".agents/z.md": b"after the big one\n",
+        odd: b"latin-1 name\n",
+        cr: b"carriage return\n",
+    }
+    commit_files(tmp_path, bare, "main", files)
+    source = "repo-base:./AGENTS.md,.agents/big.bin,.agents"
+    _, result, _, layer = run_clone(
+        tmp_path / "job", brief(bare, "build", ["true"], project_agent=source)
+    )
+    assert result["outcome"] == "cloned"
+    report = result["project_agent"]
+    assert report["omitted"] == []
+    assert sorted(report["copied"]) == sorted(files)
+    assert report["bytes"] == sum(len(v) for v in files.values() if isinstance(v, bytes))
+    assert {os.fsencode(p.relative_to(layer)) for p in layer.rglob("*") if p.is_file()} == {
+        os.fsencode(name) for name in files
+    }
+    assert (layer / odd).read_bytes() == b"latin-1 name\n"
+    assert (layer / cr).read_bytes() == b"carriage return\n"
+
+
+def test_a_long_omission_report_stays_whole_on_the_kept_log(tmp_path: pathlib.Path) -> None:
+    """CASE 5 with thousands of left-out paths: the report on the clone's log stays within its
+    bound (well under the kept log's cap), names each path it lists and, for the rest, the
+    selected path they are under with how many; the result carries a summary."""
+    bare = make_remote(tmp_path)
+    clone = tmp_path / "author"
+    git("clone", "--quiet", bare.as_uri(), str(clone), cwd=tmp_path)
+    git("checkout", "--quiet", "-B", "main", cwd=clone)
+    links = clone / ".agents"
+    links.mkdir()
+    for n in range(9000):
+        (links / f"link-{n:05d}-{'x' * 40}.md").symlink_to("../README.md")
+    git("add", ".agents", cwd=clone)
+    git("commit", "--quiet", "-m", "links", cwd=clone)
+    git("push", "--quiet", "origin", "main", cwd=clone)
+    _, result, out, layer = run_clone(
+        tmp_path / "job", brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
+    )
+    assert result["outcome"] == "cloned" and layer_files(layer) == {}
+    (line,) = [ln for ln in out.splitlines() if ln.startswith(entry.PROJECT_AGENT_MARKER)]
+    assert len(line.encode()) <= entry.PROJECT_AGENT_LOG + 4096
+    whole = json.loads(line[len(entry.PROJECT_AGENT_MARKER) :])
+    named = [o for o in whole["omitted"] if "symlink" in o["reason"]]
+    rest = [o for o in whole["omitted"] if o["path"] == ".agents"]
+    assert named and len(rest) == 1 and len(named) < 9000
+    assert rest[0]["reason"].startswith(f"{9000 - len(named)} more entries")
+    assert result["project_agent"]["omitted"] == len(whole["omitted"])
