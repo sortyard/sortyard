@@ -26,7 +26,11 @@
       "required": ["kind", "id"],
       "properties": {
         "kind": {"description": "Domain object kind, e.g. task, chain, stage_run, decision.", "type": "string", "minLength": 1},
-        "id": {"$ref": "common.schema.json#/$defs/id"}
+        "id": {
+          "description": "The object's id: a common id, or on a stream of its own (e.g. protected_read) `<resource kind>:<resource id>`, a kind of at most 31 characters before the colon and a common id after it, so the pattern is the common id's with 32 more characters.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,231}$"
+        }
       },
       "additionalProperties": false
     },

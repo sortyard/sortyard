@@ -26,9 +26,10 @@ from sortyard.api import auth, handlers, store
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from sortyard.kernel import capabilities, ledger
 from sortyard.kernel.ledger import Ledger
-from tests.api_harness import ITEM, WS, Api, FakeStarts, role_binding, running_api
+from tests.api_harness import ITEM, OTHER_WS, WS, Api, FakeStarts, role_binding, running_api
 from tests.kernel_db import enter
 from tests.pg import requires_postgres
+from tests.test_ledger_projection import event_validator
 
 pytestmark = requires_postgres
 
@@ -327,11 +328,14 @@ def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_co
     assert entry["before"] is None and entry["after"] is None
 
 
-def read_events(api: Api, oid: str) -> list[dict[str, Any]]:
-    """The read stream of a resource (``<kind>:<id>``), as an auditor lists it."""
+def read_events(api: Api, oid: str, workspace: str = WS) -> list[dict[str, Any]]:
+    """The read stream of a resource (``<kind>:<id>``) in its workspace, as an auditor lists it
+    (docs/system/subsystems/09-identity-policy-audit.md section 6)."""
     with api.db() as conn:
         rows = conn.execute(
-            "SELECT * FROM sortyard.object_history('protected_read', %s)", [oid]
+            "SELECT doc FROM sortyard.object_history('protected_read', %s) AS doc"
+            " WHERE doc ->> 'workspace_id' = %s",
+            [oid, workspace],
         ).fetchall()
     return [row[0] for row in rows]
 
@@ -474,6 +478,23 @@ def test_case_6_object_history_lists_each_read_of_an_item_and_none_of_another(
     assert all(e["actor"] == {"kind": "operator", "id": "op-viewer"} for e in history)
     (other,) = read_events(api, "item:read-other")
     assert other["actor"] == {"kind": "operator", "id": "op-operator"}
+    # The same item id in another workspace is another item: its reads are not this one's.
+    with api.db() as conn:
+        store.audit_read(conn, OTHER_WS, {"kind": "system", "id": "conductor"}, "item", "read-one")
+    assert len(read_events(api, "item:read-one")) == 3
+    (elsewhere,) = read_events(api, "item:read-one", OTHER_WS)
+    assert elsewhere["workspace_id"] == OTHER_WS
+
+
+@pytest.mark.parametrize("kind", ["item", "item_log", "view", "credentials"])
+def test_case_6_a_read_of_the_longest_id_writes_an_event_the_schema_accepts(
+    api: Api, kind: str
+) -> None:
+    oid = "r" * 200  # the longest common id
+    with api.db() as conn:
+        store.audit_read(conn, WS, {"kind": "system", "id": "conductor"}, kind, oid)
+    (event,) = read_events(api, f"{kind}:{oid}")
+    event_validator().validate(event)
 
 
 @pytest.mark.parametrize(
