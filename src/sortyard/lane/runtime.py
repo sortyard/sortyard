@@ -118,9 +118,11 @@ from sortyard.kernel.store import (
 from sortyard.lane import worker
 from sortyard.lane.github import (
     BASE_GREEN,
+    BRANCH_UNKNOWN,
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
+    BranchUnknown,
     CiAdapter,
     GitHub,
     GitHubError,
@@ -307,18 +309,33 @@ def build(
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         found = None if filed is None else filed(tenant, item)
-        # The branch its latest push record names, else its admission's own.
-        branch = branch_of(item, spec.admission, spec.pushed)
-        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch)
+        # The branch its latest push record names, else its admission's own; one that cannot be
+        # read from its own push records is never guessed: no Job is made (`Launcher`).
+        try:
+            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
+        except BranchUnknown:
+            branch, unknown = None, True
+        return Work(
+            lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch, unknown
+        )
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
-        branch = branch_of(item, spec.admission, spec.pushed)
+        try:
+            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
+        except BranchUnknown:  # never guessed: every look by branch raises it (`reopened`)
+            branch, unknown = None, True
         return Target(
-            spec.repository, spec.base, declared.workflow_files, declared.checks, resolver, branch
+            spec.repository,
+            spec.base,
+            declared.workflow_files,
+            declared.checks,
+            resolver,
+            branch,
+            unknown,
         )
 
     def write_spec(tenant: str, item: str, spec: Mapping[str, Any]) -> int | None:
@@ -460,6 +477,9 @@ def build(
             )
         try:
             ensure_pull(github, spec)
+        except BranchUnknown as unknown:  # never guessed: the item stops for a person
+            said = f"{unknown} (the Job reported {reply['outcome']})"
+            return {"outcome": ENDED, "detail": {"reason": said[:500], "route": "failure"}}
         except GitHubError as error:
             if not refused(error):
                 raise  # may pass: the next look reads the ended Job again
@@ -472,8 +492,13 @@ def build(
         tenant, item = str(stay["tenant"]), str(stay["item"])
         spec = items.spec(tenant, item)
         # A pushed head with no pull request is never left waiting: one is opened, or the stay
-        # ends naming the missing pull request (sy-branch-reuse-after-merge).
-        now = push.look(adapter, stay, target(tenant, item), title=spec.title, body=pull_body(spec))
+        # ends naming the missing pull request (sy-branch-reuse-after-merge). An admission whose
+        # branch cannot be read from its own push records stops for a person: none is guessed.
+        try:
+            to = target(tenant, item)
+            now = push.look(adapter, stay, to, title=spec.title, body=pull_body(spec))
+        except BranchUnknown as unknown:
+            return {"outcome": ENDED, "detail": {"reason": str(unknown)[:500], "route": "failure"}}
         if not now.detail.get("closed") or stay.get("cause") == LIMIT_STATUS:
             return now.reply()
         why = "pull request closed unmerged again"  # opened again once only: no third one
@@ -536,6 +561,8 @@ def build(
         if not isinstance(head, str) or (checked := items.last_green_check(tenant, item)) is None:
             return None
         to = target(tenant, item)
+        if to.unknown:  # a person's state already: no branch is guessed to look at
+            return None
         return observe_external_merge(github, to, to.branch_of(item), head, checked)
 
     looks: dict[str, Look] = {
@@ -694,15 +721,22 @@ def build(
             return ledger.record(transition)
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
-        branch = branch_of(item, spec.admission, spec.pushed)
         try:
-            token = github.token(spec.repository, {"pull_requests": "read"})
-            found = github.find_pull(token, spec.repository, branch)
-            pull: Any = found.number if found is not None and found.open else None
+            branch: str | None = branch_of(item, spec.admission, spec.pushed)
+        except BranchUnknown:  # no branch is guessed: nothing is looked up, closed or deleted
+            branch = None
+        found: Any = None
+        try:
+            pull: Any = None
+            if branch is not None:
+                token = github.token(spec.repository, {"pull_requests": "read"})
+                found = github.find_pull(token, spec.repository, branch)
+                pull = found.number if found is not None and found.open else None
         except GitHubError as error:  # the item ends all the same; the record says why not
             found, pull = None, f"not read: {error}"
         read, merged = not isinstance(pull, str), found is not None and found.merged
         state = "open" if pull and read else "merged" if merged else "closed" if found else "none"
+        state = BRANCH_UNKNOWN if branch is None else state
         left = {"repository": spec.repository, "branch": branch, "pull_request": pull}
         left |= {"pull_state": state if read else "not read", "pull_number": found and found.number}
         left["merge_sha"] = found.merge_sha if found is not None and merged else None

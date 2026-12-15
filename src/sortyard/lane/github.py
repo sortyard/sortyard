@@ -784,8 +784,13 @@ class Target:
     resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
     #: The item's branch (`branch_of(item, admission, pushed)`); None: `branch_of(item)`.
     branch: str | None = None
+    #: Its active admission's branch cannot be read from its own push records (`BranchUnknown`):
+    #: no branch is guessed, so every look by branch raises it.
+    unknown: bool = False
 
     def branch_of(self, item: str) -> str:
+        if self.unknown:
+            raise BranchUnknown(item)
         return self.branch or branch_of(item)
 
 
@@ -861,17 +866,34 @@ class MemoryReruns:
 Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
+#: Why an item stops when its active admission pushed and its latest push record names no
+#: branch (written before records named it): its branch is never guessed, so a person restarts
+#: it. Nothing is pushed or reset, so no commit is lost.
+BRANCH_UNKNOWN = "branch of this admission unknown after upgrade"
+
+
+class BranchUnknown(Exception):
+    """The item's active admission pushed, and its latest push record names no branch."""
+
+    def __init__(self, item: str) -> None:
+        super().__init__(f"{BRANCH_UNKNOWN} (item {item}): a person restarts it")
+        self.item = item
+
+
 def branch_of(item: str, admission: int | None = None, pushed: str | None = None) -> str:
     """The branch an item's change is pushed to; its pull request is found by this name.
 
     `pushed`: the branch the item's own latest push record names (`ItemSpec.pushed`). An item
-    that has pushed keeps that branch, so nothing changes under an active item on an upgrade.
+    that has pushed keeps exactly that branch, so nothing changes under an active item on an
+    upgrade; '' (its latest record names none) raises `BranchUnknown`, never a guess.
     Otherwise it is named for the item's admission (`admission`, its sequence number:
     `ItemSpec.admission`), `sy/<item>@a<admission>`, so an item admitted again never pushes to
     the branch of an earlier admission's pull request, merged or closed
     (sy-branch-reuse-after-merge). No item id holds `@` and none of the earlier names starts
     `sy/`, so no other item's branch, of now or of before, ever has that name. None: no
     admission known (a test's stand-in), the one name there was before, `sortyard/<item>`."""
+    if pushed == "":
+        raise BranchUnknown(item)
     if pushed:
         return pushed
     return legacy_branch(item) if admission is None else f"sy/{item}@a{admission}"

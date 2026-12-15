@@ -18,9 +18,9 @@ What a Job gets:
   by reference (`secretKeyRef`): the launcher never reads one;
 - its **brief** (`brief`), mounted as a file: the item spec, the repository, the base branch,
   the item's branch (`github.branch_of`: the one its latest push named, else
-  `sy/<item id>@a<admission>`), for a fix the finding and the item's earlier rounds (table
-  version 7, SY-DEC-034), for a review the head checking found green and in a verify round the
-  recorded findings (SY-DEC-024), and the agent command;
+  `sy/<item id>@a<admission>`; no Job when that push names none), for a fix the finding and
+  the item's earlier rounds (table version 7, SY-DEC-034), for a review the head checking
+  found green and in a verify round the recorded findings (SY-DEC-024), and the agent command;
 - a GitHub **token** minted for this Job and scoped to the item's one repository
   (`TokenSource`), in a per-job secret that the Job owns. `observe` replaces the token while
   the Job runs once it is older than `WorkerConfig.token_age`, and deletes the secret when the
@@ -118,7 +118,15 @@ from sortyard.kernel.preflight import (
     capacity_wait,
 )
 from sortyard.kernel.states import StateTable
-from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
+from sortyard.lane.github import (
+    BRANCH_UNKNOWN,
+    CHECKS_FAILED,
+    CONFLICTED,
+    NO_RUN,
+    BranchUnknown,
+    branch_of,
+    permissions_for,
+)
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
@@ -631,7 +639,7 @@ CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 # A branch a worker's result may name as the one it pushed to: an item's (`github.branch_of`).
-_BRANCH = re.compile(r"(sortyard|sy)/[A-Za-z0-9][A-Za-z0-9._/@-]{0,240}")
+_BRANCH = re.compile(r"(sortyard|sy)/[A-Za-z0-9][A-Za-z0-9._/@+-]{0,240}")
 # The most characters of a need a worker reports missing (the name of a gap item).
 NEED_LIMIT = 200
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
@@ -656,10 +664,20 @@ class Work:
     #: The item's branch, its admission's own (`github.branch_of(item, admission)`); None:
     #: `branch_of(item)`.
     branch: str | None = None
+    #: Its active admission's branch cannot be read from its own push records
+    #: (`github.BranchUnknown`): no Job is made, and the item stops for a person.
+    unknown: bool = False
 
 
 # From (tenant, item) to the item's work.
 WorkLookup = Callable[[str, str], Work]
+
+
+def _briefed_branch(work: Work, item: str) -> str:
+    """The branch a Job is briefed for; `BranchUnknown` when it cannot be read (none guessed)."""
+    if work.unknown:
+        raise BranchUnknown(item)
+    return work.branch or branch_of(item)
 
 
 TEMPLATE_KEYS = frozenset(
@@ -1090,8 +1108,9 @@ def brief(
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        # The one the adapters find the pull request by: never an earlier admission's.
-        "branch": work.branch or branch_of(item),
+        # The one the adapters find the pull request by: never an earlier admission's, and never
+        # a guess for an admission whose own push records name none (`_launch` stops it first).
+        "branch": _briefed_branch(work, item),
         "spec": dict(work.spec),
         "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
@@ -2260,6 +2279,10 @@ class Launcher:
         # hold a live token outside that sweep. The workflow has moved on: no outcome is read.
         if self._closed(tenant, item, dispatch):
             return None
+        if self._lookup(tenant, item).unknown:
+            # Its admission pushed and its own push records name no branch: none is guessed, and
+            # no Job is made (nothing pushed or reset, no Job deleted); a person restarts it.
+            return {"outcome": UNRUNNABLE, "detail": {"finding": BRANCH_UNKNOWN}}
         if not self._may_create(tenant, name):
             # An operator drain is in force: no new Job. The stay waits, held, until resume; a
             # Job this dispatch made already runs on, and is observed and collected as usual.

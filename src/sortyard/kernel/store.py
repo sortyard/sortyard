@@ -213,9 +213,10 @@ class ItemSpec:
     #: Its admission's sequence number (item.position, given once when it is admitted and
     #: never reused): its branch is named for it (`github.branch_of`). None: not known.
     admission: int | None = None
-    #: The branch its own latest push record names (`PUSHED_BRANCH`), which it keeps; the one
-    #: branch there was (`legacy_branch`) for a record from before records named one.
-    #: None: it has pushed nothing, and its branch is its admission's (`github.branch_of`).
+    #: The branch its own latest push record names (`PUSHED_BRANCH`), which it keeps exactly;
+    #: '': that record names none (from before records named one), so its branch is unknown
+    #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
+    #: is its admission's (`github.branch_of`).
     pushed: str | None = None
 
 
@@ -317,7 +318,7 @@ class StoredReruns:
 
 # The branch the item's own latest push record (the audit entry `record_worker_acts` writes of
 # its Job's push) names, since the item was admitted: '' for a record that names none (pushed
-# before records named the branch, to the one there was), NULL for an item that pushed nothing.
+# before records named the branch: unknown, never guessed), NULL for an item that pushed nothing.
 PUSHED_BRANCH = (
     "(SELECT COALESCE(a.doc -> 'after' ->> 'branch', '') FROM sortyard.audit_log AS a"
     " WHERE a.workspace_id = i.workspace_id AND a.action = 'push'"
@@ -328,8 +329,7 @@ PUSHED_BRANCH = (
 
 
 def legacy_branch(item: str) -> str:
-    """The one branch an item had before its branch was named for its admission: the name
-    `github.branch_of` gives with no admission known, and that of a push record naming none."""
+    """The name `github.branch_of` gives with no admission known (a stand-in's)."""
     return f"sortyard/{item}"
 
 
@@ -352,7 +352,6 @@ class Items:
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
         scope = scopes.of(row[6], row[2])
-        pushed = None if row[8] is None else row[8] or legacy_branch(item)
         return ItemSpec(
             tenant,
             item,
@@ -364,7 +363,7 @@ class Items:
             row[5],
             scope,
             row[7],
-            pushed,
+            row[8],
         )
 
     def open_stays(self) -> list[dict[str, Any]]:

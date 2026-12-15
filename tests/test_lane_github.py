@@ -2294,6 +2294,59 @@ def test_an_item_that_pushed_before_the_upgrade_keeps_its_branch_for_briefs_and_
         assert w.repo.pulls == [pull]  # none opened on a new branch
 
 
+def test_a_branch_named_with_a_plus_is_parsed_from_the_workers_result_and_kept_exactly() -> None:
+    """A legacy branch with a suffix (`sortyard/ITEM-1+2`) that the worker's result names is
+    recorded with the push, and is the branch the item's next brief and pull request lookup
+    use: not `sortyard/ITEM-1`, whose pull request merged."""
+    from sortyard.lane.github import PushAdapter
+    from sortyard.lane.worker import worker_acts
+
+    suffixed = f"{BRANCH}+2"
+    acts = worker_acts(json.dumps({"outcome": "built", "pushed": "c" * 40, "branch": suffixed}))
+    assert acts is not None and acts["branch"] == suffixed
+    assert branch_of(ITEM, ADMISSIONS[ITEM], suffixed) == suffixed
+    assert _brief_branch(ITEM, ADMISSIONS[ITEM], suffixed) == suffixed
+    with world() as w:
+        _earlier_pull(w, BRANCH, merged=True)
+        head = w.fake.push(w.repo, suffixed)
+        push = PushAdapter(w.port)
+        to = Target(REPO, "main", branch=branch_of(ITEM, ADMISSIONS[ITEM], suffixed))
+        ci = CiAdapter(w.port, lambda t, i: to)
+        seen = push.look(ci, call("checking"), to, title="the item", body="Sortyard item.")
+        assert seen.outcome is None  # a pull request opened for the pushed head: checks run
+        assert w.repo.pull_of(suffixed).open and w.repo.pull_of(suffixed).head == head
+
+
+def test_an_admission_whose_push_record_names_no_branch_stops_instead_of_guessing() -> None:
+    """An active admission whose latest push record names no branch (written before records
+    named one) and whose Job pushed to `sortyard/ITEM-1+2`: its branch is never guessed as
+    `sortyard/ITEM-1` (whose earlier pull request merged) nor its admission's new name. No
+    brief is made for it, no pull request is looked up or opened, and the item stops with the
+    reason that names it (`BRANCH_UNKNOWN`); nothing is pushed or reset."""
+    from sortyard.lane.github import BRANCH_UNKNOWN, BranchUnknown, PushAdapter
+    from sortyard.lane.worker import BUILD, FIX, REVIEW, Work, WorkerConfig, brief
+
+    with pytest.raises(BranchUnknown, match=BRANCH_UNKNOWN):
+        branch_of(ITEM, ADMISSIONS[ITEM], "")  # `ItemSpec.pushed` of a branchless record
+    agents = {mode: ("agent",) for mode in (BUILD, FIX, REVIEW)}
+    work = Work(LANE, REPO, {"outcome": "x"}, "main", unknown=True)
+    asked = {**call("building", item=ITEM), "limit_seconds": 600}
+    with pytest.raises(BranchUnknown):
+        brief(BUILD, work, asked, WorkerConfig(agents=agents))
+    with world() as w:
+        merged = _earlier_pull(w, BRANCH, merged=True)
+        head = w.fake.push(w.repo, f"{BRANCH}+2")
+        unknown = Target(REPO, "main", unknown=True)
+        push, ci = PushAdapter(w.port), CiAdapter(w.port, lambda t, i: unknown)
+        merge = MergeAdapter(w.port, lambda t, i: unknown)
+        for adapter in (ci, merge):
+            stay = call("checking" if adapter is ci else "merging", head=head)
+            with pytest.raises(BranchUnknown):
+                push.look(adapter, stay, unknown, title="the item", body="Sortyard item.")
+        assert w.repo.pulls == [merged]  # the merged one is not taken, none is opened
+        assert w.repo.refs[f"refs/heads/{BRANCH}+2"] == head
+
+
 def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> None:
     """CASE 3. A checking stay whose pushed head (on its admission's branch) has no pull request:
     the push adapter opens one (the stay waits for the next look, which sees its checks), or,

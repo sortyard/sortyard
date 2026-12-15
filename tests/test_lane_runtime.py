@@ -45,7 +45,7 @@ from sortyard.lane.worker import item_label
 from sortyard.services import kernel
 from sortyard.services.check_output import CheckOutput
 from tests.api_harness import ITEM, WS
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
+from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, Seen, serving
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.runtime_harness import OTHER_REPO, REPO, Service, World, drive, world
@@ -1194,16 +1194,28 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
     asyncio.run(scenario())
 
 
+def _merged_pull(w: World, branch: str) -> FakePull:
+    """An earlier admission's pull request on `branch`, merged."""
+    head = w.fake.push(w.repo, branch)
+    pull = FakePull(len(w.repo.pulls) + 1, branch, "main", "earlier", head, head, open=False)
+    pull.merged, pull.merge_sha = True, head
+    w.repo.pulls.append(pull)
+    return pull
+
+
 @requires_postgres
-def test_an_item_that_has_pushed_keeps_the_branch_its_latest_push_record_names(
+def test_an_item_that_has_pushed_keeps_exactly_the_branch_its_latest_push_record_names(
     tmp_path: pathlib.Path,
 ) -> None:
-    """An active admission upgraded under a push to the one branch there was, `sortyard/P`
-    (its push record names no branch): its briefs and pull request lookups keep that branch,
-    not its admission's new name. A later push record naming a branch is kept the same way;
-    an item that pushed nothing has its admission's own (sy-branch-reuse-after-merge)."""
+    """An item whose latest push record names a branch keeps exactly that one (a legacy
+    `sortyard/P+2` too) for briefs and pull request lookups; one whose latest record names none
+    (written before records named it) has no branch read from its own records, and none is
+    guessed: not `sortyard/P`, whose earlier pull request merged, nor its admission's new name
+    (`BranchUnknown`). An item that pushed nothing has its admission's own
+    (sy-branch-reuse-after-merge)."""
     from sortyard.api import store
     from sortyard.credential_precedence import WORKER
+    from sortyard.lane.github import BranchUnknown
 
     async def scenario() -> None:
         async with world(tmp_path) as w:
@@ -1221,19 +1233,80 @@ def test_an_item_that_has_pushed_keeps_the_branch_its_latest_push_record_names(
                         channel="system",
                     )  # fmt: skip
 
-            pushed()  # recorded before the upgrade: no branch named, so the one there was
+            _merged_pull(w, "sortyard/P")
+            port = CheckOutput(APP_ID, PEM, base_url=w.fake.url)
+            pushed()  # recorded before the upgrade: no branch named
             spec = items.spec(WS, "P")
-            assert spec.pushed == "sortyard/P"
-            kept = branch_of("P", spec.admission, spec.pushed)
-            assert kept == "sortyard/P"
-            # Its pull request is looked up and opened on that branch, not a new one.
-            head = w.fake.push(w.repo, kept)
-            ensure_pull(CheckOutput(APP_ID, PEM, base_url=w.fake.url), spec)
-            (pull,) = w.repo.pulls
-            assert (pull.branch, pull.head, pull.open) == ("sortyard/P", head, True)
-            mine = f"sy/P@a{spec.admission}"
-            pushed(branch=mine)  # a later push names its branch: the latest is kept
-            assert items.spec(WS, "P").pushed == mine
+            assert spec.pushed == ""
+            with pytest.raises(BranchUnknown):
+                branch_of("P", spec.admission, spec.pushed)
+            with pytest.raises(BranchUnknown):
+                ensure_pull(port, spec)  # the merged pull request on sortyard/P is not taken
+            assert len(w.repo.pulls) == 1
+            pushed(branch="sortyard/P+2")  # a later push names its branch: exactly that one
+            spec = items.spec(WS, "P")
+            assert spec.pushed == "sortyard/P+2"
+            head = w.fake.push(w.repo, "sortyard/P+2")
+            ensure_pull(port, spec)
+            assert (w.repo.pulls[-1].branch, w.repo.pulls[-1].head) == ("sortyard/P+2", head)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_active_admission_whose_push_record_names_no_branch_stops_for_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An item in checking whose latest push record names no branch (as one written by a
+    worker from before records named it): the checking look guesses no branch, so it takes no
+    earlier merged pull request on `sortyard/<item>` and opens none; the item stops, at once,
+    for a person, with the reason 'branch of this admission unknown after upgrade'. Nothing
+    is pushed or reset: its branch keeps its commits."""
+    from sortyard.api import store
+    from sortyard.credential_precedence import WORKER
+    from sortyard.kernel.ledger import Ledger
+    from sortyard.lane.github import BRANCH_UNKNOWN
+
+    recorded: list[Any] = []
+    record = Ledger.record
+
+    def recording(self: Ledger, transition: Any, *more: Any) -> None:
+        recorded.append(transition)  # the move as the item workflow gave it, with its reason
+        record(self, transition, *more)
+
+    monkeypatch.setattr(Ledger, "record", recording)
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.ci_held = True
+            assert w.admit("U").status == 201
+            merged = _merged_pull(w, "sortyard/U")
+            mine = w.branch("U")
+            service = Service(w)
+            try:
+
+                def opened() -> bool:
+                    return w.states()["U"] == "checking" and len(w.repo.pulls) == 2
+
+                await drive(w, service, opened, "U in checking with its pull request")
+                kept = w.repo.refs[f"refs/heads/{mine}"]
+                with w.connect() as conn:
+                    store.record(
+                        conn, WS, dict(WORKER), "item", "U", action="push",
+                        transition="push", before=None, after={"head": "b" * 40},
+                        channel="system",
+                    )  # fmt: skip
+                await drive(w, service, lambda: w.states()["U"] == "decision", "U stops")
+            finally:
+                await service.kill()
+            (said,) = [
+                t["ended"]
+                for t in recorded
+                if t.get("ended") and t.get("item") == "U" and t.get("from_state") == "checking"
+            ]
+            assert BRANCH_UNKNOWN in said
+            assert [p.branch for p in w.repo.pulls] == ["sortyard/U", mine]  # none more opened
+            assert merged.merged and w.repo.refs[f"refs/heads/{mine}"] == kept
 
     asyncio.run(scenario())
 
