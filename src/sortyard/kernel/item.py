@@ -724,6 +724,47 @@ def _unknown_options(table: StateTable, state: State) -> tuple[str, ...]:
     return tuple(target.answers.get(UNKNOWN_NEED, target.answers.get("limit", ())))
 
 
+def _reviews(rules: Rules, state: State) -> bool:
+    """Whether a stay is a review: the table marks it one, or a reviewer owns it."""
+    return state.name in rules.review or state.owner == REVIEWER_OWNER
+
+
+def _rechecked(
+    table: StateTable,
+    rules: Rules,
+    state: State,
+    outcome: str,
+    stay: Mapping[str, Any],
+    after: str,
+    detail: dict[str, Any],
+    move: dict[str, Any],
+    deciders: list[State],
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Where a stay a granted recheck of an unanswered-after-fix question led to goes on
+    (policy.RECHECK_HELD, FULL_REVIEW on its detail). A check's outcome on the head the held
+    review saw is no progress (no new head): the no-progress decision, before any review or fix.
+    Else the two values go on with every outcome that leads to another work stay (the checks, a
+    wait, a fix of a red check and its way back to the checks, a review's `moved`) until a
+    review's verdict (a full one) or a decision ends the recheck. A stay without them (every
+    history from before, every table without a decision) goes on as it did."""
+    held = stay.get(policies.RECHECK_HELD)
+    if stay.get(policies.FULL_REVIEW) is not True or not isinstance(held, str) or not deciders:
+        return after, detail, move
+    checks = state.owner == CI_OWNER or state.name in rules.probe
+    head = detail.get("head")
+    if checks and isinstance(head, str) and head == held:
+        why = (
+            f"no new head: a recheck was asked of a review held as {UNANSWERED_AFTER_FIX}, but"
+            f" head {head} is the one that review saw; nothing new to review"
+        )
+        return deciders[0].name, {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
+    ended = _reviews(rules, state) and outcome in VERDICTS  # a review's verdict ends it
+    target = table.state(after)
+    if not ended and not (target.decision or target.terminal):
+        detail = {**detail, policies.RECHECK_HELD: held, policies.FULL_REVIEW: True}
+    return after, detail, move
+
+
 async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
     rules = rules_of(table)
@@ -845,6 +886,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
             if isinstance(detail.get("findings"), list):
                 handed = list(detail["findings"])
+        if _reviews(rules, state) and detail.get(policies.FULL_REVIEW) is True:
+            # A granted recheck of a review held as unanswered-after-fix, on a new head (R9):
+            # the whole change against the base and the spec, a full verdict. No verify round
+            # of the record and no baseline (`since`) a fix-diff review would read. Its
+            # `recorded` (None) pins the review to the checked head, whether or not the table
+            # gives the state review rules: the worker reviews that commit, and only its verdict.
+            recorded = None
+            detail = {**{k: v for k, v in detail.items() if k != "since"}, "recorded": None}
         if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         # What the record and the owner are sent. From level 9 a review stay's also names the
@@ -1296,10 +1345,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                         FIXER_LOG: logged(dict(outcome[1])),
                     },
                 )
+            stay_detail = detail
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+                after, detail, move = _rechecked(
+                    table, rules, state, outcome[0], stay_detail, after, detail, move, deciders
+                )
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]
