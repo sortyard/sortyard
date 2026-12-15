@@ -2988,7 +2988,8 @@ def question_answers(table_record: Any, detail: Any) -> Doc | None:
     if not offered:
         return None
     cause = policies.cause_of(open_question(detail))
-    return {"cause": cause, "answers": list(policies.offered(offered, cause))}
+    table = states.from_record(table_record)  # item_answers read it: a pinned table
+    return {"cause": cause, "answers": list(policies.offered(offered, cause, table))}
 
 
 #: A fix's outcome when it says it cannot go on (table version 7 on): a decision.
@@ -3271,7 +3272,7 @@ def answer_checked(
     item a defer admitted, the input version a change wrote."""
     question = open_question(row["detail"])
     cause = policies.cause_of(question)
-    fits = policies.offered(offered_by, cause)
+    fits = policies.offered(offered_by, cause, states.from_record(row["table_record"]))
     if answer not in fits:
         raise ApiError(
             422,

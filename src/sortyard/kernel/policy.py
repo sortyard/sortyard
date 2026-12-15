@@ -55,6 +55,20 @@ REDESIGN = {
 #: The answer that starts the item's branch again from its base.
 RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
+#: The answer that asks for the item's checks again (sortyard.kernel.item.RECHECK).
+RECHECK = "recheck"
+#: A review of a fix's diff that held an earlier finding for a person (rule fix-diff-review), and
+#: a fixer's answer that the failing check is not the change's: hiccups of the factory, which a
+#: person clears by intervening (a new head pushed, a run re-run), not decisions of the work.
+UNANSWERED_AFTER_FIX, UNRELATED_FAILURE = "unanswered-after-fix", "unrelated-failure"
+#: Who must act on an open ask (listProjectAsks `acting`), by its question's cause.
+NEEDS_INTERVENTION, PERSON_MUST_ANSWER = "needs-intervention", "person-must-answer"
+INTERVENING = (UNANSWERED_AFTER_FIX, UNRELATED_FAILURE)
+#: What a granted recheck of an unanswered-after-fix question puts on the stays it leads to (the
+#: checks, a review the checks send it to, the checks again after a `moved`), until a full
+#: verdict is taken or the recheck ends at a decision: the head the held review saw, and that
+#: the review of a new head is a full review of the whole change (R9), never a fix-diff one.
+RECHECK_HELD, FULL_REVIEW = "recheck_held", "full_review"
 
 
 @dataclass(frozen=True)
@@ -109,11 +123,39 @@ def cause_of(question: Mapping[str, Any] | None) -> str:
     return "limit"
 
 
-def offered(answers: Mapping[str, Any], cause: str) -> tuple[str, ...]:
+def offered(answers: Mapping[str, Any], cause: str, table: Any = None) -> tuple[str, ...]:
     """The answers a table's decision state lists for `cause`; a cause it does not name (an
-    outcome such as unrunnable) is a limit's."""
-    found = answers.get(cause, answers.get("limit", ()))
-    return tuple(found)
+    outcome such as unrunnable) is a limit's. With the item's pinned `table`, an
+    unanswered-after-fix question takes recheck too when that table sends a recheck to the
+    checks and their green to a review (`rechecks`): a new head is then reviewed whole."""
+    found = tuple(answers.get(cause, answers.get("limit", ())))
+    if cause == UNANSWERED_AFTER_FIX and RECHECK not in found and rechecks(table):
+        found += (RECHECK,)
+    return found
+
+
+def rechecks(table: Any) -> bool:
+    """Whether a pinned state table sends a recheck to the checks whose green leads to a review:
+    some decision state's `recheck` names a state whose `green` names a review state (a reviewer
+    owns it, or the table marks it a review). Nothing in the table is changed for it."""
+    states = getattr(table, "states", None)
+    if not isinstance(states, Mapping):
+        return False
+    for decider in states.values():
+        if not getattr(decider, "decision", False):
+            continue
+        checks = states.get(decider.next.get(RECHECK, ""))
+        review = states.get(checks.next.get("green", "")) if checks is not None else None
+        if review is not None and (review.owner == "reviewer" or review.review is not None):
+            return True
+    return False
+
+
+def acting(question: Mapping[str, Any] | None) -> str:
+    """Who must act on a person's open ask, from its recorded question's cause: a factory
+    hiccup (unanswered-after-fix, unrelated-failure) needs an intervention; anything else (an
+    unknown need's add-to-set, re-scope or proceed, say) is a person's answer."""
+    return NEEDS_INTERVENTION if cause_of(question) in INTERVENING else PERSON_MUST_ANSWER
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -138,6 +180,16 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
     was: Mapping[str, Any] = _mapping(asked.get("detail"))
+    if answer == RECHECK:
+        if cause_of(asked) != UNANSWERED_AFTER_FIX or not isinstance(was.get("head"), str):
+            return None
+        # The head the held review saw, and that a new head is reviewed whole (R9): the
+        # workflow carries both through the checks, and the same head is no progress.
+        return {
+            "answered": {"answer": answer, "request": request.get("id")},
+            RECHECK_HELD: was["head"],
+            FULL_REVIEW: True,
+        }
     if answer == ADD_TO_SET:  # the needs the lane file did not declare: a gap item each
         needs = [n for n in was.get("needs") or [was.get("need")] if isinstance(n, str)]
         if not needs:

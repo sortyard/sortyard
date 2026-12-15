@@ -16115,6 +16115,14 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "acting": {
+                            "description": "Who must act, on an ask of an item in a state a person owns (escalated), by its question's cause: `needs-intervention` for a hiccup of the factory (unanswered-after-fix, unrelated-failure), which a person clears by intervening (a new head pushed and a recheck, say); `person-must-answer` for a real decision (an unknown need's add-to-set, re-scope or proceed, and every other question). Absent on other asks.",
+                            "type": "string",
+                            "enum": [
+                              "needs-intervention",
+                              "person-must-answer"
+                            ]
                           }
                         }
                       }
