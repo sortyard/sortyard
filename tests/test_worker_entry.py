@@ -2158,3 +2158,189 @@ def test_every_finding_of_a_full_review_reaches_the_fix_when_their_texts_can_be_
     assert len(json.dumps(packed).encode()) <= entry.RESULT_BUDGET
     kinds = [f.get("kind") for f in packed["findings"]]
     assert kinds[0] == "security" and "other" not in kinds  # 30 grave ones fill the room first
+
+
+# sy-project-agent-layer (CASE 4-5): the clone writes the base's conventions into the layer.
+LAYER_SOURCE = "repo-base:AGENTS.md,CLAUDE.md,.agents"
+
+
+def commit_files(
+    tmp_path: pathlib.Path,
+    bare: pathlib.Path,
+    branch: str,
+    files: collections.abc.Mapping[str, bytes | str],
+) -> str:
+    """Commit `files` (bytes; a str is a symlink's target) on `branch` of the remote, from main
+    when it is not there yet; returns the commit."""
+    clone = tmp_path / f"author-{len(list(tmp_path.iterdir()))}"
+    git("clone", "--quiet", bare.as_uri(), str(clone), cwd=tmp_path)
+    if remote_head(bare, branch):
+        git("checkout", "--quiet", "-B", branch, f"origin/{branch}", cwd=clone)
+    else:
+        git("checkout", "--quiet", "-B", branch, cwd=clone)
+    for name, content in files.items():
+        path = clone / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, str):
+            path.symlink_to(content)
+        else:
+            path.write_bytes(content)
+        git("add", name, cwd=clone)
+    git("commit", "--quiet", "-m", f"files on {branch}", cwd=clone)
+    git("push", "--quiet", "origin", branch, cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+def run_clone(
+    job: pathlib.Path, made: dict[str, Any]
+) -> tuple[int, dict[str, Any], str, pathlib.Path]:
+    """The real `clone` step, as the init container runs it with the layer's volume mounted."""
+    trusted, _ = worker_env(job, made)
+    layer = job / "layers" / "project-agent"
+    layer.mkdir(parents=True)
+    trusted["SORTYARD_PROJECT_AGENT_DIR"] = str(layer)
+    step = start_step("clone", trusted, job / "clone-result.json")
+    out, err = step.communicate(timeout=60)
+    assert step.returncode == 0, err
+    return step.returncode, json.loads((job / "clone-result.json").read_text()), out, layer
+
+
+def layer_files(layer: pathlib.Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(layer)): p.read_bytes()
+        for p in sorted(layer.rglob("*"))
+        if p.is_file() or p.is_symlink()
+    }
+
+
+def test_the_clone_writes_the_base_conventions_not_the_branch_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4. The base has AGENTS.md and .agents/skill.md; the item branch changed AGENTS.md.
+    The layer holds the base's bytes; the checkout is the branch's, made as before."""
+    bare = make_remote(tmp_path)
+    at_base = {"AGENTS.md": b"base rules\r\n\x00\xff", ".agents/skill.md": b"a skill\n"}
+    commit_files(tmp_path, bare, "main", at_base)
+    head = commit_files(tmp_path, bare, BRANCH, {"AGENTS.md": b"the branch's rules\n"})
+    made = brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
+    _, result, out, layer = run_clone(tmp_path / "job", made)
+    assert layer_files(layer) == at_base
+    assert result["outcome"] == "cloned" and result["head"] == head
+    report = result["project_agent"]
+    assert report["copied"] == ["AGENTS.md", ".agents/skill.md"]
+    assert report["omitted"] == [{"path": "CLAUDE.md", "reason": "missing at the base"}]
+    assert entry.PROJECT_AGENT_MARKER in out
+    checkout = tmp_path / "job" / "work" / "clone"
+    assert (checkout / "AGENTS.md").read_bytes() == b"the branch's rules\n"
+    assert git("rev-parse", "HEAD", cwd=checkout) == head
+
+
+def test_the_clone_skips_missing_paths_symlinks_and_stops_at_the_byte_bound(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 5. A missing path, a symlink and the files past the byte bound are left out, each
+    named with why; the clone still succeeds with its checkout."""
+    bare = make_remote(tmp_path)
+    big = b"\x01" * (entry.PROJECT_AGENT_BYTES - 10)
+    files: dict[str, bytes | str] = {
+        "AGENTS.md": b"rules\n",
+        ".agents/a.md": b"first\n",
+        ".agents/b-big.bin": big,
+        ".agents/c.md": b"after the bound\n",
+        ".agents/link.md": "../README.md",
+    }
+    base = commit_files(tmp_path, bare, "main", files)
+    made = brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
+    _, result, out, layer = run_clone(tmp_path / "job", made)
+    assert layer_files(layer) == {"AGENTS.md": b"rules\n", ".agents/a.md": b"first\n"}
+    assert not any(p.is_symlink() for p in layer.rglob("*"))
+    whole = json.loads(out.split(entry.PROJECT_AGENT_MARKER, 1)[1].splitlines()[0])
+    assert whole["copied"] == ["AGENTS.md", ".agents/a.md"]
+    reasons = {o["path"]: o["reason"] for o in whole["omitted"]}
+    assert reasons["CLAUDE.md"] == "missing at the base"
+    assert "byte bound" in reasons[".agents/b-big.bin"]
+    assert "byte bound" in reasons[".agents/c.md"]
+    assert "symlink" in reasons[".agents/link.md"]
+    assert result["outcome"] == "cloned" and result["head"] == base
+    assert result["project_agent"] == whole
+    checkout = tmp_path / "job" / "work" / "clone"
+    assert (checkout / ".agents" / "b-big.bin").read_bytes() == big
+
+
+def test_an_unsupported_source_or_no_layer_leaves_the_clone_as_before(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An older pin's unsupported source is reported and the layer left empty; a Job without the
+    layer gets no report."""
+    bare = make_remote(tmp_path)
+    commit_files(tmp_path, bare, "main", {"AGENTS.md": b"rules\n"})
+    made = brief(bare, "build", ["true"], project_agent="project-agent-memory")
+    _, result, _, layer = run_clone(tmp_path / "old", made)
+    assert layer_files(layer) == {}
+    assert result["project_agent"]["copied"] == []
+    assert "unsupported source" in result["project_agent"]["omitted"][0]["reason"]
+    _, plain, out, layer = run_clone(tmp_path / "plain", brief(bare, "build", ["true"]))
+    assert "project_agent" not in plain and entry.PROJECT_AGENT_MARKER not in out
+    assert layer_files(layer) == {}
+
+
+def test_the_clone_keeps_git_filenames_reads_each_source_spelling_and_charges_a_file_once(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A filename that is not UTF-8 or holds a carriage return is copied under its own bytes;
+    `./AGENTS.md` names AGENTS.md; a file selected directly and through its directory is
+    copied, charged and reported once, so the files after it still fit the bound."""
+    bare = make_remote(tmp_path)
+    odd, cr = os.fsdecode(b".agents/caf\xe9.md"), ".agents/a\rb.md"
+    big = b"\x02" * (entry.PROJECT_AGENT_BYTES * 2 // 3)
+    files: dict[str, bytes | str] = {
+        "AGENTS.md": b"rules\n",
+        ".agents/big.bin": big,
+        ".agents/z.md": b"after the big one\n",
+        odd: b"latin-1 name\n",
+        cr: b"carriage return\n",
+    }
+    commit_files(tmp_path, bare, "main", files)
+    source = "repo-base:./AGENTS.md,.agents/big.bin,.agents"
+    _, result, _, layer = run_clone(
+        tmp_path / "job", brief(bare, "build", ["true"], project_agent=source)
+    )
+    assert result["outcome"] == "cloned"
+    report = result["project_agent"]
+    assert report["omitted"] == []
+    assert sorted(report["copied"]) == sorted(files)
+    assert report["bytes"] == sum(len(v) for v in files.values() if isinstance(v, bytes))
+    assert {os.fsencode(p.relative_to(layer)) for p in layer.rglob("*") if p.is_file()} == {
+        os.fsencode(name) for name in files
+    }
+    assert (layer / odd).read_bytes() == b"latin-1 name\n"
+    assert (layer / cr).read_bytes() == b"carriage return\n"
+
+
+def test_a_long_omission_report_stays_whole_on_the_kept_log(tmp_path: pathlib.Path) -> None:
+    """CASE 5 with thousands of left-out paths: the report on the clone's log stays within its
+    bound (well under the kept log's cap), names each path it lists and, for the rest, the
+    selected path they are under with how many; the result carries a summary."""
+    bare = make_remote(tmp_path)
+    clone = tmp_path / "author"
+    git("clone", "--quiet", bare.as_uri(), str(clone), cwd=tmp_path)
+    git("checkout", "--quiet", "-B", "main", cwd=clone)
+    links = clone / ".agents"
+    links.mkdir()
+    for n in range(9000):
+        (links / f"link-{n:05d}-{'x' * 40}.md").symlink_to("../README.md")
+    git("add", ".agents", cwd=clone)
+    git("commit", "--quiet", "-m", "links", cwd=clone)
+    git("push", "--quiet", "origin", "main", cwd=clone)
+    _, result, out, layer = run_clone(
+        tmp_path / "job", brief(bare, "build", ["true"], project_agent=LAYER_SOURCE)
+    )
+    assert result["outcome"] == "cloned" and layer_files(layer) == {}
+    (line,) = [ln for ln in out.splitlines() if ln.startswith(entry.PROJECT_AGENT_MARKER)]
+    assert len(line.encode()) <= entry.PROJECT_AGENT_LOG + 4096
+    whole = json.loads(line[len(entry.PROJECT_AGENT_MARKER) :])
+    named = [o for o in whole["omitted"] if "symlink" in o["reason"]]
+    rest = [o for o in whole["omitted"] if o["path"] == ".agents"]
+    assert named and len(rest) == 1 and len(named) < 9000
+    assert rest[0]["reason"].startswith(f"{9000 - len(named)} more entries")
+    assert result["project_agent"]["omitted"] == len(whole["omitted"])
