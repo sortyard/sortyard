@@ -461,8 +461,13 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         assert (moved["detail"]["reviewed"], moved["detail"]["head"]) == (reviewed, head)
         assert merge(merging) == moved == merge.observe(merging).reply()
         # R9: a stay that names no approved head never merges, nor falls back to its head.
-        unreviewed = merge(approved_call("merging"))
+        none: dict[str, Any] = {APPROVED_HEAD: None}
+        unreviewed = merge(call("merging", **none))
         assert unreviewed is not None and unreviewed["outcome"] == "conflict"
+        # A stay of a table before level 9 (no approved head, no outcomes) is looked at as it
+        # was pinned to be: no reviewed head, so the head moved (estate-gitops#464).
+        legacy = merge(call("merging"))
+        assert legacy is not None and legacy["outcome"] == "moved"
         assert w.calls("pulls/merge") == 0 and not pull.merged and pull.merges == 0
 
         # Reviewed again at the new head, and the base moved on: behind. The branch is updated

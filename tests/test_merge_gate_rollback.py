@@ -1,0 +1,192 @@
+"""Rollback across the merge gate (sy-refusal-after-findings-waive, R9; estate-gitops#449 review).
+
+The gate's routes send a fix's head from its checks straight to a review, and a head with
+findings to a person: a history the release before the gate (5496dcb8, `tests/
+item_pre_merge_gate.py`) cannot replay, since at that point it enters a merge stay. The follower
+rolls back to the last good release on a failed install, so the routes stay off until the
+installation turns them on (chart `mergeGate.routes`; `item.MERGE_GATE_ENV`), in a later install
+than the first one with the gate. These tests hold the code to that:
+
+- an item started with the routes off records the history the code before records, merge
+  stays and the merge adapter's `unreviewed` included, so a rollback replays it;
+- each of its level 9 merge stays still names the head a review approved, or None, which the
+  merge adapter never merges (tests/test_refusal_after_findings_waive.py);
+- an item started with the routes on does not replay under the code before (why they are off).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from sortyard.engine import Recorded
+from sortyard.engine.testing import local_engine
+from sortyard.kernel import item as current_item
+from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, start_item
+from sortyard.kernel.states import shipped
+from tests import item_pre_merge_gate
+from tests.test_item_workflow import SILENT, Fakes, Kernel, first, replayed_to_the_end, serving
+
+H, E = "a" * 40, "e" * 40
+
+
+def _fix_round(item: str, routed: bool = False) -> Fakes:
+    """Findings on H, a fix to E, green checks on E; E (no review saw it) goes to a review,
+    which approves it, and the item then waits in a merge stay. Unrouted, the merge adapter
+    sends E there from a first merge stay."""
+    sent = {"outcome": "unreviewed", "detail": {"head": E, "since": H}}
+    findings = {"head": H, "finding": "naming", "findings": [first("naming")]}
+    return Fakes(
+        script={
+            f"{item}/checking": [{"outcome": "green", "detail": {"head": H}}],
+            f"{item}/reviewing": [
+                {"outcome": "findings", "detail": findings},
+                {"outcome": "approved", "detail": {"head": E}},
+            ],
+            f"{item}/fixing": [{"outcome": "fixed", "detail": {"head": E}}],
+            f"{item}/checking-after-fix": [{"outcome": "green", "detail": {"head": E}}],
+            f"{item}/merging": [SILENT] if routed else [sent, SILENT],
+        }
+    )
+
+
+def _run(fakes: Fakes, item: str, *, routes: bool, stays: int) -> Recorded:
+    """Run `item` under the current code until it waits in its `stays`-th merge stay, then hand
+    it to the code before the gate (a rollback: a new worker replays the whole history) and
+    report the merge: what the engine recorded at the end."""
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            kernel = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, current_item):
+                identifier = await start_item(
+                    engine, item, tenant="acme", table=shipped(), merge_gate=routes
+                )
+                while len(fakes.calls_for("merging")) < stays:
+                    await asyncio.sleep(0.05)
+                await kernel.idle_in(identifier, "merging")
+            async with serving(engine, fakes, item_pre_merge_gate):
+                await send_outcome(engine, identifier, state="merging", outcome="merged")
+                return await replayed_to_the_end(engine, identifier)
+
+    return asyncio.run(asyncio.wait_for(scenario(), 120))
+
+
+def _states(fakes: Fakes, item: str) -> list[str]:
+    return [e["state"] for e in fakes.events if e["item"] == item]
+
+
+def test_routes_are_off_unless_the_installation_turns_them_on(monkeypatch: Any) -> None:
+    monkeypatch.delenv(MERGE_GATE_ENV, raising=False)
+    assert not current_item.merge_gate_routes()
+    monkeypatch.setenv(MERGE_GATE_ENV, "true")
+    assert current_item.merge_gate_routes()
+
+
+def test_a_fix_round_with_the_routes_off_replays_under_the_code_before_the_gate(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setenv(MERGE_GATE_ENV, "false")
+    fakes = _fix_round("OFF")
+    ended = _run(fakes, "OFF", routes=False, stays=2)
+    assert (ended.status, ended.defect) == ("completed", None), ended
+    states = _states(fakes, "OFF")
+    at = states.index("checking-after-fix")
+    # The way the code before goes: the merge stay first, sent to a review by the adapter.
+    assert states[at:] == ["checking-after-fix", "merging", "reviewing", "merging", "merged"]
+    first_stay, second_stay = fakes.calls_for("merging")
+    # Under the current code the stays still name what a review approved: E, unseen, nothing;
+    # then E, once its review approved it. The adapter merges only the latter.
+    assert first_stay["detail"][APPROVED] is None
+    assert second_stay["detail"][APPROVED] == E
+
+
+def test_a_fix_round_started_without_the_routes_by_default_replays_too(monkeypatch: Any) -> None:
+    """start_item reads the installation's setting when not told (the API's way)."""
+    monkeypatch.delenv(MERGE_GATE_ENV, raising=False)
+    fakes = _fix_round("DEFAULT")
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            kernel = Kernel(engine, None, fakes)  # type: ignore[arg-type]
+            async with serving(engine, fakes, current_item):
+                identifier = await start_item(engine, "DEFAULT", tenant="acme", table=shipped())
+                while len(fakes.calls_for("merging")) < 2:
+                    await asyncio.sleep(0.05)
+                await kernel.idle_in(identifier, "merging")
+            async with serving(engine, fakes, item_pre_merge_gate):
+                await send_outcome(engine, identifier, state="merging", outcome="merged")
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert (ended.status, ended.defect) == ("completed", None), ended
+
+
+def test_a_fix_round_with_the_routes_on_does_not_replay_under_the_code_before_it() -> None:
+    """Why the routes wait for a rollback target that has them: the fix's head goes from its
+    checks straight to a review, where the code before enters a merge stay; the engine refuses
+    the history (a replay mismatch, not an error of the item's own)."""
+    fakes = _fix_round("ON", routed=True)
+    ended = _run(fakes, "ON", routes=True, stays=1)
+    states = _states(fakes, "ON")
+    at = states.index("checking-after-fix")
+    assert states[at : at + 3] == ["checking-after-fix", "reviewing", "merging"], states
+    assert ended.status == "running" and ended.defect is not None, ended
+
+
+def test_a_refusal_after_findings_and_a_waive_with_the_routes_off_replays_and_never_merges(
+    monkeypatch: Any,
+) -> None:
+    """The estate-gitops#449 trace: findings on H, a fix leaving H, a refused review of H and an
+    automatic waive, then green checks on H. With the routes off the item enters its merge stay
+    as the code before does (no decision is asked there), naming no approved head, so the
+    merge adapter sends it back to a review; the code before replays all of it."""
+    monkeypatch.delenv(MERGE_GATE_ENV, raising=False)
+    found = {"head": H, "finding": "naming", "findings": [first("naming")]}
+    why = "This content was flagged for possible cybersecurity risk."
+    fakes = Fakes(
+        script={
+            "WAIVED/checking": [{"outcome": "green", "detail": {"head": H}}] * 2,
+            "WAIVED/reviewing": [
+                {"outcome": "findings", "detail": found},
+                {"outcome": "refused", "detail": {"head": H, "reason": why}},
+            ],
+            "WAIVED/fixing": [{"outcome": "no-change", "detail": {"head": H}}],
+            "WAIVED/checking-after-fix": [{"outcome": "green", "detail": {"head": H}}],
+            "WAIVED/merging": [SILENT],
+        },
+        decisions=[
+            {"answer": "recheck", "reverse": "Send the item a decision request."},
+            {"answer": "waive", "reverse": "Send the item a decision request."},
+        ],
+    )
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            kernel = Kernel(engine, None, fakes)  # type: ignore[arg-type]
+            async with serving(engine, fakes, current_item):
+                identifier = await start_item(engine, "WAIVED", tenant="acme", table=shipped())
+                while not fakes.calls_for("merging"):
+                    await asyncio.sleep(0.05)
+                await kernel.idle_in(identifier, "merging")
+            async with serving(engine, fakes, item_pre_merge_gate):
+                # What the merge adapter answers a stay naming no approved head on this table.
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state="merging",
+                    outcome="unreviewed",
+                    detail={"head": H, "since": H},
+                )
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert ended.defect is None, ended
+    (stay, *_) = fakes.calls_for("merging")
+    assert stay["detail"][APPROVED] is None and stay["detail"]["head"] == H
+    states = _states(fakes, "WAIVED")
+    at = states.index("checking-after-fix")
+    assert states[at : at + 3] == ["checking-after-fix", "merging", "reviewing"], states

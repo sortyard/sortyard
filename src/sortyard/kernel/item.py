@@ -64,6 +64,7 @@ kept. A request is applied once, however many times it is delivered.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
@@ -177,13 +178,15 @@ async def start_item(
     risk_tier: str = "medium",
     table: StateTable | None = None,
     decision_default: Payload | None = None,
+    merge_gate: bool | None = None,
 ) -> str:
     """Start the workflow of one item and return its workflow id.
 
     The item runs on `table` (the shipped one unless given) for its whole life, as checked
     now. `decision_default` is the item's own answer for decisions policy does not cover:
     `{"answer": ..., "reverse": ...}`; one that no decision state of the table could give is
-    refused here.
+    refused here. `merge_gate` starts it with the merge gate's routes (MERGE_GATE); unless
+    given, as the installation says (`merge_gate_routes`).
     """
     table = table or shipped()
     for state in table.states.values():
@@ -194,6 +197,7 @@ async def start_item(
     ):
         raise ValueError("decision_default must name an answer of the table and how to reverse it")
     identifier = workflow_id(tenant, item)
+    routed = merge_gate_routes() if merge_gate is None else merge_gate
     await engine.start(
         ITEM_WORKFLOW,
         identifier,
@@ -203,7 +207,7 @@ async def start_item(
             "risk_tier": risk_tier,
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
-            MERGE_GATE: True,
+            **({MERGE_GATE: True} if routed else {}),
         },
     )
     return identifier
@@ -359,6 +363,21 @@ UNAPPROVED = "unapproved-head"
 # sent to a review or a person by the gate, so a history from before it replays as it ran; any
 # level 9 merge stay names its approved head (None: none), which the merge adapter requires.
 MERGE_GATE = "merge_gate"
+# The installation turns the gate's routes on (chart `mergeGate.routes`): until then no item is
+# started with MERGE_GATE. A routed item's history (a fix's head sent from its checks straight
+# to a review, a head with findings put to a person) is one a kernel from before the gate
+# (5496dcb8) cannot replay, so the routes are turned on only once the release an automatic
+# rollback would go back to has the gate too (estate-gitops#449 review). Without them a level 9
+# item records the history that kernel records, and the merge adapter still merges only the
+# head a review approved (tests/test_merge_gate_rollback.py).
+MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
+
+
+def merge_gate_routes() -> bool:
+    """Whether this installation starts items with the merge gate's routes (MERGE_GATE_ENV)."""
+    return os.environ.get(MERGE_GATE_ENV, "").strip().lower() == "true"
+
+
 # A review that held its head for a person (rule fix-diff-review, or a result not read whole):
 # the head's effective verdict is then this, never an approval, until a fresh approval or a
 # checked admin waiver of the hold (R9).
