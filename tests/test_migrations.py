@@ -48,7 +48,8 @@ FIRST = ["installation", "workspace"]
 # 0032), and why the feeder is not admitting a backlog entry (migration 0035),
 # and the operator drain (migration 0036), and held eval run requests (migration 0042),
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
-# item the kernel's meter has counted (migration 0044).
+# item the kernel's meter has counted (migration 0044), and the notification outbox
+# (migration 0045).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -94,6 +95,7 @@ INFRASTRUCTURE = {
     "backlog_admit_refusal",
     "drain",
     "eval_request",
+    "notify_outbox",
 }
 
 
