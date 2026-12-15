@@ -153,8 +153,6 @@ BASE_GREEN = "base-green"
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # What GitHub answers a revocation of a token that is expired or revoked already: done.
 REVOKED = frozenset({401, 404})
-# How many merges of the base on top of the reviewed commit are followed before giving up.
-BASE_MERGES = 10
 _Read = TypeVar("_Read")
 
 
@@ -1433,27 +1431,6 @@ class MergeAdapter(_Adapter):
             )
         return self._stuck(f"GitHub will not merge: {said}", **seen)
 
-    def _reviewed(
-        self, token: Token, repository: str, pull: Pull, reviewed: Any, signed: bool = False
-    ) -> bool:
-        """Whether the head is the reviewed commit, or the reviewed commit with only merges of
-        the base branch on top: a moved base does not ask for another review (3.6). `signed`
-        (trust T2): only merges GitHub made, a branch update's, count as merges of the base; a
-        merge a worker pushed can hold any change, and is reviewed."""
-        sha = pull.head
-        for _ in range(BASE_MERGES):
-            if sha == reviewed or not isinstance(reviewed, str):
-                break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
-                return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            if signed and not self._port.made_by_github(token, repository, sha):
-                return False
-            sha = parents[0]
-        return bool(sha == reviewed)
-
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
@@ -1470,35 +1447,23 @@ class MergeAdapter(_Adapter):
         else:
             reviewed = stay.get("head")
         # The head the item's workflow recorded for this stay as approved (R9; APPROVED in
-        # sortyard.kernel.item): its sole merge authorization. The live head must be it exactly,
-        # a base update's merge included; anything else goes to a review first. Every level 9
-        # stay names it (None: no approval), and so does any whose table takes `unreviewed`:
-        # such a stay never merges on another path. Only an older table's stay, which names
-        # none, reads the stay's head as before.
+        # sortyard.kernel.item): its sole merge authorization, on every stay, whatever table or
+        # time recorded it. The live head must be it exactly, a base update's merge included.
+        # A stay that names none (one recorded before the merge gate, a missing or malformed
+        # candidate, None) never merges and never falls back to the stay's head: it goes back
+        # to a review, or, on a table whose merging cannot send it there, to a person.
         authorized = stay.get(APPROVED_HEAD)
         bound = isinstance(authorized, str) and bool(HEAD.fullmatch(authorized))
-        gated = checked or APPROVED_HEAD in stay
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if gated and not bound:
-            # No approval recorded for the stay: the head is reviewed first, never merged (the
-            # last verdict may be findings); a table whose merging takes no `unreviewed` is
-            # given the same finding on every look, never a merge.
+        if not bound or pull.head != authorized:
             if isinstance(takes, list) and UNREVIEWED in takes:
                 since = {"since": reviewed} if isinstance(reviewed, str) else {}
                 return Observation(UNREVIEWED, {**seen, **since})
-            return self._stuck(f"no review approved head {pull.head}", **seen)
-        if bound and pull.head != authorized:
-            if not checked:  # a table whose merging takes no `unreviewed`: back to its checks
+            if bound:  # a table whose merging takes no `unreviewed`: back to its checks
                 return Observation("moved", seen)
-            since = {"since": reviewed} if isinstance(reviewed, str) else {}
-            return Observation(UNREVIEWED, {**seen, **since})
-        if not gated and not self._reviewed(token, repository, pull, reviewed, signed=checked):
-            if checked:
-                since = {"since": reviewed} if isinstance(reviewed, str) else {}
-                return Observation(UNREVIEWED, {**seen, **since})
-            return Observation("moved", seen)
+            return self._stuck("no review approved the head to merge", **seen)
         if pull.mergeable is False:
             return self._stuck(f"merge conflict with {pull.base}", **seen)
         if pull.mergeable is None or pull.mergeable_state == "unknown":

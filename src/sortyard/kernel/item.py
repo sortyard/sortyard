@@ -359,6 +359,10 @@ UNAPPROVED = "unapproved-head"
 # sent to a review or a person by the gate, so a history from before it replays as it ran; any
 # level 9 merge stay names its approved head (None: none), which the merge adapter requires.
 MERGE_GATE = "merge_gate"
+# A review that held its head for a person (rule fix-diff-review, or a result not read whole):
+# the head's effective verdict is then this, never an approval, until a fresh approval or a
+# checked admin waiver of the hold (R9).
+HELD_VERDICT = "held"
 
 
 def merge_bound(version: object, merges: Iterable[object]) -> bool:
@@ -389,6 +393,8 @@ FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
 RESULT_UNREADABLE = "result-unreadable"
+# The outcomes of a review that holds its head for a person, never an approval of it (R9).
+HELD = (UNANSWERED_AFTER_FIX, RESULT_UNREADABLE)
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 # The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
 # the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
@@ -806,10 +812,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 state = table.state(state.next[UNREVIEWED])
                 continue
             if routes and not approved and valid:
-                # Findings are its effective verdict (a refusal, a waive or a fix that left it
-                # as it was approves nothing), or no review saw it and the table's merging
-                # cannot send it to one: a person decides. A stay with no head at all enters
-                # naming no approval (None), which the merge adapter never merges.
+                # Findings or a held review are its effective verdict (a refusal, a waive or a
+                # fix that left it as it was approves nothing), or no review saw it and the
+                # table's merging cannot send it to one: a person decides. A stay with no valid
+                # head enters naming no approval (None), which the merge adapter never merges:
+                # it sends the item back to a review, or to a person.
                 why = f"no review approved head {candidate}, so it is not merged"
                 detail, move = {**detail, "reason": why}, {**move, "cause": UNAPPROVED}
                 if origin is None or origin.decision:
@@ -1233,6 +1240,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and HEAD.fullmatch(verdict_head)
             ):  # the merge gate's record of verdicts by head (R9): the latest supersedes
                 verdict_of[verdict_head], last_verdict = outcome[0], verdict_head
+            elif (
+                (state.name in rules.review or state.owner == REVIEWER_OWNER)
+                and (outcome[0] in HELD or outcome[1].get("rule") == FIX_DIFF_RULE)
+                and isinstance(verdict_head, str)
+                and HEAD.fullmatch(verdict_head)
+            ):  # a review that held its head (a fix's diff with a security or data-loss finding
+                # open, a result not read whole): any earlier approval of it no longer counts;
+                # only a fresh approval or a checked admin waiver of the hold authorizes it
+                verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
