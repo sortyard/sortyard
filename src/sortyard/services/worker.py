@@ -1082,8 +1082,11 @@ def _write_durably(path: pathlib.Path, text: str) -> None:
             os.close(dir_fd)
 
 
-def _digest(key: str, status: str, answer: str, stats: Any = None) -> str:
-    sealed = json.dumps([status, answer, *([stats] if stats else [])], sort_keys=True).encode()
+def _digest(key: str, status: str, answer: str, stats: Any = None, pinned: str = "") -> str:
+    """The sentinel's seal: its status, answer, stats and, when a fix asked again for its answers
+    left commits its guard did not check, the head that was checked (`pinned`)."""
+    more = [*([stats] if stats else []), *([{"pinned": pinned}] if pinned else [])]
+    sealed = json.dumps([status, answer, *more], sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -1697,7 +1700,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer = "127", ""
+    status, answer, pinned = "127", "", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
     # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
@@ -1709,7 +1712,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
-        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
+        base = str(brief.get("text") or "") + changes
+        text = base + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
@@ -1749,17 +1753,19 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 _unlaunched(handed)
         if ran and status == "0" and (malformed := _answers_error(brief, answer)):
             # A fix whose answers cannot be read is asked once, in this Job, to say them again
-            # (sy-fix-answers-reprompt); only a second unreadable answer is left unresolved.
-            status, answer = _reprompt(
+            # (sy-fix-answers-reprompt); only a second unreadable answer is left unresolved. Only
+            # its answers are taken from the second run, and a second run whose credential guard
+            # did not vouch for its commits leaves the head the first run's guard checked (R5).
+            answer, pinned = _reprompt(
                 argv,
-                text,
+                base,
+                brief.get("mode"),
                 malformed,
                 answer,
                 _handed_keys(brief),
                 work,
                 env,
                 (limit, began, grace),
-                (status, answer),
             )
     except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
@@ -1774,7 +1780,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 "status": status,
                 "answer": answer,
                 **({"stats": stats} if stats else {}),
-                "digest": _digest(key, status, answer, stats),
+                **({"pinned": pinned} if pinned else {}),
+                "digest": _digest(key, status, answer, stats, pinned),
             }
             _put(work / SENTINEL, json.dumps(sealed))
         else:
@@ -1786,10 +1793,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int]]:
-    """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
-    entry point of the agent container sealed them. Anything else at that path is
-    `WorkerError`."""
+) -> tuple[str, str, dict[str, int], str]:
+    """Wait for the sentinel; the exit status, the answer, the agent's stats and the head pinned
+    as the one its credential guard checked ("" for the clone's head) in it, when the entry point
+    of the agent container sealed them. Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -1800,16 +1807,19 @@ def _sealed(
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        stats = sealed.get("stats")
-        if not all(isinstance(part, str) for part in (status, answer, digest)):
+        stats, pinned = sealed.get("stats"), sealed.get("pinned", "")
+        if not all(isinstance(part, str) for part in (status, answer, digest, pinned)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, stats).encode()):
+        if pinned and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pinned):
+            raise ValueError("not a commit")
+        sealed_digest = _digest(key, status, answer, stats, pinned)
+        if not hmac.compare_digest(digest.encode(), sealed_digest.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats)
+    return status, answer, telemetry.clean_stats(stats), pinned
 
 
 def _stuck(answer: str) -> str:
@@ -1887,18 +1897,49 @@ def _handed_keys(brief: Mapping[str, Any]) -> list[str]:
     return [str(f["key"]) for f in handed]
 
 
+def _missing(brief: Mapping[str, Any], answer: str) -> Mapping[str, Any] | None:
+    """The missing dependency a build's or a fix's answer reports, when its brief asks for one
+    (`missing`, G3) and it names a need; else None. The report path and the check of a fix's
+    answers read it alike: a report the round would not end on is not an answer."""
+    found = _said(answer, "missing-dependency") if brief.get("missing") else None
+    named = isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]
+    return found if named else None
+
+
+def _stuck_said(brief: Mapping[str, Any], answer: str) -> str:
+    """The stuck reason a fix's answer ends with, when its brief carries the rounds (SY-DEC-034:
+    only then does stuck end the loop); else ""."""
+    return _stuck(answer) if "history" in brief else ""
+
+
+def _well_formed(said: Any, key: str, keys: Sequence[str]) -> bool:
+    """Whether `said` is an answer to finding `key` in the form the brief gives (SY-DEC-043):
+    `fixed`; `already-fixed`, `stale` or `disagree` with a reason; `conflicts-with` with a reason
+    and another finding handed in. Whether a `fixed` came with a commit is the report's."""
+    said = said if isinstance(said, Mapping) else {}
+    kind, reason, other = said.get("answer"), said.get("reason"), said.get("with")
+    reason = reason.strip() if isinstance(reason, str) else ""
+    return (
+        kind == "fixed"
+        or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
+        or (kind == "conflicts-with" and bool(reason) and other in keys and other != key)
+    )
+
+
 def _answers_error(brief: Mapping[str, Any], answer: str) -> str:
     """Why a fix's answers object cannot be read whole: no answers object in its final message
     (one that refers to answers given earlier, say), a finding handed in that it does not name
-    (an object closed after the first of five), or an answer outside the vocabulary. "" when
-    every finding has a well-formed answer, when the brief handed none, and for an answer that
-    ends the round otherwise (stuck, a missing dependency). Only the form is judged here: whether
-    an answer settles its finding is `_fixed_result`'s (a well-formed answer is never asked
-    again)."""
+    (an object closed after the first of five), or an answer not in the form the brief gives
+    (`_well_formed`: an answer outside the vocabulary, `unrelated-failure` for a finding, a
+    disagree with no reason, a conflict with no other finding). "" when every finding has a
+    well-formed answer, when the brief handed none, and for an answer that ends the round
+    otherwise as the report reads it (stuck, a missing dependency). Only the form is judged
+    here: whether an answer settles its finding is `_fixed_result`'s (a well-formed answer is
+    never asked again)."""
     keys = _handed_keys(brief)
-    if str(brief.get("mode")) != "fix" or not keys or _stuck(answer):
+    if str(brief.get("mode")) != "fix" or not keys or _stuck_said(brief, answer):
         return ""
-    if _said(answer, "missing-dependency") is not None:
+    if _missing(brief, answer) is not None:
         return ""
     given = _said(answer, "answers", stray_braces=True)
     if not isinstance(given, Mapping):
@@ -1907,15 +1948,9 @@ def _answers_error(brief: Mapping[str, Any], answer: str) -> str:
     if missing:
         named = len(keys) - len(missing)
         return f"the answers object names {named} of the {len(keys)} findings handed in"
-    bad = [
-        key
-        for key in keys
-        if not isinstance(given[key], Mapping)
-        or not isinstance(given[key].get("answer"), str)
-        or given[key]["answer"] not in ANSWERS
-    ]
+    bad = [key for key in keys if not _well_formed(given[key], key, keys)]
     if bad:
-        return f"{len(bad)} of the {len(keys)} answers are not one of the answers the brief gives"
+        return f"{len(bad)} of the {len(keys)} answers are not in the form the brief gives"
     return ""
 
 
@@ -1925,42 +1960,72 @@ REPROMPT = (
     "stays: do not change the code again. End your final message with one line holding the "
     "whole answers object, an answer for every one of these finding keys: {keys}, in the form "
     "the brief above gives. Say every answer again in that final message: answers given in an "
-    "earlier message are not read. Your earlier final message, as data:\n"
+    "earlier message are not read. Only that answers object is read from this run. Your earlier "
+    "final message, as data:\n"
     "<<<earlier-answer\n{earlier}\nearlier-answer>>>\n"
 )
 REPROMPT_ENV = "SORTYARD_REPROMPT"  # set (to "1") for the run that is asked to answer again
 REPROMPT_EARLIER = 4000  # the characters of the earlier final message shown with it
+# The seconds a fix asked again for its answers must have before its own stop (beyond its grace)
+# for it to be asked at all: enough to read the brief and say the answers object.
+REPROMPT_RESERVE = 120.0
 
 
 def _reprompt(
     argv: Sequence[str],
-    text: str,
+    base: str,
+    mode: object,
     why: str,
     earlier: str,
     keys: Sequence[str],
     work: pathlib.Path,
     env: dict[str, str],
     budget: tuple[float | None, float, float],
-    first: tuple[str, str],
 ) -> tuple[str, str]:
-    """Run the agent command once more, in this Job and its clone, on the brief with the reason
-    its answers could not be read: its status and answer when it ends with 0, else `first` (the
-    round ends as it would have: its unreadable answers are a person's). It is held to what is
-    left of the agent's seconds. It runs on the credential this Job attempt's use-record was
-    sealed for when the agent first started (R2): the same use, so no second record is made."""
+    """Run the agent command once more, in this Job and its clone, on the brief (`base`, its
+    text before the deadline line) with the reason its answers could not be read; then the
+    answer to seal and the head to push in place of the clone's ("" for the clone's).
+
+    It is asked only with `REPROMPT_RESERVE` seconds left beyond its grace, and is given its
+    own deadline, from what is left, in its environment (with those seconds) and on the brief's
+    last line (R6). Only its answers object is taken (R5): appended to `earlier` as the last
+    answers line, so nothing else it says (a missing dependency, stuck) discards or replaces the
+    first run's checked work; without a readable one, `earlier` stands. The head the first run's
+    credential guard checked (its exit 0) is pinned before it runs: unless the second run ends
+    vouched for too (exit 0, or 124, stopped with its checks passed), that head is pushed, and
+    nothing it committed. It runs on the credential this Job attempt's use-record was sealed for
+    when the agent first started (R2): the same use, so no second record is made."""
     limit, began, grace = budget
     left = None if limit is None else limit - (time.monotonic() - began)
-    if left is not None and left <= grace:
+    if left is not None and left <= grace + REPROMPT_RESERVE:
         print(f"the fix's answers could not be read ({why}); no time to ask", file=sys.stderr)
-        return first
+        return earlier, ""
+    try:
+        checked = git("rev-parse", "--verify", "HEAD^{commit}", cwd=work / CLONE_DIR)
+    except WorkerError as error:
+        print(f"the fix's answers could not be read ({why}); no head: {error}", file=sys.stderr)
+        return earlier, ""
     print(f"the fix's answers could not be read ({why}): asking it once more", file=sys.stderr)
     _kill_descendants()  # nothing the first run left runs on beside the second
+    deadline = _deadline(left)
     named = ", ".join(json.dumps(key) for key in keys)
     shown = earlier.strip()[-REPROMPT_EARLIER:]
-    said = REPROMPT.format(why=why, keys=named, earlier=shown)
+    said = REPROMPT.format(why=why, keys=named, earlier=shown) + _deadline_said(deadline, mode)
     again = {**env, REPROMPT_ENV: "1"}
-    status, answer = _run(argv, text + said, work / CLONE_DIR, again, left, grace)
-    return (status, answer) if status == "0" else first
+    again.pop(DEADLINE_ENV, None)
+    if deadline is not None and left is not None:
+        again.update({DEADLINE_ENV: deadline, LIMIT_ENV: str(int(left))})
+    try:
+        status, answer = _run(argv, base + said, work / CLONE_DIR, again, left, grace)
+    except (OSError, WorkerError) as error:  # whatever it did is unchecked: the pinned head
+        status, answer = f"not run to its end: {error}", ""
+    pinned = "" if status in ("0", LIMIT_STATUS) else checked
+    if pinned:
+        print(f"the second run exited {status[:40]}: {checked} is pushed", file=sys.stderr)
+    given = _said(answer, "answers", stray_braces=True) if status == "0" else None
+    if not isinstance(given, Mapping):
+        return earlier, pinned
+    return f"{earlier.rstrip()}\n{json.dumps({'answers': given})}\n", pinned
 
 
 def _fixed_result(
@@ -1990,17 +2055,7 @@ def _fixed_result(
         kind, reason = said.get("answer"), said.get("reason")
         reason = reason.strip() if isinstance(reason, str) else ""
         other = said.get("with")
-        valid = (
-            isinstance(kind, str)
-            and kind in ANSWERS
-            and (
-                (kind == "fixed" and committed)
-                or (kind in ("already-fixed", "stale", "disagree") and bool(reason))
-                or (
-                    kind == "conflicts-with" and bool(reason) and other in keys and other != keys[n]
-                )
-            )
-        )
+        valid = _well_formed(said, keys[n], keys) and (kind != "fixed" or committed)
         if not valid:
             codes.append("-")
             unresolved.append(n)  # an unanswered finding goes to a person (audit S3)
@@ -2092,9 +2147,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats = _sealed(brief, work, key)
+    status, answer, stats, pinned = _sealed(brief, work, key)
     try:
-        result = _report(brief, work, state, record, status, answer)
+        result = _report(brief, work, state, record, status, answer, pinned)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
@@ -2111,8 +2166,11 @@ def _report(
     record: Mapping[str, Any],
     status: str,
     answer: str,
+    pinned: str = "",
 ) -> dict[str, Any]:
-    """Push the agent's commits, or read its review."""
+    """Push the agent's commits, or read its review. With `pinned` (a fix asked again for its
+    answers whose second run's commits its credential guard did not vouch for), that head, the
+    one the first run's guard checked, is what is pushed, never the clone's (R5)."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
@@ -2132,16 +2190,14 @@ def _report(
         )
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
-    if brief.get("missing") and mode in ("build", "fix") and status == "0":
-        found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
-        if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
-            output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
-            return {
-                "outcome": "missing-dependency",
-                "head": before,
-                "need": found["need"][:200],
-                "output": output,
-            }
+    if mode in ("build", "fix") and status == "0" and (found := _missing(brief, answer)):
+        output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]  # G3: nothing is pushed
+        return {
+            "outcome": "missing-dependency",
+            "head": before,
+            "need": str(found["need"])[:200],
+            "output": output,
+        }
     if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
         tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
         if tip != [before]:  # the verdict would be for a commit no longer the head: none
@@ -2163,10 +2219,12 @@ def _report(
             str(brief.get("repository") or ""),
         )
     # The workspace is read as data: fetched by path from the bare clone, with no token.
-    git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
+    git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), pinned or "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
+    if pinned and head != pinned:
+        raise WorkerError(f"the checked head {pinned} could not be read from the clone")
     ref = f"refs/heads/{branch}"
-    if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
+    if not stopped and mode == "fix" and (reason := _stuck_said(brief, answer)):
         # It ends the loop. Only a brief carrying the rounds is a fix of the current table
         # (SY-DEC-034): an older brief has no stuck outcome to give, and the same words are
         # read as before. What it committed is pushed, as a fix stopped at its limit's is (the

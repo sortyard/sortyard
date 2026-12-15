@@ -2937,9 +2937,15 @@ def _answers(keys: list[str]) -> str:
     return json.dumps({"answers": {k: {"answer": "disagree", "reason": "not so"} for k in keys}})
 
 
-def _fix_job(tmp_path: pathlib.Path, said: list[str]) -> tuple[dict[str, Any], int, str]:
+def _fix_job(
+    tmp_path: pathlib.Path,
+    said: list[Any],
+    takes: list[str] = FIXING_TAKES,
+    limit: float | None = None,
+) -> tuple[dict[str, Any], int, str]:
     """A fix of the five findings run by the real entry point with a fake fixer whose n-th run
-    prints the n-th of `said`: its brief, the worker's status and the result it reported."""
+    does the n-th of `said` (a line it prints, or what `say-each` takes): its brief, the
+    worker's status and the result it reported."""
     bare = make_remote(tmp_path)
     author = tmp_path / "author"
     worker_git("clone", "--quiet", bare.as_uri(), str(author), cwd=tmp_path)
@@ -2949,9 +2955,10 @@ def _fix_job(tmp_path: pathlib.Path, said: list[str]) -> tuple[dict[str, Any], i
     fixer = agent_command(tmp_path, "say-each:" + json.dumps(said), "fix")
     git_url = f"{tmp_path.as_uri()}/{{repository}}.git"
     config = WorkerConfig(agents={**AGENTS, "fix": fixer}, git_url=git_url)
-    stay = {"head": head, "finding": FIVE[0]["key"], "findings": FIVE, "outcomes": FIXING_TAKES}
+    stay = {"head": head, "finding": FIVE[0]["key"], "findings": FIVE, "outcomes": takes}
+    over = {} if limit is None else {"limit_seconds": limit}
     with world(config) as w:
-        w.launcher().launch(call("ITEM-1", "fixing", 3, detail=stay))
+        w.launcher().launch(call("ITEM-1", "fixing", 3, detail=stay, **over))
         name = job_name(TENANT, "ITEM-1", 3)
         brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
         status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
@@ -3041,3 +3048,161 @@ def test_a_fix_with_a_well_formed_answer_for_every_finding_is_never_asked_again(
     got = outcome_of("fixing", text, 0.0, _stay(text))
     assert got is not None and got["outcome"] == "replied", got
     assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
+
+
+def _branch_head(tmp_path: pathlib.Path) -> str | None:
+    return remote_head(tmp_path / "walwarden/app.git", branch("ITEM-1"))
+
+
+def _commits(tmp_path: pathlib.Path, head: str) -> str:
+    return worker_git("log", "--format=%s", head, cwd=tmp_path / "walwarden/app.git")
+
+
+@pytest.mark.parametrize("second", [{"exit": 3}, {"exit": 137}])
+def test_a_second_run_that_fails_never_has_its_unchecked_commits_pushed(
+    tmp_path: pathlib.Path, second: dict[str, Any]
+) -> None:
+    """unchecked-retry-commits (R5): the first run commits and exits 0 (its credential guard
+    checked that head) with unreadable answers; the second run commits more and fails. The head
+    the first run's guard checked is pushed, never the second run's commit."""
+    keys = [f["key"] for f in FIVE]
+    bad = json.dumps({"answers": {keys[0]: {"answer": "disagree", "reason": "no"}}})
+    first = {"commit": "checked.txt", "say": bad}
+    again = {"commit": "unchecked.txt", "say": _answers(keys), **second}
+    _, status, text = _fix_job(tmp_path, [first, again])
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    result = json.loads(text)
+    pushed = _branch_head(tmp_path)
+    assert result["pushed"] == pushed and pushed is not None
+    log = _commits(tmp_path, pushed)
+    assert "add checked.txt" in log and "add unchecked.txt" not in log
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "unresolved", got  # its own answers stand
+    assert got["detail"]["reason"].startswith("malformed answers: ")
+
+
+def test_a_second_run_that_ends_well_has_its_answers_and_its_checked_commits_kept(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The second run's exit 0 vouches for what it committed: the clone's head is pushed, with
+    its answers read."""
+    keys = [f["key"] for f in FIVE]
+    first = {"commit": "checked.txt", "say": "the answers were above"}
+    again = {"commit": "also.txt", "say": _answers(keys)}
+    _, status, text = _fix_job(tmp_path, [first, again])
+    assert status == 0, text
+    pushed = _branch_head(tmp_path)
+    assert json.loads(text)["pushed"] == pushed and pushed is not None
+    assert "add also.txt" in _commits(tmp_path, pushed)
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "fixed", got
+    assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        '{"missing-dependency":{"need":"tool:psql","output":"no psql"}}',
+        '{"outcome":"stuck","reason":"cannot"}',
+    ],
+)
+def test_a_second_run_gives_only_answers_and_never_discards_the_first_runs_work(
+    tmp_path: pathlib.Path, said: str
+) -> None:
+    """retry-discards-checked-work (R5): the second run says only a missing dependency, or that
+    it is stuck, or both after its answers. Only its answers object is read: the first run's
+    checked commit is pushed all the same, never dropped for a report the first did not give."""
+    keys = [f["key"] for f in FIVE]
+    first = {"commit": "checked.txt", "say": "the answers were above"}
+    takes = [*FIXING_TAKES, "missing-dependency"]
+    _, status, text = _fix_job(tmp_path, [first, said], takes)
+    assert status == 0, text
+    result = json.loads(text)
+    assert result["outcome"] == "unresolved", result
+    assert "add checked.txt" in _commits(tmp_path, result["pushed"])
+    tmp2 = tmp_path / "answered"
+    tmp2.mkdir()
+    _, status, text = _fix_job(tmp2, [first, _answers(keys) + "\n" + said], takes)
+    assert status == 0, text
+    result = json.loads(text)
+    assert result["outcome"] == "fixed", result
+    assert result["answers"]["codes"] == "d,d,d,d,d"
+    assert "add checked.txt" in _commits(tmp2, result["pushed"])
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"answer": "disagree"},  # no reason
+        {"answer": "conflicts-with", "reason": "both", "with": "no-such-finding"},
+        {"answer": "conflicts-with", "reason": "both", "with": "metrics-only-0"},  # itself
+        {"answer": "unrelated-failure", "reason": "a check's answer, not a finding's"},
+    ],
+)
+def test_an_answer_the_report_would_not_take_is_asked_again(
+    tmp_path: pathlib.Path, first: dict[str, Any]
+) -> None:
+    """malformed-answers-skip-retry: an answer the report reads as unanswered is malformed by the
+    same rule, so it is asked again, and the second, well-formed answers are read."""
+    keys = [f["key"] for f in FIVE]
+    given = {k: {"answer": "disagree", "reason": "not so"} for k in keys}
+    said = json.dumps({"answers": {**given, keys[0]: first}})
+    _, status, text = _fix_job(tmp_path, [said, _answers(keys)])
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    assert "1 of the 5 answers are not in the form" in seen(tmp_path, "fix")["stdin"]
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "replied", got
+    assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
+
+
+@pytest.mark.parametrize(
+    ("said", "takes"),
+    [
+        ('{"missing-dependency":{}}', [*FIXING_TAKES, "missing-dependency"]),
+        ('{"missing-dependency":{"need":"tool:psql"}}', FIXING_TAKES),  # not asked for one
+    ],
+)
+def test_a_missing_dependency_the_report_would_not_take_does_not_stop_the_ask(
+    tmp_path: pathlib.Path, said: str, takes: list[str]
+) -> None:
+    """malformed-answers-skip-retry: a missing-dependency report the round would not end on (no
+    need named, or a brief that asks for none) is not an answer: the fix is asked again."""
+    keys = [f["key"] for f in FIVE]
+    _, status, text = _fix_job(tmp_path, [said, _answers(keys)], takes)
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "replied", got
+
+
+def test_the_second_run_is_given_its_own_deadline_on_the_last_line_and_in_its_environment(
+    tmp_path: pathlib.Path,
+) -> None:
+    """retry-deadline-expired (R6): the second run's deadline is taken from the seconds left
+    when it starts, in SORTYARD_DEADLINE and on the brief's last line, after the ask."""
+    keys = [f["key"] for f in FIVE]
+    _, status, text = _fix_job(tmp_path, ["no answers here", _answers(keys)], limit=3600.0)
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    told = seen(tmp_path, "fix")
+    deadline = told["env"]["SORTYARD_DEADLINE"]
+    last = told["stdin"].strip().splitlines()[-1]
+    assert last.startswith(f"Your deadline: {deadline} (UTC;"), last
+    assert told["stdin"].count("Your deadline:") == 1  # the first run's is not said again
+    assert told["stdin"].index("YOUR ANSWERS COULD NOT BE READ") < told["stdin"].index(last)
+    at = datetime.strptime(deadline, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert at > datetime.now(UTC)
+    assert int(told["env"]["SORTYARD_LIMIT_SECONDS"]) <= agent_seconds(3600)
+
+
+def test_a_fix_with_too_little_time_left_is_not_asked_again(tmp_path: pathlib.Path) -> None:
+    """retry-deadline-expired: with no more than its grace and the reserve left, the fix is not
+    asked again (it would start past its deadline): its answers are a person's, as before."""
+    keys = [f["key"] for f in FIVE]
+    _, status, text = _fix_job(tmp_path, ["no answers here", _answers(keys)], limit=200.0)
+    assert status == 0, text
+    assert _runs(tmp_path) == 1
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "unresolved", got
