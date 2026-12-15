@@ -34,3 +34,9 @@ an optional body with `enable_debug_logging`, 201 with an empty object, 403 when
 re-run the job) was added by hand from the same description, for the CI adapter's re-run of a
 cancelled check run (`rerun_job`, sy-hiccups-cancelled-rerun); it is in `OPERATIONS`, so a
 refresh keeps it.
+
+`GET /repos/{owner}/{repo}/actions/runs/{run_id}` (`actions/get-workflow-run`: the path
+parameters and the optional `exclude_pull_requests`, 200 with a `workflow-run`) was added by hand
+from the same description, for the evidence of a failed attempt (`CheckOutput.attempt`,
+sy-hiccups-infra-steps: the workflow run a job names, read directly); it is in `OPERATIONS`, so a
+refresh keeps it.
