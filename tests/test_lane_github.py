@@ -29,6 +29,7 @@ import pytest
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import Need, load
+from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import Owner, register, send_outcome, start_item
 from sortyard.kernel.preflight import Probe
 from sortyard.lane.github import (
@@ -203,6 +204,14 @@ def call(
         "action": action,
         "detail": detail,
     }
+
+
+def approved_call(state: str, **detail: Any) -> dict[str, Any]:
+    """A merge stay as the item's workflow records it: naming the head a review approved (R9),
+    here the stay's head unless the test names another (or none)."""
+    if "head" in detail:
+        detail = {APPROVED_HEAD: detail["head"], **detail}
+    return call(state, **detail)
 
 
 def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
@@ -415,7 +424,7 @@ def test_the_latest_run_of_a_check_is_the_one_that_counts() -> None:
         # Passed, then run again and running: pending. Then that run fails: red.
         w.fake.check(w.repo, pull.head, "test", None, again=True, listed_first=True)
         assert outcome() is None
-        assert merge(call("merging", head=pull.head)) is None
+        assert merge(approved_call("merging", head=pull.head)) is None
         w.fake.check(w.repo, pull.head, "test")
         w.fake.check(w.repo, pull.head, "test", "failure", again=True, listed_first=True)
         assert outcome() == "red"
@@ -433,7 +442,7 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         pull = w.open()
         reviewed = pull.head
         w.fake.check(w.repo, reviewed, "test")
-        merging = call("merging", head=reviewed)
+        merging = approved_call("merging", head=reviewed)
 
         # A conflict: GitHub reports the branch cannot be merged.
         pull.conflict = True
@@ -451,14 +460,15 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         assert moved is not None and moved["outcome"] == "moved"
         assert (moved["detail"]["reviewed"], moved["detail"]["head"]) == (reviewed, head)
         assert merge(merging) == moved == merge.observe(merging).reply()
-        unreviewed = merge(call("merging"))
-        assert unreviewed is not None and unreviewed["outcome"] == "moved"
+        # R9: a stay that names no approved head never merges, nor falls back to its head.
+        unreviewed = merge(approved_call("merging"))
+        assert unreviewed is not None and unreviewed["outcome"] == "conflict"
         assert w.calls("pulls/merge") == 0 and not pull.merged and pull.merges == 0
 
         # Reviewed again at the new head, and the base moved on: behind. The branch is updated
         # at once. GitHub takes the update and the head moves only later; a look in between
         # starts no second update and merges nothing.
-        merging = call("merging", head=head)
+        merging = approved_call("merging", head=head)
         w.fake.push(w.repo, "main")
         w.fake.slow_updates = True
         assert merge(merging) is None
@@ -466,8 +476,12 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         assert merge(merging) is None and merge.observe(merging).outcome is None
         assert pull.updates == 1 and w.calls("pulls/merge") == 0
         landed = w.fake.land(w.repo, pull)
-        # The head is now a merge of the base on top of the reviewed commit: no new review is
-        # asked for, but its checks have not run: wait for them.
+        # The head is now a merge of the base on top of the reviewed commit: a new head, which
+        # the stay's approval does not cover (R9): not merged, back to its checks.
+        moved = merge(merging)
+        assert moved is not None and moved["outcome"] == "moved"
+        # Reviewed again and approved at the landed head; its checks have not run: wait.
+        merging = approved_call("merging", head=landed)
         waiting = merge.observe(merging)
         assert waiting.outcome is None and "checks" in waiting.detail["waiting"]
         assert w.calls("pulls/merge") == 0
@@ -481,7 +495,7 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         merged = merge.observe(merging).reply()
         assert merged is not None and merged["outcome"] == "merged"
         assert merged["detail"]["sha"] == w.repo.refs["refs/heads/main"] == pull.merge_sha
-        assert (merged["detail"]["reviewed"], merged["detail"]["head"]) == (head, landed)
+        assert (merged["detail"]["reviewed"], merged["detail"]["head"]) == (landed, landed)
         assert w.fake.seen("pulls/merge")[0].body == {"sha": landed, "merge_method": "squash"}
         # The same call delivered again answers merged and does not merge again.
         again = merge(merging)
@@ -490,8 +504,9 @@ def test_the_merge_adapter_merges_once_refuses_a_moved_head_reports_a_conflict_a
         assert pull.merges == 1 and pull.updates == 1 and w.calls("pulls/merge") == 1
 
 
-def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_head() -> None:
-    """A moved base does not ask for another review; any other commit on top does."""
+def test_any_commit_on_top_of_the_approved_one_is_a_moved_head() -> None:
+    """Only the approved head merges (R9): a merge of the base on top of it is a new head, as
+    any other commit is, and asks for another review (sy-refusal-after-findings-waive)."""
 
     def look(arrange: Callable[[World, FakePull, str], None]) -> tuple[World, Mapping[str, Any]]:
         with world() as w:
@@ -499,7 +514,7 @@ def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_h
             reviewed = pull.head
             arrange(w, pull, reviewed)
             w.fake.check(w.repo, pull.head, "test")
-            reply = MergeAdapter(w.port, w.target_of)(call("merging", head=reviewed))
+            reply = MergeAdapter(w.port, w.target_of)(approved_call("merging", head=reviewed))
         assert reply is not None
         return w, reply
 
@@ -526,12 +541,10 @@ def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_h
     def reviewed_as_second_parent(w: World, pull: FakePull, reviewed: str) -> None:
         w.fake.push(w.repo, BRANCH, parents=[w.fake.push(w.repo, "main"), reviewed])
 
-    for count in (1, 2, 10):
-        w, reply = look(base_merges(count))
-        assert reply["outcome"] == "merged", count
-        assert w.repo.pull_of(BRANCH).merges == 1
     for arrange in (
-        base_merges(11),  # more than the adapter follows
+        base_merges(1),
+        base_merges(2),
+        base_merges(11),
         merge_of_another_branch,
         commit_on_a_base_merge,
         base_merge_on_another_commit,
@@ -562,8 +575,12 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
             w.fake.check(w.repo, pull.head, "test")
             record = first if reviewed == "" else reviewed
             adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: record)
-            # The stay names the fix's head, as it does after checking-after-fix.
-            reply = adapter(call("merging", head=pull.head, **stay))
+            # The stay names the fix's head, as it does after checking-after-fix; an approved
+            # head given empty is the first (reviewed) commit, as the workflow records it.
+            if stay.get("approved_head") == "":
+                stay = {**stay, "approved_head": first}
+            stay.setdefault("approved_head", None)  # the workflow named no approval
+            reply = adapter(approved_call("merging", head=pull.head, **stay))
         assert reply is not None
         return reply
 
@@ -584,18 +601,22 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
     assert unreviewed["outcome"] == "unreviewed"
     assert unreviewed["detail"]["since"] == unreviewed["detail"]["reviewed"]
     assert unreviewed["detail"]["reviewed"] != unreviewed["detail"]["head"]
-    merged = look(base_merge, outcomes=takes)
-    assert (
-        merged["outcome"] == "merged" and merged["detail"]["reviewed"] != merged["detail"]["head"]
-    )
+    # sy-refusal-after-findings-waive (R9): the stay's recorded approved head is the merge's
+    # sole authorization; a base update's merge on top of it is a new head, reviewed first.
+    based = look(base_merge, outcomes=takes, approved_head="")
+    assert based["outcome"] == "unreviewed"
     # A merge of the base a worker pushed can hold any edit: it is reviewed (T2 review, P1).
     assert look(pushed_merge, outcomes=takes)["outcome"] == "unreviewed"
-    same = look(nothing, outcomes=takes)
+    same = look(nothing, outcomes=takes, approved_head="")
     assert same["outcome"] == "merged" and same["detail"]["reviewed"] == same["detail"]["head"]
+    # No approved head recorded for the stay: reviewed, though the last verdict was on it.
+    assert look(nothing, outcomes=takes)["outcome"] == "unreviewed"
     never = look(nothing, None, outcomes=takes)
     assert never["outcome"] == "unreviewed" and "since" not in never["detail"]
-    # An older table: the stay's head stands for the review, as before T2.
-    assert look(fix, outcomes=["conflict", "merged", "moved"])["outcome"] == "merged"
+    # An older table: the stay's head no longer stands for the review (R9); with no approved
+    # head recorded it is never merged, and is put to a person.
+    older = look(fix, outcomes=["conflict", "merged", "moved"])
+    assert older["outcome"] == "conflict" and "no review approved" in older["detail"]["finding"]
 
 
 def test_a_signed_merge_of_the_base_merges_only_when_its_tree_is_the_reviewed_head_plus_base() -> (
@@ -640,14 +661,19 @@ def test_a_signed_merge_of_the_base_merges_only_when_its_tree_is_the_reviewed_he
             assert pull.head in w.repo.signed and pull.head != reviewed
             w.fake.check(w.repo, pull.head, "test")
             adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, i: reviewed)
-            reply = adapter(call("merging", head=pull.head, outcomes=takes))
+            # The stay names the head the workflow recorded as approved: the reviewed one.
+            stay = {"approved_head": reviewed, "outcomes": takes}
+            reply = adapter(approved_call("merging", head=pull.head, **stay))
         assert reply is not None
         return w, reply
 
-    for base in (None, many):  # CASE 1
+    for base in (None, many):  # CASE 1, as the merge gate of #376 holds it (R9)
         w, reply = look(None, base)
-        assert reply["outcome"] == "merged", reply
-        assert w.repo.pull_of(BRANCH).merges == 1
+        # Only the exact approved head merges (sy-refusal-after-findings-waive): even a clean
+        # signed merge of the base is a new head, reviewed first, and is not merged.
+        pull = w.repo.pull_of(BRANCH)
+        assert reply["outcome"] == "unreviewed", reply
+        assert w.calls("pulls/merge") == 0 and not pull.merged and pull.merges == 0
         tree = w.repo.trees[w.repo.pull_of(BRANCH).head]
         assert {"app.py", "lib.py", "README", "new.py", "src/app.py", "src/base.py"} <= tree.keys()
         assert w.repo.blobs[tree["lib.py"][1]] == both.encode()
@@ -696,9 +722,9 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
 
     with world() as w:
         merge = MergeAdapter(w.port, w.target_of)
-        stuck("no pull request", w, merge, call("merging", head="0" * 40))
+        stuck("no pull request", w, merge, approved_call("merging", head="0" * 40))
         pull = w.open()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         w.fake.check(w.repo, pull.head, "test")
         elsewhere = MergeAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
         stuck("base", w, elsewhere, merging)
@@ -749,7 +775,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         assert late is not None and late["outcome"] == "moved"
         # The action `update-branch` asks for an update even when GitHub does not call the
         # branch behind; GitHub having nothing to update is not an error, and the merge goes on.
-        merging = call("merging", head=pull.head, action="update-branch")
+        merging = approved_call("merging", head=pull.head, action="update-branch")
         w.fake.check(w.repo, pull.head, "lint")
         updates = w.calls("pulls/update-branch")
         # The same call delivered twice at once: the second merge call is refused because the
@@ -769,7 +795,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         token = w.port.token(REPO, {"contents": "write"})
         sha = w.port.merge(token, REPO, other.number, other.head, "merge")
         calls = w.calls("pulls/merge")
-        found = merge(call("merging", item="ITEM-2", head="0" * 40))
+        found = merge(approved_call("merging", item="ITEM-2", head="0" * 40))
         assert found is not None and found["outcome"] == "merged"
         assert found["detail"] == {
             "pull": other.number,
@@ -780,7 +806,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         assert w.calls("pulls/merge") == calls
         # A repository the lane says runs no checks: an approved head merges with none.
         third = w.open("ITEM-3")
-        bare = merge(call("merging", item="ITEM-3", head=third.head))
+        bare = merge(approved_call("merging", item="ITEM-3", head=third.head))
         assert bare is not None and bare["outcome"] == "merged" and third.merges == 1
 
 
@@ -904,7 +930,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, count=stays.count)
         first = adapter.observe(stays.read(merging))
         assert first.outcome is None and first.detail["refusals"]["count"] == 1
@@ -915,7 +941,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, count=stays.count)
         assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
@@ -925,7 +951,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
         adapter = MergeAdapter(port, w.target_of, count=stays.count)
         assert adapter.observe(stays.read(merging)).outcome is None  # refused
@@ -937,7 +963,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         always = _RefusesAlways(w.port)
         adapter = MergeAdapter(always, w.target_of, count=stays.count)
         assert adapter(stays.read(merging)) is None
@@ -959,7 +985,7 @@ def test_the_refusal_count_survives_a_restart() -> None:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         for _ in range(2):
             gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
             assert gone(stays.read(merging)) is None
@@ -986,7 +1012,7 @@ def test_a_409_with_the_same_head_on_the_reread_is_counted_as_a_refusal() -> Non
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         adapter = MergeAdapter(_HeadModified(w.port), w.target_of, count=stays.count)
         assert adapter(stays.read(merging)) is None
         assert stays.read(merging)["detail"]["refusals"]["count"] == 1
@@ -1016,7 +1042,7 @@ def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
         assert refusing(stays.read(merging)) is None
         assert refusing(stays.read(merging)) is None
@@ -1043,7 +1069,7 @@ def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
         adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
-        many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
+        many = [{**approved_call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
         for each in many:
             assert adapter(stays.read(each)) is None
         for each in many[::2]:
@@ -1186,13 +1212,13 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
         fake.check(repo, pull.head, "test", "failure")
         ci, merge = CiAdapter(port, w.target_of), MergeAdapter(port, w.target_of)
         recorded: list[Any] = [ci(call("checking")), ci.observe(call("checking")).detail]
-        recorded.append(merge.observe(call("merging", head="0" * 40)).detail)
+        recorded.append(merge.observe(approved_call("merging", head="0" * 40)).detail)
         fake.check(repo, pull.head, "test")
-        recorded += [ci(call("checking")), merge(call("merging", head=pull.head))]
+        recorded += [ci(call("checking")), merge(approved_call("merging", head=pull.head))]
         assert recorded[-1]["outcome"] == "merged"
         # An adapter whose call GitHub refuses raises: the engine retries the step.
         fake.granted["walwarden"] = {"contents": "read"}
-        failing(lambda: merge(call("merging", head=pull.head)))
+        failing(lambda: merge(approved_call("merging", head=pull.head)))
         fake.granted["walwarden"] = {
             "contents": "write",
             "pull_requests": "write",
@@ -2177,7 +2203,7 @@ def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_agai
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
         # Three looks wait, the fourth is the finding (about a minute at 15 s a pass).
         assert UNMERGEABLE_LOOKS == 4
@@ -2195,7 +2221,7 @@ def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_agai
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        merging = call("merging", head=pull.head)
+        merging = approved_call("merging", head=pull.head)
         adapter = MergeAdapter(w.port, w.target_of, count=stays.count)
         pull.blocked = True
         for _ in range(3):

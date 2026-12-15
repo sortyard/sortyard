@@ -116,8 +116,9 @@ def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling
     assert [(r["round"], r["kind"], r["open"]) for r in rounds] == [
         (1, "review", 3),
         (2, "fix", 2),
+        (3, "review", 0),  # the fix's head reviewed before it merges (R9)
     ]
-    review_round, fix = rounds
+    review_round, fix, _ = rounds
     assert review_round["verdict"] == "findings" and review_round["head"] == A
     assert review_round["findings"] == [
         {"index": 0, "kind": "security"},
@@ -130,7 +131,8 @@ def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling
         {"index": 1, "kind": None, "answer": "disagree"},
         {"index": 2, "kind": None, "answer": "conflicts-with", "with": 0},
     ]
-    assert body["open"] == 2 and body["item_id"] == ITEM
+    # The fix's head was reviewed and approved before it merged (R9): nothing is left open.
+    assert body["open"] == 0 and body["item_id"] == ITEM
     # Never a finding's key or text, nor a fixer's reason: here or in the item's stays.
     for served in (body, ran["runs"]):
         assert SECRET not in json.dumps(served), served

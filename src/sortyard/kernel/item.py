@@ -203,6 +203,7 @@ async def start_item(
             "risk_tier": risk_tier,
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
+            MERGE_GATE: True,
         },
     )
     return identifier
@@ -346,6 +347,22 @@ UNANSWERED_AFTER_FIX = "unanswered-after-fix"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
 MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
+REVIEWER_OWNER = "reviewer"  # the owner of a state a review Job runs in
+# The merge gate (sy-refusal-after-findings-waive; R9): a merge stay is entered only with a
+# candidate head that a completed change review of this item approved, exactly; the stay's
+# detail names it (`APPROVED`), the merge adapter's sole merge authorization. A head no review
+# gave a verdict on goes to a review first; any other (findings on it, a refusal only after
+# them, no head at all) is put to a person (`UNAPPROVED`), whatever a policy would answer.
+APPROVED = "approved_head"
+UNAPPROVED = "unapproved-head"
+# Marks a workflow started with the merge gate's routes (`start_item`): only such a workflow is
+# sent to a review or a person by the gate, so a history from before it replays as it ran; any
+# level 9 merge stay names its approved head (None: none), which the merge adapter requires.
+MERGE_GATE = "merge_gate"
+# A review that held its head for a person (rule fix-diff-review, or a result not read whole):
+# the head's effective verdict is then this, never an approval, until a fresh approval or a
+# checked admin waiver of the hold (R9).
+HELD_VERDICT = "held"
 
 
 def merge_bound(version: object, merges: Iterable[object]) -> bool:
@@ -376,6 +393,8 @@ FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
 RESULT_UNREADABLE = "result-unreadable"
+# The outcomes of a review that holds its head for a person, never an approval of it (R9).
+HELD = (UNANSWERED_AFTER_FIX, RESULT_UNREADABLE)
 UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 # The raw logs a stay or a decision carries beside a red stay's own `output` (sy-ci-logs-withheld):
 # the failed checks' output an unrelated-failure decision carries, the fixer's answer it carries,
@@ -668,6 +687,33 @@ class _Inputs:
                 return REQUESTED, request
 
 
+def _admin_waived_held(
+    question: Payload, detail: Mapping[str, Any], answer: str, source: str
+) -> bool:
+    """Whether a decision's answer is a checked admin waiver of a held fix-diff review: a
+    person's request checked against the item's question (`via`), sent by an admin, closing the
+    held review by its stay (`closed.held`), with the held review's head. An automatic answer
+    (a policy's own, the item's default, the table's) carries no such request and approves
+    nothing."""
+    request = question.get("request")
+    if source != "policy" or not isinstance(request, Mapping):
+        return False
+    by = request.get("by")
+    closed = detail.get("closed")
+    head = detail.get("head")
+    return (
+        request.get("via") == policies.CHECKED
+        and isinstance(by, Mapping)
+        and by.get("role") == "admin"
+        and answer in policies.CLOSING
+        and isinstance(closed, Mapping)
+        and closed.get("answer") == answer
+        and closed.get("held") is not None
+        and isinstance(head, str)
+        and HEAD.fullmatch(head) is not None
+    )
+
+
 def _unknown_options(table: StateTable, state: State) -> tuple[str, ...]:
     """The answers the decision a planner's unknown-need leads to lists for that cause, as
     getItem and requestItemChange read them from the pinned table (a cause it does not name is
@@ -728,9 +774,55 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The gap items an add-to-set answer's wait waits on (G3), by id: the ledger of the
     # lane-file changes a person asked for, which the planning stage is told, as `settled`.
     added: list[str] = []
+    # The merge gate (R9): each head's effective verdict, the latest a review gave on it
+    # (`approved` or `findings`; a checked admin waiver of a held fix-diff review counts as an
+    # approval of its head), and the head of the last such verdict (a new head's review is of
+    # its diff since that one). Kept on any table at level 9 on; it routes a head no review
+    # approved away from a merge stay only in a workflow started with the gate (MERGE_GATE), so
+    # an older history replays as it ran, its merge stays naming no approval the adapter takes.
+    gated = table.version > 8
+    routes = gated and bool(deciders) and arg.get(MERGE_GATE) is True
+    verdict_of: dict[str, str] = {}
+    last_verdict: str | None = None
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
+        if (
+            gated
+            and state.owner == MERGE_OWNER
+            and not (resume is not None and resume[0] == state.name)
+        ):
+            # The common handoff into any merge stay (R9): whatever route led here (an
+            # approval, a waiver's checks, a retry, a decision's resume), the head to merge
+            # must be one whose effective verdict is an approval, exactly. The stay names it
+            # (APPROVED), the merge adapter's sole authorization; None authorizes nothing.
+            candidate = detail.get("head")
+            valid = isinstance(candidate, str) and HEAD.fullmatch(candidate) is not None
+            approved = valid and verdict_of.get(str(candidate)) == "approved"
+            detail = {**detail, APPROVED: candidate if approved else None}
+            unseen = valid and str(candidate) not in verdict_of
+            if routes and not approved and unseen and UNREVIEWED in state.next:
+                # A head no review saw (a fix's, a base update's): reviewed first, for its
+                # diff since the last verdict's head, as the merge adapter's `unreviewed`
+                # sends it (T2, the fix-diff baseline); no merge stay is entered for it.
+                since = {"since": last_verdict} if last_verdict is not None else {}
+                detail = {"head": candidate, **since}
+                move = {**move, "cause": UNREVIEWED, "outcome": UNREVIEWED}
+                recorded = None
+                state = table.state(state.next[UNREVIEWED])
+                continue
+            if routes and not approved and valid:
+                # Findings or a held review are its effective verdict (a refusal, a waive or a
+                # fix that left it as it was approves nothing), or no review saw it and the
+                # table's merging cannot send it to one: a person decides. A stay with no valid
+                # head enters naming no approval (None), which the merge adapter never merges:
+                # it sends the item back to a review, or to a person.
+                why = f"no review approved head {candidate}, so it is not merged"
+                detail, move = {**detail, "reason": why}, {**move, "cause": UNAPPROVED}
+                if origin is None or origin.decision:
+                    origin = state
+                state = deciders[0]
+                continue
         entered = ctx.now()
         sequence += 1
         resumed = resume is not None and resume[0] == state.name
@@ -841,6 +933,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
+            # A head the merge gate held (R9): a person answers, never a policy or the table.
+            escalate = escalate or question["cause"] == UNAPPROVED
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -874,6 +968,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # or data-loss one not settled comes back to a person. Only a table with a
                     # planning stage asks this, so an item on an older table replays unchanged.
                     detail["findings"] = list(handed)
+            if gated and _admin_waived_held(question, detail, answer, source):
+                # A checked admin waiver of a held review of a fix's diff (rule fix-diff-review):
+                # that review's verdict counts as an approval of its exact head, and only that.
+                verdict_of[detail["head"]] = "approved"
+                last_verdict = detail["head"]
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
             worked.clear()  # any decision, a person's too, is a new start for the same work
@@ -1133,6 +1232,23 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1], blocks)
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
+            verdict_head = outcome[1].get("head")
+            if (
+                outcome[0] in VERDICTS
+                and (state.name in rules.review or state.owner == REVIEWER_OWNER)
+                and isinstance(verdict_head, str)
+                and HEAD.fullmatch(verdict_head)
+            ):  # the merge gate's record of verdicts by head (R9): the latest supersedes
+                verdict_of[verdict_head], last_verdict = outcome[0], verdict_head
+            elif (
+                (state.name in rules.review or state.owner == REVIEWER_OWNER)
+                and (outcome[0] in HELD or outcome[1].get("rule") == FIX_DIFF_RULE)
+                and isinstance(verdict_head, str)
+                and HEAD.fullmatch(verdict_head)
+            ):  # a review that held its head (a fix's diff with a security or data-loss finding
+                # open, a result not read whole): any earlier approval of it no longer counts;
+                # only a fresh approval or a checked admin waiver of the hold authorizes it
+                verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
