@@ -531,18 +531,42 @@ def spec_of_record_reasons(spec: Mapping[str, Any], known: Known | None = None) 
     ]
 
 
-#: A workflow path as a text names it: under `.github/workflows/` or `.github/actions/`, or one
-#: of those directories bare; it ends at whitespace, a quote or a bracket.
-_WORKFLOW_PATH = re.compile(r"(?<![\w./-])\.github/(?:workflows|actions)(?:/[^\s`'\"()\[\]<>,;]*)?")
+#: A workflow path as a text names it (also inside a longer path, as `./.github/...`, so as to
+#: hold rather than miss one): `.github/` then the whole directory name `workflows` or
+#: `actions` (not a longer name such as `workflows-backup`), then the rest of the path up to
+#: whitespace, a quote, a bracket or a separator. Matched without regard to case.
+_WORKFLOW_PATH = re.compile(
+    r"(?<![\w.-])\.github/(?:workflows|actions)(?![\w-])[^\s`'\"()\[\]<>,;|{}]*",
+    re.IGNORECASE,
+)
+#: A run of Markdown emphasis delimiters (`*`, `_`, `~`) at the edge of a word: before or after
+#: a character that cannot be part of a path, or at either end of the text.
+_PATH_CHAR = r"[\w./-]"
+_EMPHASIS = re.compile(rf"(?<!{_PATH_CHAR})[*_~]+|[*_~]+(?!{_PATH_CHAR})")
 _WORKFLOW_FILES = re.compile(r"\bworkflow files?\b", re.IGNORECASE)
 #: The texts of a written spec that widening_reasons reads (`ask` itself is not one).
 _WRITTEN_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
+_WORKFLOW_DIRECTORIES = (".github/workflows", ".github/actions")
 
 
 def _workflow_paths(text: str) -> list[str]:
-    """The workflow paths a text names, without the sentence's trailing punctuation."""
-    found = (m.group(0).rstrip(".:!?/") for m in _WORKFLOW_PATH.finditer(text))
-    return [path for path in found if path]
+    """The workflow paths a text names, without Markdown emphasis around them or the
+    sentence's trailing punctuation, `\\` read as `/`: each `.github/workflows` or
+    `.github/actions` itself, or a path under one of them, whole directory names compared
+    (`.github/workflows.bak/x` and `.github/workflows-old/x` are not workflow paths)."""
+    paths = []
+    plain = _EMPHASIS.sub(" ", text.replace("\\", "/"))
+    for found in _WORKFLOW_PATH.finditer(plain):
+        path = found.group(0).rstrip(".:!?/*_~")  # a closing delimiter before a full stop
+        directory, _, rest = path.partition("/")[2].partition("/")
+        if directory.lower() in ("workflows", "actions") and (rest or path.count("/") == 1):
+            paths.append(path)
+    return paths
+
+
+def _directory(path: str) -> str:
+    """The workflow directory a workflow path is in (or is), lower-cased."""
+    return "/".join(path.lower().split("/")[:2])
 
 
 def widening_reasons(spec: Mapping[str, Any], ask: str) -> list[str]:
@@ -551,16 +575,16 @@ def widening_reasons(spec: Mapping[str, Any], ask: str) -> list[str]:
     path is allowed when the ask names it, names its directory, or says `workflow file(s)`."""
     if _WORKFLOW_FILES.search(ask):
         return []
-    allowed = set(_workflow_paths(ask))
+    allowed = {path.lower() for path in _workflow_paths(ask)}
     reasons: list[str] = []
     seen: set[str] = set()
     for text in (s for key in _WRITTEN_KEYS for s in _strings(spec.get(key))):
         for path in _workflow_paths(text):
-            directory = "/".join(path.split("/")[:2])
-            if path in seen or path in allowed or directory in allowed:
+            key = path.lower()
+            if key in seen or key in allowed or _directory(path) in allowed:
                 continue
-            seen.add(path)
-            if path == ".github/actions":  # only paths under it, not the bare directory
+            seen.add(key)
+            if key == _WORKFLOW_DIRECTORIES[1]:  # only paths under it, not the bare directory
                 continue
             reasons.append(f"widens-ask: the spec names {path}, which the ask does not")
     return reasons

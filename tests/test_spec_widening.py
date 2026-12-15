@@ -60,3 +60,44 @@ def test_the_ask_allows_a_path_by_name_by_directory_or_by_saying_workflow_files(
     assert widening_reasons(other, "Edit .github/workflows/ci.yml") == [
         reason(".github/workflows/release.yml")
     ]
+
+
+def test_a_workflow_directory_is_matched_as_a_whole_directory_name() -> None:
+    """A longer directory name (`workflows-backup`, `workflows.bak`, `actions_old`) is not a
+    workflow directory: an ask naming one allows no workflow path, and a spec naming only one
+    widens nothing."""
+    ci = {"outcome": ".github/workflows/ci.yml"}
+    for near in (
+        ".github/workflows-backup/example.yml",
+        ".github/workflows.bak/example.yml",
+        ".github/workflows_old/example.yml",
+        ".github/actions-old/setup/action.yml",
+    ):
+        assert widening_reasons(ci, f"Restore {near}") == [reason(".github/workflows/ci.yml")]
+        assert widening_reasons({"outcome": f"Restore {near}"}, "count") == []
+
+
+def test_a_workflow_path_inside_markdown_or_a_longer_path_is_still_read() -> None:
+    """Markdown emphasis around a path, `./`, a `\\` separator or another case does not hide
+    it from the comparison (nor from the ask's allowance)."""
+    ci = ".github/workflows/ci.yml"
+    for written in (
+        f"Update __{ci}__",
+        f"Update **{ci}**, then",
+        f"Update _{ci}_.",
+        f"Update ~~{ci}~~",
+        f"Update *{ci}*",
+        f"Update ./{ci}",
+        "Update .github\\workflows\\ci.yml",
+    ):
+        assert widening_reasons({"outcome": written}, "count") == [reason(ci)], written
+        assert widening_reasons({"outcome": written}, f"Edit {ci}") == [], written
+    upper = ".GitHub/Workflows/ci.yml"
+    assert widening_reasons({"outcome": upper}, "count") == [reason(upper)]
+    assert widening_reasons({"outcome": upper}, f"Edit {ci}") == []
+    assert widening_reasons(
+        {"outcome": "__.github/workflows__ and .github/actions/a/x_y.yml"}, "count"
+    ) == [
+        reason(".github/workflows"),
+        reason(".github/actions/a/x_y.yml"),
+    ]

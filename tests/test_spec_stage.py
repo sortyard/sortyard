@@ -405,3 +405,27 @@ def test_each_widening_path_is_one_reason_however_many_texts_name_it() -> None:
     assert sorted(admission.widening_reasons(spec, "The widget shows the count")) == sorted(
         f"widens-ask: the spec names {path}, which the ask does not" for path in (action, release)
     )
+
+
+def test_every_widening_reason_is_kept_whole_however_many_paths() -> None:
+    """One complete reason per path in the stay's outcome, past any length cap on free text:
+    the person sees the full scope of the hold."""
+    paths = [f".github/workflows/step-{n:02}-of-the-widget-count.yml" for n in range(20)]
+    spec = {**WRITTEN, "outcome": "the widget counts, and " + ", ".join(paths) + " run it"}
+    got, written = _written("The widget shows the count", spec)
+    assert got is not None and got["outcome"] == "needs-spec" and written == []
+    assert got["detail"]["reason"].split("; ") == [
+        f"widens-ask: the spec names {path}, which the ask does not" for path in paths
+    ]
+
+
+def test_a_written_spec_naming_a_workflow_path_in_markdown_or_beside_a_lookalike_is_held() -> None:
+    """The ask naming a lookalike directory allows nothing, and Markdown emphasis does not hide
+    the path the written spec names."""
+    for ask, outcome in (
+        ("Restore .github/workflows-backup/example.yml", f"Restore it into {CI}"),
+        ("The widget shows the count", f"Update __{CI}__ for the widget"),
+    ):
+        got, written = _written(ask, {**WRITTEN, "outcome": outcome})
+        assert got is not None and got["outcome"] == "needs-spec" and written == [], ask
+        assert got["detail"]["reason"] == f"widens-ask: the spec names {CI}, which the ask does not"
