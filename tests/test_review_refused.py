@@ -15,6 +15,7 @@ shipped table; Kubernetes and GitHub are the strict fakes.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import pathlib
 import re
@@ -191,6 +192,30 @@ def test_a_table_taking_refused_gets_it_whatever_other_routes_its_reviewing_name
     asyncio.run(_run(tmp_path, 1, check, adopted=adopted))
 
 
+@requires_postgres
+def test_a_refusal_on_a_reviewing_state_without_review_rules_never_reaches_the_merge_adapter(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 6 on an adopted table whose reviewing state has no optional `review` rules: the lane
+    still runs review Jobs there, and a refusal arriving goes to the decision as `refused`, never
+    straight to merging; only the next review's approval leads the item on to merge."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    start = text.index("[states.reviewing]")
+    meta = text.index("\nreview = { blocking", start)
+    adopted = text[:meta] + text[text.index("\n", meta + 1) :]
+    assert adopted.count("\nreview = { blocking") == text.count("\nreview = { blocking") - 1
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        at = path.index("reviewing")
+        assert path[at : at + 4] == ["reviewing", "decision", "reviewing", "merging"], path
+        (refused,) = [m for m in _moves(w) if m.get("outcome") == "refused"]
+        assert refused["to"] == "decision", refused
+        _no_finding_recorded(w)
+
+    asyncio.run(_run(tmp_path, 1, check, adopted=adopted))
+
+
 @pytest.mark.parametrize(
     "outcome", ["refused", "capacity", "moved", "unrunnable", "result-unreadable", "findings"]
 )
@@ -203,14 +228,21 @@ def test_no_review_outcome_but_approved_may_lead_to_the_merge_adapter(outcome: s
     line = text.index("\nnext = {", start)
     end = text.index("}", line)
     routes = text[line:end]
-    for unreviewed in (True, False):
+    meta = text.index("\nreview = { blocking", start)
+    for unreviewed, metadata in itertools.product((True, False), (True, False)):
         table = text[:line] + re.sub(rf'\b{outcome} = "\w+"', f'{outcome} = "merging"', routes)
         table += text[end:]
         if not unreviewed:
             table = table.replace(', unreviewed = "reviewing" }', " }")
+        if not metadata:  # reviewing without its optional review rules still runs review Jobs
+            table = table[:meta] + table[table.index("\n", meta + 1) :]
+            assert "review = { blocking" not in table[start : table.index("[states.", start + 1)]
         assert table.count(f'{outcome} = "merging"') == 1
         errors, record = definitions.check(definitions.STATE_TABLE, table)
-        assert record is None, (outcome, unreviewed)
+        assert record is None, (outcome, unreviewed, metadata)
         assert any("only approved leads to the merge adapter" in e for e in errors), errors
     errors, record = definitions.check(definitions.STATE_TABLE, text)
+    assert record is not None, errors
+    bare = text[:meta] + text[text.index("\n", meta + 1) :]
+    errors, record = definitions.check(definitions.STATE_TABLE, bare)
     assert record is not None, errors
