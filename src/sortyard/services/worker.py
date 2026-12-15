@@ -1888,6 +1888,94 @@ def _object_then_braces(line: str) -> Any:
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
 
 
+def _answers_given(answer: str, keys: list[str]) -> dict[str, Any]:
+    """The answer map of a fix's terminal answers report (sy-fix-answers-reprompt-v2): one map
+    of complete entries (objects) keyed by findings handed in, read from the final message only
+    (R9). The report is the last line that starts a JSON object holding `answers`; it is read
+    with the JSON that continues it: consecutive objects after it (separated by JSON whitespace
+    or a comma) and stray closing braces, up to the end of a line. Entries come from every
+    `answers` object in it and from members keyed by a handed finding beside them (displaced
+    there when the answers object closed early: `{"answers":{"a":{..}},"b":{..}}`). Values are
+    kept as written; a finding given two different entries is left unanswered."""
+    wanted = set(keys)
+    lines = answer.splitlines(keepends=True)
+    starts, at = [], 0
+    for line in lines:
+        starts.append(at)
+        at += len(line)
+    # As `_said` has it: a line that is a whole answers object first, then one with stray braces.
+    whole = [s for s, line in zip(starts, lines, strict=True) if _whole_answers(line)]
+    for start in [*reversed(whole), *reversed(starts)]:
+        report = _report_at(answer, start)
+        if report is None:
+            continue
+        merged: dict[str, Any] = {}
+        conflicting: set[str] = set()
+        for part in report:
+            entries = [part["answers"]] if isinstance(part.get("answers"), Mapping) else []
+            entries.append({k: v for k, v in part.items() if k != "answers"})
+            for entry in entries:
+                for key, value in entry.items():
+                    if key not in wanted or not isinstance(value, Mapping):
+                        continue
+                    if key in merged and merged[key] != value:
+                        conflicting.add(key)
+                    merged.setdefault(key, value)
+        return {k: v for k, v in merged.items() if k not in conflicting}
+    return {}
+
+
+def _whole_answers(line: str) -> bool:
+    """Whether a line is, whole, a JSON object holding `answers`."""
+    try:
+        said = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(said, Mapping) and "answers" in said
+
+
+def _report_at(text: str, start: int) -> list[Mapping[str, Any]] | None:
+    """The JSON objects of an answers report starting at the line that starts at `start`, when
+    the first is an object holding `answers` and the run of objects (each after JSON whitespace,
+    or after a comma: members that followed an early close) and closing braces it starts ends at
+    a line's end; None for anything else."""
+    decoder = json.JSONDecoder()
+    parts: list[Mapping[str, Any]] = []
+    pos = end = start
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    while True:
+        try:
+            if text.startswith("{", pos):
+                said, at = decoder.raw_decode(text, pos)
+            elif parts and text.startswith(",", pos):
+                said, at = decoder.raw_decode("{" + text[pos + 1 :])
+                at += pos
+            else:
+                break
+        except ValueError:
+            break
+        if not isinstance(said, Mapping) or not (parts or "answers" in said):
+            break
+        parts.append(said)
+        pos = end = at
+        while text.startswith("}", pos := _skip(text, pos)):  # stray closing braces
+            pos = end = pos + 1
+    return parts if parts and _line_ends(text, end) else None
+
+
+def _skip(text: str, pos: int) -> int:
+    """The first position at or after `pos` that is not JSON whitespace."""
+    while pos < len(text) and text[pos] in _JSON_SPACE:
+        pos += 1
+    return pos
+
+
+def _line_ends(text: str, pos: int) -> bool:
+    """Whether nothing but spaces is left of the line at `pos`."""
+    return not text[pos:].split("\n", 1)[0].strip(" \t\r")
+
+
 def _fixed_result(
     brief: Mapping[str, Any], answer: str, head: str, committed: bool
 ) -> dict[str, Any] | None:
@@ -1905,9 +1993,8 @@ def _fixed_result(
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
     if not handed:
         return None
-    given = _said(answer, "answers", stray_braces=True)
-    given = given if isinstance(given, Mapping) else {}
     keys = [str(f["key"]) for f in handed]
+    given = _answers_given(answer, keys)
     codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
         said = given.get(keys[n])
