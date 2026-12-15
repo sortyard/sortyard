@@ -74,6 +74,28 @@ def test_the_version_and_each_field_are_checked() -> None:
     assert layers.errors("not toml [")
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["version = 1\n", "version = 1\nlayer = []\n", 'version = 1\nlayer = "repo"\n'],
+    ids=["omitted", "empty", "not-a-list"],
+)
+def test_a_stack_without_a_layer_list_names_the_missing_layers(text: str) -> None:
+    found = layers.errors(text)
+    assert any("layer 'repo': missing" in r for r in found), found
+    assert any("layer 'scratch': missing" in r for r in found), found
+
+
+def test_an_empty_or_repeated_modes_list_is_accepted() -> None:
+    entries: list[tuple[str, bool] | tuple[str, bool, list[str]]] = list(full())
+    entries[2] = ("job-class", False, [])
+    entries[3] = ("workflow-phase", False, ["build", "build"])
+    record = layers.to_record(layers.load(stack(*entries)))
+    for mode in layers.JOB_MODES:
+        names = [layer.name for layer in layers.compose(record, mode)]
+        assert "job-class" not in names
+        assert ("workflow-phase" in names) == (mode == "build")
+
+
 def test_compose_leaves_out_a_layer_whose_modes_do_not_include_the_mode() -> None:
     """CASE 3."""
     entries: list[tuple[str, bool] | tuple[str, bool, list[str]]] = list(full())

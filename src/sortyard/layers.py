@@ -82,7 +82,9 @@ def errors(text: str) -> list[str]:
         found.append(f"version: a stack states version = {VERSION}, not {version!r}")
     layers = raw.get("layer")
     if not isinstance(layers, list) or not layers:
-        return [*found, "layer: a stack lists its layers as [[layer]] tables, lowest first"]
+        # No layer list at all: still name what is missing (repo and scratch), below.
+        found.append("layer: a stack lists its layers as [[layer]] tables, lowest first")
+        layers = []
     names: list[str] = []
     for index, layer in enumerate(layers):
         if not isinstance(layer, Mapping):
@@ -120,15 +122,10 @@ def errors(text: str) -> list[str]:
             )
         if "modes" in layer:
             modes = layer["modes"]
-            if (
-                not isinstance(modes, list)
-                or not modes
-                or any(m not in JOB_MODES for m in modes)
-                or len(set(modes)) != len(modes)
-            ):
+            # An empty list mounts the layer for no mode; a repeated mode changes nothing.
+            if not isinstance(modes, list) or any(m not in JOB_MODES for m in modes):
                 found.append(
-                    f"{label}: modes is a non-empty list of distinct Job modes, each one of "
-                    f"{list(JOB_MODES)}"
+                    f"{label}: modes is a list of Job modes, each one of {list(JOB_MODES)}"
                 )
     for name in WRITABLE:
         if name not in names:
@@ -199,7 +196,8 @@ def from_record(record: Mapping[str, Any]) -> Stack:
 
 def compose(record: Mapping[str, Any], mode: str) -> tuple[Layer, ...]:
     """The layers a Job of `mode` gets from a checked stack's record, lowest first: every layer
-    whose modes include `mode` (or that lists none). Only repo and scratch are writable."""
+    whose modes include `mode` (or that has no modes key; an empty list includes it in none).
+    Only repo and scratch are writable."""
     if mode not in JOB_MODES:
         raise ValueError(f"mode is one of {list(JOB_MODES)}")
     return tuple(
