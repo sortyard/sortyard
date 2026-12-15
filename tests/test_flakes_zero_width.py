@@ -4,8 +4,9 @@ a flake signature whose pattern finds an output-dependent zero-width match match
 - CASE 1: `(?=ConnectionResetError)` matches output containing `ConnectionResetError`, and not
   output without it.
 - CASE 2: the same signature on empty output matches nothing.
-- CASE 3: `a*` matches no output; `^$|ConnectionResetError` matches nothing on `ok` and matches
-  output containing `ConnectionResetError`.
+- CASE 3: `a*` matches no output (not even `cat`, where it consumes an `a`);
+  `^$|ConnectionResetError` matches nothing on `ok` and matches output containing
+  `ConnectionResetError`. An empty alternative never masks a lookahead alternative.
 """
 
 from __future__ import annotations
@@ -36,9 +37,11 @@ def test_case_2_lookahead_on_empty_output_matches_nothing() -> None:
     assert flakes.match(record("(?=ConnectionResetError)"), TEST, "") is None
 
 
-@pytest.mark.parametrize("output", ["", "ok", "Timeout\n", RESET])
-def test_case_3_a_pattern_matching_any_output_never_matches(output: str) -> None:
-    assert flakes.match(record("a*"), TEST, output) is None
+@pytest.mark.parametrize("output", ["", "ok", "Timeout\n", RESET, "cat", "aaa"])
+@pytest.mark.parametrize("pattern", ["a*", "(?:a*|x)", "x|a*", "(a*)"])
+def test_case_3_a_pattern_matching_any_output_never_matches(pattern: str, output: str) -> None:
+    # Not even where it consumes some of the output's text (`a*` on `cat`).
+    assert flakes.match(record(pattern), TEST, output) is None
 
 
 def test_case_3_empty_alternative_never_matches_alone() -> None:
@@ -46,3 +49,20 @@ def test_case_3_empty_alternative_never_matches_alone() -> None:
     assert flakes.match(held, TEST, "ok") is None
     assert flakes.match(held, TEST, "") is None
     assert flakes.match(held, TEST, RESET) == held["signatures"][0]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "^$|(?=ConnectionResetError)",
+        "(?=ConnectionResetError)|^$",
+        "(?:^$|(?=ConnectionResetError))",
+        "a*|(?=ConnectionResetError)",
+    ],
+)
+@pytest.mark.parametrize("output", ["ConnectionResetError", RESET])
+def test_an_empty_alternative_does_not_mask_a_lookahead(pattern: str, output: str) -> None:
+    held = record(pattern)
+    assert flakes.match(held, TEST, output) == held["signatures"][0]
+    assert flakes.match(held, TEST, "") is None
+    assert flakes.match(held, TEST, "ok") is None
