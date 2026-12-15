@@ -2818,6 +2818,10 @@ class Launcher:
             infeasible = any(reason.startswith("infeasible-ref") for reason in reasons)
             said = "the spec the stage wrote fails admission's checks: " + "; ".join(reasons)
             return refused(INFEASIBLE if infeasible else NEEDS_SPEC, said)
+        # A written spec that reaches into workflow files the ask did not name goes to a
+        # person before any build; a person's spec is never compared (they wrote it).
+        if reasons := admissions.widening_reasons(spec, str(asked or "")):
+            return refused(NEEDS_SPEC, "; ".join(reasons))
         if self._write_spec is None:
             return refused(NEEDS_SPEC, "no spec writer here: a person writes the spec of record")
         version = self._write_spec(tenant, item, spec)

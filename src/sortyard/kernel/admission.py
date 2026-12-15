@@ -531,6 +531,41 @@ def spec_of_record_reasons(spec: Mapping[str, Any], known: Known | None = None) 
     ]
 
 
+#: A workflow path as a text names it: under `.github/workflows/` or `.github/actions/`, or one
+#: of those directories bare; it ends at whitespace, a quote or a bracket.
+_WORKFLOW_PATH = re.compile(r"(?<![\w./-])\.github/(?:workflows|actions)(?:/[^\s`'\"()\[\]<>,;]*)?")
+_WORKFLOW_FILES = re.compile(r"\bworkflow files?\b", re.IGNORECASE)
+#: The texts of a written spec that widening_reasons reads (`ask` itself is not one).
+_WRITTEN_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
+
+
+def _workflow_paths(text: str) -> list[str]:
+    """The workflow paths a text names, without the sentence's trailing punctuation."""
+    found = (m.group(0).rstrip(".:!?/") for m in _WORKFLOW_PATH.finditer(text))
+    return [path for path in found if path]
+
+
+def widening_reasons(spec: Mapping[str, Any], ask: str) -> list[str]:
+    """Every workflow path the spec the stage wrote names and the ask does not, once each:
+    a path under `.github/workflows/` or `.github/actions/`, or `.github/workflows` itself. A
+    path is allowed when the ask names it, names its directory, or says `workflow file(s)`."""
+    if _WORKFLOW_FILES.search(ask):
+        return []
+    allowed = set(_workflow_paths(ask))
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for text in (s for key in _WRITTEN_KEYS for s in _strings(spec.get(key))):
+        for path in _workflow_paths(text):
+            directory = "/".join(path.split("/")[:2])
+            if path in seen or path in allowed or directory in allowed:
+                continue
+            seen.add(path)
+            if path == ".github/actions":  # only paths under it, not the bare directory
+                continue
+            reasons.append(f"widens-ask: the spec names {path}, which the ask does not")
+    return reasons
+
+
 def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
     entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
