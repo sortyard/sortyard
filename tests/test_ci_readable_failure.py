@@ -45,6 +45,30 @@ PYTEST = (
     f"\x1b[31m================= {TOTAL} =================\x1b[0m",
     "##[error]Process completed with exit code 1.",
 )
+# On CI pytest prints each entry's whole message: continuation lines, blank, indented or not,
+# between the entries (as in PR #376's log), and the second entry is read too.
+THREE = "tests/test_trace.py::test_a_trace_runs_the_same_on_version_8_and_on_level_9[verify-blocks]"
+MULTILINE = (
+    "\x1b[36m===================== short test summary info =====================\x1b[0m",
+    f"\x1b[31mFAILED\x1b[0m {ONE} - AssertionError: assert {{'a': 1}} == {{'a': 2}}",
+    "  ",
+    "  Differing items:",
+    "  {'a': 1} != {'a': 2}",
+    "",
+    "Full diff:",
+    f"\x1b[31mFAILED\x1b[0m {THREE} - AssertionError: traces differ",
+    "  assert [1, 2] == [1, 3]",
+    f"\x1b[31m================= {TOTAL} =================\x1b[0m",
+    "##[error]Process completed with exit code 1.",
+    "FAILED not/a/test.py::after_the_summary - printed by a later step",
+)
+QUIET_TOTAL = "1 failed, 40 passed in 3.20s"
+QUIET = (
+    "=========================== short test summary info ============================",
+    f"FAILED {ONE} - AssertionError",
+    QUIET_TOTAL,
+    "##[error]Process completed with exit code 1.",
+)
 CALL = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
 
 
@@ -107,8 +131,23 @@ def test_case_1_a_readable_failure_is_red_though_another_failed_checks_log_is_no
         assert red.outcome == "red", red.detail
         assert red.detail["failed"] == ["lint", "test"]
         assert read(red)["tests"] == [ONE, TWO] and readable(red.detail["output"])
+        # Entries whose names were left out carry only their indices: each is judged on its own,
+        # so a later one naming no test does not hide the earlier one's named failure.
+        entries = [
+            {k: v for k, v in e.items() if k != "check"} for e in red.detail["output"]["checks"]
+        ]
+        bare = {"index": 2, "conclusion": "failure", "log": "x", "failure": {"failed_tests": []}}
+        assert readable({"checks": [*reversed(entries), bare]})
         (lint,) = [e for e in red.detail["output"]["checks"] if e.get("check") == "lint"]
         assert "failure" not in lint  # GitHub gave no log for it
+
+
+def test_case_1_entries_with_multiline_messages_all_name_their_tests() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*MULTILINE))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, THREE] and read(red)["summary_line"] == TOTAL
 
 
 def unread_twice(w: World, status: int) -> Any:
@@ -159,3 +198,12 @@ def test_case_3_a_long_readable_log_keeps_its_tail_and_the_summary_line_in_the_f
         # The log's tail is kept: its last line, cut before.
         assert entry["log"].rstrip().endswith(cleanup[-1]) and "cut" in entry["log"]
         assert TOTAL not in entry["log"]  # the summary was pushed out of the tail kept
+    # pytest -q's plain count, with no rules, is the summary line too.
+    with world() as w:
+        red_world(
+            w, ["test"], output={"title": "T", "summary": "S"}, log=actions_log(*QUIET, *cleanup)
+        )
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE] and read(red)["summary_line"] == QUIET_TOTAL
+        assert QUIET_TOTAL not in read(red)["entry"]["log"]

@@ -944,7 +944,7 @@ def readable(output: Any) -> bool:
     checks = output.get("checks") if isinstance(output, Mapping) else None
     if not isinstance(checks, list) or not checks:
         return False
-    if any(failed_tests(output).values()):
+    if any(tests_named(entry) for entry in checks):  # each entry on its own, named or not
         return True
     for entry in checks:
         failure = entry.get("failure") if isinstance(entry, Mapping) else None
@@ -957,16 +957,29 @@ def readable(output: Any) -> bool:
     return True
 
 
-def failed_tests(output: Any) -> dict[str, set[str]]:
-    """The failed tests each failed check's read `output` names, by check (none when unread)."""
+def tests_named(entry: Any) -> set[str]:
+    """The failed tests one entry of a read `output` names (none when its log was not read)."""
+    failure = entry.get("failure") if isinstance(entry, Mapping) else None
+    tests = failure.get("failed_tests") if isinstance(failure, Mapping) else None
+    if not isinstance(tests, list):
+        return set()
+    return {str(t.get("test")) for t in tests if isinstance(t, Mapping) and t.get("test")}
+
+
+def failed_tests(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
+    """The failed tests each failed check's read `output` names, by check (none when unread).
+    An entry whose name was left out is keyed by its `index` into `names` (the failed list the
+    read was made for), else by the index itself, so two such entries never share a key."""
     checks = output.get("checks") if isinstance(output, Mapping) else None
     found: dict[str, set[str]] = {}
     for entry in checks if isinstance(checks, list) else []:
-        failure = entry.get("failure") if isinstance(entry, Mapping) else None
-        tests = failure.get("failed_tests") if isinstance(failure, Mapping) else None
-        if isinstance(tests, list):
-            named = {str(t.get("test")) for t in tests if isinstance(t, Mapping) and t.get("test")}
-            found[str(entry.get("check"))] = named
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("failure"), Mapping):
+            continue
+        at, name = entry.get("index"), entry.get("check")
+        if not isinstance(name, str):
+            whole = isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(names)
+            name = names[at] if whole and isinstance(at, int) else f"#{at}"
+        found[name] = tests_named(entry)
     return found
 
 
@@ -1169,7 +1182,7 @@ class CiAdapter(_Adapter):
         said = read(token, target.repository, base, names, call) if read else None
         if not readable(output) or not readable(said):
             return None  # an unread head is the output-unavailable path's, not this one's
-        ours, theirs = failed_tests(output), failed_tests(said)
+        ours, theirs = failed_tests(output, names), failed_tests(said, names)
         for name in names:
             # The same check's name is no evidence of the same failure: both reads must name
             # the failed tests, and every one the head failed must have failed on the base.
