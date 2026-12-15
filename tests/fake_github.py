@@ -98,6 +98,7 @@ NEEDS = {
     "repos/get-content": ("contents", "read"),
     "actions/list-repo-workflows": ("actions", "read"),
     "actions/list-workflow-runs": ("actions", "read"),
+    "actions/get-workflow-run": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "actions/get-job-for-workflow-run": ("actions", "read"),
     "actions/re-run-job-for-workflow-run": ("actions", "write"),
@@ -1172,6 +1173,15 @@ class FakeGitHub:
                 self._run(repo, run) for run in runs[(page - 1) * size : page * size]
             ],
         }
+
+    def _actions_get_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """The workflow run of an id, as the listing gives it."""
+        found = [run for run in repo.actions if str(run["id"]) == params["run_id"]]
+        if not found:
+            raise Refused(404, "Not Found")
+        return 200, self._run(repo, found[0])
 
     def _actions_download_job_logs_for_workflow_run(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any

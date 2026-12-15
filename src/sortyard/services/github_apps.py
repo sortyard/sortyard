@@ -139,8 +139,8 @@ class Apps(Generic[C]):
     def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
         self.of(repository).rerun_job(token, repository, run_id)
 
-    def attempt(self, token: Token, repository: str, job: int, head: str) -> Attempt:
-        return self.of(repository).attempt(token, repository, job, head)
+    def attempt(self, repository: str, job: int, call: Payload) -> Attempt | None:
+        return self.of(repository).attempt(repository, job, call)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)

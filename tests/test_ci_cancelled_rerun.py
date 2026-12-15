@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -392,7 +392,7 @@ def test_a_head_is_re_run_twice_whichever_checks_were_cancelled() -> None:
 INFRA_ASKED = "infrastructure: re-run requested"
 CI_FILE = ".github/workflows/ci.yml"
 WORKFLOW = b"""name: CI
-on: pull_request
+on: push
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -427,14 +427,16 @@ UPLOAD = b"===== 12 passed in 3.1s =====\nError: Failed to CreateArtifact: Unabl
 def infra_failed(
     workflow: bytes | None = WORKFLOW,
     *,
-    event: str = "pull_request",
+    event: str = "push",
     on_head: bool = True,
     reruns: Reruns | None = None,
-) -> Iterator[tuple[World, CiAdapter, Saved, str, Callable[[], int]]]:
+) -> Iterator[tuple[World, CiAdapter, Saved, str, Callable[..., int]]]:
     """A pull request whose base requires `test`, whose latest run failed at the upload step
     only (`STEPS`). Its workflow run (`event`; on the pull request's head unless not `on_head`)
     read `CI_FILE`, which GitHub serves at the head as `workflow` (None: not there). The last of
-    the five is how another failed attempt of the same run is reported (its new job's id)."""
+    the five is how another failed attempt of the same run is reported (its new job's id). A push
+    run reads the workflow file at the commit it ran on; a pull_request run reads it from a merge
+    with the base that GitHub's replies do not name."""
     with world() as w:
         w.fake.granted["walwarden"]["actions"] = "write"
         w.fake.protect(w.repo, "main", ["test"])
@@ -448,8 +450,8 @@ def infra_failed(
         if workflow is not None:
             w.repo.texts[(head, CI_FILE)] = workflow
 
-        def fails() -> int:
-            w.fake.check(w.repo, head, "test", "failure", log=UPLOAD, steps=STEPS, workflow_run=run)
+        def fails(steps: Sequence[tuple[str, str | None]] = STEPS) -> int:
+            w.fake.check(w.repo, head, "test", "failure", log=UPLOAD, steps=steps, workflow_run=run)
             return run_id(w, head)
 
         fails()
@@ -560,8 +562,101 @@ def test_infra_case_3_evidence_for_the_workflow_revision_not_read_is_red() -> No
         red_as_today(w, ci, saved)
     with infra_failed(event="pull_request_target") as (w, ci, saved, _, _):
         red_as_today(w, ci, saved)
+    # A pull_request run on the head read the workflow file from GitHub's merge of the head with
+    # the base then, which no reply names: the base may have changed a test step's
+    # continue-on-error, so the file at the head is no evidence of what ran.
+    with infra_failed(event="pull_request") as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+
+
+def test_infra_case_3_evidence_unavailable_is_read_once_and_leaves_the_red_look_its_time() -> None:
+    # The job's own workflow run is read directly: no listing of every workflow and its runs.
+    # A read GitHub fails is not tried again (the red look after it keeps its step's time),
+    # and the check is red as today, with its output read.
+    for operation in ("actions/get-workflow-run", "repos/get-content"):
+        with infra_failed() as (w, ci, saved, _, _):
+            w.fake.fail_next(Fault(503), Fault(503), operation=operation)
+            seen = red_as_today(w, ci, saved)
+            assert len(w.fake.seen(operation)) == 1 and w.fake.faulted() == 1, operation
+            assert not w.fake.seen("actions/list-repo-workflows")
+            assert not w.fake.seen("actions/list-workflow-runs")
+            (said,) = seen.detail["output"]["checks"]
+            assert "12 passed" in said["log"]
+    # The job's read fails: the red look reads it again for the check's output.
+    with infra_failed() as (w, ci, saved, _, _):
+        w.fake.fail_next(Fault(503), operation="actions/get-job-for-workflow-run")
+        seen = red_as_today(w, ci, saved)
+        assert not w.fake.seen("actions/get-workflow-run")
+        (said,) = seen.detail["output"]["checks"]
+        assert "12 passed" in said["log"]
+    with infra_failed() as (w, ci, saved, _, _):
+        w.fake.fail_next(DROP, DROP, operation="actions/get-workflow-run")
+        red_as_today(w, ci, saved)
+        assert len(w.fake.seen("actions/get-workflow-run")) == 1
+
+
+# What ran in the job GitHub reported cannot be told from the workflow file: red as today.
+LENIENT_TESTS = b"""      - name: Tests
+        run: pytest -q
+        continue-on-error: true
+"""
+NOT_PROVEN = {
+    # A job keyed test but named otherwise is not the job GitHub reported as test; the one that
+    # may be (its name an expression over its matrix) had a test step that may fail and pass.
+    "another job keyed test": WORKFLOW.replace(
+        b"  test:\n    runs-on", b"  test:\n    name: Lint\n    runs-on"
+    )
+    + b"""  unit:
+    name: ${{ matrix.suite }}
+    strategy:
+      matrix:
+        suite: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+"""
+    + LENIENT_TESTS,
+    # A matrix job whose name GitHub completes with its values may be the one reported.
+    "a matrix job of the name": WORKFLOW
+    + b"""  lint:
+    name: test
+    strategy:
+      matrix:
+        python: ["3.12"]
+    runs-on: ubuntu-latest
+    steps:
+"""
+    + LENIENT_TESTS,
+    # A composite (or any non-infrastructure) action reports its own success only: a test step
+    # inside it with continue-on-error is not seen.
+    "a composite action": WORKFLOW.replace(
+        b"      - name: Tests\n        run: pytest -q\n",
+        b"      - name: Tests\n        uses: ./.github/actions/tests\n",
+    ),
+    "a third-party action": WORKFLOW.replace(
+        b"      - name: Tests\n        run: pytest -q\n",
+        b"      - name: Tests\n        uses: example/pytest-action@v1\n",
+    ),
+}
+
+
+def test_infra_case_2_test_steps_whose_outcome_is_not_established_are_red() -> None:
+    for why, workflow in NOT_PROVEN.items():
+        assert workflow != WORKFLOW, why
+        with infra_failed(workflow) as (w, ci, saved, _, _):
+            red_as_today(w, ci, saved)
+            assert w.fake.seen("repos/get-content"), why
+
+
+def test_infra_case_3_an_infrastructure_step_with_no_failure_reported_is_red() -> None:
+    # The upload step GitHub reports with no conclusion (or another than failure) is no
+    # evidence that it failed: the job's failure is unexplained, and the check is red as today.
+    for conclusion in (None, "cancelled", "neutral", "timed_out"):
+        with infra_failed() as (w, ci, saved, _, fails):
+            upload = "Run actions/upload-artifact@v4"
+            fails([(n, conclusion if n == upload else c) for n, c in STEPS])
+            red_as_today(w, ci, saved)
     # A test step that failed beside the upload: red as today, nothing re-run.
-    with infra_failed() as (w, ci, saved, head, _):
-        steps = [(n, "failure" if n == "Tests" else c) for n, c in STEPS]
-        w.fake.check(w.repo, head, "test", "failure", log=UPLOAD, steps=steps)
+    with infra_failed() as (w, ci, saved, _, fails):
+        fails([(n, "failure" if n == "Tests" else c) for n, c in STEPS])
         red_as_today(w, ci, saved)
