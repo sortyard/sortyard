@@ -46,7 +46,7 @@ FIRST = ["installation", "workspace"]
 # credentials, their settings per stage and item, and run bindings (migration 0029), and each
 # credential slot's write revision and value pointer, and the values written (migration
 # 0032), and why the feeder is not admitting a backlog entry (migration 0035),
-# and the operator drain (migration 0036).
+# and the operator drain (migration 0036), and held eval run requests (migration 0041).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -89,6 +89,7 @@ INFRASTRUCTURE = {
     "run_binding",
     "backlog_admit_refusal",
     "drain",
+    "eval_request",
 }
 
 
@@ -658,3 +659,48 @@ def test_0040_widens_the_registry_check_to_the_environment(
         ):
             with pytest.raises(psycopg.errors.CheckViolation):
                 conn.execute(insert, [Jsonb(refused)])
+
+
+@requires_postgres
+def test_0041_adds_eval_request_after_the_latest(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """sy-eval-runner-v2: 0041 is the migration after the latest before it, and on a database
+    migrated through 0040 it adds sortyard.eval_request, which holds a request only for an
+    eval version that exists."""
+    names = [p.name for p in migration_files()]
+    assert names[-1] == "0041_eval_requests.sql"
+    assert names[-2].startswith("0040_")
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0041":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        (before,) = conn.execute("SELECT to_regclass('sortyard.eval_request')").fetchone()  # type: ignore[misc]
+    assert before is None
+
+    shutil.copy(MIGRATIONS / "0041_eval_requests.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0041_eval_requests" in second.stdout
+
+    evaluation = schema("eval")["examples"][0]
+    insert(empty_db, "eval", models.Eval.from_dict(copy.deepcopy(evaluation)).to_dict())
+    held = (
+        "INSERT INTO sortyard.eval_request (workspace_id, id, eval_id, eval_version, subject_ref)"
+        " VALUES (%s, %s, %s, %s, %s)"
+    )
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(
+            held,
+            [evaluation["workspace_id"], "er-1", evaluation["id"], evaluation["version"], "it-1"],
+        )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):  # no such eval version
+            conn.execute(
+                held, [evaluation["workspace_id"], "er-2", evaluation["id"], "9.9.9", "it-1"]
+            )

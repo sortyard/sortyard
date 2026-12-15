@@ -674,6 +674,9 @@ class Eval(Model):
     criteria: list[str]
     absent_state: AbsentState
     posture: Literal["advisory", "gating"]
+    #: The check the Eval Runner runs for a deterministic eval: the name of a check the runner ships
+    #: (`merged-unattended`). Required when method is deterministic.
+    check: str | None = None
     #: Heavy evals run one at a time per host.
     heavy: bool | None = None
     #: Eval pack (Extension) this eval ships in.
