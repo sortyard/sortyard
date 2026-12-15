@@ -83,7 +83,7 @@ The grant is a row in `item_slot`, written under a lane lock. The ledger records
    base; `agent` runs the agent command with the brief on standard input and its deadline
    ([R6](doctrine.md#r6-real-time)); the `witness` seals the credential-use record just before
    the agent starts ([R2](doctrine.md#r2-use-is-evidence-not-inference)); `push` pushes
-   `sortyard/<item>-a<admission>` (the admission's own branch) from a clean clone and reports one result.
+   `sy/<item>@a<admission>` (the admission's own branch, or the one the item last pushed to) from a clean clone and reports one result.
 3. The pull request is opened by the lane adapter ([`lane/github.py`](../../src/sortyard/lane/github.py) via
    [`ensure_pull`](../../src/sortyard/lane/runtime.py#L166)).
 4. The kernel reads the results, audits the push and the use, collects the log, and only then

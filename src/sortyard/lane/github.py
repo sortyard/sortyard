@@ -36,9 +36,10 @@ nothing and the stay stays open. `observe` is the same look for a poller: it ret
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
 dispatch: nothing is remembered between calls (what must be, the merge adapter saves on the
 stay), and the pull request of an item is found each
-time by its branch name, `sortyard/<item id>-a<admission>` (`branch_of`: the admission's
-sequence number, so no admission pushes to a branch an earlier one's pull request is on;
-`PushAdapter` opens the pull request of a pushed head: sy-branch-reuse-after-merge).
+time by its branch name, `sy/<item id>@a<admission>` (`branch_of`: the admission's sequence
+number, so no admission pushes to a branch an earlier one's pull request is on; an item that
+has pushed keeps the branch its latest push record names; `PushAdapter` opens the pull request
+of a pushed head: sy-branch-reuse-after-merge).
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
 `GitHubError` carries only the status, the method, the path and GitHub's own message.
@@ -84,6 +85,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.item import MERGE_OWNER as MERGE_OWNER  # the owner this module is
 from sortyard.kernel.preflight import ProbeResult
+from sortyard.kernel.store import legacy_branch
 from sortyard.lane.retry import STANDARD, Policy, Retryable, retry
 
 # The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
@@ -780,7 +782,7 @@ class Target:
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
     resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
-    #: The item's branch for this admission (`branch_of(item, admission)`); None: `branch_of(item)`.
+    #: The item's branch (`branch_of(item, admission, pushed)`); None: `branch_of(item)`.
     branch: str | None = None
 
     def branch_of(self, item: str) -> str:
@@ -859,15 +861,20 @@ class MemoryReruns:
 Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
-def branch_of(item: str, admission: int | None = None) -> str:
-    """The branch an item's change is pushed to; its pull request is found by this name. It is
-    named for the item's admission (`admission`, its sequence number: `ItemSpec.admission`), so
-    an item admitted again never pushes to the branch of an earlier admission's pull request,
-    merged or closed (sy-branch-reuse-after-merge).
-    The same admission always gets the same name: nothing is kept for it. The suffix is all
-    digits after the last `-a`, so a name is one (item, admission)'s only. None: no admission
-    known (a test's stand-in), the one name there was before."""
-    return f"sortyard/{item}" if admission is None else f"sortyard/{item}-a{admission}"
+def branch_of(item: str, admission: int | None = None, pushed: str | None = None) -> str:
+    """The branch an item's change is pushed to; its pull request is found by this name.
+
+    `pushed`: the branch the item's own latest push record names (`ItemSpec.pushed`). An item
+    that has pushed keeps that branch, so nothing changes under an active item on an upgrade.
+    Otherwise it is named for the item's admission (`admission`, its sequence number:
+    `ItemSpec.admission`), `sy/<item>@a<admission>`, so an item admitted again never pushes to
+    the branch of an earlier admission's pull request, merged or closed
+    (sy-branch-reuse-after-merge). No item id holds `@` and none of the earlier names starts
+    `sy/`, so no other item's branch, of now or of before, ever has that name. None: no
+    admission known (a test's stand-in), the one name there was before, `sortyard/<item>`."""
+    if pushed:
+        return pushed
+    return legacy_branch(item) if admission is None else f"sy/{item}@a{admission}"
 
 
 #: The detail key of a look that found no pull request for the item's branch (its name).

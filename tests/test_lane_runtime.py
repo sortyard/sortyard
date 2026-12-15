@@ -1170,7 +1170,7 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
             spec = Items(w.connect).spec(WS, "P")
             # The admission's own branch, named for its sequence number (item.position).
             branch = branch_of("P", spec.admission)
-            assert spec.admission is not None and branch == f"sortyard/P-a{spec.admission}"
+            assert spec.admission is not None and branch == f"sy/P@a{spec.admission}"
             w.fake.push(w.repo, branch)
             ensure = functools.partial(ensure_pull, port, spec)
             with ThreadPoolExecutor(6) as pool:
@@ -1190,6 +1190,50 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
                 ensure_pull(port, replace(spec, item="NEVER-PUSHED"))
             assert refused.value.status == 422
             assert len(w.repo.pulls) == 2
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_item_that_has_pushed_keeps_the_branch_its_latest_push_record_names(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An active admission upgraded under a push to the one branch there was, `sortyard/P`
+    (its push record names no branch): its briefs and pull request lookups keep that branch,
+    not its admission's new name. A later push record naming a branch is kept the same way;
+    an item that pushed nothing has its admission's own (sy-branch-reuse-after-merge)."""
+    from sortyard.api import store
+    from sortyard.credential_precedence import WORKER
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            assert w.admit("P", title="A pull request").status == 201
+            items = Items(w.connect)
+            fresh = items.spec(WS, "P")
+            assert fresh.pushed is None
+            assert branch_of("P", fresh.admission, fresh.pushed) == f"sy/P@a{fresh.admission}"
+
+            def pushed(**after: Any) -> None:
+                with w.connect() as conn:
+                    store.record(
+                        conn, WS, dict(WORKER), "item", "P", action="push",
+                        transition="push", before=None, after={"head": "a" * 40, **after},
+                        channel="system",
+                    )  # fmt: skip
+
+            pushed()  # recorded before the upgrade: no branch named, so the one there was
+            spec = items.spec(WS, "P")
+            assert spec.pushed == "sortyard/P"
+            kept = branch_of("P", spec.admission, spec.pushed)
+            assert kept == "sortyard/P"
+            # Its pull request is looked up and opened on that branch, not a new one.
+            head = w.fake.push(w.repo, kept)
+            ensure_pull(CheckOutput(APP_ID, PEM, base_url=w.fake.url), spec)
+            (pull,) = w.repo.pulls
+            assert (pull.branch, pull.head, pull.open) == ("sortyard/P", head, True)
+            mine = f"sy/P@a{spec.admission}"
+            pushed(branch=mine)  # a later push names its branch: the latest is kept
+            assert items.spec(WS, "P").pushed == mine
 
     asyncio.run(scenario())
 
@@ -1491,6 +1535,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         item="ITEM-1",
         title="t",
         admission=None,
+        pushed=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1596,6 +1641,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         item="ITEM-1",
         title="t",
         admission=None,
+        pushed=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1790,6 +1836,7 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
         item="ITEM-1",
         title="t",
         admission=7,
+        pushed=None,
     )
     items = MagicMock()
     items.spec = lambda t, i: spec
@@ -1819,10 +1866,10 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
         def look(stay: Any) -> Any:
             return owner(stay)
 
-        head = w.fake.push(w.repo, "sortyard/ITEM-1-a7")
+        head = w.fake.push(w.repo, "sy/ITEM-1@a7")
         replies.append({"outcome": "built", "detail": {}})
         assert look(building)["outcome"] == "built"
-        pull = w.repo.pull_of("sortyard/ITEM-1-a7")
+        pull = w.repo.pull_of("sy/ITEM-1@a7")
         assert pull.open and pull.head == head  # checks run on the pushed head
 
         pull.open = False  # gone again, and now GitHub refuses to open one
@@ -1830,7 +1877,7 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
         replies.append({"outcome": "built", "detail": {}})
         ended = look(building)
         assert ended["outcome"] == ENDED and ended["detail"]["route"] == "failure"
-        assert "no pull request for branch sortyard/ITEM-1-a7" in ended["detail"]["reason"]
+        assert "no pull request for branch sy/ITEM-1@a7" in ended["detail"]["reason"]
         assert "built" in ended["detail"]["reason"]
 
         replies.append({"outcome": "stuck", "detail": {}})  # nothing pushed: nothing opened

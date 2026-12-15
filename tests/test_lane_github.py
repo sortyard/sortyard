@@ -2173,12 +2173,13 @@ def _target_of(tenant: str, item: str) -> Target:
     return Target(REPO, "main", branch=branch_of(item, ADMISSIONS[item]))
 
 
-def _brief_branch(item: str, admission: int) -> str:
+def _brief_branch(item: str, admission: int, pushed: str | None = None) -> str:
     """The work branch a build's brief names, as the runtime gives it: the worker pushes there."""
     from sortyard.lane.worker import BUILD, FIX, REVIEW, Work, WorkerConfig, brief
 
     AGENTS = {mode: ("agent",) for mode in (BUILD, FIX, REVIEW)}
-    work = Work(LANE, REPO, {"outcome": "x"}, "main", branch=branch_of(item, admission))
+    branch = branch_of(item, admission, pushed)
+    work = Work(LANE, REPO, {"outcome": "x"}, "main", branch=branch)
     asked = {**call("building", item=item), "limit_seconds": 600}
     return str(brief(BUILD, work, asked, WorkerConfig(agents=AGENTS))["branch"])
 
@@ -2197,7 +2198,7 @@ def test_an_item_whose_branch_has_a_merged_pull_request_pushes_to_a_new_branch_a
         default = _earlier_pull(w, BRANCH, merged=True)
         before = _earlier_pull(w, branch_of(ITEM, 3), merged=True)
         branch = branch_of(ITEM, ADMISSIONS[ITEM])
-        assert branch == "sortyard/ITEM-1-a7" and branch not in (default.branch, before.branch)
+        assert branch == "sy/ITEM-1@a7" and branch not in (default.branch, before.branch)
         assert _brief_branch(ITEM, ADMISSIONS[ITEM]) == branch
 
         head = w.fake.push(w.repo, branch)  # what the worker's push leaves
@@ -2252,6 +2253,47 @@ def test_an_item_readmitted_after_withdrawal_does_not_push_to_its_earlier_closed
         assert seen.detail["head"] == head and seen.detail["pull"] == w.repo.pull_of(branch).number
 
 
+def test_an_admissions_branch_is_never_another_items_of_now_or_before() -> None:
+    """ITEM-1's admission 7 and the item ITEM-1-a7 (a valid id) get different refs, whichever
+    naming that item has (the legacy `sortyard/<item>` or an admission's): no `@` is in an
+    item id and no legacy name starts `sy/`. A build of ITEM-1 pushing with a lease on its own
+    ref leaves the other item's branch and its commits where they were."""
+    from sortyard.kernel.admission import ref_safe
+
+    mine = branch_of(ITEM, ADMISSIONS[ITEM])
+    assert mine == "sy/ITEM-1@a7"
+    other = "ITEM-1-a7"
+    assert ref_safe(other)
+    theirs = {branch_of(other), *(branch_of(other, n) for n in range(1, 20))}
+    assert mine not in theirs and not mine.startswith("sortyard/")
+    with world() as w:
+        legacy = w.fake.push(w.repo, branch_of(other))  # the other item's unmerged work
+        head = w.fake.push(w.repo, mine)
+        assert w.repo.refs[f"refs/heads/{branch_of(other)}"] == legacy
+        assert w.repo.refs[f"refs/heads/{mine}"] == head != legacy
+
+
+def test_an_item_that_pushed_before_the_upgrade_keeps_its_branch_for_briefs_and_lookups() -> None:
+    """An active admission whose latest push record names `sortyard/ITEM-1` (the one branch
+    there was before admissions named theirs): its next build is briefed for that branch, the
+    worker's result names it for the push record, and the checking look finds its pull request
+    there; it is not moved to `sy/ITEM-1@a7`, where it would start from the base."""
+    from sortyard.lane.worker import worker_acts
+
+    kept = branch_of(ITEM, ADMISSIONS[ITEM], BRANCH)  # the branch its push record names
+    assert kept == BRANCH
+    assert _brief_branch(ITEM, ADMISSIONS[ITEM], BRANCH) == BRANCH
+    acts = worker_acts(json.dumps({"outcome": "built", "pushed": "b" * 40, "branch": BRANCH}))
+    assert acts is not None and acts["branch"] == BRANCH
+    assert "branch" not in (worker_acts(json.dumps({"outcome": "built", "branch": BRANCH})) or {})
+    with world() as w:
+        pull = w.open(ITEM)  # pushed and its pull request opened before the upgrade
+        ci = CiAdapter(w.port, lambda t, i: Target(REPO, "main", branch=kept))
+        seen = ci.observe(call("checking"))
+        assert seen.detail["head"] == pull.head and seen.detail["pull"] == pull.number
+        assert w.repo.pulls == [pull]  # none opened on a new branch
+
+
 def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> None:
     """CASE 3. A checking stay whose pushed head (on its admission's branch) has no pull request:
     the push adapter opens one (the stay waits for the next look, which sees its checks), or,
@@ -2286,7 +2328,7 @@ def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> 
         reply = look(ci, call("checking", item="ITEM-2")).reply()
         assert reply is not None and reply["outcome"] == ENDED
         assert reply["detail"]["route"] == "failure"
-        assert "no pull request for branch sortyard/ITEM-2-a8" in reply["detail"]["reason"]
+        assert "no pull request for branch sy/ITEM-2@a8" in reply["detail"]["reason"]
         assert len(w.repo.pulls) == 1
 
         # A permanent refusal of the create (403), at a look and at the limit's probe alike.
@@ -2299,15 +2341,15 @@ def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> 
             refusal = look(adapter, asked).reply()
             assert refusal is not None and refusal["outcome"] == ENDED, asked
             assert refusal["detail"]["route"] == "failure"
-            assert "no pull request for branch sortyard/ITEM-3-a9" in refusal["detail"]["reason"]
+            assert "no pull request for branch sy/ITEM-3@a9" in refusal["detail"]["reason"]
             assert "403" in refusal["detail"]["reason"]
         # One that may pass waits, and the next look opens it.
         w.fake.fail_next(*[Fault(502)] * 8, operation="pulls/create")
         waits = look(ci, call("checking", item=third))
-        assert waits.outcome is None and waits.detail[NO_PULL] == "sortyard/ITEM-3-a9"
+        assert waits.outcome is None and waits.detail[NO_PULL] == "sy/ITEM-3@a9"
         w.fake._faults.clear()
         look(ci, call("checking", item=third))
-        assert w.repo.pull_of("sortyard/ITEM-3-a9").open
+        assert w.repo.pull_of("sy/ITEM-3@a9").open
 
 
 def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay_at_once() -> None:
@@ -2363,6 +2405,6 @@ def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay
 
         asyncio.run(scenario())
         (ended,) = [e for e in events if e.get("ended")]
-        assert "no pull request for branch sortyard/ITEM-1-a7" in ended["ended"]
+        assert "no pull request for branch sy/ITEM-1@a7" in ended["ended"]
         assert ended["cause"] == "owner-failed" and ended.get("outcome") != "@ended"
         assert not w.repo.pulls

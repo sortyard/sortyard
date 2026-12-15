@@ -246,8 +246,10 @@ class World:
         for pull in self.repo.pulls:
             # GitHub starts no pull_request workflow for a pull request in conflict with its base.
             if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
-                # The item's id: the branch's name less `sortyard/` and its `-a<admission>`.
-                item = re.sub(r"-a[0-9]+$", "", pull.branch.removeprefix("sortyard/"))
+                # The item's id: the branch's name less `sy/` and its `@a<admission>` (or a
+                # legacy `sortyard/<item>`).
+                item = re.sub(r"@a[0-9]+$", "", pull.branch.removeprefix("sy/"))
+                item = item.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 

@@ -17,7 +17,8 @@ Three things happen here that no single adapter owns:
   create, keeps that to one pull request however often it runs. One found closed unmerged in
   checking or merging is opened again in that pass, once; closed again or refused, a finding.
   The branch is the item's for its admission (`branch_of(item, admission)`), never one an
-  earlier admission's pull request (merged, closed or open) is on; and a checking or merging
+  earlier admission's pull request (merged, closed or open) is on, or, once the item has
+  pushed, the one its latest push record names (`ItemSpec.pushed`); and a checking or merging
   look that finds no pull request for it opens one, or ends the stay naming the missing one.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
@@ -184,7 +185,7 @@ def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
     that is open or merged."""
     PushAdapter(port).ensure(
         spec.repository,
-        branch_of(spec.item, spec.admission),
+        branch_of(spec.item, spec.admission, spec.pushed),
         base=spec.base,
         title=spec.title,
         body=pull_body(spec),
@@ -306,7 +307,8 @@ def build(
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         found = None if filed is None else filed(tenant, item)
-        branch = branch_of(item, spec.admission)  # the admission's own
+        # The branch its latest push record names, else its admission's own.
+        branch = branch_of(item, spec.admission, spec.pushed)
         return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch)
 
     def target(tenant: str, item: str) -> Target:
@@ -314,7 +316,7 @@ def build(
         lane = lane_of(tenant, item, spec)
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
-        branch = branch_of(item, spec.admission)
+        branch = branch_of(item, spec.admission, spec.pushed)
         return Target(
             spec.repository, spec.base, declared.workflow_files, declared.checks, resolver, branch
         )
@@ -461,7 +463,7 @@ def build(
         except GitHubError as error:
             if not refused(error):
                 raise  # may pass: the next look reads the ended Job again
-            missing = missing_pull(branch_of(spec.item, spec.admission), error).detail
+            missing = missing_pull(branch_of(spec.item, spec.admission, spec.pushed), error).detail
             said = f"{missing['reason']} (the Job reported {reply['outcome']})"
             return {"outcome": ENDED, "detail": {**missing, "reason": said[:500]}}
         return reply
@@ -692,7 +694,7 @@ def build(
             return ledger.record(transition)
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
-        branch = branch_of(item, spec.admission)
+        branch = branch_of(item, spec.admission, spec.pushed)
         try:
             token = github.token(spec.repository, {"pull_requests": "read"})
             found = github.find_pull(token, spec.repository, branch)

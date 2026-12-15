@@ -213,6 +213,10 @@ class ItemSpec:
     #: Its admission's sequence number (item.position, given once when it is admitted and
     #: never reused): its branch is named for it (`github.branch_of`). None: not known.
     admission: int | None = None
+    #: The branch its own latest push record names (`PUSHED_BRANCH`), which it keeps; the one
+    #: branch there was (`legacy_branch`) for a record from before records named one.
+    #: None: it has pushed nothing, and its branch is its admission's (`github.branch_of`).
+    pushed: str | None = None
 
 
 class Hold:
@@ -311,6 +315,24 @@ class StoredReruns:
                 )
 
 
+# The branch the item's own latest push record (the audit entry `record_worker_acts` writes of
+# its Job's push) names, since the item was admitted: '' for a record that names none (pushed
+# before records named the branch, to the one there was), NULL for an item that pushed nothing.
+PUSHED_BRANCH = (
+    "(SELECT COALESCE(a.doc -> 'after' ->> 'branch', '') FROM sortyard.audit_log AS a"
+    " WHERE a.workspace_id = i.workspace_id AND a.action = 'push'"
+    "   AND a.doc -> 'object' ->> 'kind' = 'item' AND a.doc -> 'object' ->> 'id' = i.id"
+    "   AND a.recorded_at >= i.created_at"
+    " ORDER BY a.recorded_at DESC LIMIT 1)"
+)
+
+
+def legacy_branch(item: str) -> str:
+    """The one branch an item had before its branch was named for its admission: the name
+    `github.branch_of` gives with no admission known, and that of a push record naming none."""
+    return f"sortyard/{item}"
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -320,7 +342,7 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}, i.position"
+                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH}"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -330,8 +352,19 @@ class Items:
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
         scope = scopes.of(row[6], row[2])
+        pushed = None if row[8] is None else row[8] or legacy_branch(item)
         return ItemSpec(
-            tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope, row[7]
+            tenant,
+            item,
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            tuple(row[4]),
+            row[5],
+            scope,
+            row[7],
+            pushed,
         )
 
     def open_stays(self) -> list[dict[str, Any]]:
