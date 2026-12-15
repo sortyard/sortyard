@@ -60,7 +60,7 @@ import psycopg
 import psycopg.conninfo
 
 from sortyard import __version__, principals, secrets
-from sortyard.api import auth, bootstrap, handlers, routing, signin
+from sortyard.api import auth, bootstrap, handlers, notify_outbox, routing, signin
 from sortyard.api.store import ApiError
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.auth import AuthConfigError
@@ -489,6 +489,45 @@ class Handler(BaseHTTPRequestHandler):
         log.info("%s %s", self.address_string(), line)
 
 
+#: Seconds between two runs of the outbox's terminal drain (SY-DEC-042 (5).6).
+NOTIFY_OUTBOX_DRAIN_SECONDS = 60.0
+
+
+def drain_ended_outbox(connect: Connect) -> int | None:
+    """One run of the notification outbox's terminal drain (`notify_outbox.drain_ended`): the
+    count drained, logged; None when the database does not answer (logged, left to the next)."""
+    try:
+        with connect() as conn:
+            drained = notify_outbox.drain_ended(conn)
+    except psycopg.Error as error:
+        log.warning("notify outbox: terminal drain failed: %s", error)
+        return None
+    log.info("notify outbox: drained %d ended row(s)", drained)
+    return drained
+
+
+def start_outbox_drain(
+    connect: Connect,
+    env: Mapping[str, str] = os.environ,
+    stop: threading.Event | None = None,
+) -> threading.Thread:
+    """Run the outbox's terminal drain once now, then every SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS
+    (default 60) on a daemon thread until `stop` is set."""
+    seconds = float(env.get("SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS") or NOTIFY_OUTBOX_DRAIN_SECONDS)
+    if seconds <= 0:
+        raise ValueError("SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS is a positive number of seconds")
+    stopped = stop if stop is not None else threading.Event()
+    drain_ended_outbox(connect)
+
+    def tick() -> None:
+        while not stopped.wait(seconds):
+            drain_ended_outbox(connect)
+
+    thread = threading.Thread(target=tick, name="notify-outbox-drain", daemon=True)
+    thread.start()
+    return thread
+
+
 def sync_credentials(server: Server) -> bool:
     """Register the credential workspace's shared credentials the store holds in the resolver's
     registry (`credential_precedence.sync_shared`): those stored before it, or by a sign-in
@@ -749,6 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     server = make_server(Config.from_env(), claude=claude_channel(), sign_in=sign_in)
     sync_credentials(server)
+    start_outbox_drain(server.connect)
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)
