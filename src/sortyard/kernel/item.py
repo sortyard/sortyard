@@ -346,6 +346,7 @@ UNANSWERED_AFTER_FIX = "unanswered-after-fix"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
 MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
+REVIEWER_OWNER = "reviewer"  # the owner of a state a review Job runs in
 # The merge gate (sy-refusal-after-findings-waive; R9): a merge stay is entered only with a
 # candidate head that a completed change review of this item approved, exactly; the stay's
 # detail names it (`APPROVED`), the merge adapter's sole merge authorization. A head no review
@@ -764,8 +765,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     added: list[str] = []
     # The merge gate (R9): the heads a review approved (or a checked admin waiver of a held
     # fix-diff review accepted), and the heads a review gave findings on. Held on any table at
-    # level 9 on with a review state; an older table replays as it ran.
-    gated = table.version > 8 and bool(rules.review) and bool(deciders)
+    # level 9 on with a decision state; an older table replays as it ran.
+    gated = table.version > 8 and bool(deciders)
     approved_heads: set[str] = set()
     judged_heads: set[str] = set()
 
@@ -1206,12 +1207,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1], blocks)
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
-                verdict_head = outcome[1].get("head")
-                if isinstance(verdict_head, str) and HEAD.fullmatch(verdict_head):
-                    if outcome[0] == "approved":
-                        approved_heads.add(verdict_head)
-                    else:
-                        judged_heads.add(verdict_head)
+            verdict_head = outcome[1].get("head")
+            if (
+                outcome[0] in VERDICTS
+                and (state.name in rules.review or state.owner == REVIEWER_OWNER)
+                and isinstance(verdict_head, str)
+                and HEAD.fullmatch(verdict_head)
+            ):  # the merge gate's record of verdicts by head (R9)
+                (approved_heads if outcome[0] == "approved" else judged_heads).add(verdict_head)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
