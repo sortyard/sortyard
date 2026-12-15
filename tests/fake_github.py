@@ -100,6 +100,7 @@ NEEDS = {
     "actions/list-workflow-runs": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "actions/get-job-for-workflow-run": ("actions", "read"),
+    "actions/re-run-job-for-workflow-run": ("actions", "write"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
 # refuses to open a pull request for a token that cannot read the repository's contents, with
@@ -304,6 +305,10 @@ class FakeRepo:
     workflows: list[dict[str, Any]] = field(default_factory=list)
     files: set[str] = field(default_factory=set)
     actions: list[dict[str, Any]] = field(default_factory=list)
+    # The job ids GitHub was asked to re-run and took, in order, and the re-runs taken whose new
+    # run has not been listed yet (`FakeGitHub.slow_reruns`): (commit, name).
+    reruns: list[int] = field(default_factory=list)
+    rerunning: list[tuple[str, str]] = field(default_factory=list)
 
     def pull_of(self, branch: str) -> FakePull:
         return [pull for pull in self.pulls if pull.branch == branch][-1]
@@ -363,6 +368,9 @@ class FakeGitHub:
         self.mutate: Callable[[str, Any], Any] | None = None
         # update-branch answers 202 and the head moves only when the test calls `land`.
         self.slow_updates = False
+        # A job re-run answers 201 and its new (queued) run is listed only when the test calls
+        # `rerun_listed`; until then the check-runs list still shows the run re-run.
+        self.slow_reruns = False
         # The next reply says it is longer than it is, and the connection closes.
         self.truncate = False
         self.short_logs = False  # a download that ends before its Content-Length
@@ -506,6 +514,12 @@ class FakeGitHub:
         }
         runs = [each for each in repo.runs.get(sha, []) if again or each["name"] != name]
         repo.runs[sha] = [run, *runs] if listed_first else [*runs, run]
+
+    def rerun_listed(self, repo: FakeRepo) -> None:
+        """The re-runs taken under `slow_reruns` are listed: each a queued run of its check."""
+        for sha, name in repo.rerunning:
+            self.check(repo, sha, name, None, queued=True)
+        repo.rerunning.clear()
 
     def workflow(
         self,
@@ -1166,6 +1180,30 @@ class FakeGitHub:
             **{"runner_id": None, "runner_name": None},
             **{"runner_group_id": None, "runner_group_name": None},
         }
+
+    def _actions_re_run_job_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """A job (a check run's id) re-run: a new run of its check, queued, takes its place in
+        the list (at once, or at `rerun_listed` under `slow_reruns`). A job not yet completed
+        is refused, as GitHub refuses it (403)."""
+        found = [
+            (sha, run)
+            for sha, runs in repo.runs.items()
+            for run in runs
+            if str(run["id"]) == params["job_id"]
+        ]
+        if not found:
+            raise Refused(404, "Not Found")
+        sha, run = found[0]
+        if run["status"] != "completed":
+            raise Refused(403, "This job is already running and cannot be re-run")
+        repo.reruns.append(run["id"])
+        if self.slow_reruns:
+            repo.rerunning.append((sha, run["name"]))
+        else:
+            self.check(repo, sha, run["name"], None, queued=True)
+        return 201, {}
 
     def _git_list_matching_refs(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any

@@ -7254,6 +7254,53 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun": {
+   "post": {
+    "operationId": "actions/re-run-job-for-workflow-run",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "job_id",
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": {
+     "nullable": true,
+     "properties": {
+      "enable_debug_logging": {
+       "default": false,
+       "type": "boolean"
+      }
+     },
+     "type": "object"
+    },
+    "requestBodyRequired": false,
+    "responses": {
+     "201": {
+      "$ref": "#/components/schemas/empty-object"
+     },
+     "403": {
+      "$ref": "#/components/schemas/basic-error"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/actions/workflows": {
    "get": {
     "operationId": "actions/list-repo-workflows",
