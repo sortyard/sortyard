@@ -93,9 +93,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `updateAlert` | PATCH | `/v1/workspaces/{workspace_id}/alerts/{alert_id}` | design | `update_alert` | ✓ | ✓ |  |  |  |  |  | ✓ |  |
 | `acknowledgeAlert` | POST | `/v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `resolveAlert` | POST | `/v1/workspaces/{workspace_id}/alerts/{alert_id}/resolve` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `listEvalRuns` | GET | `/v1/workspaces/{workspace_id}/eval-runs` | design | `list_eval_runs` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `getEvalRun` | GET | `/v1/workspaces/{workspace_id}/eval-runs/{eval_run_id}` | design | `get_eval_run` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `createEvalRun` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/runs` | design | `run_eval` | ✓ | ✓ |  |  | ✓ |  |  |  |  |
+| `listEvalRuns` | GET | `/v1/workspaces/{workspace_id}/eval-runs` | implemented | `list_eval_runs` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `getEvalRun` | GET | `/v1/workspaces/{workspace_id}/eval-runs/{eval_run_id}` | implemented | `get_eval_run` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `createEvalRun` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/runs` | implemented | `run_eval` | ✓ | ✓ |  |  | ✓ |  |  |  |  |
 | `listThroughputWindows` | GET | `/v1/workspaces/{workspace_id}/throughput-windows` | design | `list_throughput_windows` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `getThroughputWindow` | GET | `/v1/workspaces/{workspace_id}/throughput-windows/{throughput_window_id}` | design | `get_throughput_window` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listEvents` | GET | `/v1/workspaces/{workspace_id}/events` | design | `list_events` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
@@ -161,12 +161,12 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getExtensionVersion` | GET | `/v1/workspaces/{workspace_id}/extensions/{extension_id}/versions/{version}` | design | `get_extension_version` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `enableExtension` | POST | `/v1/workspaces/{workspace_id}/extensions/{extension_id}/enable` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `disableExtension` | POST | `/v1/workspaces/{workspace_id}/extensions/{extension_id}/disable` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `listEvals` | GET | `/v1/workspaces/{workspace_id}/evals` | design | `list_evals` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `createEval` | POST | `/v1/workspaces/{workspace_id}/evals` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `getEval` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}` | design | `get_eval` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `listEvalVersions` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions` | design | `list_eval_versions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `proposeEvalVersion` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `getEvalVersion` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions/{version}` | design | `get_eval_version` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `listEvals` | GET | `/v1/workspaces/{workspace_id}/evals` | implemented | `list_evals` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `createEval` | POST | `/v1/workspaces/{workspace_id}/evals` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `getEval` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}` | implemented | `get_eval` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `listEvalVersions` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions` | implemented | `list_eval_versions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
+| `proposeEvalVersion` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `getEvalVersion` | GET | `/v1/workspaces/{workspace_id}/evals/{eval_id}/versions/{version}` | implemented | `get_eval_version` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listScorecardBatteries` | GET | `/v1/workspaces/{workspace_id}/scorecard-batteries` | design | `list_scorecard_batteries` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `createScorecardBattery` | POST | `/v1/workspaces/{workspace_id}/scorecard-batteries` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getScorecardBattery` | GET | `/v1/workspaces/{workspace_id}/scorecard-batteries/{scorecard_battery_id}` | design | `get_scorecard_battery` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
