@@ -66,6 +66,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
+from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,
     HEAD,
@@ -1250,10 +1251,20 @@ class MergeAdapter(_Adapter):
             reviewed = self._reviewed_of(str(call["tenant"]), str(call["item"]))
         else:
             reviewed = stay.get("head")
+        # The head the item's workflow recorded for this stay as approved (R9; APPROVED in
+        # sortyard.kernel.item): its sole merge authorization. The live head must be it exactly,
+        # a base update's merge included; anything else goes to a review first.
+        authorized = stay.get(APPROVED_HEAD)
+        bound = isinstance(authorized, str) and bool(HEAD.fullmatch(authorized))
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if not self._reviewed(token, repository, pull, reviewed, signed=checked):
+        if bound and pull.head != authorized:
+            if not checked:  # a table whose merging takes no `unreviewed`: back to its checks
+                return Observation("moved", seen)
+            since = {"since": reviewed} if isinstance(reviewed, str) else {}
+            return Observation(UNREVIEWED, {**seen, **since})
+        if not bound and not self._reviewed(token, repository, pull, reviewed, signed=checked):
             if checked:
                 since = {"since": reviewed} if isinstance(reviewed, str) else {}
                 return Observation(UNREVIEWED, {**seen, **since})
