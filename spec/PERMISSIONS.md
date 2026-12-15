@@ -239,6 +239,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getDefaultDefinition` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/default` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `listDefinitionVersions` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `getDefinitionVersion` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `getDefinitionVersionOutcomes` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}/outcomes` | implemented | `get_definition_version_outcomes` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `adoptDefinitionVersion` | POST | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `checkDefinition` | POST | `/v1/workspaces/{workspace_id}/definitions/{kind}/check` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |

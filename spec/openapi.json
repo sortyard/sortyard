@@ -22585,7 +22585,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given; `follow` is accepted for `state-table`, `decision-policy` and `layer-stack` only (a project or workspace that adopted a layer stack returns to the image's stack, src/sortyard/layer_stack.toml, by adopting `follow: \"default\"`), and a `flake-signatures` version is always `text` (a request to follow the default is refused with 422, `definition`). An environment (`environment`) is likewise adopted by its TOML `text` alone; its scope resolves to the image's environment by adopting nothing. For `state-table`, `decision-policy`, `layer-stack` and `environment`, new items of the scope are admitted under it (a lane's check-limit still applies on top) and items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). `flake-signatures` is never pinned at admission: a version applies from its adoption to every item of the scope, those admitted before it included. A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text (or follow), adopter, reason and evidence as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given; `follow` is accepted for `state-table`, `decision-policy` and `layer-stack` only (a project or workspace that adopted a layer stack returns to the image's stack, src/sortyard/layer_stack.toml, by adopting `follow: \"default\"`), and a `flake-signatures` version is always `text` (a request to follow the default is refused with 422, `definition`). An environment (`environment`) is likewise adopted by its TOML `text` alone; its scope resolves to the image's environment by adopting nothing. For `state-table`, `decision-policy`, `layer-stack` and `environment`, new items of the scope are admitted under it (a lane's check-limit still applies on top) and items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). `flake-signatures` is never pinned at admission: a version applies from its adoption to every item of the scope, those admitted before it included. A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2). `evidence` (optional) names the eval runs that justify the version (sy-tuning-promotion-v2): from 1 to 32 distinct eval run ids, each a run of this workspace whose verdict is `pass` or `fail` (for a project-confined token, a run whose subject is an item of its project, as `getEvalRun` reads it). An unknown run, a run of another workspace, one out of a confined token's project, or one whose verdict is `absent` refuses the adoption with 422 (reason `evidence`, with `errors`), and nothing is written; `evidence: null` is refused the same way (leave it out to adopt without evidence). Changing only the evidence makes a new version. The version's row, its audit entry and its ledger Event name the runs, and the version serves them; an adoption without `evidence` is as before and its version serves none.",
         "security": [
           {
             "operatorSession": [
@@ -22604,7 +22604,7 @@
         ],
         "x-sortyard-idempotency": {
           "replay": "returns-existing",
-          "key": "the scope (kind and project_id), the text or follow, the adopter and the reason, compared with the scope's latest version",
+          "key": "the scope (kind and project_id), the text or follow, the adopter, the reason and the evidence, compared with the scope's latest version",
           "status": "200"
         },
         "requestBody": {
@@ -22626,6 +22626,9 @@
                   },
                   "reason": {
                     "$ref": "workflow.schema.json#/properties/reason"
+                  },
+                  "evidence": {
+                    "$ref": "workflow.schema.json#/properties/evidence"
                   }
                 },
                 "oneOf": [
@@ -22773,6 +22776,137 @@
             "$ref": "#/components/responses/NotFound"
           }
         }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}/outcomes": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy",
+              "flake-signatures",
+              "environment",
+              "layer-stack"
+            ]
+          }
+        },
+        {
+          "name": "version",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,8}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getDefinitionVersionOutcomes",
+        "summary": "Eval outcomes of the items pinned to one version",
+        "tags": [
+          "Admin"
+        ],
+        "description": "For one adopted version and one eval version: among the items whose pin (the definitions their admission recorded, migration 0021) names that version, the count of each verdict (`pass`, `fail`, `absent`) of the latest run of that eval version per item, and the number of those items with no such run (`unrun`); sy-tuning-promotion-v2. Read for two versions, it is the comparison a proposer makes of a candidate with the version it would replace; the registry serves the counts and never compares them or adopts by them. Items pinned to the image's default (no version) are not counted here. `items_project_id` counts one project's items only, so a project's items on the workspace version it inherits can be read beside its own candidate; a project-confined token counts its own project's items only, and naming another project is 403. A version, eval or eval version that does not exist is 404.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "The project whose definition the version is; absent: the workspace's own.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          {
+            "name": "items_project_id",
+            "in": "query",
+            "required": false,
+            "description": "The project whose items are counted; absent: every project's items pinned to the version (a project-confined token: its own project's). With a workspace version, it reads one project's items on the version it inherits, beside that project's own candidate.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          {
+            "name": "eval_id",
+            "in": "query",
+            "required": true,
+            "description": "The eval whose runs are counted.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          {
+            "name": "eval_version",
+            "in": "query",
+            "required": true,
+            "description": "The eval's version whose runs are counted.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionOutcomes"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "x-sortyard-mcp-tool": "get_definition_version_outcomes"
       }
     },
     "/v1/workspaces/{workspace_id}/definitions/{kind}/check": {
@@ -25405,6 +25539,87 @@
                 ]
               }
             }
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The eval runs (ids) its adopter named as the evidence for it (sy-tuning-promotion-v2). Absent on a version adopted without evidence and on a default."
+          }
+        }
+      },
+      "DefinitionOutcomes": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The eval verdicts of the items pinned to one adopted version (getDefinitionVersionOutcomes; sy-tuning-promotion-v2): over the latest run per item of one eval version.",
+        "required": [
+          "kind",
+          "scope",
+          "project_id",
+          "version",
+          "eval",
+          "pass",
+          "fail",
+          "absent",
+          "unrun"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "project",
+              "workspace"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "eval": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "pass": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Items whose latest run passed."
+          },
+          "fail": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Items whose latest run failed."
+          },
+          "absent": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Items whose latest run's verdict is absent."
+          },
+          "unrun": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Items pinned to the version with no run of the eval version."
           }
         }
       },

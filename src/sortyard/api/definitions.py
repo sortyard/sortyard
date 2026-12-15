@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from sortyard import definitions
+from sortyard.api import store
 from sortyard.api.handlers import (
     Reply,
     Request,
@@ -29,7 +30,7 @@ from sortyard.api.handlers import (
     object_body,
     workspace_wide,
 )
-from sortyard.api.store import ApiError, Doc, not_found, unprocessable
+from sortyard.api.store import ApiError, Doc, bad_request, not_found, unprocessable
 
 _TEXT_LIMIT = 256 * 1024
 _VERSION = re.compile(r"[1-9][0-9]{0,8}")
@@ -92,8 +93,8 @@ def list_definition_versions(req: Request) -> Reply:
     return Reply(200, {"items": [version.doc() for version in found]})
 
 
-@handles("getDefinitionVersion")
-def get_definition_version(req: Request) -> Reply:
+def _stored_version(req: Request) -> definitions.Definition:
+    """The stored version the path names, in the scope the `project_id` query names."""
     kind = _kind(req)
     project = _project(req, req.query.get("project_id"))
     raw = req.params["version"]
@@ -101,7 +102,41 @@ def get_definition_version(req: Request) -> Reply:
     found = definitions.version(req.conn, req.workspace_id, kind, number, project)
     if found is None:
         raise not_found("definition version", raw)
-    return Reply(200, found.doc())
+    return found
+
+
+@handles("getDefinitionVersion")
+def get_definition_version(req: Request) -> Reply:
+    return Reply(200, _stored_version(req).doc())
+
+
+@handles("getDefinitionVersionOutcomes")
+def get_definition_version_outcomes(req: Request) -> Reply:
+    """The verdicts of one eval version over the items pinned to a stored version: each item's
+    latest run counted pass, fail or absent, and the items with no run (sy-tuning-promotion-v2).
+    What a proposer reads to compare a candidate with the version it would replace; nothing
+    here compares or adopts. `items_project_id` counts one project's items only, so a reader can
+    read a project's inherited workspace version beside that project's own candidate; a
+    project-confined reader counts its own project's items only."""
+    adopted = _stored_version(req)
+    items = req.query.get("items_project_id")
+    if items is not None:
+        items = _project(req, items)
+    items = items if items is not None else req.principal.project_id
+    eval_id, eval_version = req.query.get("eval_id"), req.query.get("eval_version")
+    for name, value in (("eval_id", eval_id), ("eval_version", eval_version)):
+        if not isinstance(value, str) or not value:
+            raise bad_request(f"{name} is required: the eval version whose runs are counted")
+    assert isinstance(eval_id, str) and isinstance(eval_version, str)
+    if store.get_definition(req.conn, "eval", req.workspace_id, eval_id) is None:
+        raise not_found("eval", eval_id)
+    if store.get_definition(req.conn, "eval", req.workspace_id, eval_id, eval_version) is None:
+        raise not_found("eval version", f"{eval_id}@{eval_version}")
+    counts = definitions.outcomes(req.conn, req.workspace_id, adopted, eval_id, eval_version, items)
+    return Reply(
+        200,
+        {**adopted.ref(), "eval": {"id": eval_id, "version": eval_version}, **counts},
+    )
 
 
 @handles("checkDefinition")
@@ -125,7 +160,7 @@ def adopt_definition_version(req: Request) -> Reply:
         )
     kind = _kind(req)
     body = object_body(req)
-    closed(body, {"text", "follow", "project_id", "reason"}, ())
+    closed(body, {"text", "follow", "project_id", "reason", "evidence"}, ())
     follow = body.get("follow")
     if ("text" in body) == ("follow" in body):
         raise unprocessable(
@@ -142,6 +177,11 @@ def adopt_definition_version(req: Request) -> Reply:
     reason = body.get("reason")
     if reason is not None and (not isinstance(reason, str) or not reason.strip()):
         raise unprocessable("reason must be a non-empty string")
+    if "evidence" in body and body["evidence"] is None:  # present, it is a list (the schema's)
+        errors = ["evidence is a list of eval run ids; leave it out to adopt without evidence"]
+        raise ApiError(
+            422, "Unprocessable Content", errors[0], definitions.EVIDENCE, {"errors": errors}
+        )
     try:
         adopted, made = definitions.adopt(
             req.conn,
@@ -152,6 +192,8 @@ def adopt_definition_version(req: Request) -> Reply:
             project=project,
             reason=reason,
             follow=follow,
+            evidence=body.get("evidence"),
+            reader=req.principal.project_id,
         )
     except definitions.Refused as refused:
         raise ApiError(

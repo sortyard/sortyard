@@ -34,7 +34,7 @@ import os
 import pathlib
 import re
 import tomllib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -167,6 +167,11 @@ class Refused(ValueError):
 #: The reason code of an adoption refused because a person-owned state would have a question
 #: cause nobody on the ask route can answer out of it (plan item D2, P4).
 NOBODY_TO_ANSWER = "nobody-to-answer"
+#: An adoption's evidence refused (sy-tuning-promotion-v2): a run that is not an eval run of the
+#: workspace with a verdict of pass or fail.
+EVIDENCE = "evidence"
+#: The most eval runs one adoption names as its evidence.
+EVIDENCE_RUNS = 32
 #: Where a decision answer goes that may lead back to the state asked from: never counted.
 _RETURNING = ("@origin", "@asked")
 #: Where an answer goes that resolves to fixing or building: counted.
@@ -239,6 +244,8 @@ class Definition:
     follow: str | None = None
     #: On a resolved default: the stored version whose scope chose to follow it, if one did.
     via: Definition | None = None
+    #: The eval runs (ids) its adopter named as the evidence for it; None when none was named.
+    evidence: tuple[str, ...] | None = None
 
     def ref(self) -> Doc:
         """Which definition this is: kind, scope, project and version."""
@@ -270,6 +277,8 @@ class Definition:
             # An environment's checked record (its loader's, credential-free, R1) is served with
             # its text: what its jobs run in, as the registry holds it.
             **({"record": dict(self.record)} if self.kind == ENVIRONMENT else {}),
+            # The eval runs it was adopted with (sy-tuning-promotion-v2); absent when none.
+            **({"evidence": list(self.evidence)} if self.evidence is not None else {}),
         }
 
 
@@ -934,6 +943,7 @@ def _definition(row: Mapping[str, Any]) -> Definition:
         row["recorded_at"],
         doc.get("reason"),
         doc.get("follow"),
+        evidence=tuple(doc["evidence"]) if doc.get("evidence") is not None else None,
     )
 
 
@@ -990,12 +1000,21 @@ def adopt(
     project: str | None = None,
     reason: str | None = None,
     follow: str | None = None,
+    evidence: Sequence[str] | None = None,
+    reader: str | None = None,
 ) -> tuple[Definition, bool]:
     """Adopt `text` as the next version of `kind` in a scope, or, with `follow="default"` and
     no text, a version that says the scope follows the image's default. Returns the version and
     whether it was made: the same text (or follow), adopter and reason as the scope's latest
     version make none and return that one, so a repeated request adopts once; any other
     adoption is a version of its own. Refused (and nothing written) when the text breaks a rule.
+
+    `evidence`, when given, names the eval runs that justify the version: each an eval run of
+    `workspace` whose verdict is pass or fail, else the adoption is refused (`evidence`). The
+    row, the audit entry and the Event name them; the same request again names the same runs.
+    `reader`, for a project-confined adopter, is its project: a run whose subject is no item of
+    that project is out of its reach (as getEvalRun answers it) and is refused as unknown, so
+    the refusal tells it nothing of another project's runs.
 
     The row, the audit entry and the ledger Event are written together or not at all.
     The caller has checked that `project`, when given, is a project of `workspace`."""
@@ -1021,12 +1040,62 @@ def adopt(
             raise Refused(errors)
         assert checked is not None
         record = checked
+    runs = _evidence_shape(evidence)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
+    args = (conn, workspace, kind, text, record, actor, project, reason, follow, runs, reader)
     if not conn.autocommit:
-        return _checked_adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+        return _checked_adopt(*args)
     with conn.transaction():
-        return _checked_adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+        return _checked_adopt(*args)
+
+
+def _evidence_shape(evidence: Sequence[str] | None) -> tuple[str, ...] | None:
+    """The evidence as the row keeps it, or refused (`evidence`) when it is not a list of
+    distinct run ids, from one to EVIDENCE_RUNS of them."""
+    if evidence is None:
+        return None
+    if isinstance(evidence, str) or not isinstance(evidence, Sequence):
+        raise Refused(["evidence is a list of eval run ids"], EVIDENCE)
+    if not evidence or len(evidence) > EVIDENCE_RUNS:
+        raise Refused([f"evidence names from 1 to {EVIDENCE_RUNS} eval runs"], EVIDENCE)
+    if not all(isinstance(run, str) and store.is_id(run) for run in evidence):
+        raise Refused(["evidence holds eval run ids"], EVIDENCE)
+    if len(set(evidence)) != len(evidence):
+        raise Refused(["evidence names each eval run once"], EVIDENCE)
+    return tuple(evidence)
+
+
+#: The eval runs of a workspace among some ids, with their verdicts; for a project-confined
+#: reader, only those whose subject is an item of its project (the eval runs' project scope,
+#: as listEvalRuns and getEvalRun apply it).
+_EVIDENCE_RUNS = """
+SELECT r.id, r.verdict FROM sortyard.eval_run AS r
+WHERE r.workspace_id = %(workspace)s AND r.id = ANY(%(runs)s)
+  AND (%(reader)s::text IS NULL OR r.subject_ref IN (
+      SELECT i.id FROM sortyard.item AS i
+      WHERE i.workspace_id = %(workspace)s AND i.project_id = %(reader)s::text))
+"""
+
+
+def _evidence_errors(
+    conn: Conn, workspace: str, runs: tuple[str, ...], reader: str | None = None
+) -> list[str]:
+    """Every run of `runs` that is not an eval run of `workspace` (within `reader`'s project,
+    when it is confined to one) with a verdict of pass or fail: an unknown run, another
+    workspace's and one out of the reader's project alike are unknown here."""
+    found = dict(
+        conn.execute(
+            _EVIDENCE_RUNS, {"workspace": workspace, "runs": list(runs), "reader": reader}
+        ).fetchall()
+    )
+    errors = []
+    for run in runs:
+        if run not in found:
+            errors.append(f"evidence: {run!r} is not an eval run this adopter may read")
+        elif found[run] not in ("pass", "fail"):
+            errors.append(f"evidence: eval run {run!r} has no verdict of pass or fail")
+    return errors
 
 
 def _checked_adopt(
@@ -1039,18 +1108,22 @@ def _checked_adopt(
     project: str | None,
     reason: str | None,
     follow: str | None,
+    evidence: tuple[str, ...] | None = None,
+    reader: str | None = None,
 ) -> tuple[Definition, bool]:
     """`_adopt`, a table or policy (of any scope of the workspace) under one workspace lock
     taken before it is checked against the definitions it pairs with: two adoptions that pass
     alone but not together (a table and a policy, a workspace's and a project's) cannot both
     be checked against what the other replaces; the second waits, then sees the first."""
+    if evidence is not None and (errors := _evidence_errors(conn, workspace, evidence, reader)):
+        raise Refused(errors, EVIDENCE)
     if kind in PAIRED:
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions-paired:{workspace}",)
         )
         if follow is None:
             _someone_to_ask(conn, workspace, kind, record, project)
-    return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow)
+    return _adopt(conn, workspace, kind, text, record, actor, project, reason, follow, evidence)
 
 
 def _someone_to_ask(
@@ -1100,6 +1173,7 @@ def _adopt(
     project: str | None,
     reason: str | None,
     follow: str | None = None,
+    evidence: tuple[str, ...] | None = None,
 ) -> tuple[Definition, bool]:
     ident = definition_id(kind, workspace, project)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
@@ -1110,6 +1184,7 @@ def _adopt(
         and current.follow == follow
         and current.adopted_by == dict(actor)
         and current.reason == reason
+        and current.evidence == evidence
     ):
         return current, False  # the same request again: one adoption
     number = (current.version or 0) + 1 if current is not None else 1
@@ -1124,6 +1199,7 @@ def _adopt(
         **_stored(kind, text, record, follow),
         "adopted_by": dict(actor),
         **({"reason": reason} if reason else {}),
+        **({"evidence": list(evidence)} if evidence is not None else {}),
     }
     doc["content_hash"] = store.content_hash(doc)
     with conn.cursor(row_factory=dict_row) as cursor:
@@ -1142,7 +1218,13 @@ def _adopt(
         action="create",
         transition="adopt",
         before=None,
-        after=(after := {**adopted.ref(), **({"follow": follow} if follow is not None else {})}),
+        after=(
+            after := {
+                **adopted.ref(),
+                **({"follow": follow} if follow is not None else {}),
+                **({"evidence": list(evidence)} if evidence is not None else {}),
+            }
+        ),
         reason=reason,
         facts=after,
     )
@@ -1158,3 +1240,65 @@ def table_of(definition: Definition) -> states.StateTable:
 def policy_of(definition: Definition) -> policy.Policy:
     assert definition.kind == DECISION_POLICY
     return policy.from_record(definition.record)
+
+
+#: For each item of a workspace whose pin names one stored version of one kind (and, for a
+#: project-confined reader, of its project), the verdict of its latest run of one eval version,
+#: or NULL when it has none: sy-tuning-promotion-v2's outcomes per pinned version. The pin is
+#: the definitions admission wrote on item_spec (migration 0021), the final record of what the
+#: item runs under: sortyard.item_pin is kept before the workflow starts, and an admission that
+#: finds its workflow already started on the image's default records that on item_spec while
+#: the pre-start item_pin row still names the version it never ran under.
+_OUTCOMES = """
+SELECT latest.verdict, count(*)
+FROM sortyard.item AS i
+JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)
+CROSS JOIN LATERAL (SELECT s.definitions -> %(kind)s::text AS ref) AS d
+LEFT JOIN LATERAL (
+    SELECT r.verdict FROM sortyard.eval_run AS r
+    WHERE r.workspace_id = i.workspace_id AND r.subject_ref = i.id
+      AND r.doc -> 'eval' ->> 'id' = %(eval_id)s
+      AND r.doc -> 'eval' ->> 'version' = %(eval_version)s
+    ORDER BY r.recorded_at DESC, r.doc ->> 'ran_at' DESC, r.id DESC
+    LIMIT 1
+) AS latest ON true
+WHERE i.workspace_id = %(workspace)s
+  AND d.ref ->> 'scope' = %(scope)s
+  AND (d.ref ->> 'project_id') IS NOT DISTINCT FROM %(project)s::text
+  AND d.ref ->> 'version' = %(version)s
+  AND (%(items)s::text IS NULL OR i.project_id = %(items)s::text)
+GROUP BY latest.verdict
+"""
+
+
+def outcomes(
+    conn: Conn,
+    workspace: str,
+    adopted: Definition,
+    eval_id: str,
+    eval_version: str,
+    items_project: str | None = None,
+) -> dict[str, int]:
+    """For one stored version, the items pinned to it counted by the verdict of their latest
+    run of eval `eval_id` at `eval_version` (pass, fail, absent), and those with no such run
+    (unrun). `items_project` confines the items to one project's: of a workspace version a
+    project inherits, that project's items only, to read beside its own candidate. The
+    registry serves the counts; it never compares them or adopts by them."""
+    assert adopted.version is not None
+    counts = {"pass": 0, "fail": 0, "absent": 0, "unrun": 0}
+    rows = conn.execute(
+        _OUTCOMES,
+        {
+            "workspace": workspace,
+            "kind": adopted.kind,
+            "scope": adopted.scope,
+            "project": adopted.project_id,
+            "version": str(adopted.version),
+            "eval_id": eval_id,
+            "eval_version": eval_version,
+            "items": items_project,
+        },
+    ).fetchall()
+    for verdict, count in rows:
+        counts["unrun" if verdict is None else str(verdict)] += int(count)
+    return counts

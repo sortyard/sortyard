@@ -1769,6 +1769,10 @@ class Workflow(Model):
     adopted_at: str | None = None
     #: Why it was adopted, as the adopter said.
     reason: str | None = None
+    #: The eval runs (EvalRun ids) its adopter named as the evidence that justifies it (sy-tuning-
+    #: promotion-v2): each a run of the workspace whose verdict is pass or fail, checked when it is
+    #: adopted. Absent on a version adopted without evidence.
+    evidence: list[str] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
