@@ -20,6 +20,7 @@ import json
 import logging
 import pathlib
 import threading
+import traceback
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -433,6 +434,68 @@ def test_concurrent_parts_counted_out_of_order_get_windows_that_follow() -> None
         assert_windows_follow(otlp.points)
         build = [p for p in named(otlp.points, "sortyard.job.count") if p.attributes == job]
         assert build[0].raw["timeUnixNano"] == build[1].raw["startTimeUnixNano"]
+
+
+def test_reversed_attribute_order_is_one_stream_with_windows_that_follow() -> None:
+    """The same attribute pairs in any order are one OTLP stream, so they share one run of
+    windows: with an outbox of two, the two points kept still follow one another."""
+    with collecting() as otlp:
+        meter = telemetry.Meter(
+            "sortyard-kernel", otlp.url + "/v1/metrics", interval=3600, outbox=2
+        )
+        job = {"mode": "build", "outcome": "built", "provider": "claude", "model": "opus"}
+        backwards = dict(reversed(job.items()))
+        assert list(backwards) != list(job)
+        for attributes in (job, backwards, job):
+            meter.add("sortyard.job.count", 1, unit="{job}", attributes=attributes)
+        meter.flush()
+        assert otlp.violations == [] and meter.exported == 2 and meter.dropped == 1
+        assert_windows_follow(otlp.points)
+        kept = [(int(p.raw["startTimeUnixNano"]), int(p.raw["timeUnixNano"])) for p in otlp.points]
+        assert kept[0][1] == kept[1][0]
+
+
+URL_PASSWORD = "s3cret-pw-4318"
+URL_WITH_PASSWORD = f"http://otel-user:{URL_PASSWORD}@ho\uff0fst.example:4318"
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "SORTYARD_OTLP_PROXY",
+    ],
+)
+def test_a_url_that_does_not_parse_never_shows_its_password(
+    variable: str, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A URL setting urllib cannot parse (a fullwidth slash in the host) stops the kernel at
+    start with an error naming the setting, the scheme and the host, never the password: not
+    in what it prints, not in a traceback of the error the settings raise."""
+    from tests.test_kernel_service import environment
+
+    env = {**environment(tmp_path), variable: URL_WITH_PASSWORD}
+    assert kernel.main([], env) == 2
+    printed = capsys.readouterr()
+    assert variable in printed.err and "http://ho?st.example" in printed.err
+    assert URL_PASSWORD not in printed.err + printed.out and "otel-user" not in printed.err
+    with pytest.raises(kernel.SettingsError) as raised:
+        kernel.Settings.from_env(env)
+    shown = "".join(traceback.format_exception(raised.value))
+    assert URL_PASSWORD not in shown and "otel-user" not in shown
+    with pytest.raises(ValueError) as direct:
+        telemetry.proxy_host(telemetry.proxy_of(env))
+        telemetry.Tracer.from_env("sortyard-kernel", env)
+        telemetry.Meter.from_env("sortyard-kernel", env)
+    shown = "".join(traceback.format_exception(direct.value))
+    assert URL_PASSWORD not in shown and direct.value.__suppress_context__
+
+
+def test_an_endpoint_that_does_not_parse_is_logged_without_its_user_information() -> None:
+    assert telemetry._shown(URL_WITH_PASSWORD) == "http://ho?st.example"
+    assert URL_PASSWORD not in telemetry._shown(f"http://u:{URL_PASSWORD}/\uff0f@h")
 
 
 class Redirecting:

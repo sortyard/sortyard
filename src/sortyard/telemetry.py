@@ -42,6 +42,7 @@ import collections
 import json
 import logging
 import math
+import re
 import threading
 import time
 import urllib.parse
@@ -126,7 +127,36 @@ def _shown(endpoint: str) -> str:
         port = f":{parts.port}" if parts.port else ""
         return f"{parts.scheme}://{parts.hostname or ''}{port}"
     except ValueError:
-        return "<endpoint>"
+        return _origin(endpoint)
+
+
+def _origin(url: str) -> str:
+    """A URL that did not parse, as named in an error or a log: its scheme and host only. The
+    user information (all up to the last @ of the authority) and the port are left out, and
+    so is any character not plainly part of a host name."""
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return "<url>"
+    authority = re.split(r"[/?#\\]", rest, maxsplit=1)[0].rpartition("@")[2]
+    host = authority if authority.startswith("[") else authority.partition(":")[0]
+    host = host.partition("]")[0] + "]" if host.startswith("[") else host
+    return f"{_printable(scheme)}://{_printable(host)}"
+
+
+def _printable(text: str) -> str:
+    return "".join(c if c.isascii() and c.isprintable() else "?" for c in text)
+
+
+def _split(url: str, setting: str) -> urllib.parse.SplitResult:
+    """`url` (the value of `setting`) parsed, port included; a URL that does not parse raises
+    a ValueError naming only the setting and the URL's scheme and host: urllib's own error
+    quotes the whole authority, password and all, and it is not chained."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port  # noqa: B018 - parsed here so that a bad port fails here too
+    except ValueError:
+        raise ValueError(f"{setting} is not a URL: {_origin(url)}") from None
+    return parts
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -142,12 +172,14 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 def _signal_url(base: str, path: str) -> str:
     """The base endpoint with a signal's path appended to its path: a query or a fragment the
     base carries stays the URL's query, and the path still names the signal."""
-    parts = urllib.parse.urlsplit(base)
+    parts = _split(base, "OTEL_EXPORTER_OTLP_ENDPOINT")
     return urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/") + path))
 
 
 def _endpoint(env: Mapping[str, str], full: str, path: str) -> str | None:
+    """The signal's URL, or None; ValueError (naming no credential) when it does not parse."""
     if url := env.get(full, "").strip():
+        _split(url, full)
         return url
     if base := env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
         return _signal_url(base, path)
@@ -182,7 +214,7 @@ def proxy_host(proxy: str | None) -> str | None:
     """The host:port of an http:// proxy URL; ValueError for any other."""
     if proxy is None:
         return None
-    parts = urllib.parse.urlsplit(proxy)
+    parts = _split(proxy, "SORTYARD_OTLP_PROXY")
     if parts.scheme != "http" or not parts.hostname or parts.username or parts.password:
         raise ValueError("SORTYARD_OTLP_PROXY is an http://host:port proxy, with no credential")
     return f"{parts.hostname}:{parts.port or 80}"
@@ -445,7 +477,10 @@ class Meter(_Sender):
                 point["asInt"] = str(value)
             else:
                 point["asDouble"] = float(value)
-            stream = (name, json.dumps(kept, sort_keys=True))
+            # One stream is a name and its attribute pairs whatever order they come in: its
+            # key is the pairs sorted by key, so the same pairs share one run of windows.
+            pairs = sorted((kv["key"], json.dumps(kv["value"], sort_keys=True)) for kv in kept)
+            stream = (name, json.dumps(pairs))
             with self._lock:  # the window and the queue together: the outbox keeps their order
                 start = self._ends.get(stream, self._started)
                 end = max(time.time_ns(), start + 1)

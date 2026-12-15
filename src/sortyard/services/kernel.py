@@ -269,8 +269,10 @@ class Settings:
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
         proxy = telemetry.proxy_of(env)
-        try:
+        try:  # each error names no URL's user information (telemetry._split)
             telemetry.proxy_host(proxy)
+            otlp_endpoint = telemetry.endpoint_of(env)
+            otlp_metrics_endpoint = telemetry.metrics_endpoint_of(env)
         except ValueError as error:
             raise SettingsError(str(error)) from None
         return cls(
@@ -296,10 +298,10 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
-            otlp_endpoint=telemetry.endpoint_of(env),
+            otlp_endpoint=otlp_endpoint,
             otlp_headers=telemetry.headers_of(env),
             otlp_proxy=proxy,
-            otlp_metrics_endpoint=telemetry.metrics_endpoint_of(env),
+            otlp_metrics_endpoint=otlp_metrics_endpoint,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
