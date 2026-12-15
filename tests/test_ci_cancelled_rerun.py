@@ -324,7 +324,7 @@ def test_a_retried_stay_after_a_restart_does_not_re_run_a_third_time() -> None:
 
 @contextmanager
 def database() -> Iterator[Callable[[], psycopg.Connection[Any]]]:
-    """A migrated database (with 0041's ledger): how to connect to it."""
+    """A migrated database (with 0042's ledger): how to connect to it."""
     for db in migrated_database():
         yield partial(psycopg.connect, dbname=db.name, autocommit=True)
 
