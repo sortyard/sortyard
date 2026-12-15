@@ -72,6 +72,18 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     assert isinstance(out, dict)
     (said,) = out["checks"]
     assert (said["title"], said["summary"]) == ("T", "S") and said["log"].endswith("one\ntwo")
+    # A cancelled run re-run (a check run's id is its job's), on a token with actions: write;
+    # the new run, queued, is refused a re-run (403).
+    fake.granted["walwarden"]["actions"] = "write"
+    actions = port.token(REPO, {"actions": "write"})
+    (failed,) = port.checks(token, REPO, head)
+    port.rerun_job(actions, REPO, failed.id)
+    (queued,) = port.checks(token, REPO, head)
+    assert queued.status == "queued" and repo.reruns == [failed.id]
+    assert refused(lambda: port.rerun_job(actions, REPO, queued.id)) == 403
+    fake.check(
+        repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n"
+    )
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (
@@ -269,7 +281,15 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
             None,
             {"repositories": ["app"], "permissions": {"actions": "read"}},
         ),
+        (
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            None,
+            {"repositories": ["app"], "permissions": {"actions": "write"}},
+        ),
     ]
+    rerun = sent("actions/re-run-job-for-workflow-run")[0]
+    assert rerun[0] == "POST" and rerun[1].endswith("/rerun") and rerun[2:] == (None, None)
     job = sent("actions/download-job-logs-for-workflow-run")[0]
     assert job[:2] == ("GET", f"/repos/{REPO}/actions/jobs/{job[1].split('/')[-2]}/logs")
     listing = {"head": "walwarden:sortyard/ITEM-1", "state": "all", "per_page": "100"}

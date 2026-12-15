@@ -51,6 +51,7 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -93,6 +94,26 @@ REFUSALS = "refusals"
 REFUSED_LIMIT = 3
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
+# The conclusion of a run stopped before it gave a result (a newer push, a person, a runner
+# lost): not a result of the change, so the CI adapter re-runs it rather than read it as red
+# (owner intent I128 and its addendum; lifts SY-DEC-040's `rerun = 0` for cancelled runs only).
+CANCELLED = "cancelled"
+# The checking stay's detail key showing the cancelled runs re-run on a head ({"head", "count",
+# "said"}, `said` the JSON of {run id: [check, status]}): what the re-run ledger (`Reruns`) holds
+# for the head as the look read it. The ledger, not this detail, decides: a run id is re-run at
+# most once, and a head (all its checks together) at most `RERUNS_PER_HEAD` times.
+RERUNS = "reruns"
+RERUNS_PER_HEAD = 2
+RERUN_ASKED = "cancelled: re-run requested"
+# What a re-run asks of a token, and GitHub's answers that refuse it (never retried).
+RERUN_WRITES: Mapping[str, str] = {"actions": "write"}
+RERUN_REFUSED = frozenset({403, 404, 422})
+# A claim on the re-run ledger: `CLAIMED` (this look asks), `TAKEN` (the run was claimed before,
+# by this look's stay or another), `FULL` (the head has `RERUNS_PER_HEAD` claims), `UNKEPT` (no
+# ledger to keep it in: nothing is asked). A claim's status: `CLAIMED` (asked, no answer read),
+# `ASKED` (GitHub took it) or `REFUSED`.
+CLAIMED, TAKEN, FULL, UNKEPT = "claimed", "taken", "full", "unkept"
+ASKED, REFUSED = "asked", "refused"
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
@@ -215,6 +236,10 @@ class Check:
     def failed(self) -> bool:
         return self.done and self.conclusion not in PASSED
 
+    @property
+    def cancelled(self) -> bool:
+        return self.done and self.conclusion == CANCELLED
+
 
 @dataclass(frozen=True)
 class Ref:
@@ -244,6 +269,10 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
+
+    def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
+        """Re-run the GitHub Actions job a check run is (its id is the job's id), on a token
+        with actions: write."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -635,6 +664,10 @@ class HttpGitHub:
                 return tuple(found)
             query["page"] += 1
 
+    def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
+        # A write: sent once (`_call`), so the same job is never asked to re-run twice here.
+        self._call("POST", f"/repos/{repository}/actions/jobs/{int(run_id)}/rerun", token.value)
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
@@ -720,6 +753,62 @@ Outage = Callable[[], bool | None]
 # one stay at once each count; it answers the count saved, which the next observation reads back
 # in the call's detail, or None when nothing was saved (no store, or the stay was left).
 Count = Callable[[Payload, str, str, str | None], int | None]
+
+
+class Reruns(Protocol):
+    """The re-run ledger: the cancelled runs the CI adapter asked GitHub to re-run, by
+    repository and run id, kept apart from any stay (a checking stay's retry is a new stay) and
+    any process (a kernel restart), so a run is asked at most once and a head at most `most`
+    times, whichever look, stay or process asks."""
+
+    def kept(self, repository: str, head: str) -> dict[int, tuple[str, str]]:
+        """The claims on `head`: run id to (check name, status)."""
+        ...
+
+    def claim(self, repository: str, head: str, run_id: int, name: str, most: int) -> str:
+        """Claim the re-run of `run_id` before it is asked, in one step: `CLAIMED`, or `TAKEN`
+        when it was claimed before, `FULL` when `head` has `most` claims, `UNKEPT` when there
+        is no ledger. A claim is kept whatever comes of the ask."""
+        ...
+
+    def settle(self, repository: str, run_id: int, status: str) -> None:
+        """What came of a claimed re-run's ask (`ASKED` or `REFUSED`)."""
+        ...
+
+
+class MemoryReruns:
+    """A re-run ledger in memory, for a CI adapter with no store: it holds across looks and
+    stays of one process only. One lock, so looks at once claim in turn."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._claims: dict[tuple[str, int], tuple[str, str, str]] = {}
+
+    def kept(self, repository: str, head: str) -> dict[int, tuple[str, str]]:
+        with self._lock:
+            return {
+                run: (name, status)
+                for (repo, run), (at, name, status) in self._claims.items()
+                if (repo, at) == (repository, head)
+            }
+
+    def claim(self, repository: str, head: str, run_id: int, name: str, most: int) -> str:
+        with self._lock:
+            if (repository, run_id) in self._claims:
+                return TAKEN
+            on = [at for (repo, _), (at, _, _) in self._claims.items() if repo == repository]
+            if on.count(head) >= most:
+                return FULL
+            self._claims[(repository, run_id)] = (head, name, CLAIMED)
+            return CLAIMED
+
+    def settle(self, repository: str, run_id: int, status: str) -> None:
+        with self._lock:
+            if (repository, run_id) in self._claims:
+                head, name, _ = self._claims[(repository, run_id)]
+                self._claims[(repository, run_id)] = (head, name, status)
+
+
 # Keeps the durations of a repository's completed check runs (sortyard.check_run_duration), from
 # which an item's checking limit is worked out at admission (sy-checking-limit-from-history).
 # By repository, base branch and head, so a limit is worked out from the checks the base wants now.
@@ -806,13 +895,22 @@ class _Adapter:
         return {"finding": CHECKS_FAILED + ", ".join(names), "failed": names, "output": said}
 
     def _checks(
-        self, token: Token, target: Target, pull: Pull, ran: dict[str, Check] | None = None
+        self,
+        token: Token,
+        target: Target,
+        pull: Pull,
+        ran: dict[str, Check] | None = None,
+        *,
+        cancelled: bool = False,
     ) -> tuple[str, list[str], dict[str, bool]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts. The
         third is the detail entry saying whether those names are configured (`CHECKS_CONFIGURED`):
         with none configured they are the names GitHub reported for the head's runs. `ran`, when
-        given, is filled with the latest run of each wanted name, whatever the head's state."""
+        given, is filled with the latest run of each wanted name, whatever the head's state.
+        With `cancelled`, a head whose failed checks' latest runs were all cancelled is
+        `cancelled` (with those checks), not red; one with a check that failed otherwise is red
+        on the checks that failed otherwise only."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
@@ -823,6 +921,9 @@ class _Adapter:
         if ran is not None:
             ran.update((name, latest[name]) for name in wanted if name in latest)
         failed = [name for name in wanted if name in latest and latest[name].failed]
+        if cancelled and failed:
+            genuine = [name for name in failed if not latest[name].cancelled]
+            return ("red", genuine, named) if genuine else (CANCELLED, failed, named)
         if failed:
             return "red", failed, named
         # A wanted check with no run has not reported: it is pending, not passed.
@@ -905,7 +1006,15 @@ class CiAdapter(_Adapter):
     does what it does without this read. Operational: the head is read as usual, and a head with
     no check run at all is red (output-unavailable on a stay that takes it: there is no output
     for a fix). A red head first seen unread at the limit is read once more there, the limit
-    being the stay's last look. No write to GitHub restarts CI; the fix pushes a commit.
+    being the stay's last look.
+
+    A head whose failed checks' latest runs were all cancelled is not red: no fix is sent. Each
+    cancelled run is re-run once (`rerun_job`, on a token with actions: write), a head (all its
+    checks together) at most `RERUNS_PER_HEAD` times, and the look waits (`cancelled: re-run
+    requested`). Each re-run is claimed on the re-run ledger (`reruns`) before it is asked, so
+    neither looks at once, nor a look after a lost answer, nor a retried stay, nor a restart asks
+    again; the stay's detail shows the claims (`RERUNS`). That is the one write that restarts CI;
+    a failed run is never re-run, and a head with a check that failed otherwise is red on it.
     """
 
     def __init__(
@@ -916,9 +1025,11 @@ class CiAdapter(_Adapter):
         *,
         count: Count = lambda call, key, head, said: None,
         durations: Durations = lambda repository, base, head, runs: None,
+        reruns: Reruns | None = None,
     ) -> None:
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
+        self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:
@@ -936,7 +1047,7 @@ class CiAdapter(_Adapter):
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         ran: dict[str, Check] = {}
-        state, names, named = self._checks(token, target, pull, ran)
+        state, names, named = self._checks(token, target, pull, ran, cancelled=True)
         # Every wanted check's run counts, not only the ones that say red: a slow check that
         # passed beside a quick failure is the one the limit must fit.
         self._keep(target.repository, pull, list(ran.values()))
@@ -958,6 +1069,9 @@ class CiAdapter(_Adapter):
                 "check for it until the base is merged into the branch"
             )
             return Observation("red", {**seen, "finding": CONFLICTED + pull.head, "reason": why})
+        if state == CANCELLED:
+            # Not a result of the change: never red, so no fix is sent on it.
+            return self._rerun(call, stay, target, pull, [ran[n] for n in names], seen, named)
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -1070,6 +1184,110 @@ class CiAdapter(_Adapter):
             BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
+
+    def _rerun(
+        self,
+        call: Payload,
+        stay: Mapping[str, Any],
+        target: Target,
+        pull: Pull,
+        runs: list[Check],
+        seen: dict[str, Any],
+        named: dict[str, bool],
+    ) -> Observation:
+        """A head whose failed checks were all cancelled: each cancelled run not claimed before
+        is claimed on the re-run ledger and then asked to re-run (`rerun_job`), the head at most
+        `RERUNS_PER_HEAD` times, and the look waits. A run claimed before (asked, refused, or
+        sent with no answer read: GitHub may have taken it), or one on a head with its re-runs
+        spent, is not asked: the look waits, and the stay's limit and default do what they do.
+        Nothing here raises on GitHub's refusal."""
+        repository, head = target.repository, pull.head
+        kept = self._reruns.kept(repository, head)
+        todo: list[Check] = []
+        said: list[str] = []
+        for run in runs:
+            if run.id in kept:
+                said.append(self._claimed(run, kept[run.id][1]))
+            elif not run.id:
+                said.append(f"{run.name}'s run has no id to re-run it by")
+            elif len(kept) >= RERUNS_PER_HEAD:
+                said.append(self._spent(run))
+            else:
+                todo.append(run)
+        changed = False
+        if todo:
+            try:
+                token = self._port.token(repository, permissions_for(RERUN_WRITES, False))
+            except GitHubError as error:
+                # Not this change's failure either: no token may re-run (the App's Actions
+                # permission), so the stay's limit and default apply as before this re-run.
+                said.append(f"no token to re-run it with ({error})")
+                todo = []
+            for run in todo:
+                # Claimed before it is asked: the claim, not the answer, is what keeps another
+                # look (at once, after a lost answer, in a retried stay or after a restart)
+                # from asking again.
+                claim = self._reruns.claim(repository, head, run.id, run.name, RERUNS_PER_HEAD)
+                if claim == TAKEN:
+                    said.append(RERUN_ASKED.removeprefix("cancelled: "))
+                    continue
+                if claim == FULL:
+                    said.append(self._spent(run))
+                    continue
+                if claim != CLAIMED:
+                    said.append(f"no ledger to keep the re-run of {run.name} in; not re-run")
+                    continue
+                changed = True
+                try:
+                    self._port.rerun_job(token, repository, run.id)
+                except GitHubError as error:
+                    if error.status in RERUN_REFUSED:
+                        self._reruns.settle(repository, run.id, REFUSED)
+                        said.append(f"GitHub refused the re-run of {run.name} ({error})")
+                        said[-1] += "; not retried"
+                    else:  # no answer, or one that does not say: GitHub may have taken it
+                        said.append(
+                            f"the re-run of {run.name} was sent but not answered ({error}); "
+                            "not asked again"
+                        )
+                else:
+                    self._reruns.settle(repository, run.id, ASKED)
+                    said.append(RERUN_ASKED.removeprefix("cancelled: "))
+            kept = self._reruns.kept(repository, head)
+        text = json.dumps(
+            {str(run): list(about) for run, about in sorted(kept.items())},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        count = self._count(call, RERUNS, head, text) if changed else None
+        if count is None:
+            before = stay.get(RERUNS)
+            count = 0
+            if isinstance(before, Mapping) and before.get("head") == head:
+                with suppress(TypeError, ValueError):
+                    count = max(0, int(before.get("count") or 0))
+            count += changed
+        why = "cancelled: " + "; ".join(dict.fromkeys(said))
+        return _waiting(
+            why,
+            **seen,
+            **named,
+            cancelled=[run.name for run in runs],
+            rerun=sorted(run for run, (_, status) in kept.items() if status != REFUSED),
+            **{RERUNS: {"head": head, "count": count, "said": text}},
+        )
+
+    @staticmethod
+    def _claimed(run: Check, status: str) -> str:
+        if status == REFUSED:
+            return f"GitHub refused the re-run of {run.name} (run {run.id}); not retried"
+        if status == CLAIMED:
+            return f"the re-run of {run.name} (run {run.id}) was sent before; not asked again"
+        return RERUN_ASKED.removeprefix("cancelled: ")
+
+    @staticmethod
+    def _spent(run: Check) -> str:
+        return f"this head was re-run {RERUNS_PER_HEAD} times already; {run.name} not re-run again"
 
     def _keep(self, repository: str, pull: Pull, runs: list[Check]) -> None:
         """What the head's wanted checks took, those that have ended: kept, so the next item of

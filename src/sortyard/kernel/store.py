@@ -240,6 +240,74 @@ class Hold:
         return bool(row and row[0])
 
 
+_RERUNS_READY = False
+
+
+def reruns_ready(conn: Conn) -> bool:
+    """Whether the database keeps the re-run ledger (migration 0043); once seen, kept."""
+    global _RERUNS_READY
+    if not _RERUNS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.check_rerun') IS NOT NULL").fetchone()
+        _RERUNS_READY = bool(row and row[0])
+    return _RERUNS_READY
+
+
+class StoredReruns:
+    """The CI adapter's re-run ledger (`sortyard.lane.github.Reruns`) in sortyard.check_rerun
+    (migration 0043): it holds across looks at once, stays and kernel restarts. A claim is one
+    transaction under the head's advisory lock, so two looks at once never both claim a run, nor
+    claim past the head's limit. Before 0043 nothing is claimed (`unkept`): nothing is re-run."""
+
+    def __init__(self, connect: Connect) -> None:
+        self._connect = connect
+
+    def kept(self, repository: str, head: str) -> dict[int, tuple[str, str]]:
+        with self._connect() as conn:
+            if not reruns_ready(conn):
+                return {}
+            rows = conn.execute(
+                "SELECT run_id, name, status FROM sortyard.check_rerun"
+                " WHERE repository = %s AND head = %s",
+                (repository, head),
+            ).fetchall()
+        return {int(run): (str(name), str(status)) for run, name, status in rows}
+
+    def claim(self, repository: str, head: str, run_id: int, name: str, most: int) -> str:
+        with self._connect() as conn, conn.transaction():
+            if not reruns_ready(conn):
+                return "unkept"
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"sortyard.rerun:{repository}@{head}",),
+            )
+            if conn.execute(
+                "SELECT 1 FROM sortyard.check_rerun WHERE repository = %s AND run_id = %s",
+                (repository, run_id),
+            ).fetchone():
+                return "taken"
+            row = conn.execute(
+                "SELECT count(*) FROM sortyard.check_rerun WHERE repository = %s AND head = %s",
+                (repository, head),
+            ).fetchone()
+            if row is not None and int(row[0]) >= most:
+                return "full"
+            inserted = conn.execute(
+                "INSERT INTO sortyard.check_rerun (repository, run_id, head, name)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING run_id",
+                (repository, run_id, head, name),
+            ).fetchone()
+        return "claimed" if inserted else "taken"
+
+    def settle(self, repository: str, run_id: int, status: str) -> None:
+        with self._connect() as conn:
+            if reruns_ready(conn):
+                conn.execute(
+                    "UPDATE sortyard.check_rerun SET status = %s"
+                    " WHERE repository = %s AND run_id = %s",
+                    (status, repository, run_id),
+                )
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -597,7 +665,7 @@ _COUNTED_READY = False
 
 
 def counted_ready(conn: Conn) -> bool:
-    """Whether the database keeps which parts of an item the meter counted (migration 0043);
+    """Whether the database keeps which parts of an item the meter counted (migration 0044);
     once seen, kept."""
     global _COUNTED_READY
     if not _COUNTED_READY:

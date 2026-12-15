@@ -17,7 +17,7 @@ What a trace is built from is recorded as the kernel works, and sent by a loop o
   `sortyard.stay.duration` (a stay's seconds), `sortyard.job.count` and `sortyard.agent.tokens`
   (a Job attempt and its stats' tokens by kind), `sortyard.item.ended` (merged or not). The
   meter marks what it counted in a table of its own (`sortyard.metric_part_counted`, migration
-  0043: the part's name, or `item`), so counting a part never marks its span sent: with a meter
+  0044: the part's name, or `item`), so counting a part never marks its span sent: with a meter
   and no tracer no span is built, and a tracer configured later still sends every span. The
   meter gives each point its own window (`sortyard.telemetry.Meter`), not the part's times;
 - `TraceExporter`, a loop of the kernel service beside the observer (and a last pass as the
