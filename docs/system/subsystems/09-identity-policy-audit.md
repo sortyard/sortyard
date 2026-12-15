@@ -141,8 +141,22 @@ request by [`store.caller`](../../../src/sortyard/api/store.py#L334):
 | Item workflow transition on a stage run | the run's actor | the run's bound principal, with `run_id` ([`ledger.audit_for`](../../../src/sortyard/kernel/ledger.py#L166)) | |
 
 Four reads are audited as `action: read`, naming the resource and never its content
-([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L249)): `getItem`, `getItemLog`,
-`getView`, `listCredentials`.
+([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L250)): `getItem`, `getItemLog`,
+`getView`, `listCredentials`. Each answered one writes, in the same transaction
+([`store.audit_read`](../../../src/sortyard/api/store.py#L509)), an AuditLog `read` entry and one
+ledger Event on a read stream of its own: object `{kind: protected_read, id: <kind>:<id>}` (for
+example `item:<item id>`, `item_log:<item id>`, `view:<view id>`, `credentials:<workspace id>`),
+transition `read`, facts `{resource: {kind, id}}` (and `break_glass` when set), refs
+`audit-log:<entry id>`, and the entry's parties. It is never on the resource's own history:
+every reader of an item (its timeline, its stop, its asks, its hand count) selects
+`object_kind = 'item'`, so reads reach none of them. A refused read (403, 404) writes neither.
+One Event per entry; nothing is coalesced. An auditor lists who read a resource in its own
+workspace: resource ids are unique only within a workspace (an item is keyed by
+`(workspace_id, id)`), and `sortyard.object_history` filters by object kind and id alone, so the
+lookup is always scoped to the resource's workspace:
+`SELECT doc FROM sortyard.object_history('protected_read', '<kind>:<id>') AS doc WHERE doc ->> 'workspace_id' = '<workspace id>'`.
+The stream's object id is `<kind>:<id>` in full; the Event schema's `object.id` allows a kind of
+up to 31 characters and a colon before any common id, so no resource id is cut or refused.
 
 ### 7. Bootstrap and first owner
 
@@ -209,6 +223,7 @@ sequenceDiagram
     S->>S: parties, refuse if empty
     S->>DB: audit_log entry and event, break_glass if set
     R->>S: audit_read for getItem, getItemLog, getView, listCredentials
+    S->>DB: read entry and protected_read Event
     R-->>C: answer, then after-commit work such as an item signal
 ```
 
