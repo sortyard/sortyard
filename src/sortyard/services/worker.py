@@ -38,13 +38,14 @@ GitHub token:
   (reading the workspace as data, with no token), and pushes from the bare clone, whose
   configuration the agent never touched. A head with no commit beyond where the agent started
   is `no-change`, except for a build that continued earlier work: that work is its build, and
-  it is `built` at the head it started from. Otherwise the brief's branch (`sortyard/<item id>-a<admission>`) is
-  pushed with a lease on the head `clone` saw (nothing that moved since is replaced), the
-  remote is read back, and the result is `built` or `fixed` only when the remote branch is at
-  that head. A build or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has
-  its commits pushed the same way, and then reports a failed result naming the pushed head: it
-  is no outcome, so the state's limit and default apply as before, and the next build starts
-  from that head instead of the base (SY-DEC-037). For a review nothing is pushed: the agent's
+  it is `built` at the head it started from. Otherwise the brief's branch
+  (`sortyard/<item id>-a<admission>`) is pushed with a lease on the head `clone` saw (nothing
+  that moved since is replaced), the remote is read back, and the result is `built` or `fixed`
+  only when the remote branch is at that head. A build or a fix whose command exited
+  `LIMIT_STATUS` (stopped at its limit) has its commits pushed the same way, and then reports
+  a failed result naming the pushed head: it is no outcome, so the state's limit and default
+  apply as before, and the next build starts from that head instead of the base
+  (SY-DEC-037). For a review nothing is pushed: the agent's
   answer must end with one line holding a JSON object,
   `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
