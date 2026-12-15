@@ -25,8 +25,9 @@ from typing import Any
 import pytest
 
 from sortyard import definitions
+from sortyard.kernel import item
 from sortyard.kernel import policy as policies
-from sortyard.kernel.states import shipped
+from sortyard.kernel.states import load, shipped
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -40,9 +41,18 @@ async def _run(
     check: Callable[[World, list[str]], None],
     adopted: str | None = None,
     policy: str = "",
+    saved: str | None = None,
 ) -> None:
     actions = {"build": "commit:feature.txt", "review": f"review-refuse:{refusals}:{WHY}"}
     async with world(tmp_path, adopted=adopted, actions=actions) as w:
+        # `saved`: a table saved, and an item pinned to it, before the rule held at adoption
+        # (`item.merge_bound`) was in force; the rule is back for the run, as a release has it.
+        rule = item.merge_bound
+        if saved is not None:
+            item.merge_bound = lambda version, merges: True  # type: ignore[assignment]
+            body = {"text": saved, "reason": "saved before the refusal rule"}
+            reply = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
+            assert reply.status == 201, reply.body
         if policy:  # adopted before the item, which pins it: the shipped rules after these
             shipped_policy = policies.shipped_text()
             at = shipped_policy.index("\n[[rules]]") + 1
@@ -50,7 +60,10 @@ async def _run(
             body = {"text": text, "reason": "a policy that answers a refusal itself"}
             reply = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
             assert reply.status == 201, reply.body
-        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+        try:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+        finally:
+            item.merge_bound = rule  # type: ignore[assignment]
         assert admitted.status == 201, admitted.body
         service = Service(w)
         try:
@@ -400,3 +413,55 @@ def test_a_legacy_merge_table_declaring_refused_is_refused_at_adoption_with_a_wa
             assert made.status == 201, made.body
 
     asyncio.run(run())
+
+
+@requires_postgres
+def test_a_saved_legacy_pin_that_declares_refused_takes_a_refusal_as_a_failed_review(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9, the class closed at the lane: an item pinned to a table saved before the rule (its
+    reviewing state routes `refused` to the decision, it is at rules level 9 so its stays are
+    sent their outcomes, refused among them, but merging takes no `unreviewed`: the legacy
+    merge path) with a decision policy that waives a refusal itself. The lane reads the pinned
+    table where it would forward the refusal, and the stay ends owner-failed as before: no
+    `refused` outcome, so no waive, no checking-after-fix and no merge of an unapproved head."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    legacy = _legacy_refusing(text)
+    assert definitions.check(definitions.STATE_TABLE, legacy)[1] is None  # refused today
+
+    def check(w: World, path: list[str]) -> None:
+        with w.connect() as conn:
+            (pinned,) = conn.execute(
+                "SELECT table_record FROM sortyard.item_pin WHERE item_id = 'ITEM-1'"
+            ).fetchone()
+        merging = pinned["states"]["merging"]["next"]
+        assert "refused" in pinned["states"]["reviewing"]["next"] and "unreviewed" not in merging
+        assert "merging" not in path and "checking-after-fix" not in path, path
+        moves = _moves(w)
+        assert not [m for m in moves if m.get("outcome") == "refused"], moves
+        assert "waive" not in json.dumps([m for m in moves if m.get("from") == "decision"])
+        (left,) = [m for m in moves if m.get("from") == "reviewing"][:1]
+        assert left["to"] == "decision" and left.get("cause") == "owner-failed", left
+        assert all(q.get("outcome") != "refused" for q in _questions(w))
+        _no_finding_recorded(w)
+
+    asyncio.run(_run(tmp_path, 5, check, saved=legacy, policy=WAIVE_REFUSALS))
+
+
+def test_a_refusal_is_routed_only_by_a_table_whose_merge_is_bound_to_the_reviewed_head() -> None:
+    """The one rule the lane and adoption both apply (`item.refusal_routed`): the shipped table
+    routes a refusal from reviewing; the same table on the legacy merge path (merging takes no
+    `unreviewed`), at rules level 8, without `refused`, or for a state that is not reviewing,
+    does not."""
+    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    assert item.refusal_routed(load(text), "reviewing")
+    assert not item.refusal_routed(load(text), "fixing")
+    assert not item.refusal_routed(load(text), "no-such-state")
+    assert not item.refusal_routed(load(_legacy_refusing(text)), "reviewing")
+    without = text.replace(', refused = "decision" }', " }").replace("\nrefused = [", "\n# [")
+    assert not item.refusal_routed(load(without), "reviewing")
+    assert not item.merge_bound(8, [{"unreviewed": "reviewing"}])
+    assert not item.merge_bound(True, [{"unreviewed": "reviewing"}])
+    assert not item.merge_bound(9, [])
+    assert not item.merge_bound(9, [{"unreviewed": "reviewing"}, {"checks-failed": "fixing"}])
+    assert item.merge_bound(9, [{"unreviewed": "reviewing"}])

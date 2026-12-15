@@ -65,7 +65,7 @@ kept. A request is applied once, however many times it is delivered.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -344,6 +344,34 @@ UNREVIEWED = "unreviewed"
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
+MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
+
+
+def merge_bound(version: object, merges: Iterable[object]) -> bool:
+    """Whether a table's merge is bound to the head the last review gave its verdict on: rules
+    level 9 on (a stay is sent its outcomes), at least one merge-adapter state, and the `next` of
+    every one takes `unreviewed` (T2). `merges` are those states' `next` maps. Anything else is
+    the legacy merge path, where the merge adapter reads the stay's own head as the reviewed one."""
+    nexts = list(merges)
+    return (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version > 8
+        and bool(nexts)
+        and all(isinstance(n, Mapping) and UNREVIEWED in n for n in nexts)
+    )
+
+
+def refusal_routed(table: StateTable, name: str) -> bool:
+    """Whether a refused review on state `name` of `table` is an outcome the table routes
+    (sy-review-refusal-outcome; R9): the state declares `refused` and the table's merge is bound
+    to the reviewed head (`merge_bound`). Otherwise a refusal ends the stay as a failed review
+    did before: no refused outcome, so no route or policy answer for one is ever reached."""
+    state = table.states.get(name)
+    merges = (s.next for s in table.states.values() if s.owner == MERGE_OWNER)
+    return state is not None and REFUSED in state.next and merge_bound(table.version, merges)
+
+
 FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail carries
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
@@ -733,8 +761,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # A review whose table names unanswered-after-fix is told so (rule fix-diff-review): only
         # a table that names it sends it, so an item on an older table replays unchanged.
         offers = offers or UNANSWERED_AFTER_FIX in state.next
-        # A review whose table declares refused (sy-review-refusal-outcome) is told so: the lane
-        # gives a refusal only to a stay sent it, so an item on an older table replays unchanged.
+        # A review whose table declares refused (sy-review-refusal-outcome) is told so. Whether a
+        # refusal is given on is the lane's, read from the item's pinned table at that point
+        # (`refusal_routed`), whatever the stay was sent; an item on an older table replays
+        # unchanged.
         offers = offers or REFUSED in state.next
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer

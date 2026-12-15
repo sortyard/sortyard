@@ -107,6 +107,7 @@ from sortyard.kernel.item import (
     Owner,
     Payload,
     log_of,
+    refusal_routed,
 )
 from sortyard.kernel.preflight import (
     CAPACITY_NEED,
@@ -115,6 +116,7 @@ from sortyard.kernel.preflight import (
     ProbeResult,
     capacity_wait,
 )
+from sortyard.kernel.states import StateTable
 from sortyard.lane.github import CHECKS_FAILED, CONFLICTED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -1908,8 +1910,13 @@ class Launcher:
         gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
         write_design: DesignWriter | None = None,
+        pinned_table: Callable[[str, str], StateTable | None] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # The state table an item is pinned to (tenant, item), or None when it has none to read
+        # (admitted before items were pinned). A refused review is forwarded as an outcome only
+        # when this table routes it (`refusal_routed`). None: no pin is read, so no refusal is.
+        self._pinned_table = pinned_table
         # Writes the spec of record the spec stage produced as the item's next input version
         # (tenant, item, spec), and gives that version. None: no spec stage runs here (a spec
         # Job's result then ends its stay as needs-spec: a person writes the spec).
@@ -2634,17 +2641,17 @@ class Launcher:
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
         if reply["outcome"] == REFUSED:
-            # A refused review, as data (no verdict, no findings), is given only to a stay whose
-            # pinned table declares `refused` on it (its `outcomes`, which the workflow sends a
-            # state that names refused: tables adopted with sy-review-refusal-outcome, which
-            # adoption holds to send it nowhere but approved leads to merging). Any other stay,
-            # one sent no outcomes list too, ends as a failed review did before (R9): no refused
-            # outcome, so no route or policy answer for one is ever reached.
-            takes = (stay.get("detail") or {}).get("outcomes")
-            if not (isinstance(takes, list) and REFUSED in takes):
+            # A refused review (no verdict, no findings) is forwarded as an outcome only when the
+            # item's pinned table, read here, routes it: its state declares `refused` and its
+            # merge is bound to the reviewed head (`refusal_routed`, the rule adoption holds every
+            # table to). Whatever the stay was sent, any other item (a saved legacy pin, one
+            # pinned to no table, one sent no outcomes) ends as a failed review did before (R9):
+            # no refused outcome, so no route or policy answer for one is ever reached.
+            table = self._pinned_table(tenant, item) if self._pinned_table is not None else None
+            if table is None or not refusal_routed(table, state):
                 return _ended(
-                    f"the Job {name} ended with a refused review, which {state} of the item's"
-                    " pinned table does not declare",
+                    f"the Job {name} ended with a refused review, which the item's pinned table"
+                    f" does not route from {state}",
                     "failure",
                 )
             return reply
