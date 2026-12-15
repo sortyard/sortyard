@@ -28,6 +28,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from sortyard import definitions as d
+from sortyard import layers
 from sortyard.api import handlers
 from sortyard.kernel import policy, states
 from sortyard.kernel.admission import Admission, Pinned, admit
@@ -495,3 +496,110 @@ def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_
             "SELECT decision_policy FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
         ).fetchone()
     assert row == (None,)  # the deployment's policy answers it, as it did the first attempt
+
+
+# The layer stack (sy-layered-persistence): a registry kind, pinned per item at admission.
+
+STACK = layers.image_text()
+#: A project's own stack: the image's with the job-class layer only for builds and fixes.
+STACK_BUILD_ONLY = STACK.replace(
+    'source = "job-class-memory"\n', 'source = "job-class-memory"\nmodes = ["build", "fix"]\n', 1
+)
+#: A stack that opens the item layer to writes (R10: refused).
+STACK_OPEN_ITEM = STACK.replace(
+    'source = "item-record"\nwritable = false', 'source = "item-record"\nwritable = true', 1
+)
+
+
+def pin_of(api: Api, item: str) -> dict[str, Any]:
+    """The definitions an item was admitted under (item_spec.definitions, and item_pin's when
+    kept: the same)."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT s.definitions, p.definitions FROM sortyard.item_spec AS s"
+            " LEFT JOIN sortyard.item_pin AS p USING (workspace_id, item_id)"
+            " WHERE s.item_id = %s",
+            (item,),
+        ).fetchone()
+    assert row is not None
+    spec, pin = row
+    assert pin in (None, spec)  # item_pin is kept when the kernel has a connection of its own
+    return dict(spec)
+
+
+@requires_postgres
+def test_a_project_checks_adopts_and_resolves_a_layer_stack(api: Api) -> None:
+    """CASE 5. checkDefinition and adoptDefinitionVersion take kind layer-stack for a project;
+    getEffectiveDefinition gives that project its version and another project the image's."""
+    path = "/definitions/layer-stack"
+    checked = api.ws("POST", f"{path}/check", "operator", {"text": STACK_BUILD_ONLY})
+    assert checked.status == 200 and checked.body == {"ok": True, "errors": []}, checked.body
+    refused = api.ws("POST", f"{path}/check", "operator", {"text": STACK_OPEN_ITEM})
+    assert refused.status == 200 and refused.body["ok"] is False
+    assert any("'item'" in e for e in refused.body["errors"]), refused.body
+    asked = {"text": STACK_OPEN_ITEM, "project_id": "proj-a"}
+    assert api.ws("POST", f"{path}/versions", "operator", asked).status == 422
+    assert adopt(api, STACK_BUILD_ONLY, project="proj-a", kind="layer-stack") == 1
+    mine = api.ws("GET", f"{path}?project_id=proj-a", "viewer")
+    assert mine.status == 200, mine.body
+    assert (mine.body["scope"], mine.body["project_id"], mine.body["version"]) == (
+        "project",
+        "proj-a",
+        1,
+    )
+    assert mine.body["text"] == STACK_BUILD_ONLY
+    other = api.ws("GET", f"{path}?project_id=proj-b", "viewer")
+    assert other.status == 200, other.body
+    assert (other.body["scope"], other.body["version"]) == ("default", None)
+    assert other.body["text"] == STACK
+    default = api.ws("GET", f"{path}/default", "viewer")
+    assert default.status == 200 and default.body["text"] == STACK
+
+
+@requires_postgres
+def test_an_item_pins_the_layer_stack_it_was_admitted_under(api: Api) -> None:
+    """CASE 6. An item admitted after version 1 pins it; after version 2, the next item pins 2
+    and the first still names 1."""
+    adopt(api, STACK_BUILD_ONLY, project="proj-a", kind="layer-stack")
+    admit_ok(api, "ITEM-1")
+    one = {"kind": "layer-stack", "scope": "project", "project_id": "proj-a", "version": 1}
+    assert pin_of(api, "ITEM-1")["layer-stack"] == one
+    assert adopt(api, STACK, project="proj-a", kind="layer-stack") == 2
+    admit_ok(api, "ITEM-2")
+    assert pin_of(api, "ITEM-2")["layer-stack"] == {**one, "version": 2}
+    assert pin_of(api, "ITEM-1")["layer-stack"] == one
+    assert api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]["layer-stack"] == one
+    # The pinned version composes as adopted: no job-class layer for a review.
+    with api.db() as conn:
+        first = d.version(conn, WS, d.LAYER_STACK, 1, "proj-a")
+    assert first is not None
+    names = [layer.name for layer in layers.compose(first.record, "review")]
+    assert "job-class" not in names
+
+
+@requires_postgres
+def test_an_item_with_no_layer_stack_adopted_pins_the_default(api: Api) -> None:
+    """CASE 7. With nothing adopted the pin names the image's stack (scope default, version
+    null); the state table and decision policy pin as before."""
+    adopt(api, THIRTY, project="proj-a")
+    admit_ok(api, "ITEM-1")
+    pin = pin_of(api, "ITEM-1")
+    assert pin["layer-stack"] == {
+        "kind": "layer-stack",
+        "scope": "default",
+        "project_id": None,
+        "version": None,
+    }
+    assert pin["state-table"] == {
+        "kind": "state-table",
+        "scope": "project",
+        "project_id": "proj-a",
+        "version": 1,
+    }
+    assert pin["decision-policy"] == {
+        "kind": "decision-policy",
+        "scope": "default",
+        "project_id": None,
+        "version": None,
+    }
+    assert set(pin) == {"state-table", "decision-policy", "dependency-set", "layer-stack"}

@@ -546,3 +546,69 @@ def test_0038_keeps_an_operator_token_written_before_0033(
         assert conn.execute(
             "SELECT count(*) FROM sortyard.api_token WHERE id = 'tok-new'"
         ).fetchone() == (0,)
+
+
+def _registry_doc(workspace: str, kind: str, project: str | None = None) -> dict[str, Any]:
+    """A definition-registry row's document (migration 0020's shape) of `kind`."""
+    ident = f"{kind}/project/{project}" if project else f"{kind}/workspace/{workspace}"
+    return {
+        "id": ident,
+        "workspace_id": workspace,
+        "version": "1",
+        "source": "db",
+        "kind": kind,
+        "name": "item",
+        **({"project_id": project} if project else {}),
+        "text": "version = 1\n",
+        "record": {},
+        "adopted_by": {"kind": "operator", "id": "op-1"},
+    }
+
+
+@requires_postgres
+def test_0039_lets_a_layer_stack_be_stored(empty_db: Database, tmp_path: pathlib.Path) -> None:
+    """CASE 8. 0039 applied after the latest migration before it lets a sortyard.workflow row of
+    kind layer-stack be inserted, still refuses an unknown kind, and leaves the rows of the
+    three kinds before it valid."""
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0039":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    workspace = schema("workspace")["examples"][0]["id"]
+    insert_row = "INSERT INTO sortyard.workflow (doc) VALUES (%s)"
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        for kind in ("state-table", "decision-policy", "dependency-set"):
+            conn.execute(insert_row, [Jsonb(_registry_doc(workspace, kind))])
+        with pytest.raises(psycopg.errors.CheckViolation):  # before 0039: not yet a kind
+            conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "layer-stack"))])
+
+    shutil.copy(MIGRATIONS / "0039_layer_stacks.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0039_layer_stacks" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "layer-stack"))])
+        conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "layer-stack", "proj-a"))])
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(insert_row, [Jsonb(_registry_doc(workspace, "agent-memory"))])
+        # The constraint holds on every row already there (it was added, not NOT VALID).
+        kinds = conn.execute(
+            "SELECT doc ->> 'kind' FROM sortyard.workflow ORDER BY doc ->> 'kind', id"
+        ).fetchall()
+        assert [k for (k,) in kinds] == [
+            "decision-policy",
+            "dependency-set",
+            "layer-stack",
+            "layer-stack",
+            "state-table",
+        ]
+        valid = conn.execute(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'workflow_registry_document'"
+        ).fetchone()
+        assert valid == (True,)

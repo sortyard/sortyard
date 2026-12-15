@@ -41,6 +41,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import layers
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
@@ -54,8 +55,13 @@ STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: item pins the default, the lane file itself (an empty record). A row a release before stored
 #: is never read.
 DEPENDENCY_SET = "dependency-set"
+#: The ordered layers a Job's context is composed from, and which it may write
+#: (sy-layered-persistence, migration 0039; `sortyard.layers`).
+LAYER_STACK = "layer-stack"
 #: The kinds the registry API serves and a scope adopts.
-KINDS = (STATE_TABLE, DECISION_POLICY)
+KINDS = (STATE_TABLE, DECISION_POLICY, LAYER_STACK)
+#: The kinds an adoption checks against each other (`nobody_to_answer`).
+PAIRED = (STATE_TABLE, DECISION_POLICY)
 #: Every kind admission pins: a dependency set always as the default (the lane file).
 ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: Why a dependency set is refused adoption.
@@ -114,7 +120,7 @@ TABLE_FOLLOWS = {
 }
 #: The kinds a scope can follow the default of: the table and the policy. The image's dependency
 #: set is no set at all (the lane's file), which no stored text says to an earlier release.
-FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
+FOLLOWABLE = (STATE_TABLE, DECISION_POLICY, LAYER_STACK)
 
 
 class Refused(ValueError):
@@ -395,6 +401,9 @@ def check(
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
         found, record = _table_errors(text, levels)
+    elif kind == LAYER_STACK:
+        found = layers.errors(text)
+        record = None if found else layers.to_record(layers.load(text))
     elif kind == DEPENDENCY_SET:
         try:
             found, record = [], capabilities.set_record(text)
@@ -416,6 +425,8 @@ def image_text(kind: str) -> str:
         return states.shipped_text()
     if kind == DEPENDENCY_SET:  # the item's lane file is the set: nothing of the registry's
         return ""
+    if kind == LAYER_STACK:
+        return layers.image_text()
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
     if configured:
         return pathlib.Path(configured).read_text()
@@ -428,6 +439,8 @@ def default(kind: str) -> Definition:
     text = image_text(kind)
     if kind == DEPENDENCY_SET:
         return Definition(kind, "default", None, None, text, {})
+    if kind == LAYER_STACK:
+        return Definition(kind, "default", None, None, text, layers.to_record(layers.load(text)))
     record = (
         states.to_record(states.load(text))
         if kind == STATE_TABLE
@@ -594,7 +607,7 @@ def _checked_adopt(
     taken before it is checked against the definitions it pairs with: two adoptions that pass
     alone but not together (a table and a policy, a workspace's and a project's) cannot both
     be checked against what the other replaces; the second waits, then sees the first."""
-    if kind in FOLLOWABLE:
+    if kind in PAIRED:
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions-paired:{workspace}",)
         )

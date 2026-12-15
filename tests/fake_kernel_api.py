@@ -45,7 +45,7 @@ OPENAPI = json.loads((SPEC / "openapi.json").read_text())
 # The definitions an item admitted with nothing adopted runs under: the image's (SY-DEC-040).
 DEFAULTS = {
     kind: {"kind": kind, "scope": "default", "project_id": None, "version": None}
-    for kind in ("state-table", "decision-policy", "dependency-set")
+    for kind in ("state-table", "decision-policy", "dependency-set", "layer-stack")
 }
 SERVED = ("admitItem", "getProjectQueue", "getItem", "getItemTimeline", "requestItemChange")
 WHEN = "2026-11-24T20:00:00Z"
