@@ -42,7 +42,6 @@ import collections
 import json
 import logging
 import math
-import re
 import threading
 import time
 import urllib.parse
@@ -120,42 +119,41 @@ def _wire_time(nanos: int) -> str:
     return str(min(max(0, nanos), FIXED64_MAX))
 
 
+INVALID_ENDPOINT = "<invalid endpoint>"
+"""What names a URL setting that does not parse or validate, in every message and label: no
+piece of its text is shown, since which piece is the authority's user information is exactly
+what a malformed URL leaves undecided."""
+
+
 def _shown(endpoint: str) -> str:
-    """An endpoint as logged: its scheme, host and port only."""
+    """An endpoint as logged: built only from its parsed scheme, host name and port, never from
+    its raw authority text; one that does not parse or validate is `INVALID_ENDPOINT`."""
     try:
         parts = urllib.parse.urlsplit(endpoint)
-        port = f":{parts.port}" if parts.port else ""
-        return f"{parts.scheme}://{parts.hostname or ''}{port}"
+        port = parts.port
     except ValueError:
-        return _origin(endpoint)
+        return INVALID_ENDPOINT
+    host = parts.hostname
+    if parts.scheme not in ("http", "https") or not host or not _plain_host(host):
+        return INVALID_ENDPOINT
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
 
 
-def _origin(url: str) -> str:
-    """A URL that did not parse, as named in an error or a log: its scheme and host only. The
-    user information (all up to the last @ of the authority) and the port are left out, and
-    so is any character not plainly part of a host name."""
-    scheme, sep, rest = url.partition("://")
-    if not sep:
-        return "<url>"
-    authority = re.split(r"[/?#\\]", rest, maxsplit=1)[0].rpartition("@")[2]
-    host = authority if authority.startswith("[") else authority.partition(":")[0]
-    host = host.partition("]")[0] + "]" if host.startswith("[") else host
-    return f"{_printable(scheme)}://{_printable(host)}"
-
-
-def _printable(text: str) -> str:
-    return "".join(c if c.isascii() and c.isprintable() else "?" for c in text)
+def _plain_host(host: str) -> bool:
+    """Whether a parsed host name is plainly one: printable ASCII with no space, user
+    information separator or path character in it."""
+    return all(c.isascii() and c.isprintable() and c not in " @/\\?#%" for c in host)
 
 
 def _split(url: str, setting: str) -> urllib.parse.SplitResult:
     """`url` (the value of `setting`) parsed, port included; a URL that does not parse raises
-    a ValueError naming only the setting and the URL's scheme and host: urllib's own error
-    quotes the whole authority, password and all, and it is not chained."""
+    a ValueError naming only the setting and `INVALID_ENDPOINT`: urllib's own error quotes the
+    whole authority, password and all, and it is not chained."""
     try:
         parts = urllib.parse.urlsplit(url)
         parts.port  # noqa: B018 - parsed here so that a bad port fails here too
     except ValueError:
-        raise ValueError(f"{setting} is not a URL: {_origin(url)}") from None
+        raise ValueError(f"{setting} is not a URL: {INVALID_ENDPOINT}") from None
     return parts
 
 

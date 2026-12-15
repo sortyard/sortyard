@@ -457,8 +457,13 @@ def test_reversed_attribute_order_is_one_stream_with_windows_that_follow() -> No
 
 URL_PASSWORD = "s3cret-pw-4318"
 URL_WITH_PASSWORD = f"http://otel-user:{URL_PASSWORD}@ho\uff0fst.example:4318"
+# An unmatched bracket with a backslash before the user information separator: a parser that
+# split the authority at the backslash would take the password for the host.
+BRACKET_WITH_PASSWORD = f"http://[otel-user\\:{URL_PASSWORD}@collector.example:4318"
+MALFORMED = [URL_WITH_PASSWORD, BRACKET_WITH_PASSWORD, f"http://otel-user:{URL_PASSWORD}\\x@[h"]
 
 
+@pytest.mark.parametrize("url", MALFORMED)
 @pytest.mark.parametrize(
     "variable",
     [
@@ -469,17 +474,17 @@ URL_WITH_PASSWORD = f"http://otel-user:{URL_PASSWORD}@ho\uff0fst.example:4318"
     ],
 )
 def test_a_url_that_does_not_parse_never_shows_its_password(
-    variable: str, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+    variable: str, url: str, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A URL setting urllib cannot parse (a fullwidth slash in the host) stops the kernel at
-    start with an error naming the setting, the scheme and the host, never the password: not
-    in what it prints, not in a traceback of the error the settings raise."""
+    start with an error naming only the setting and a fixed placeholder, never any piece of the
+    URL: not in what it prints, not in a traceback of the error the settings raise."""
     from tests.test_kernel_service import environment
 
-    env = {**environment(tmp_path), variable: URL_WITH_PASSWORD}
+    env = {**environment(tmp_path), variable: url}
     assert kernel.main([], env) == 2
     printed = capsys.readouterr()
-    assert variable in printed.err and "http://ho?st.example" in printed.err
+    assert f"{variable} is not a URL: <invalid endpoint>" in printed.err
     assert URL_PASSWORD not in printed.err + printed.out and "otel-user" not in printed.err
     with pytest.raises(kernel.SettingsError) as raised:
         kernel.Settings.from_env(env)
@@ -493,9 +498,18 @@ def test_a_url_that_does_not_parse_never_shows_its_password(
     assert URL_PASSWORD not in shown and direct.value.__suppress_context__
 
 
-def test_an_endpoint_that_does_not_parse_is_logged_without_its_user_information() -> None:
-    assert telemetry._shown(URL_WITH_PASSWORD) == "http://ho?st.example"
-    assert URL_PASSWORD not in telemetry._shown(f"http://u:{URL_PASSWORD}/\uff0f@h")
+@pytest.mark.parametrize("url", [*MALFORMED, f"http://u:{URL_PASSWORD}/\uff0f@h"])
+def test_an_endpoint_that_does_not_parse_is_labelled_by_a_fixed_placeholder(url: str) -> None:
+    assert telemetry._shown(url) == "<invalid endpoint>"
+    tracer = telemetry.Tracer("sortyard-kernel", url)
+    assert tracer._shown == "<invalid endpoint>"
+
+
+def test_a_valid_endpoint_is_labelled_by_its_parsed_scheme_host_and_port_only() -> None:
+    assert telemetry._shown(f"http://u:{URL_PASSWORD}@c.example:4318/v1/m?k=v") == (
+        "http://c.example:4318"
+    )
+    assert telemetry._shown("https://c.example/v1/metrics") == "https://c.example"
 
 
 class Redirecting:
