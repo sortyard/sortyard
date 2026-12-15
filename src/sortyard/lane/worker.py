@@ -1654,6 +1654,22 @@ def _ended(reason: str, route: str) -> Payload:
     return {"outcome": ENDED, "detail": {"reason": reason[:500], "route": route}}
 
 
+def _failed_reason(message: str) -> str:
+    """What a worker's failed result (`{"outcome":"failed","reason":...}`) says failed, so the
+    item's next build or fix is told (sy-build-own-clone-not-dependency: a need inside the
+    clone names the path to write); none for any other message."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return ""
+    if not isinstance(result, dict) or result.get("outcome") != "failed":
+        return ""
+    reason = result.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return ""
+    return ": " + reason.strip()[:300]
+
+
 def _parses(message: str) -> bool:
     try:
         json.loads(message)
@@ -2780,6 +2796,7 @@ class Launcher:
             why = (
                 f"the Job {name} ended {status.phase} (exit statuses {exits})"
                 f" with no result {state} can use ({size} bytes{said})"
+                + _failed_reason(status.message)
             )
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.

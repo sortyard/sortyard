@@ -2061,8 +2061,19 @@ def _report(
             if (own := _in_clone(found["need"], work / CLONE_DIR)) is not None:
                 # A file in its own clone is never waited on (sy-build-own-clone-not-dependency):
                 # it is the build's to write (above all an acceptance test the spec names). An
-                # ordinary failed build, pushing nothing, so the rebuild path applies.
-                raise WorkerError(f"need is inside the clone: write {own[:200]}")
+                # ordinary failed build, so the rebuild path applies, and told what to write.
+                # Exit 0 vouches the estate agent's credential guard ran on the checkout's HEAD:
+                # what it committed is pushed, as a build stopped at its limit's is, and the
+                # next build starts from it (R5).
+                said = f"need is inside the clone: write {own[:200]}"
+                clone = (work / CLONE_DIR).as_uri()
+                git("fetch", "--quiet", "--no-tags", clone, "HEAD", cwd=origin)
+                head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
+                if int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) == 0:
+                    raise WorkerError(said)
+                ref = f"refs/heads/{branch}"
+                _push_head(url, origin, branch, ref, seen, head)
+                raise Pushed(f"{said}; its work was pushed to {branch} at {head}", head)
             output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
             return {
                 "outcome": "missing-dependency",
