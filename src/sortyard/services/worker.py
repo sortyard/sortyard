@@ -1891,77 +1891,108 @@ def _object_then_braces(line: str) -> Any:
 def _answers_given(answer: str, keys: list[str]) -> dict[str, Any]:
     """The answer map of a fix's terminal answers report (sy-fix-answers-reprompt-v2): one map
     of complete entries (objects) keyed by findings handed in, read from the final message only
-    (R9). The report is the last line that starts a JSON object holding `answers`; it is read
-    with the JSON that continues it: consecutive objects after it (separated by JSON whitespace
-    or a comma) and stray closing braces, up to the end of a line. Entries come from every
-    `answers` object in it and from members keyed by a handed finding beside them (displaced
-    there when the answers object closed early: `{"answers":{"a":{..}},"b":{..}}`). Values are
-    kept as written; a finding given two different entries is left unanswered."""
+    (R9). The report is the run of JSON that ends last at a line's end and starts, at the start
+    of a line, with an object holding `answers`; the whole run is read: consecutive objects
+    (after JSON whitespace, line breaks included, or a comma) and stray closing braces. Entries
+    come from every `answers` object in it and from members keyed by a handed finding beside
+    them (displaced there when the answers object closed early: `{"answers":{"a":{..}},"b":..}`;
+    a displaced finding keyed `answers` is told from a wrapper by its `answer` string). Values
+    are kept as written; a finding given two different entries, or an entry that names one
+    member twice with different values, is left unanswered."""
     wanted = set(keys)
-    lines = answer.splitlines(keepends=True)
-    starts, at = [], 0
-    for line in lines:
-        starts.append(at)
+    found: tuple[int, int, list[_Members]] | None = None
+    at = 0
+    for line in answer.splitlines(keepends=True):
+        report = _report_at(answer, at)
+        # The terminal report: the one that ends last; of those, the whole run (earliest start).
+        if report is not None and (found is None or report[1] > found[1]):
+            found = (at, report[1], report[0])
         at += len(line)
-    # As `_said` has it: a line that is a whole answers object first, then one with stray braces.
-    whole = [s for s, line in zip(starts, lines, strict=True) if _whole_answers(line)]
-    for start in [*reversed(whole), *reversed(starts)]:
-        report = _report_at(answer, start)
-        if report is None:
-            continue
-        merged: dict[str, Any] = {}
-        conflicting: set[str] = set()
-        for part in report:
-            entries = [part["answers"]] if isinstance(part.get("answers"), Mapping) else []
-            entries.append({k: v for k, v in part.items() if k != "answers"})
-            for entry in entries:
-                for key, value in entry.items():
-                    if key not in wanted or not isinstance(value, Mapping):
-                        continue
-                    if key in merged and merged[key] != value:
-                        conflicting.add(key)
-                    merged.setdefault(key, value)
-        return {k: v for k, v in merged.items() if k not in conflicting}
-    return {}
+    if found is None:
+        return {}
+    merged: dict[str, Any] = {}
+    conflicting: set[str] = set()
+
+    def offer(key: str, value: Any) -> None:
+        if key not in wanted or not isinstance(value, Mapping):
+            return
+        if _clashes(value) or (key in merged and merged[key] != value):
+            conflicting.add(key)
+        merged.setdefault(key, value)
+
+    for n, part in enumerate(found[2]):
+        for key, value in part.pairs:
+            entry = "answers" in wanted and isinstance(value, Mapping)
+            entry = entry and n > 0 and isinstance(value.get("answer"), str)
+            if key == "answers" and isinstance(value, _Members) and not entry:
+                for inner, said in value.pairs:
+                    offer(inner, said)
+            else:
+                offer(key, value)
+    return {k: v for k, v in merged.items() if k not in conflicting}
 
 
-def _whole_answers(line: str) -> bool:
-    """Whether a line is, whole, a JSON object holding `answers`."""
-    try:
-        said = json.loads(line)
-    except ValueError:
-        return False
-    return isinstance(said, Mapping) and "answers" in said
+class _Members(dict[str, Any]):
+    """A decoded JSON object that keeps every member as written (`pairs`), a name given twice
+    included; as a dict, the last of them wins, as `json` has it."""
+
+    pairs: list[tuple[str, Any]]
 
 
-def _report_at(text: str, start: int) -> list[Mapping[str, Any]] | None:
-    """The JSON objects of an answers report starting at the line that starts at `start`, when
-    the first is an object holding `answers` and the run of objects (each after JSON whitespace,
-    or after a comma: members that followed an early close) and closing braces it starts ends at
-    a line's end; None for anything else."""
-    decoder = json.JSONDecoder()
-    parts: list[Mapping[str, Any]] = []
+def _members(pairs: list[tuple[str, Any]]) -> _Members:
+    said = _Members(pairs)
+    said.pairs = pairs
+    return said
+
+
+def _clashes(value: Any) -> bool:
+    """Whether a decoded value, at any depth, names one member twice with different values."""
+    if isinstance(value, _Members):
+        first: dict[str, Any] = {}
+        for key, said in value.pairs:
+            if _clashes(said) or first.setdefault(key, said) != said:
+                return True
+    elif isinstance(value, list):
+        return any(_clashes(said) for said in value)
+    return False
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_members)
+
+
+def _report_at(text: str, start: int) -> tuple[list[_Members], int] | None:
+    """The JSON objects of an answers report starting at the line that starts at `start`, and
+    where the report ends, when the first is an object holding `answers` and the run of objects
+    (each after JSON whitespace, or after a comma: a complete object, or members that followed
+    an early close) and closing braces it starts ends at a line's end; None for anything else."""
+    parts: list[_Members] = []
     pos = end = start
     while pos < len(text) and text[pos] in " \t":
         pos += 1
     while True:
         try:
             if text.startswith("{", pos):
-                said, at = decoder.raw_decode(text, pos)
+                said, at = _DECODER.raw_decode(text, pos)
             elif parts and text.startswith(",", pos):
-                said, at = decoder.raw_decode("{" + text[pos + 1 :])
-                at += pos
+                pos = _skip(text, pos + 1)
+                if text.startswith("{", pos):
+                    said, at = _DECODER.raw_decode(text, pos)
+                elif text.startswith('"', pos):
+                    said, at = _DECODER.raw_decode("{" + text[pos:])
+                    at += pos - 1
+                else:
+                    break
             else:
                 break
         except ValueError:
             break
-        if not isinstance(said, Mapping) or not (parts or "answers" in said):
+        if not isinstance(said, _Members) or not (parts or "answers" in said):
             break
         parts.append(said)
         pos = end = at
         while text.startswith("}", pos := _skip(text, pos)):  # stray closing braces
             pos = end = pos + 1
-    return parts if parts and _line_ends(text, end) else None
+    return (parts, end) if parts and _line_ends(text, end) else None
 
 
 def _skip(text: str, pos: int) -> int:
@@ -1972,8 +2003,10 @@ def _skip(text: str, pos: int) -> int:
 
 
 def _line_ends(text: str, pos: int) -> bool:
-    """Whether nothing but spaces is left of the line at `pos`."""
-    return not text[pos:].split("\n", 1)[0].strip(" \t\r")
+    """Whether nothing but spaces is left of the line at `pos`, lines broken as `str.splitlines`
+    breaks them (as the report's candidate starts are)."""
+    rest = text[pos:].splitlines()
+    return not rest or not rest[0].strip(" \t")
 
 
 def _fixed_result(
