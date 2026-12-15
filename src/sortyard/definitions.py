@@ -29,23 +29,26 @@ held to by `item.register`).
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import os
 import pathlib
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import resources
 from typing import Any
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import redaction
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import DESIGN_OWNERS, MODES, SPEC_OWNER
+from sortyard.lane.worker import AGENT_SECURITY, DESIGN_OWNERS, MODES, SPEC_OWNER
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
@@ -54,16 +57,21 @@ STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: item pins the default, the lane file itself (an empty record). A row a release before stored
 #: is never read.
 DEPENDENCY_SET = "dependency-set"
+#: The box a job runs in (docs/decisions/environments-per-job-class.md, build step 1; migration
+#: 0040): its toolchain, the services it may reach, its network stance and its sandbox profile.
+#: Adopted per workspace or project like the state table and pinned at admission; never a
+#: credential (R1), and never a profile that weakens the agent container's floor (R10).
+ENVIRONMENT = "environment"
 #: The known-flake signature registry (design of record docs/decisions/concierge-routine-stops.md,
 #: build step 1; migration 0039): [[signature]] entries of a test id, a regular expression over a
 #: check's output and the evidence that made it known-flaky. Read where it is used, never pinned at
 #: admission, so a signature adopted later applies to items admitted earlier (`sortyard.flakes`).
 FLAKE_SIGNATURES = "flake-signatures"
 #: The kinds the registry API serves and a scope adopts.
-KINDS = (STATE_TABLE, DECISION_POLICY, FLAKE_SIGNATURES)
+KINDS = (STATE_TABLE, DECISION_POLICY, FLAKE_SIGNATURES, ENVIRONMENT)
 #: Every kind admission pins: a dependency set always as the default (the lane file). Not the
 #: flake signatures, which apply as they are now.
-PINNED = (STATE_TABLE, DECISION_POLICY, DEPENDENCY_SET)
+PINNED = (STATE_TABLE, DECISION_POLICY, ENVIRONMENT, DEPENDENCY_SET)
 #: Every kind of the registry.
 ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: The image's flake signatures: none.
@@ -246,6 +254,9 @@ class Definition:
                 if self.via is not None
                 else None
             ),
+            # An environment's checked record (its loader's, credential-free, R1) is served with
+            # its text: what its jobs run in, as the registry holds it.
+            **({"record": dict(self.record)} if self.kind == ENVIRONMENT else {}),
         }
 
 
@@ -478,6 +489,8 @@ def check(
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
         found, record = _table_errors(text, levels)
+    elif kind == ENVIRONMENT:
+        found, record = environment_errors(text)
     elif kind == FLAKE_SIGNATURES:
         found, record = _signature_errors(text)
     elif kind == DEPENDENCY_SET:
@@ -493,6 +506,293 @@ def check(
     return found, record
 
 
+#: The environment's four sections (the design's fields).
+ENVIRONMENT_SECTIONS = ("toolchain", "services", "network", "sandbox-profile")
+#: The kinds a toolchain entry declares: the in-worker need kinds without the credential
+#: (`capabilities.IN_WORKER` less CREDENTIAL): a credential is never an environment's (R1).
+TOOLCHAIN_KINDS = ("tool", "data")
+#: The dependency set's own keys (`capabilities.set_record`): the lane file's, never an
+#: environment's (one rule each, the design's "Relationship to #291").
+DEPENDENCY_SET_KEYS = ("defaults", "repositories", "secrets", "check-limit", "needs", "lane")
+#: A key that names a credential or a Secret, at any depth (R1).
+_CREDENTIAL_KEY = re.compile(
+    r"credential|secret|token|passw|api[-_]?key|private[-_]?key|auth(?!or)|bearer|cookie"
+    r"|envfrom|valuefrom",
+    re.IGNORECASE,
+)
+#: One DNS label (RFC 1123): letters, digits and inner hyphens, 1 to 63 characters.
+_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+#: A CIDR prefix length: decimal digits only (never a dotted mask).
+_PREFIX = re.compile(r"[0-9]{1,3}")
+
+
+def environment_shipped_text() -> str:
+    """The text of the environment this package ships."""
+    return resources.files("sortyard").joinpath("environment_default.toml").read_text()
+
+
+def _credential_shaped(text: str) -> bool:
+    """Whether the one redaction every read uses (`sortyard.redaction`) masks part of `text`."""
+    return bool(redaction.masked(text) != text)
+
+
+def _part(key: object) -> str:
+    """A key as a field path names it: masked when it is itself credential-shaped, so a refusal
+    never echoes a credential back."""
+    return redaction.MASK if _credential_shaped(str(key)) else str(key)
+
+
+#: The most diagnostics a refusal carries, in count and in total bytes (each one cut to the
+#: byte budget too): a document within the text limit never makes the loader allocate more
+#: than its own size for its refusal, whatever it nests or repeats.
+DIAGNOSTIC_LIMIT = 50
+DIAGNOSTIC_BYTES = 16 * 1024
+
+
+class _Diagnostics(list[str]):
+    """The refusals of one environment, bounded (DIAGNOSTIC_LIMIT, DIAGNOSTIC_BYTES): past
+    either bound a refusal is counted, not kept, and `bounded()` ends the list with a note of how
+    many were left out. `room()` says whether one more would be kept, so a caller builds a
+    message (a field path) only when it will be."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = 0
+        self.dropped = 0
+
+    def room(self) -> bool:
+        return len(self) < DIAGNOSTIC_LIMIT and self.size < DIAGNOSTIC_BYTES
+
+    def append(self, message: str) -> None:
+        if not self.room():
+            self.dropped += 1
+            return
+        budget = DIAGNOSTIC_BYTES - self.size
+        if len(message.encode()) > budget:
+            message = message.encode()[: max(budget - 3, 0)].decode(errors="ignore") + "..."
+        self.size += len(message.encode())
+        super().append(message)
+
+    def extend(self, messages: Any) -> None:
+        for message in messages:
+            self.append(message)
+
+    def __iadd__(self, messages: Any) -> _Diagnostics:  # type: ignore[override,misc]
+        self.extend(messages)
+        return self
+
+    def bounded(self) -> list[str]:
+        kept = list(self)
+        if self.dropped:
+            kept.append(f"... and {self.dropped} more refusals, not listed")
+        return kept
+
+
+def _entries(value: dict[str, Any] | list[Any], top: bool) -> Iterator[tuple[Any, str, Any]]:
+    """The children of a table or an array, each with the one path segment it adds."""
+    if isinstance(value, dict):
+        for key, held in value.items():
+            yield key, (_part(key) if top else f".{_part(key)}"), held
+    else:
+        for index, held in enumerate(value):
+            yield None, f"[{index}]", held
+
+
+def _credential_paths(doc: Mapping[str, Any], found: _Diagnostics) -> None:
+    """Every credential in `doc`, as a refusal naming its field path and never its value: a key
+    that names a credential or a Secret, a key or a string the redaction recognizes as a credential
+    value (a GitHub token, a PEM key...), at any depth. Walked depth-first with one path, a
+    segment pushed on the way down and popped on the way up, and a lazy iterator per open table
+    or array: memory is the document's depth, never its breadth times its depth, and a path is
+    joined into text only for a refusal that is kept."""
+    path: list[str] = []
+    stack: list[Iterator[tuple[Any, str, Any]]] = [_entries(dict(doc), True)]
+    while stack:
+        step = next(stack[-1], None)
+        if step is None:
+            stack.pop()
+            if stack:  # the root adds no segment
+                path.pop()
+            continue
+        key, segment, held = step
+        path.append(segment)
+        if key is not None and (_CREDENTIAL_KEY.search(str(key)) or _credential_shaped(str(key))):
+            if found.room():
+                found.append(
+                    f"{''.join(path)} is a credential or Secret-bearing field: an environment"
+                    " holds no credential (R1)"
+                )
+            else:
+                found.dropped += 1
+        if isinstance(held, (dict, list)):
+            stack.append(_entries(held, False))
+            continue
+        if isinstance(held, str) and _credential_shaped(held):
+            if found.room():
+                found.append(
+                    f"{''.join(path)} holds a credential value: an environment holds none (R1)"
+                )
+            else:
+                found.dropped += 1
+        path.pop()
+
+
+def _closed(table: Any, where: str, allowed: tuple[str, ...], errors: list[str]) -> bool:
+    if not isinstance(table, dict):
+        errors.append(f"{where} is a table")
+        return False
+    errors += (
+        f"{where}.{_part(key)} is not a field of an environment"
+        for key in table
+        if key not in allowed and not _CREDENTIAL_KEY.search(str(key))  # named above as such
+    )
+    return True
+
+
+def _toolchain_name(kind: Any, name: Any) -> bool:
+    """Whether `name` is the name a need of `kind` takes (`capabilities.Need.parse`, the one rule
+    of a need's form): a program for a tool, an absolute path for data."""
+    if kind not in TOOLCHAIN_KINDS or not isinstance(name, str):
+        return False
+    try:
+        capabilities.Need.parse(f"{kind}:{name}")
+    except capabilities.CapabilityError:
+        return False
+    return True
+
+
+def _host(host: Any) -> bool:
+    """Whether `host` is an IP address (v4 or v6, no zone) or a DNS name: dot-separated labels
+    of RFC 1123, none empty, at most 253 characters, its last label not all digits, written with
+    or without the one trailing dot of the root (`db.example.`)."""
+    if not isinstance(host, str) or not host or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host.endswith("."):  # the root, once: fully qualified
+        host = host[:-1]
+    labels = host.split(".")
+    return (
+        len(host) <= 253
+        and all(_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()
+    )
+
+
+def _cidr(block: Any) -> str | None:
+    """`block` as an ordinary CIDR block (address/prefix, no host bits, no zone), else None. The
+    prefix is a length in decimal digits: a dotted net or host mask (`10.0.0.0/255.0.0.0`),
+    which `ipaddress` would also take, is not a CIDR block."""
+    if not isinstance(block, str) or "%" in block:
+        return None
+    _, slash, prefix = block.partition("/")
+    if not slash or not _PREFIX.fullmatch(prefix):
+        return None
+    try:
+        return str(ipaddress.ip_network(block))
+    except ValueError:
+        return None
+
+
+def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Every broken rule of `text` as an environment, and its record when it breaks none. The one
+    loader of the kind: the shipped file, a check and an adoption all go through it. Closed: every
+    table refuses a key it does not declare. Refused: a credential or Secret-bearing field, or a
+    credential value the redaction recognizes, at any depth and in a comment, a toolchain entry of
+    kind credential (R1), a sandbox-profile that sets a floor key (AGENT_SECURITY) to anything but
+    the floor's value (R10), and the dependency set's keys. No refusal echoes a value."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return [f"the environment is not TOML: {error}"], None
+    except RecursionError:  # nested past the parser's depth: refused, never a crash
+        return ["the environment is not TOML: it is nested too deeply"], None
+    errors = _Diagnostics()
+    _credential_paths(doc, errors)
+    if not errors and _credential_shaped(text):  # the stored text is served whole, comments too
+        errors.append(
+            "the environment's text holds a credential value outside its fields (a comment):"
+            " an environment holds none (R1)"
+        )
+    for key in doc:
+        if key in DEPENDENCY_SET_KEYS:
+            errors.append(f"{key} is a dependency-set key, not an environment's")
+        elif key not in ENVIRONMENT_SECTIONS and not _CREDENTIAL_KEY.search(key):
+            errors.append(
+                f"{_part(key)} is not a field of an environment: {list(ENVIRONMENT_SECTIONS)}"
+            )
+    record: dict[str, Any] = {}
+    toolchain = doc.get("toolchain", [])
+    if not isinstance(toolchain, list):
+        errors.append("toolchain is a list of {kind, name} entries")
+        toolchain = []
+    record["toolchain"] = []
+    for index, entry in enumerate(toolchain):
+        where = f"toolchain[{index}]"
+        if not _closed(entry, where, ("kind", "name"), errors):
+            continue
+        kind, name = entry.get("kind"), entry.get("name")
+        if kind == "credential":
+            errors.append(
+                f"{where}.kind is credential: an environment's toolchain holds no credential (R1)"
+            )
+        elif kind not in TOOLCHAIN_KINDS:
+            errors.append(f"{where}.kind is one of {list(TOOLCHAIN_KINDS)}")
+        elif not _toolchain_name(kind, name):
+            form = "an absolute path" if kind == "data" else "a program's name"
+            errors.append(f"{where}.name is {form}")
+        record["toolchain"].append({"kind": kind, "name": name})
+    services = doc.get("services", [])
+    if not isinstance(services, list):
+        errors.append("services is a list of {host, port} entries")
+        services = []
+    record["services"] = []
+    for index, entry in enumerate(services):
+        where = f"services[{index}]"
+        if not _closed(entry, where, ("host", "port"), errors):
+            continue
+        host, port = entry.get("host"), entry.get("port")
+        if not _host(host):
+            errors.append(f"{where}.host is a DNS name or an IP address")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            errors.append(f"{where}.port is a port, 1 to 65535")
+        record["services"].append({"host": host, "port": port})
+    network = doc.get("network", {})
+    record["network"] = {"egress": []}
+    if _closed(network, "network", ("egress",), errors):
+        egress = network.get("egress", [])
+        if not isinstance(egress, list):
+            errors.append("network.egress is a list of CIDR blocks")
+            egress = []
+        for index, block in enumerate(egress):
+            cidr = _cidr(block)
+            if cidr is None:
+                errors.append(f"network.egress[{index}] is a CIDR block (address/prefix)")
+            else:
+                record["network"]["egress"].append(cidr)
+    profile = doc.get("sandbox-profile", {})
+    record["sandbox-profile"] = {}
+    if _closed(profile, "sandbox-profile", (*AGENT_SECURITY, "runAsUser"), errors):
+        for key, value in profile.items():
+            if key in AGENT_SECURITY:
+                if value is not AGENT_SECURITY[key]:
+                    errors.append(
+                        f"sandbox-profile.{key} must be {str(AGENT_SECURITY[key]).lower()}: a"
+                        " profile never weakens the agent container's floor (R10)"
+                    )
+                record["sandbox-profile"][key] = value
+            elif key == "runAsUser":
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    errors.append("sandbox-profile.runAsUser is a positive user id (not root)")
+                record["sandbox-profile"][key] = value
+    if errors or errors.dropped:
+        return errors.bounded(), None
+    return [], record
+
+
 def image_text(kind: str) -> str:
     """The default text of `kind`: the image's state table; the deployment's decision policy
     (`SORTYARD_DECISION_POLICY`, the chart's kernel.decisionPolicy, which the kernel reads too),
@@ -501,6 +801,8 @@ def image_text(kind: str) -> str:
         return states.shipped_text()
     if kind == DEPENDENCY_SET:  # the item's lane file is the set: nothing of the registry's
         return ""
+    if kind == ENVIRONMENT:
+        return environment_shipped_text()
     if kind == FLAKE_SIGNATURES:
         return FLAKE_SIGNATURES_TEXT
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
@@ -515,6 +817,11 @@ def default(kind: str) -> Definition:
     text = image_text(kind)
     if kind == DEPENDENCY_SET:
         return Definition(kind, "default", None, None, text, {})
+    if kind == ENVIRONMENT:
+        errors, checked = environment_errors(text)
+        if errors or checked is None:  # the image's own file: a test holds it to the loader
+            raise ValueError(f"the shipped environment is refused: {errors}")
+        return Definition(kind, "default", None, None, text, checked)
     if kind == FLAKE_SIGNATURES:
         return Definition(kind, "default", None, None, text, {"signatures": []})
     record = (

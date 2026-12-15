@@ -605,3 +605,57 @@ def test_0039_widens_the_workflow_kind_check_to_flake_signatures(
             )
         with pytest.raises(psycopg.errors.CheckViolation):
             conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(row("other"))])
+
+
+@requires_postgres
+def test_0040_widens_the_registry_check_to_the_environment(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """CASE 6 (sy-environments-per-job-class): on a database migrated through 0039, 0040 applies,
+    and the widened `workflow_registry_document` CHECK accepts an `environment` row and still
+    refuses an otherwise identical row of an unknown kind, with its id and version checks kept."""
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0040":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    workspace = schema("workspace")["examples"][0]["id"]
+
+    def row(kind: str, version: str = "1", ident: str | None = None) -> dict[str, Any]:
+        return {
+            "id": ident or f"{kind}/workspace/{workspace}",
+            "workspace_id": workspace,
+            "version": version,
+            "source": "db",
+            "kind": kind,
+            "name": "item",
+            "text": "toolchain = []\n",
+            "record": {"toolchain": []},
+            "adopted_by": {"kind": "operator", "id": "op-1"},
+        }
+
+    insert = "INSERT INTO sortyard.workflow (doc) VALUES (%s)"
+    with (
+        psycopg.connect(dbname=empty_db.name, autocommit=True) as conn,
+        pytest.raises(psycopg.errors.CheckViolation),  # before 0040: not a kind yet
+    ):
+        conn.execute(insert, [Jsonb(row("environment"))])
+
+    shutil.copy(MIGRATIONS / "0040_environments.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0040_environments" in second.stdout
+
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(insert, [Jsonb(row("environment"))])
+        for refused in (
+            row("toolbox", ident=f"toolbox/workspace/{workspace}"),  # an unknown kind
+            row("environment", version="0", ident=f"environment/workspace/{workspace}x"),
+            row("environment", version="2", ident=f"environment/project/{workspace}"),
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(insert, [Jsonb(refused)])

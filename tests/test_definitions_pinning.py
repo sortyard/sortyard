@@ -501,13 +501,13 @@ def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_
 def test_admission_pins_no_flake_signatures_and_a_later_signature_applies(
     api: Api, starts: FakeStarts
 ) -> None:
-    """CASE 4 (sy-concierge-routine-stops): an item pins the state table, decision policy and
-    dependency set as before, and no flake signatures; a signature adopted after it was admitted
-    is the one it is matched against."""
+    """CASE 4 (sy-concierge-routine-stops): an item pins the state table, decision policy,
+    environment and dependency set as before, and no flake signatures; a signature adopted after
+    it was admitted is the one it is matched against."""
     from sortyard import flakes
 
     admit_ok(api, "ITEM-1")
-    pinned_kinds = {d.STATE_TABLE, d.DECISION_POLICY, d.DEPENDENCY_SET}
+    pinned_kinds = {d.STATE_TABLE, d.DECISION_POLICY, d.ENVIRONMENT, d.DEPENDENCY_SET}
     with api.db() as conn:
         row = conn.execute(
             "SELECT definitions FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
