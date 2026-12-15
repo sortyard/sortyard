@@ -163,6 +163,11 @@ class Apps(Generic[C]):
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         return self.of(repository).on_branch(token, repository, branch, sha)
 
+    def changes(
+        self, token: Token, repository: str, base: str, head: str
+    ) -> dict[str, str | None] | None:
+        return self.of(repository).changes(token, repository, base, head)
+
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         return self.of(repository).refs(token, repository, prefix)
 

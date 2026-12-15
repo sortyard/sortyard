@@ -296,6 +296,9 @@ class FakeRepo:
     refs: dict[str, str]
     commits: dict[str, list[str]] = field(default_factory=dict)  # a commit's parents
     signed: set[str] = field(default_factory=set)  # the commits GitHub made and signed
+    # Each commit's tree: its files' paths and blobs. A commit has its parent's files with its
+    # own changes; a merge has its parents' files merged, with any change of its own on top.
+    trees: dict[str, dict[str, str]] = field(default_factory=dict)
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
@@ -390,14 +393,45 @@ class FakeGitHub:
     # What a test arranges.
 
     def commit(
-        self, repo: FakeRepo, parents: list[str], sha: str | None = None, by_github: bool = False
+        self,
+        repo: FakeRepo,
+        parents: list[str],
+        sha: str | None = None,
+        by_github: bool = False,
+        files: Mapping[str, str | None] | None = None,
     ) -> str:
+        """A commit on `parents`, changing `files` (a path's content, None to remove it)."""
         self._count += 1
         sha = sha or hashlib.sha1(str(self._count).encode()).hexdigest()
-        repo.commits[sha] = parents
+        tree = self._merged(repo, parents)
+        for path, content in (files or {}).items():
+            if content is None:
+                tree.pop(path, None)
+            else:
+                tree[path] = hashlib.sha1(f"blob {content}".encode()).hexdigest()
+        repo.commits[sha], repo.trees[sha] = parents, tree
         if by_github:  # made and signed by GitHub itself (a branch update's merge)
             repo.signed.add(sha)
         return sha
+
+    def _merged(self, repo: FakeRepo, parents: list[str]) -> dict[str, str]:
+        """The parents' files merged as git merges them: the first parent's, with each path
+        only a later parent changed since its merge base with the first taken from it."""
+        if not parents or any(each not in repo.commits for each in parents):
+            return dict(repo.trees.get(parents[0], {})) if parents else {}
+        tree = dict(repo.trees.get(parents[0], {}))
+        for other in parents[1:]:
+            ours, theirs = self._ancestry(repo, parents[0]), self._ancestry(repo, other)
+            base = next((each for each in theirs if each in ours), None)
+            was = repo.trees.get(base, {}) if base else {}
+            mine, them = repo.trees.get(parents[0], {}), repo.trees.get(other, {})
+            for path in was.keys() | them.keys():
+                if was.get(path) != them.get(path) and was.get(path) == mine.get(path):
+                    if path in them:
+                        tree[path] = them[path]
+                    else:
+                        tree.pop(path, None)
+        return tree
 
     def repo(self, full_name: str, granted: Mapping[str, str] | None = None) -> FakeRepo:
         owner = full_name.split("/")[0]
@@ -417,14 +451,18 @@ class FakeGitHub:
         branch: str,
         parents: list[str] | None = None,
         sha: str | None = None,
+        files: Mapping[str, str | None] | None = None,
     ) -> str:
         """A new commit on a branch (on its head, or on main's for a new branch, unless
         `parents` says otherwise); an open pull request of the branch gets it as its head.
         `sha` names the commit when the test has a real one (a worker pushed it to a git
-        remote on disk, and the hosting side of GitHub is this fake)."""
+        remote on disk, and the hosting side of GitHub is this fake). `files` are the files
+        the commit changes (`commit`)."""
         ref = f"refs/heads/{branch}"
         on = repo.refs.get(ref, repo.refs["refs/heads/main"])
-        sha = repo.refs[ref] = self.commit(repo, [on] if parents is None else parents, sha)
+        sha = repo.refs[ref] = self.commit(
+            repo, [on] if parents is None else parents, sha, files=files
+        )
         for pull in repo.pulls:
             if pull.open and pull.branch == branch:
                 pull.head = sha
@@ -459,10 +497,14 @@ class FakeGitHub:
         assert not any(each.open and each.branch == pull.branch for each in repo.pulls)
         pull.open = True
 
-    def land(self, repo: FakeRepo, pull: FakePull) -> str:
-        """The branch update lands: a merge of the base into the branch becomes the head."""
+    def land(
+        self, repo: FakeRepo, pull: FakePull, files: Mapping[str, str | None] | None = None
+    ) -> str:
+        """The branch update lands: a merge of the base into the branch becomes the head,
+        signed by GitHub. `files` are changes the merge makes beyond the merge itself, as a
+        conflict a person resolves in GitHub's web editor can (`commit`)."""
         base = repo.refs[f"refs/heads/{pull.base}"]
-        merge = self.commit(repo, [pull.head, base], by_github=True)
+        merge = self.commit(repo, [pull.head, base], by_github=True, files=files)
         pull.head = repo.refs[f"refs/heads/{pull.branch}"] = merge
         pull.synced, pull.pending = base, False
         return pull.head
@@ -1027,7 +1069,32 @@ class FakeGitHub:
             "behind_by": len(behind),
             "total_commits": len(ahead),
             "commits": [self._commit(repo, sha) for sha in ahead[: int(query.get("per_page", 30))]],
+            "files": self._files(repo, common, shas[1]),
         }
+
+    def _files(self, repo: FakeRepo, base: str, head: str) -> list[dict[str, Any]]:
+        """The diff entries from `base`'s tree to `head`'s, by path."""
+        url = f"{self.url}/repos/{repo.full_name}"
+        was, now = repo.trees.get(base, {}), repo.trees.get(head, {})
+        entries = []
+        for path in sorted(was.keys() | now.keys()):
+            if was.get(path) == now.get(path):
+                continue
+            status = "added" if path not in was else "removed" if path not in now else "modified"
+            entries.append(
+                {
+                    "sha": now.get(path, was.get(path)),
+                    "filename": path,
+                    "status": status,
+                    "additions": 1 if path in now else 0,
+                    "deletions": 1 if path in was else 0,
+                    "changes": 1 + (path in was and path in now),
+                    "blob_url": f"{url}/blob/{head}/{path}",
+                    "raw_url": f"{url}/raw/{head}/{path}",
+                    "contents_url": f"{url}/contents/{path}?ref={head}",
+                }
+            )
+        return entries
 
     def _ancestry(self, repo: FakeRepo, sha: str) -> dict[str, None]:
         """The commit and everything it descends from, nearest first."""

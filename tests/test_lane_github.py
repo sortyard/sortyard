@@ -598,6 +598,53 @@ def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -
     assert look(fix, outcomes=["conflict", "merged", "moved"])["outcome"] == "merged"
 
 
+def test_a_signed_merge_of_the_base_merges_only_when_its_tree_is_the_reviewed_head_plus_base() -> (
+    None
+):
+    """GitHub signs a merge it made for a person too (a conflict resolved in its web editor).
+    CASE 1: a signed merge whose tree is the reviewed head merged with the base merges, as a
+    branch update's does. CASE 2: a signed merge with a change outside the reviewed diff (an
+    extra file, or a path of the reviewed diff or of the base's changed further) is unreviewed,
+    back to review, and is not merged (R9: nothing merges without review of the exact head)."""
+    takes = ["conflict", "merged", "moved", "unreviewed"]
+
+    def look(extra: Mapping[str, str | None] | None) -> tuple[World, Mapping[str, Any]]:
+        with world() as w:
+            w.fake.push(w.repo, "main", files={"README": "one", "lib.py": "base", "old": "x"})
+            w.fake.push(w.repo, BRANCH, files={"app.py": "reviewed", "lib.py": "reviewed"})
+            token = w.port.token(REPO, {"pull_requests": "write", "contents": "read"})
+            w.port.open_pull(token, REPO, branch=BRANCH, base="main", title=ITEM)
+            pull = w.repo.pull_of(BRANCH)
+            reviewed = pull.head
+            # The base moves on: a path of its own changed, another removed, one added.
+            w.fake.push(w.repo, "main", files={"README": "two", "old": None, "new.py": "base"})
+            w.fake.land(w.repo, pull, files=extra)
+            assert pull.head in w.repo.signed and pull.head != reviewed
+            w.fake.check(w.repo, pull.head, "test")
+            adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, i: reviewed)
+            reply = adapter(call("merging", head=pull.head, outcomes=takes))
+        assert reply is not None
+        return w, reply
+
+    w, reply = look(None)  # CASE 1
+    assert reply["outcome"] == "merged", reply
+    assert w.repo.pull_of(BRANCH).merges == 1
+    tree = w.repo.trees[w.repo.pull_of(BRANCH).head]
+    assert {"app.py", "lib.py", "README", "new.py"} == tree.keys()
+    for extra in (  # CASE 2
+        {"backdoor.py": "unreviewed"},
+        {"app.py": "changed after review"},
+        {"README": "three"},
+        {"new.py": None},
+        {"old": "restored"},
+    ):
+        w, reply = look(extra)
+        pull = w.repo.pull_of(BRANCH)
+        assert reply["outcome"] == "unreviewed", extra
+        assert reply["detail"]["since"] == reply["detail"]["reviewed"] != pull.head
+        assert w.calls("pulls/merge") == 0 and not pull.merged and pull.merges == 0
+
+
 def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_finding() -> None:
     """A pull request GitHub will not merge until someone changes it answers `conflict` with
     the same finding on every look; what clears by itself is waited for; a merge made

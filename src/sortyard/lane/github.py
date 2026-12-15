@@ -154,6 +154,8 @@ WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "che
 REVOKED = frozenset({401, 404})
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
+# GitHub lists at most this many files in a comparison; a list that long may be cut short.
+COMPARE_FILES = 300
 _Read = TypeVar("_Read")
 
 
@@ -299,6 +301,13 @@ class GitHub(Protocol):
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
+
+    def changes(
+        self, token: Token, repository: str, base: str, head: str
+    ) -> dict[str, str | None] | None:
+        """The files `head` changed since its merge base with `base`: each path with its blob
+        at `head`, None for a path it removed (a rename removes the old path). None when
+        GitHub lists too many files to say they are all of them."""
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         """The refs whose name starts with `refs/<prefix>`."""
@@ -711,6 +720,25 @@ class HttpGitHub:
         path = f"/repos/{repository}/compare/{branch}...{sha}"
         status = self._read(lambda r: r["status"], "GET", path, token, query={"per_page": 1})
         return status in ("identical", "behind")
+
+    def changes(
+        self, token: Token, repository: str, base: str, head: str
+    ) -> dict[str, str | None] | None:
+        path = f"/repos/{repository}/compare/{base}...{head}"
+
+        def shape(reply: Any) -> dict[str, str | None] | None:
+            files = reply.get("files") or []
+            if not isinstance(files, list) or len(files) >= COMPARE_FILES:
+                return None
+            changed: dict[str, str | None] = {}
+            for entry in files:
+                if entry.get("status") == "renamed" and entry.get("previous_filename"):
+                    changed[str(entry["previous_filename"])] = None
+                removed = entry.get("status") == "removed" or entry.get("sha") is None
+                changed[str(entry["filename"])] = None if removed else str(entry["sha"])
+            return changed
+
+        return self._read(shape, "GET", path, token)
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         def shape(reply: Any) -> tuple[Ref, ...]:
@@ -1450,8 +1478,30 @@ class MergeAdapter(_Adapter):
                 return False
             if signed and not self._port.made_by_github(token, repository, sha):
                 return False
+            if signed and not self._clean_merge(token, repository, sha, parents):
+                return False
             sha = parents[0]
         return bool(sha == reviewed)
+
+    def _clean_merge(
+        self, token: Token, repository: str, merge: str, parents: Sequence[str]
+    ) -> bool:
+        """Whether the merge's tree is its first parent merged with its second (the base) and
+        nothing else. GitHub signs a merge it made for a person too (a conflict resolved on the
+        web), and that can hold any change. The files the merge changed against its first
+        parent must be exactly the base's own changes since the two parted, on paths the first
+        parent did not change; a path both sides changed must have come out the same."""
+        ours, theirs = parents[0], parents[1]
+        made = self._port.changes(token, repository, ours, merge)
+        base = self._port.changes(token, repository, ours, theirs)
+        branch = self._port.changes(token, repository, theirs, ours)
+        if made is None or base is None or branch is None:
+            return False
+        for path in base.keys() & branch.keys():
+            if base[path] != branch[path]:
+                return False  # a conflict: no merge of the two without a choice in it
+        expected = {path: blob for path, blob in base.items() if path not in branch}
+        return made == expected
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
