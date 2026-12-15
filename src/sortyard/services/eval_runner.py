@@ -1,7 +1,7 @@
 """Eval Runner — deterministic evals and judges, deployed apart from the pipeline (design §4).
 
 The first slice (sy-eval-runner-v2; roadmap component 16, SY-DEC-036 item 15). createEvalRun
-holds a request in sortyard.eval_request (migration 0041); `run_once` takes the held requests
+holds a request in sortyard.eval_request (migration 0042); `run_once` takes the held requests
 one at a time, oldest first, so evals never overlap on a runner, and for each, in one
 transaction: runs the eval version's check, writes the sortyard.eval_run row (spec/
 eval-run.schema.json), appends one ledger Event (transition eval-verdict, naming the run id,

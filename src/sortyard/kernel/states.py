@@ -768,10 +768,38 @@ unagreed = "decision", capacity = "waiting" }
 #: The design workflow's outcomes a person answers (SY-DEC-046): the designer needs direction,
 #: the design needs a doctrine rule the lead adds before it is built (doctrine is never
 #: self-amended), or its one revision round did not agree a design.
-DESIGN_CAUSES = ("needs-direction", "to-doctrine", "unagreed")
+UNAGREED = "unagreed"
+DESIGN_CAUSES = ("needs-direction", "to-doctrine", UNAGREED)
 #: What a person may answer them: go on where it was asked (the designer again, after amending
-#: the spec; the review again, once the doctrine has the rule), withdraw, or wait.
+#: the spec or with a person's words as direction; the review again, once the doctrine has the
+#: rule, or of the same design), withdraw, or wait.
 DESIGN_ANSWERS = ("continue", "withdraw", "wait")
+#: And, on a design its one revision round did not agree (`unagreed`), `direct`: a person's
+#: words send the item back to its designer (not to its review), as direction for a new design
+#: whose rounds start again (`item.fix_state`).
+DESIGN_ANSWERS_BY_CAUSE: Mapping[str, tuple[str, ...]] = {
+    "needs-direction": DESIGN_ANSWERS,
+    "to-doctrine": DESIGN_ANSWERS,
+    UNAGREED: ("continue", "direct", "withdraw", "wait"),
+}
+
+
+def decision_answers(table: StateTable) -> dict[str, tuple[str, ...]]:
+    """The answers by cause the table's decision state lists (D3), with those a later release
+    gave a design stop the table was pinned before: an item whose design review's `unagreed`
+    goes to that decision takes `DESIGN_ANSWERS_BY_CAUSE[unagreed]` (`direct` among them) where
+    its pin lists fewer, its pinned states unchanged (`direct` there is `@fix`, which sends an
+    unagreed design back to its designer, `item.fix_state`). Empty: no decision lists answers."""
+    decider = next((s for s in table.states.values() if s.decision and s.answers), None)
+    if decider is None:
+        return {}
+    found = {cause: tuple(offered) for cause, offered in decider.answers.items()}
+    reviewed = [s for s in table.states.values() if s.next.get(UNAGREED) == decider.name]
+    if reviewed and any(s.next.get("revise") in table.states for s in reviewed):
+        had = found.get(UNAGREED, ())
+        added = [a for a in DESIGN_ANSWERS_BY_CAUSE[UNAGREED] if a in decider.next]
+        found[UNAGREED] = (*had, *(a for a in added if a not in had))
+    return found
 
 
 def design_stage_text(text: str | None = None) -> str:
@@ -789,8 +817,8 @@ def design_stage_text(text: str | None = None) -> str:
     causes = "".join(f', "{cause}"' for cause in DESIGN_CAUSES)
     text = text.replace(person, f'"result-unreadable"{causes}], causes')
     answers = "[states.decision.answers]\n"
-    words = ", ".join(f'"{answer}"' for answer in DESIGN_ANSWERS)
-    asked = "".join(f"{cause} = [{words}]\n" for cause in DESIGN_CAUSES)
+    words = {c: ", ".join(f'"{a}"' for a in DESIGN_ANSWERS_BY_CAUSE[c]) for c in DESIGN_CAUSES}
+    asked = "".join(f"{cause} = [{words[cause]}]\n" for cause in DESIGN_CAUSES)
     text = text.replace(answers, answers + asked, 1)
     reasons = "\n[reasons]\n"
     said = (

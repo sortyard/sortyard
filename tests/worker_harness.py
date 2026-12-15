@@ -282,6 +282,25 @@ elif action == "review-introduce-security":
              if "fix-diff-review" in handed.get("text", "") else
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action.startswith("review-refuse:"):
+    # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
+    # refused line last on its attested output); every later one approves.
+    _, times, reason = action.split(":", 2)
+    count = seen.with_name(seen.name + ".runs")
+    runs = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(runs + 1))
+    if runs < int(times):
+        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+        print(json.dumps({"refused": {"reason": reason}}))
+        sys.exit(76)
+    print(json.dumps({"verdict": "approve", "checked": ["the change"], "evidence": ["ls"]}))
+elif action.startswith("exit-file:"):
+    # exit-file:<status>:<line>: the line written to a file in the workspace, never to its
+    # attested output, then that exit status.
+    _, status, line = action.split(":", 2)
+    pathlib.Path("answer.txt").write_text(line + "\n")
+    print("working")
+    sys.exit(int(status))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action.startswith("say-each:"):

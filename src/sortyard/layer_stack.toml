@@ -1,0 +1,40 @@
+# The image's layer stack (docs/decisions/layered-persistence.md; sy-layered-persistence): the
+# ordered layers a Job's context is composed from, lowest first. Only repo and scratch are
+# writable to the agent (R10); a project or workspace adopts its own stack as the definition kind
+# `layer-stack`, checked by `sortyard.layers.load`, and an item pins the one it was admitted under.
+version = 1
+
+[[layer]]
+name = "org"
+source = "org-memory"
+writable = false
+
+[[layer]]
+name = "project-agent"
+source = "project-agent-memory"
+writable = false
+
+[[layer]]
+name = "job-class"
+source = "job-class-memory"
+writable = false
+
+[[layer]]
+name = "workflow-phase"
+source = "workflow-phase-brief"
+writable = false
+
+[[layer]]
+name = "item"
+source = "item-record"
+writable = false
+
+[[layer]]
+name = "repo"
+source = "repository-checkout"
+writable = true
+
+[[layer]]
+name = "scratch"
+source = "job-scratch"
+writable = true

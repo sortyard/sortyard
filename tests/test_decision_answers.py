@@ -49,6 +49,7 @@ CAUSES = (
     "unrelated-failure",
     "unknown-need",  # the planning stage's question (G3): add-to-set, re-scope, proceed or withdraw
     "unanswered-after-fix",  # a review of a fix's diff held (rule fix-diff-review)
+    "refused",  # a review Codex refused, again after the resume (sy-review-refusal-outcome)
 )  # fmt: skip
 NEW_SPEC = {
     "outcome": "the changed outcome",
