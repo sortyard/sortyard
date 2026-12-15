@@ -216,3 +216,52 @@ def test_the_shipped_table_passes_the_definitions_check() -> None:
     assert item.refusal_routed(table, "reviewing")
     assert table.states["decision"].next["waive"] == "checking-after-fix"
     assert table.states["checking-after-fix"].next["green"] == "merging"
+
+
+def test_a_held_fix_diff_review_takes_back_an_earlier_approval_of_its_head() -> None:
+    """Approved on H, then a review of a fix's diff on the same H holds it (a security finding
+    left unanswered after the fix): H's earlier approval no longer counts, so an automatic
+    waive of the hold and green checks on H never merge it; only a fresh approval or a checked
+    admin waiver of the hold would."""
+    held = {
+        "outcome": item.UNANSWERED_AFTER_FIX,
+        "detail": {
+            "head": H,
+            "rule": item.FIX_DIFF_RULE,
+            "cause": item.UNANSWERED_AFTER_FIX,
+            "findings": [{**first("leak"), "kind": "security"}],
+            "reason": "a security finding is open after the fix",
+        },
+    }
+    fakes = Fakes(
+        script={
+            "checking": [green(H)],
+            "reviewing": [{"outcome": "approved", "detail": {"head": H}}, held],
+            "merging": [{"outcome": "unreviewed", "detail": {"head": H, "since": H}}],
+            "fixing": [{"outcome": "no-change", "detail": {"head": H}}] * 2,
+            "checking-after-fix": [green(H)] * 3,
+        },
+        decisions=[WAIVE, WAIVE, WAIVE],
+    )
+    ended = stopped_or_merged(fakes, shipped())
+    states = fakes.states()
+    assert ended == "escalated" and "merged" not in states, states
+    assert len(fakes.calls_for("merging")) == 1, states  # the first, approved stay's only
+
+
+def test_an_old_merge_stay_naming_no_approved_head_never_merges_after_green_checks() -> None:
+    """A level 9 merge stay recorded before the gate names no approved head at all (no key):
+    the adapter never falls back to the stay's head, whatever the table's merging takes, and
+    a stay with no head (a dispatched outcome routed to merging with no candidate) neither."""
+    for outcomes in (["conflict", "merged", "moved", "unreviewed"], ["conflict", "merged"], None):
+        for with_head in (True, False):
+            with world() as w:
+                pull = w.open()
+                w.fake.check(w.repo, pull.head, "test")
+                adapter = MergeAdapter(w.port, w.target_of, reviewed_of=_reviewed(pull.head))
+                detail: dict[str, Any] = {"head": pull.head} if with_head else {}
+                if outcomes is not None:
+                    detail["outcomes"] = outcomes
+                reply = adapter(call("merging", **detail))
+                assert reply is not None and reply["outcome"] != "merged", reply
+                assert w.calls("pulls/merge") == 0 and not w.repo.pull_of(BRANCH).merged
