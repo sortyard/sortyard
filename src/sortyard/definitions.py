@@ -35,7 +35,7 @@ import os
 import pathlib
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -436,10 +436,10 @@ _CREDENTIAL_KEY = re.compile(
     r"|envfrom|valuefrom",
     re.IGNORECASE,
 )
-#: The longest toolchain name: a program or an absolute path (the need's own form, by kind).
-_NAME_LIMIT = 255
 #: One DNS label (RFC 1123): letters, digits and inner hyphens, 1 to 63 characters.
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+#: A CIDR prefix length: decimal digits only (never a dotted mask).
+_PREFIX = re.compile(r"[0-9]{1,3}")
 
 
 def environment_shipped_text() -> str:
@@ -458,49 +458,117 @@ def _part(key: object) -> str:
     return redaction.MASK if _credential_shaped(str(key)) else str(key)
 
 
-def _credential_paths(doc: Mapping[str, Any]) -> list[str]:
+#: The most diagnostics a refusal carries, in count and in total bytes (each one cut to the
+#: byte budget too): a document within the text limit never makes the loader allocate more
+#: than its own size for its refusal, whatever it nests or repeats.
+DIAGNOSTIC_LIMIT = 50
+DIAGNOSTIC_BYTES = 16 * 1024
+
+
+class _Diagnostics(list[str]):
+    """The refusals of one environment, bounded (DIAGNOSTIC_LIMIT, DIAGNOSTIC_BYTES): past
+    either bound a refusal is counted, not kept, and `bounded()` ends the list with a note of how
+    many were left out. `room()` says whether one more would be kept, so a caller builds a
+    message (a field path) only when it will be."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = 0
+        self.dropped = 0
+
+    def room(self) -> bool:
+        return len(self) < DIAGNOSTIC_LIMIT and self.size < DIAGNOSTIC_BYTES
+
+    def append(self, message: str) -> None:
+        if not self.room():
+            self.dropped += 1
+            return
+        budget = DIAGNOSTIC_BYTES - self.size
+        if len(message.encode()) > budget:
+            message = message.encode()[: max(budget - 3, 0)].decode(errors="ignore") + "..."
+        self.size += len(message.encode())
+        super().append(message)
+
+    def extend(self, messages: Any) -> None:
+        for message in messages:
+            self.append(message)
+
+    def __iadd__(self, messages: Any) -> _Diagnostics:  # type: ignore[override,misc]
+        self.extend(messages)
+        return self
+
+    def bounded(self) -> list[str]:
+        kept = list(self)
+        if self.dropped:
+            kept.append(f"... and {self.dropped} more refusals, not listed")
+        return kept
+
+
+def _entries(value: dict[str, Any] | list[Any], top: bool) -> Iterator[tuple[Any, str, Any]]:
+    """The children of a table or an array, each with the one path segment it adds."""
+    if isinstance(value, dict):
+        for key, held in value.items():
+            yield key, (_part(key) if top else f".{_part(key)}"), held
+    else:
+        for index, held in enumerate(value):
+            yield None, f"[{index}]", held
+
+
+def _credential_paths(doc: Mapping[str, Any], found: _Diagnostics) -> None:
     """Every credential in `doc`, as a refusal naming its field path and never its value: a key
     that names a credential or a Secret, a key or a string the redaction recognizes as a credential
-    value (a GitHub token, a PEM key...), at any depth. Walked with a stack, not recursion, so a
-    deeply nested document is refused like any other."""
-    found: list[str] = []
-    stack: list[tuple[str, Any]] = [("", doc)]
+    value (a GitHub token, a PEM key...), at any depth. Walked depth-first with one path, a
+    segment pushed on the way down and popped on the way up, and a lazy iterator per open table
+    or array: memory is the document's depth, never its breadth times its depth, and a path is
+    joined into text only for a refusal that is kept."""
+    path: list[str] = []
+    stack: list[Iterator[tuple[Any, str, Any]]] = [_entries(dict(doc), True)]
     while stack:
-        path, value = stack.pop()
-        if isinstance(value, dict):
-            inner = []
-            for key, held in value.items():
-                where = f"{path}.{_part(key)}" if path else _part(key)
-                if _CREDENTIAL_KEY.search(str(key)) or _credential_shaped(str(key)):
-                    found.append(
-                        f"{where} is a credential or Secret-bearing field: an environment holds"
-                        " no credential (R1)"
-                    )
-                inner.append((where, held))
-            stack += reversed(inner)
-        elif isinstance(value, list):
-            stack += reversed([(f"{path}[{index}]", held) for index, held in enumerate(value)])
-        elif isinstance(value, str) and _credential_shaped(value):
-            found.append(f"{path} holds a credential value: an environment holds none (R1)")
-    return found
+        step = next(stack[-1], None)
+        if step is None:
+            stack.pop()
+            if stack:  # the root adds no segment
+                path.pop()
+            continue
+        key, segment, held = step
+        path.append(segment)
+        if key is not None and (_CREDENTIAL_KEY.search(str(key)) or _credential_shaped(str(key))):
+            if found.room():
+                found.append(
+                    f"{''.join(path)} is a credential or Secret-bearing field: an environment"
+                    " holds no credential (R1)"
+                )
+            else:
+                found.dropped += 1
+        if isinstance(held, (dict, list)):
+            stack.append(_entries(held, False))
+            continue
+        if isinstance(held, str) and _credential_shaped(held):
+            if found.room():
+                found.append(
+                    f"{''.join(path)} holds a credential value: an environment holds none (R1)"
+                )
+            else:
+                found.dropped += 1
+        path.pop()
 
 
 def _closed(table: Any, where: str, allowed: tuple[str, ...], errors: list[str]) -> bool:
     if not isinstance(table, dict):
         errors.append(f"{where} is a table")
         return False
-    errors += [
+    errors += (
         f"{where}.{_part(key)} is not a field of an environment"
         for key in table
         if key not in allowed and not _CREDENTIAL_KEY.search(str(key))  # named above as such
-    ]
+    )
     return True
 
 
 def _toolchain_name(kind: Any, name: Any) -> bool:
     """Whether `name` is the name a need of `kind` takes (`capabilities.Need.parse`, the one rule
     of a need's form): a program for a tool, an absolute path for data."""
-    if kind not in TOOLCHAIN_KINDS or not isinstance(name, str) or len(name) > _NAME_LIMIT:
+    if kind not in TOOLCHAIN_KINDS or not isinstance(name, str):
         return False
     try:
         capabilities.Need.parse(f"{kind}:{name}")
@@ -511,7 +579,8 @@ def _toolchain_name(kind: Any, name: Any) -> bool:
 
 def _host(host: Any) -> bool:
     """Whether `host` is an IP address (v4 or v6, no zone) or a DNS name: dot-separated labels
-    of RFC 1123, none empty, at most 253 characters, its last label not all digits."""
+    of RFC 1123, none empty, at most 253 characters, its last label not all digits, written with
+    or without the one trailing dot of the root (`db.example.`)."""
     if not isinstance(host, str) or not host or "%" in host:
         return False
     try:
@@ -519,6 +588,8 @@ def _host(host: Any) -> bool:
         return True
     except ValueError:
         pass
+    if host.endswith("."):  # the root, once: fully qualified
+        host = host[:-1]
     labels = host.split(".")
     return (
         len(host) <= 253
@@ -528,8 +599,13 @@ def _host(host: Any) -> bool:
 
 
 def _cidr(block: Any) -> str | None:
-    """`block` as an ordinary CIDR block (address/prefix, no host bits, no zone), else None."""
-    if not isinstance(block, str) or "/" not in block or "%" in block:
+    """`block` as an ordinary CIDR block (address/prefix, no host bits, no zone), else None. The
+    prefix is a length in decimal digits: a dotted net or host mask (`10.0.0.0/255.0.0.0`),
+    which `ipaddress` would also take, is not a CIDR block."""
+    if not isinstance(block, str) or "%" in block:
+        return None
+    _, slash, prefix = block.partition("/")
+    if not slash or not _PREFIX.fullmatch(prefix):
         return None
     try:
         return str(ipaddress.ip_network(block))
@@ -550,7 +626,8 @@ def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         return [f"the environment is not TOML: {error}"], None
     except RecursionError:  # nested past the parser's depth: refused, never a crash
         return ["the environment is not TOML: it is nested too deeply"], None
-    errors = _credential_paths(doc)
+    errors = _Diagnostics()
+    _credential_paths(doc, errors)
     if not errors and _credential_shaped(text):  # the stored text is served whole, comments too
         errors.append(
             "the environment's text holds a credential value outside its fields (a comment):"
@@ -627,7 +704,9 @@ def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
                 if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                     errors.append("sandbox-profile.runAsUser is a positive user id (not root)")
                 record["sandbox-profile"][key] = value
-    return errors, (record if not errors else None)
+    if errors or errors.dropped:
+        return errors.bounded(), None
+    return [], record
 
 
 def image_text(kind: str) -> str:

@@ -17,6 +17,7 @@ Through the definitions API on the running API and Postgres:
 
 from __future__ import annotations
 
+import tracemalloc
 from collections.abc import Iterator
 from typing import Any
 
@@ -158,6 +159,9 @@ def test_case_2_adoption_is_version_1_and_resolves_project_workspace_image(api: 
     assert found == []
 
 
+#: A valid absolute data path longer than any whole-path limit (Need.parse takes its form).
+LONG_PATH = "/srv/" + "/".join(["frames-of-the-nightly-build"] * 40)
+
 GH_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 REFUSED_CREDENTIALS = [
     ('[[toolchain]]\nkind = "credential"\nname = "anthropic"\n', "toolchain[0].kind"),
@@ -226,6 +230,11 @@ def test_case_3_the_dependency_set_keys_and_undeclared_keys_are_refused() -> Non
         ('[[services]]\nhost = ".db"\nport = 1\n', "services[0].host"),
         ('[[services]]\nhost = "fe80::1%eth0"\nport = 1\n', "services[0].host"),
         ('[[services]]\nhost = "-db.example"\nport = 1\n', "services[0].host"),
+        ('[[services]]\nhost = "db.example.."\nport = 1\n', "services[0].host"),
+        ('[[services]]\nhost = "."\nport = 1\n', "services[0].host"),
+        ('[network]\negress = ["10.0.0.0/255.0.0.0"]\n', "network.egress[0]"),
+        ('[network]\negress = ["10.0.0.0/0.255.255.255"]\n', "network.egress[0]"),
+        ('[network]\negress = ["10.0.0.0/ 8"]\n', "network.egress[0]"),
     ]:
         errors, record = d.check(d.ENVIRONMENT, text)
         assert record is None and any(named in e for e in errors), (text, errors)
@@ -238,12 +247,41 @@ def test_case_3_names_and_addresses_take_their_ordinary_forms() -> None:
         '[[services]]\nhost = "2001:db8::5"\nport = 5432\n'
         '[[services]]\nhost = "db.ci-1.svc"\nport = 5432\n'
         '[[services]]\nhost = "10.1.2.3"\nport = 6379\n'
+        '[[services]]\nhost = "db.example."\nport = 5432\n'
+        f'[[toolchain]]\nkind = "data"\nname = "{LONG_PATH}"\n'
         '[network]\negress = ["10.0.0.0/8", "2001:db8::/32"]\n'
     )
     errors, record = d.check(d.ENVIRONMENT, text)
     assert errors == [] and record is not None
     assert record["toolchain"][0] == {"kind": "data", "name": "/srv/frames"}
     assert record["network"]["egress"] == ["10.0.0.0/8", "2001:db8::/32"]
+    assert record["services"][3]["host"] == "db.example."
+    assert record["toolchain"][2] == {"kind": "data", "name": LONG_PATH}
+
+
+def test_case_3_a_wide_and_deep_text_is_refused_within_a_fixed_memory_bound() -> None:
+    """A text at the API's limit (256 KiB) that nests a long field path and repeats
+    credential-named siblings under it: the refusal is bounded (count and bytes, with a note of
+    what it left out) and the loader's peak memory is fixed, not the path times its siblings."""
+    head = "[sandbox-profile." + ".".join(["a" * 300] * 60) + "]\n"
+    lines = [head]
+    size = len(head)
+    while size < 256 * 1024 - 32:
+        lines.append(f"token{len(lines)} = 1\n")
+        size += len(lines[-1])
+    text = "".join(lines)
+    assert len(text) > 255 * 1024 and len(lines) > 15000
+    tracemalloc.start()
+    try:
+        errors, record = d.check(d.ENVIRONMENT, text)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert record is None
+    assert peak < 32 * 1024 * 1024, peak
+    assert len(errors) <= d.DIAGNOSTIC_LIMIT + 1
+    assert sum(len(e.encode()) for e in errors[:-1]) <= d.DIAGNOSTIC_BYTES
+    assert "more refusals, not listed" in errors[-1]
 
 
 WEAKENED = [
