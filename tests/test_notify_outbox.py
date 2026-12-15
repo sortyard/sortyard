@@ -330,3 +330,28 @@ def test_case9_the_api_service_drains_ended_rows_at_start(
         stop.set()
         thread.join(5)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "value", ["nan", "NaN", "inf", "-inf", "Infinity", "0", "-1", "1e400", "1e300", "soon"]
+)
+def test_case9_a_drain_interval_that_is_not_a_finite_positive_wait_is_refused_before_start(
+    value: str,
+) -> None:
+    """nan would spin the drain with no wait, inf or a wait above threading.TIMEOUT_MAX would
+    end its thread on OverflowError: each is refused before the first drain runs."""
+    ran: list[int] = []
+
+    def connect() -> Any:
+        ran.append(1)
+        raise AssertionError("the drain ran with an interval it should have refused")
+
+    with pytest.raises(ValueError, match="SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS"):
+        api_service.start_outbox_drain(connect, {"SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS": value})
+    assert ran == []
+
+
+def test_case9_the_drain_interval_defaults_to_60_seconds() -> None:
+    assert api_service.drain_interval({}) == 60.0
+    assert api_service.drain_interval({"SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS": ""}) == 60.0
+    assert api_service.drain_interval({"SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS": "0.5"}) == 0.5

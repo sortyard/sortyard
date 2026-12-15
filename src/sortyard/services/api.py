@@ -40,6 +40,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -506,6 +507,23 @@ def drain_ended_outbox(connect: Connect) -> int | None:
     return drained
 
 
+def drain_interval(env: Mapping[str, str]) -> float:
+    """SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS (default 60): only a finite number of seconds above
+    0 and at most `threading.TIMEOUT_MAX` passes; anything else (nan, inf, 0, a negative, a
+    word) is refused before the drain starts, so the timer neither spins nor dies on its wait."""
+    raw = env.get("SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS") or ""
+    try:
+        seconds = float(raw) if raw.strip() else NOTIFY_OUTBOX_DRAIN_SECONDS
+    except ValueError:
+        seconds = math.nan
+    if not (math.isfinite(seconds) and 0 < seconds <= threading.TIMEOUT_MAX):
+        raise ValueError(
+            "SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS is a finite number of seconds above 0 and"
+            f" at most {threading.TIMEOUT_MAX:g}, not {raw!r}"
+        )
+    return seconds
+
+
 def start_outbox_drain(
     connect: Connect,
     env: Mapping[str, str] = os.environ,
@@ -513,15 +531,16 @@ def start_outbox_drain(
 ) -> threading.Thread:
     """Run the outbox's terminal drain once now, then every SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS
     (default 60) on a daemon thread until `stop` is set."""
-    seconds = float(env.get("SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS") or NOTIFY_OUTBOX_DRAIN_SECONDS)
-    if seconds <= 0:
-        raise ValueError("SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS is a positive number of seconds")
+    seconds = drain_interval(env)
     stopped = stop if stop is not None else threading.Event()
     drain_ended_outbox(connect)
 
     def tick() -> None:
         while not stopped.wait(seconds):
-            drain_ended_outbox(connect)
+            try:
+                drain_ended_outbox(connect)
+            except Exception:  # one failed run never ends the drain: the next tick runs it again
+                log.exception("notify outbox: terminal drain failed")
 
     thread = threading.Thread(target=tick, name="notify-outbox-drain", daemon=True)
     thread.start()
