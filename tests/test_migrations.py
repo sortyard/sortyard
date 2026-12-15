@@ -487,9 +487,9 @@ def test_0038_keeps_an_operator_token_written_before_0033(
 ) -> None:
     """0038 re-adds `operator_token_names_a_human` NOT VALID: a database holding an operator
     row the release before 0033 wrote (no on_behalf_of, not break-glass) migrates with exit 0,
-    the row is not rewritten, and it still authenticates, read as the reserved legacy operator;
-    a new row like it is refused."""
-    from sortyard.api import auth, store
+    the row is not rewritten (the session cutover, SY-DEC-028 build entry 8, refuses it at
+    authentication instead); a new row like it is refused."""
+    from sortyard.api import auth
 
     upto = tmp_path / "migrations"
     upto.mkdir()
@@ -533,10 +533,9 @@ def test_0038_keeps_an_operator_token_written_before_0033(
             "SELECT to_jsonb(t) FROM sortyard.api_token AS t WHERE id = 'tok-legacy'"
         ).fetchone()
         assert after == before  # not rewritten
-        authed = auth.authenticate(conn, token)
-        assert authed is not None
-        assert authed.on_behalf_of is None and authed.break_glass is False
-        assert auth.on_behalf_of(conn, authed) == dict(store.LEGACY_OPERATOR)
+        # Spared by the migration, but refused since the session cutover (SY-DEC-028 build
+        # entry 8): a human token that is not break-glass and names no one authenticates as no one.
+        assert auth.authenticate(conn, token) is None
         # Every new row holds the rule again.
         with pytest.raises(psycopg.errors.CheckViolation, match="operator_token_names_a_human"):
             conn.execute(

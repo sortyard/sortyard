@@ -315,8 +315,10 @@ Read these before you trust a green run.
 - `/readyz` checks that a Postgres answers, not that the API can log in (goldfish GF1-07).
 - People sign in to the console through the auth adapter (`src/sortyard/api/signin.py`,
   chart `kernel.auth`; README "Signing in to the console"), and the API takes their session
-  cookie, but human operator tokens are still accepted everywhere until the session cutover
-  (SY-DEC-028 build entry 8). An operator token is now a bootstrap/break-glass credential
+  cookie. Since the session cutover (SY-DEC-028 build entry 8) a person reaches protected
+  routes only through a session (second factor asserted, or recorded under the I114 waiver) or
+  a break-glass operator token naming a human: an ordinary human-role token (not break-glass,
+  no `on_behalf_of`) is refused with 401. An operator token is now a bootstrap/break-glass credential
   (SY-DEC-028 (1).6, build entry 6): `sortyard-api --issue-operator-token` and every internal
   minter (red-main's `OperatorTokens`, `replica/admit.py` and `read.py`, the test harness) name
   the accountable human the token is issued for (`--on-behalf-of`, required; refused at issue
