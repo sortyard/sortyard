@@ -980,7 +980,8 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         told = json.loads((tmp_path / "review.json").read_text())["stdin"]
         assert "A verify round of commit" in told
         merging = next(event for event in events if event["state"] == "merging")
-        assert merging["detail"] == {"head": head, "dropped": None}
+        # It entered with that head recorded as approved: the merge's sole authorization (R9).
+        assert merging["detail"] == {"head": head, "dropped": None, "approved_head": head}
         assert merging["left_detail"] == {**verified, "noticed": []}  # kept on the review's run
         # The finding entered fixing as one key, and the fix's brief carried it to the agent.
         fixing = next(event for event in events if event["state"] == "fixing")
