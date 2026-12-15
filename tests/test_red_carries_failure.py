@@ -257,7 +257,11 @@ def test_output_is_readable_only_when_every_failed_check_was_read_and_says_somet
     lost = {"index": 1, "log": "output unavailable: the log was cut short"}
     empty = {"index": 0, "log": "", "failure": {"failed_steps": [], "failed_tests": []}}
     assert readable({"checks": [read]})
-    assert not readable({"checks": [read, lost]})  # one of two failed checks unread
+    # A check whose log names failed tests is red on them, though another's was not read
+    # (sy-ci-readable-failure-not-unavailable); one read that names none is not enough.
+    assert readable({"checks": [read, lost]})
+    said = {"index": 0, "log": "boom", "failure": {"failed_steps": ["Test"], "failed_tests": []}}
+    assert not readable({"checks": [said, lost]})  # one of two failed checks unread
     assert not readable({"checks": [empty]})  # a reply that read nothing
     assert not readable({"checks": []}) and not readable("output unavailable: not read")
 
