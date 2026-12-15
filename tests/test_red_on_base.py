@@ -80,7 +80,14 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
     declared = Repository(REPO)
     lane: Any = SimpleNamespace(repositories={REPO: declared})
     spec = SimpleNamespace(
-        lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+        lane="l",
+        repository=REPO,
+        base="main",
+        needs=(),
+        spec={},
+        item="ITEM-1",
+        title="t",
+        admitted=None,
     )
     items = SimpleNamespace(
         spec=lambda t, i: spec,
