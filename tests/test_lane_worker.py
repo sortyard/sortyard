@@ -2373,13 +2373,39 @@ def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_find
     assert outcome_of("building", result("stuck", reason="x"), 0.0) is None
 
 
+# The shipped table's bound on rounds ([history] keep = 20, said = 1000), each at it with
+# Unicode check names, output and reason: more than a Job's annotations may hold (256 KiB, all of
+# them), which the cluster refuses the Job for; a Secret or ConfigMap holds 1 MiB.
+SAID = ("проверка 𝄞 ✓ " * 100)[:1000]
+LONG_ROUNDS = [
+    {
+        "state": "fixing",
+        "outcome": "stuck",
+        "head": HEAD,
+        "reason": SAID,
+        "finding": f"{n}{SAID}"[:1000],
+        "output": SAID,
+    }
+    for n in range(20)
+]
+
+
 @requires_postgres
-def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
-    capacity_db: Any,
+@pytest.mark.parametrize(
+    ("state", "history"),
+    [
+        ("fixing", [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]),
+        ("fixing", LONG_ROUNDS),
+        ("building", LONG_ROUNDS),
+    ],
+)
+def test_a_failover_keeps_the_rounds_the_first_job_was_briefed_with(
+    capacity_db: Any, state: str, history: list[dict[str, Any]]
 ) -> None:
-    """A fixing dispatch handed on at a capacity limit is briefed again with the item's
-    earlier rounds (review of #155): the first Job's brief secret is deleted before the
-    failover reads the choice back off the Job, so the rounds travel with the choice."""
+    """A fixing or rebuilding dispatch handed on at a capacity limit is briefed again with the
+    item's earlier rounds (review of #155), however long the bounded rounds are: they are kept
+    in the Job's own Secret, never on its annotations (whose 256 KiB they would overflow, and
+    the cluster would refuse the Job: rebuild-history-rejects-job), and read back from it."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)
         store.put(
@@ -2392,19 +2418,23 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
             {"ANTHROPIC_API_KEY": b"k2"},
             fence=rising("byok/anthropic/spare"),
         )
-        history = [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]
-        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD}, history=history)
+        detail = {"finding": "f", "head": HEAD} if state == "fixing" else {"restart": True}
+        stay = call("ITEM-1", state, 1, detail=detail, history=history)
         deadline = datetime.fromtimestamp(w.now + 3600, UTC)
         stay |= {"limit_seconds": 3600.0, "deadline": deadline}
         first = job_name(TENANT, "ITEM-1", 1)
         assert w.launcher().launch(stay) is None
         assert _slot_of(w, first) == "byok/anthropic/default"
+        assert "history" not in _kept(w.cluster.get("job", first))  # not on its annotations
         w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
         assert w.launcher().observe(stay) is None  # handed on: the stay goes on
         assert _slot_of(w, f"{first}-f1") == "byok/anthropic/spare"
-        brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
-        assert brief["history"] == history
-        assert "earlier build and fix rounds" in brief["text"]
+        for name in (first, f"{first}-f1"):
+            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+            assert brief["history"] == history
+            assert "earlier build and fix rounds" in brief["text"]
+            assert "history" not in _kept(w.cluster.get("job", name))
+        assert w.cluster.violations == []
 
 
 def test_a_rebuild_brief_carries_the_items_earlier_rounds_only_as_data() -> None:

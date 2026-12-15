@@ -1865,7 +1865,9 @@ def worker_seconds() -> int | None:
     worker from before gives the agent the Job's deadline itself (whatever the brief says, as
     the launcher writing it may be newer), and running to that leaves no time to push."""
     try:
-        brief = json.loads(pathlib.Path(os.environ.get(BRIEF_ENV) or "").read_text())
+        brief = json.loads(
+            pathlib.Path(os.environ.get(BRIEF_ENV) or "").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return None
     seconds = brief.get("agent_seconds") if isinstance(brief, Mapping) else None
