@@ -135,6 +135,32 @@ elif action.startswith("missing-once:"):
         marker.write_text(need)
         print("ran the deploy step; the cluster API refused the connection")
         print(json.dumps({"missing-dependency": {"need": need, "output": "connection refused"}}))
+elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
+    # missing-own:<file>: a builder that commits first.txt, then takes a file of its own clone
+    # for a missing dependency. Each run is counted (and what it was told kept).
+    # missing-own-via:<how>:<file>: the need is reached another way.
+    # outlink: under a link in the clone to a directory outside it. inlink: through a link
+    # outside the clone to the clone.
+    how, name = ("", action.split(":", 1)[1])
+    if action.startswith("missing-own-via:"):
+        _, how, name = action.split(":", 2)
+    told = json.loads(seen.read_text())["stdin"]
+    runs = seen.with_name(seen.name + ".runs")
+    runs.write_text((runs.read_text() if runs.exists() else "") + json.dumps(told) + "\n")
+    need = "data:" + os.path.join(os.getcwd(), name)
+    if how == "outlink":
+        outside = seen.with_name("system-lib")
+        outside.mkdir(exist_ok=True)
+        if not os.path.islink("vendor"):
+            os.symlink(str(outside), "vendor")
+        need = "data:" + os.path.join(os.getcwd(), "vendor", name)
+    elif how == "inlink":
+        alias = seen.with_name("alias-of-clone")
+        if not alias.is_symlink():
+            alias.symlink_to(os.getcwd())
+        need = "data:" + os.path.join(str(alias), name)
+    commit("first.txt")
+    print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
 elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
     handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
     stash = handoff / "stash"
