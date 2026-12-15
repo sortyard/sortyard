@@ -1888,48 +1888,46 @@ def _object_then_braces(line: str) -> Any:
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
 
 
-def _answers_given(answer: str, keys: list[str]) -> dict[str, Any]:
-    """The answer map of a fix's terminal answers report (sy-fix-answers-reprompt-v2): one map
-    of complete entries (objects) keyed by findings handed in, read from the final message only
-    (R9). The report is the run of JSON that ends last at a line's end and starts, at the start
-    of a line, with an object holding `answers`; the whole run is read: consecutive objects
-    (after JSON whitespace, line breaks included, or a comma) and stray closing braces. Entries
-    come from every `answers` object in it and from members keyed by a handed finding beside
-    them (displaced there when the answers object closed early: `{"answers":{"a":{..}},"b":..}`;
-    a displaced finding keyed `answers` is told from a wrapper by its `answer` string). Values
-    are kept as written; a finding given two different entries, or an entry that names one
-    member twice with different values, is left unanswered."""
+def _answers_given(answer: str, keys: list[str], grave: set[str]) -> dict[str, Any]:
+    """The answer map of a fix's terminal answers report (sy-fix-answers-reprompt-v2), read
+    from the final message only (R9). The report is the run of JSON that ends last at a line's
+    end and starts, at the start of a line, with an object holding `answers`; the whole run is
+    read: consecutive objects (after JSON whitespace, line breaks included, or a comma) and
+    stray closing braces. A finding is answered by exactly one entry: one given twice (alike or
+    not), or whose entry names one member twice, is left unanswered. A report that is one
+    cleanly parsed answers object (one `answers` member, no finding beside it; stray closing
+    braces after it tolerated as before) answers any finding. Anything else is repaired: every
+    `answers` member in the run is a wrapper of entries, and any other member keyed by a
+    handed finding is an entry displaced by an early close. A repaired entry may answer only a
+    finding that is not `grave` (security or data loss): a grave finding is never settled by
+    repair, it stays unanswered."""
     wanted = set(keys)
-    found: tuple[int, int, list[_Members]] | None = None
+    found: list[_Members] | None = None
+    last = -1
     at = 0
     for line in answer.splitlines(keepends=True):
         report = _report_at(answer, at)
         # The terminal report: the one that ends last; of those, the whole run (earliest start).
-        if report is not None and (found is None or report[1] > found[1]):
-            found = (at, report[1], report[0])
+        if report is not None and report[1] > last:
+            found, last = report[0], report[1]
         at += len(line)
     if found is None:
         return {}
-    merged: dict[str, Any] = {}
-    conflicting: set[str] = set()
-
-    def offer(key: str, value: Any) -> None:
-        if key not in wanted or not isinstance(value, Mapping):
-            return
-        if _clashes(value) or (key in merged and merged[key] != value):
-            conflicting.add(key)
-        merged.setdefault(key, value)
-
-    for n, part in enumerate(found[2]):
+    entries: list[tuple[str, Any]] = []
+    for part in found:
         for key, value in part.pairs:
-            entry = "answers" in wanted and isinstance(value, Mapping)
-            entry = entry and n > 0 and isinstance(value.get("answer"), str)
-            if key == "answers" and isinstance(value, _Members) and not entry:
-                for inner, said in value.pairs:
-                    offer(inner, said)
-            else:
-                offer(key, value)
-    return {k: v for k, v in merged.items() if k not in conflicting}
+            if key == "answers":
+                entries += value.pairs if isinstance(value, _Members) else [(key, value)]
+            elif key in wanted:
+                entries.append((key, value))
+    tops = [key for key, _ in found[0].pairs if key == "answers" or key in wanted]
+    clean = len(found) == 1 and tops == ["answers"] and isinstance(found[0]["answers"], _Members)
+    given: dict[str, Any] = {}
+    for key in wanted:
+        said = [value for name, value in entries if name == key]
+        if len(said) == 1 and not _clashes(said[0]) and (clean or key not in grave):
+            given[key] = said[0]
+    return given
 
 
 class _Members(dict[str, Any]):
@@ -2027,7 +2025,8 @@ def _fixed_result(
     if not handed:
         return None
     keys = [str(f["key"]) for f in handed]
-    given = _answers_given(answer, keys)
+    grave = {keys[n] for n, f in enumerate(handed) if f.get("kind") in BLOCKING}
+    given = _answers_given(answer, keys, grave)
     codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
         said = given.get(keys[n])

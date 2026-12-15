@@ -2975,20 +2975,27 @@ def _entries(keys: list[str]) -> list[str]:
     return [json.dumps(k) + ":" + json.dumps({"answer": "fixed"}) for k in keys]
 
 
+def _codes(got: Mapping[str, Any], head: str, codes: str, unresolved: list[int]) -> None:
+    detail: dict[str, Any] = {"head": head, "answers": {"codes": codes, "reasons": {}}}
+    if unresolved:
+        detail["unresolved"] = unresolved
+    outcome = "unresolved" if unresolved else "fixed"
+    assert got == {"outcome": outcome, "detail": detail}
+
+
 def test_a_fixers_answers_that_close_early_and_continue_as_objects_are_all_recorded(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 1: the fixer answered all five findings, but its answers object closed after the
     first (`...}},"metrics-only-b":{...}`) and the rest came as consecutive objects; all five
-    answers are recorded and the item goes on (fixed), not to a person."""
+    answers are recorded and the item goes on (fixed), not to a person. Such a repaired report
+    never settles a security or data-loss finding (R9): those stay unanswered."""
+    plain = [{"key": f["key"], "text": "t"} for f in FIVE]
     keys = [f["key"] for f in FIVE]
     a, b, c, d, e = _entries(keys)
-    said = '{"answers":{' + a + "}}," + b + "}" + " {" + c + "," + d + "}{" + e + "}}"
-    got, head = _fix_once(tmp_path, "case1", "working on it\n" + said)
-    assert got == {
-        "outcome": "fixed",
-        "detail": {"head": head, "answers": {"codes": "f,f,f,f,f", "reasons": {}}},
-    }
+    early = '{"answers":{' + a + "}}," + b + "}" + " {" + c + "," + d + "}{" + e + "}}"
+    got, head = _fix_once(tmp_path, "case1", "working on it\n" + early, plain)
+    _codes(got, head, "f,f,f,f,f", [])
     # Two objects one after the other, each holding `answers`, read as one map.
     split = '{"answers":{' + ",".join([a, b, c]) + '}} {"answers":{' + ",".join([d, e]) + "}}"
     # The same two objects on two lines, and with a comma before a complete object.
@@ -2997,20 +3004,12 @@ def test_a_fixers_answers_that_close_early_and_continue_as_objects_are_all_recor
         ("case1c", split.replace("}} {", "}}\n{")),
         ("case1d", '{"answers":{' + a + "}}}, {" + ",".join([b, c, d, e]) + "}"),
     ):
-        got, head = _fix_once(tmp_path, name, said)
-        assert got == {
-            "outcome": "fixed",
-            "detail": {"head": head, "answers": {"codes": "f,f,f,f,f", "reasons": {}}},
-        }, name
-    # A finding keyed `answers`, displaced beside the closed answers object, is still read.
-    named = [*FIVE[:4], {"key": "answers", "text": "t"}]
-    entry = json.dumps({"answer": "fixed"})
-    said = '{"answers":{' + ",".join([a, b, c, d]) + '}},"answers":' + entry + "}"
-    got, head = _fix_once(tmp_path, "case1e", said, named)
-    assert got == {
-        "outcome": "fixed",
-        "detail": {"head": head, "answers": {"codes": "f,f,f,f,f", "reasons": {}}},
-    }
+        got, head = _fix_once(tmp_path, name, said, plain)
+        _codes(got, head, "f,f,f,f,f", [])
+    # With a security and a data-loss finding among them, the repaired report still answers
+    # the other three; the two grave ones stay unresolved.
+    got, head = _fix_once(tmp_path, "case1e", early)
+    _codes(got, head, "f,f,-,f,-", [2, 4])
 
 
 def test_a_finding_the_final_message_does_not_answer_stays_unresolved(
@@ -3019,36 +3018,25 @@ def test_a_finding_the_final_message_does_not_answer_stays_unresolved(
     """CASE 2 (R9): a finding with no answer in the final message stays unresolved and goes to
     the decision as today; only the final message is read (earlier messages never reach the
     worker), and a security finding left unanswered holds for a person."""
+    plain = [{"key": f["key"], "text": "t"} for f in FIVE]
     keys = [f["key"] for f in FIVE]
     a, b, c, d, e = _entries(keys)
     final = '{"answers":{' + a + "}}," + b + "}" + " {" + d + "}{" + e + "}}"
-    got, head = _fix_once(tmp_path, "case2", "I answered all five earlier.\n" + final)
-    assert got == {
-        "outcome": "unresolved",
-        "detail": {
-            "head": head,
-            "answers": {"codes": "f,f,-,f,f", "reasons": {}},
-            "unresolved": [2],
-        },
-    }
-    # Two different entries for one finding answer neither: it is left unanswered.
-    twice = '{"answers":{' + ",".join([a, b, c, d, e]) + "}}," + json.dumps(keys[1]) + ":"
-    twice += json.dumps({"answer": "disagree", "reason": "r"}) + "}"
-    got, head = _fix_once(tmp_path, "case2b", twice)
-    assert got == {
-        "outcome": "unresolved",
-        "detail": {
-            "head": head,
-            "answers": {"codes": "f,-,f,f,f", "reasons": {}},
-            "unresolved": [1],
-        },
-    }
-    # The whole terminal report is read: a security finding answered disagree in one of its
-    # objects and fixed in the next, or twice in one repaired fragment, or with one member
-    # given twice in its entry, is left unanswered; a draft above prose never settles one the
-    # later report leaves out.
+    got, head = _fix_once(tmp_path, "case2", "I answered all five earlier.\n" + final, plain)
+    _codes(got, head, "f,f,-,f,f", [2])
+    # Two entries for one finding, alike or not, answer neither: it is left unanswered.
+    dis_b = json.dumps(keys[1]) + ":" + json.dumps({"answer": "disagree", "reason": "r"})
+    for name, extra in (("case2b", dis_b), ("case2b2", b)):
+        twice = '{"answers":{' + ",".join([a, b, c, d, e]) + "}}," + extra + "}"
+        got, head = _fix_once(tmp_path, name, twice, plain)
+        _codes(got, head, "f,-,f,f,f", [1])
+    # A security finding (c) is settled only by one cleanly parsed answers object. The
+    # reviews' scenarios all leave it unresolved: answered disagree in one object and fixed in
+    # the next; twice in one repaired fragment (one entry naming `answer` twice, null last);
+    # one entry naming a member twice; a draft above prose the later report leaves it out of.
     dis = json.dumps(keys[2]) + ":" + json.dumps({"answer": "disagree", "reason": "r"})
     clash = json.dumps(keys[2]) + ':{"answer":"disagree","reason":"r","answer":"fixed"}'
+    nulled = json.dumps(keys[2]) + ':{"answer":"disagree","reason":"r","answer":null}'
     for name, said in (
         (
             "case2c",
@@ -3068,16 +3056,27 @@ def test_a_finding_the_final_message_does_not_answer_stays_unresolved(
             "case2f",
             '{"answers":{' + c + "}}\nlater:\n" + '{"answers":{' + ",".join([a, b, d, e]) + "}}}",
         ),
+        ("case2g", '{"answers":{' + ",".join([a, b, d, e]) + "}}," + nulled + "," + c + "}"),
+        ("case2h", '{"answers":{' + ",".join([a, b, d, e]) + "}}," + c + "}"),
     ):
         got, head = _fix_once(tmp_path, name, said)
-        assert got == {
-            "outcome": "unresolved",
-            "detail": {
-                "head": head,
-                "answers": {"codes": "f,f,-,f,f", "reasons": {}},
-                "unresolved": [2],
-            },
-        }, name
+        _codes(
+            got,
+            head,
+            "f,f,-,f,-" if name not in ("case2e", "case2f") else "f,f,-,f,f",
+            [2, 4] if name not in ("case2e", "case2f") else [2],
+        )
+    # A security finding keyed `answers`: a continuation wrapper holding a malformed scalar
+    # entry for it and an object entry for another finding never answers it.
+    named = [*plain[:4], {"key": "answers", "text": "t", "kind": "security"}]
+    wrapper = '"answers":{"answers":"fixed",' + d + "}"
+    for name, said in (
+        ("case2i", '{"answers":{' + ",".join([a, b, c]) + "}}," + wrapper + "}"),
+        ("case2j", '{"answers":{' + ",".join([a, b, c]) + "}}\n{" + wrapper + "}"),
+        ("case2k", '{"answers":{' + ",".join([a, b, c, d]) + '}},"answers":{"answer":"fixed"}}'),
+    ):
+        got, head = _fix_once(tmp_path, name, said, named)
+        _codes(got, head, "f,f,f,f,-", [4])
 
 
 def test_a_well_formed_final_answers_object_is_read_unchanged(tmp_path: pathlib.Path) -> None:
