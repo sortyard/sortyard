@@ -2665,3 +2665,54 @@ def test_the_agent_runs_non_root_on_a_read_only_root_with_the_key_in_memory() ->
     assert {"/tmp", "/var/tmp"} <= {m["mountPath"] for m in probed["volumeMounts"]}
     for made_env in (agent, clone):
         assert {"name": "SORTYARD_SEAL_DIR", "value": SEAL_DIR} in made_env["env"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "asked"),
+    [
+        ("continue", {"phase": "designing", "holds": ["R1"]}),  # CASE 4: needs-direction
+        ("direct", {"phase": "design-review", "holds": ["R1"], "rounds": 2}),  # CASE 1: unagreed
+    ],
+)
+def test_a_persons_direction_reaches_the_dispatched_design_brief(
+    answer: str, asked: dict[str, Any]
+) -> None:
+    """CASE 4 and CASE 1: a person's answer with a reason to a stopped design (continue on
+    needs-direction, direct on unagreed) puts the reason in the next design Job's brief as a
+    person's direction, under the spec and the doctrine, the way build and fix briefs carry it;
+    never in the spec's fields."""
+    said = "Use the App the lane already declares; do not ask which one again."
+    risky = {**SPEC, "holds": ["R1"]}
+    agents = {**AGENTS, "design": ["agent", "--design"]}
+    config = WorkerConfig(agents=agents, doctrine="R1. One credential, one place.")
+    with world(config) as w:
+        w.lookup = lambda tenant, item: Work(LANE, "walwarden/app", risky)  # type: ignore[method-assign]
+        detail = {
+            "answered": {"answer": answer, "request": "req-1"},
+            "finding": f"{answer}: {said}",
+            "direction": said,
+            "asked": asked,
+        }
+        launcher = w.launcher()
+        launcher.design(call("ITEM-D", "designing", 6, owner="designer", detail=detail))
+        name = job_name(TENANT, "ITEM-D", 6)
+        brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        text = brief["text"]
+        assert brief["mode"] == "design"
+        assert f"A person's direction for this design ({answer})" in text
+        assert json.dumps(said) in text
+        # Data under the spec and the doctrine: after both, and never one of the spec's fields.
+        assert text.index("The item's spec:") < text.index("R1. One credential") < text.index(said)
+        assert said not in json.dumps(brief["spec"])
+
+
+def test_a_design_brief_with_no_direction_says_none() -> None:
+    """A design Job no person answered is briefed as before: no direction section."""
+    risky = {**SPEC, "holds": ["R1"]}
+    with world(WorkerConfig(agents={**AGENTS, "design": ["agent", "--design"]})) as w:
+        w.lookup = lambda tenant, item: Work(LANE, "walwarden/app", risky)  # type: ignore[method-assign]
+        w.launcher().design(call("ITEM-E", "designing", 2, owner="designer"))
+        brief = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-E", 2))["data"][BRIEF_KEY]
+        )
+        assert "A person's direction" not in brief["text"]
