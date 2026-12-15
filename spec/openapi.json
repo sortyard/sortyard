@@ -16755,13 +16755,13 @@
         "tags": [
           "Work"
         ],
-        "description": "Every backlog entry of the project, a page at a time: the open entries first, in rank order (ties by id), then the admitted and dropped ones. `state` keeps the entries in one state. Only entries of this workspace and this project are listed; a project with none, or one that does not exist, lists none.",
+        "description": "Every backlog entry of the project, a page at a time: the open entries first, in rank order (ties by id), then the admitted and dropped ones. `state` keeps the entries in one state; `milestone` keeps one milestone's entries, all in rank order. Only entries of this workspace and this project are listed; a project with none, or one that does not exist, lists none.",
         "parameters": [
           {
             "name": "state",
             "in": "query",
             "required": false,
-            "description": "Keep only the entries in this state.",
+            "description": "Keep only the entries in this state. Given empty, it is refused with 400.",
             "schema": {
               "type": "string",
               "enum": [
@@ -16775,7 +16775,7 @@
             "name": "milestone",
             "in": "query",
             "required": false,
-            "description": "Keep only the entries with this milestone (a slug). Combines with state; the order is unchanged.",
+            "description": "Keep only the entries with this milestone (a slug), in rank order whatever their state. Combines with state. Given empty, it is refused with 400.",
             "schema": {
               "type": "string",
               "pattern": "^[a-z0-9-]{1,64}$",

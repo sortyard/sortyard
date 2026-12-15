@@ -4235,9 +4235,13 @@ def save_entry(req: Request, before: Doc, changes: Doc, transition: str, **recor
 @handles("listBacklog")
 def list_backlog(req: Request) -> Reply:
     """A project's entries a page at a time: the open ones first, in rank order, then the
-    others (admitted, dropped) by their last rank."""
+    others (admitted, dropped) by their last rank; filtered by milestone, all in rank order."""
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
+    # A filter given empty is malformed, never taken for an omitted one (the whole backlog).
+    for name in ("state", "milestone"):
+        if name in req.blank:
+            raise store.bad_request(f"{name} may not be empty")
     state = req.query.get("state")
     if state is not None and state not in BACKLOG_STATES:
         raise store.bad_request(f"unknown state {state!r}")
@@ -4245,12 +4249,15 @@ def list_backlog(req: Request) -> Reply:
     if milestone is not None and not is_milestone(milestone):
         raise store.bad_request("milestone must be a slug (a-z, 0-9 and -, 1 to 64 characters)")
     paging = store.Page.parse(req.query)
+    # A milestone's entries are listed in rank order whatever their state; without one, the
+    # open entries come first as before.
+    order = "b.rank, b.id" if milestone is not None else "b.state <> 'open', b.rank, b.id"
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             _BACKLOG_ROW + " WHERE b.workspace_id = %s AND b.project_id = %s"
             " AND (%s::text IS NULL OR b.state = %s::text)"
             " AND (%s::text IS NULL OR b.milestone = %s::text)"
-            " ORDER BY b.state <> 'open', b.rank, b.id LIMIT %s OFFSET %s",
+            f" ORDER BY {order} LIMIT %s OFFSET %s",
             (
                 req.workspace_id,
                 project_id,

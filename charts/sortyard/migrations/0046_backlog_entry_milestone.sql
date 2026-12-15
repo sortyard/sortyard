@@ -9,9 +9,13 @@
 -- A slug: a-z, 0-9 and -, 1 to 64 characters; NULL for none. Additive and nullable: the release
 -- before ignores the column and its inserts leave it NULL.
 --
--- Reverses with:
+-- Reverses with (the schema and its migration record in one transaction, so a later migrate.sh
+-- applies 0046 again rather than skipping it):
+--   BEGIN;
 --   DROP INDEX IF EXISTS sortyard.backlog_entry_milestone;
 --   ALTER TABLE sortyard.backlog_entry DROP COLUMN IF EXISTS milestone;
+--   DELETE FROM sortyard.schema_migration WHERE version = '0046_backlog_entry_milestone';
+--   COMMIT;
 ALTER TABLE sortyard.backlog_entry ADD COLUMN milestone text
     CONSTRAINT backlog_entry_milestone_slug CHECK (milestone ~ '^[a-z0-9-]{1,64}$');
 CREATE INDEX backlog_entry_milestone
