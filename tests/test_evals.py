@@ -434,3 +434,21 @@ def test_a_check_is_refused_on_a_subject_it_does_not_read(api: Api) -> None:
     )
     assert refused.status == 422
     assert len(events(api, "eval")) == 1
+
+
+@requires_postgres
+def test_a_project_scoped_operator_is_refused_before_any_version_is_looked_up(api: Api) -> None:
+    """An eval is workspace-wide: a project-confined operator is refused 403 whether the
+    (id, version) it names is held by another workspace, by this one, or by none, so the
+    refusal tells it nothing about which versions exist anywhere."""
+    scoped_tokens(api)
+    assert api.ws("POST", "/evals", "operator", an_eval("eval-ours")).status == 201
+    api.insert("eval", {**an_eval("eval-theirs"), "workspace_id": OTHER_WS, "content_hash": "x"})
+    for eid in ("eval-theirs", "eval-ours", "eval-unused"):
+        created = api.ws("POST", "/evals", "a-operator", an_eval(eid))
+        assert created.status == 403, (eid, created.body)
+        proposed = api.ws("POST", f"/evals/{eid}/versions", "a-operator", an_eval(eid))
+        assert proposed.status == 403, (eid, proposed.body)
+    # Neither does a body the write would refuse for another reason reach that refusal.
+    assert api.ws("POST", "/evals", "a-operator", an_eval(check="deploy-green")).status == 403
+    assert len(events(api, "eval")) == 1

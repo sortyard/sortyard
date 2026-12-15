@@ -14,6 +14,8 @@ sortyard.eval_run row and an eval-verdict Event, is recorded by the Eval Runner
 
 from __future__ import annotations
 
+from psycopg.errors import UniqueViolation
+
 from sortyard import models
 from sortyard.api import store
 from sortyard.api.auth import Principal
@@ -23,6 +25,7 @@ from sortyard.api.handlers import (
     closed,
     found,
     handles,
+    in_policy_scope,
     in_project_scope,
     listing,
     materialise,
@@ -59,24 +62,33 @@ def _locked(conn: Conn, eid: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"eval:{eid}"])
 
 
+def _authorized(req: Request) -> None:
+    """Authorize the definition write before anything is looked up: an eval is workspace-wide
+    (it names no project), so a project-confined token may not write one. Run first, so such a
+    caller is refused 403 whatever ids or versions exist, here or in another workspace."""
+    in_policy_scope(req.principal, object_body(req))
+
+
 def _create(req: Request, eid: str) -> Reply:
     body = object_body(req)
     _checked(body)
     version = body.get("version")
-    # An (id, version) another workspace holds: the key is global, so refused here, not by
-    # the insert's uniqueness violation.
-    if (
-        isinstance(version, str)
-        and req.conn.execute(
-            "SELECT 1 FROM sortyard.eval WHERE id = %s AND version = %s", [eid, version]
-        ).fetchone()
+    if isinstance(version, str) and store.get_definition(
+        req.conn, _TABLE, req.workspace_id, eid, version
     ):
         raise conflict(f"eval {eid}@{version} exists; versions are immutable", "exists")
-    return Reply(201, materialise(req, models.Eval, _TABLE))
+    try:
+        doc = materialise(req, models.Eval, _TABLE)
+    except UniqueViolation:
+        # The (id, version) key is global: a pair another workspace holds is refused by the
+        # insert's uniqueness, only ever after this caller is authorized to write evals here.
+        raise conflict(f"eval {eid}@{version} exists; versions are immutable", "exists") from None
+    return Reply(201, doc)
 
 
 @handles("createEval")
 def create_eval(req: Request) -> Reply:
+    _authorized(req)
     body = object_body(req)
     eid = str(body.get("id"))
     _locked(req.conn, eid)
@@ -87,6 +99,7 @@ def create_eval(req: Request) -> Reply:
 
 @handles("proposeEvalVersion")
 def propose_eval_version(req: Request) -> Reply:
+    _authorized(req)
     body = object_body(req)
     eid = req.params["eval_id"]
     if body.get("id") != eid:
