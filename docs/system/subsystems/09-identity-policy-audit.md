@@ -123,8 +123,9 @@ finds no code that reads the `policy` table outside these handlers: stored, not 
 
 Every audited write goes through [`store.record`](../../../src/sortyard/api/store.py#L454) (one
 `audit_log` entry and one ledger event with the same parties) or
-[`store.audit`](../../../src/sortyard/api/store.py#L415) (audit entry only; used by `admitItem`
-and `requestItemChange`). Both call [`parties`](../../../src/sortyard/api/store.py#L303), which
+[`store.audit`](../../../src/sortyard/api/store.py#L415) (audit entry only; used by
+`requestItemChange`). `admitItem` and `admitBacklogEntry` record the item's `create` entry and an
+`admit` Event (from and to null) with the same parties; the exit report counts it as no hand. Both call [`parties`](../../../src/sortyard/api/store.py#L303), which
 raises [`EmptyParty`](../../../src/sortyard/api/store.py#L264) (500 `empty_party`) before
 anything is written if either party is empty. The on-behalf-of comes from how the caller
 authenticated ([`auth.on_behalf_of`](../../../src/sortyard/api/auth.py#L519)), set for the whole
@@ -346,7 +347,7 @@ installed).
   [`start_session`](../../../src/sortyard/principals.py#L1150),
   [`revoke_session`](../../../src/sortyard/principals.py#L1225) or `api/signin.py`); starting and
   cancelling a subscription sign-in are not audited ([component 9](../components/09-api-control-plane.md)).
-  `admitItem` and `requestItemChange` write an audit entry without a matching API ledger event
+  `requestItemChange` writes an audit entry without a matching API ledger event
   (the item workflow writes its own events). **Not verified:** that every other served write
   audits.
 - **§3.6 policies** are stored, not enforced (above).
