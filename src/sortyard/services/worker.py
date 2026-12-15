@@ -159,7 +159,7 @@ import tempfile
 import termios
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -1924,13 +1924,18 @@ def _well_formed(said: Any, key: str, keys: Sequence[str]) -> bool:
     )
 
 
-def _answers_given(answer: str, keys: Sequence[str]) -> tuple[dict[str, Any], str]:
+def _answers_given(
+    answer: str, keys: Sequence[str], fallback: Collection[str] = ()
+) -> tuple[dict[str, Any], str]:
     """A fix's answers, read from its output only (sy-fix-answers-reprompt; nothing is run
     again): the last line of its final message that gives answers (`_answers_in`), then, for
-    each finding still without a well-formed answer, the well-formed answer the latest earlier
-    message of the same run gave it (the `EARLIER` lines estate-agent prints: 12-15, a fix whose
-    final message referred to answers given above). With them, why some finding is still
-    without a well-formed answer ("" when none is): it stays unresolved, as before."""
+    each finding in `fallback` still without a well-formed answer, the well-formed answer the
+    latest earlier message of the same run gave it (the `EARLIER` lines estate-agent prints:
+    12-15, a fix whose final message referred to answers given above). Only findings handed in
+    `fallback` (none by default) may be so settled: a security or data-loss finding is settled
+    by the final message's answer alone, as an earlier draft's `fixed` may have been reverted
+    since (R9). With them, why some finding is still without a well-formed answer ("" when
+    none is): it stays unresolved, as before."""
     final, earlier = [], []
     for line in answer.splitlines():
         try:
@@ -1951,6 +1956,8 @@ def _answers_given(answer: str, keys: Sequence[str]) -> tuple[dict[str, Any], st
         for line in reversed(message):
             said = _answers_in(line, keys)
             for key in keys:
+                if key not in fallback:
+                    continue  # a blocking finding: the final message's answer, or none
                 if not _well_formed(given.get(key), key, keys) and _well_formed(
                     said.get(key), key, keys
                 ):
@@ -1966,6 +1973,21 @@ def _answers_given(answer: str, keys: Sequence[str]) -> tuple[dict[str, Any], st
         )
         return given, f"{how}; {len(bad)} left without a well-formed answer"
     return given, f"{len(bad)} of the {len(keys)} answers are not in the form the brief gives"
+
+
+def _draftable(brief: Mapping[str, Any], handed: Sequence[Mapping[str, Any]]) -> set[str]:
+    """The keys of the findings handed that an earlier message's answer may settle
+    (sy-fix-answers-reprompt): only those of a kind given as a string that blocks nothing (or
+    of none). A security or data-loss finding, or one of a kind the brief names as blocking,
+    is settled by the final message alone (R9: the lead's direction of 12-15)."""
+    kinds = brief.get("blocking")
+    blocking = {*BLOCKING, *scopes.NEVER_OUTSIDE}
+    blocking |= {str(k) for k in kinds} if isinstance(kinds, list) else set()
+    return {
+        str(f["key"])
+        for f in handed
+        if f.get("kind") is None or (isinstance(f.get("kind"), str) and f["kind"] not in blocking)
+    }
 
 
 def _fixed_result(
@@ -1986,7 +2008,7 @@ def _fixed_result(
     if not handed:
         return None
     keys = [str(f["key"]) for f in handed]
-    given, why = _answers_given(answer, keys)
+    given, why = _answers_given(answer, keys, _draftable(brief, handed))
     codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
         said = given.get(keys[n])

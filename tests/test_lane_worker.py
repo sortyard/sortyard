@@ -2946,7 +2946,9 @@ def _earlier(*lines: str) -> str:
     return json.dumps({"earlier-message": list(lines)})
 
 
-def _fix_job(tmp_path: pathlib.Path, said: str) -> tuple[int, str, int]:
+def _fix_job(
+    tmp_path: pathlib.Path, said: str, findings: list[dict[str, str]] = FIVE
+) -> tuple[int, str, int]:
     """A fix of the five findings run by the real entry point with a fake fixer that prints
     `said` and commits nothing: the worker's status, the result it reported, and how many
     times the fixer ran."""
@@ -2959,7 +2961,7 @@ def _fix_job(tmp_path: pathlib.Path, said: str) -> tuple[int, str, int]:
     fixer = agent_command(tmp_path, "say-each:" + json.dumps([said]), "fix")
     git_url = f"{tmp_path.as_uri()}/{{repository}}.git"
     config = WorkerConfig(agents={**AGENTS, "fix": fixer}, git_url=git_url)
-    stay = {"head": head, "finding": KEYS[0], "findings": FIVE, "outcomes": FIXING_TAKES}
+    stay = {"head": head, "finding": KEYS[0], "findings": findings, "outcomes": FIXING_TAKES}
     with world(config) as w:
         w.launcher().launch(call("ITEM-1", "fixing", 3, detail=stay))
         name = job_name(TENANT, "ITEM-1", 3)
@@ -2968,8 +2970,8 @@ def _fix_job(tmp_path: pathlib.Path, said: str) -> tuple[int, str, int]:
     return status, text, int((tmp_path / "fix.json.runs").read_text())
 
 
-def _outcome(text: str) -> dict[str, Any]:
-    stay = {"head": json.loads(text)["head"], "findings": FIVE, "outcomes": FIXING_TAKES}
+def _outcome(text: str, findings: list[dict[str, str]] = FIVE) -> dict[str, Any]:
+    stay = {"head": json.loads(text)["head"], "findings": findings, "outcomes": FIXING_TAKES}
     got = outcome_of("fixing", text, 0.0, stay)
     assert got is not None
     return dict(got)
@@ -3070,3 +3072,32 @@ def test_a_fix_with_a_well_formed_answer_for_every_finding_is_read_as_it_is(
     assert got["outcome"] == "replied", got
     assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
     assert "reason" not in got["detail"]
+
+
+@pytest.mark.parametrize("final", ["", "absent", "malformed"])
+def test_an_earlier_message_never_settles_a_security_or_data_loss_finding(
+    tmp_path: pathlib.Path, final: str
+) -> None:
+    """The lead's direction of 12-15 (R9): an earlier message's answer settles only a finding
+    of a kind that blocks nothing. A security or data-loss finding the final message leaves
+    without a well-formed answer (it names others only, or gives it a malformed one) stays
+    unresolved, however the earlier draft settled it (stale here; a `fixed` later reverted
+    alike); the non-blocking findings take the earlier answers. The fixer is run once."""
+    kinds = ["security", "data-loss", "style"]
+    found = [{**f, "kind": kinds[n]} if n < len(kinds) else f for n, f in enumerate(FIVE)]
+    draft = json.dumps({"answers": {k: {"answer": "stale", "reason": "gone"} for k in KEYS}})
+    left = {"answer": "stale"} if final == "malformed" else None  # stale with no reason
+    given = {KEYS[3]: DISAGREE, **({KEYS[0]: left, KEYS[1]: left} if left else {})}
+    said = ["I reverted the security fix; it is still open."] if final else []
+    said = [_earlier(draft), *said, json.dumps({"answers": given})]
+    status, text, runs = _fix_job(tmp_path, "\n".join(said), found)
+    assert status == 0, text
+    assert runs == 1
+    got = _outcome(text, found)
+    assert got["outcome"] == "unresolved", got
+    assert got["detail"]["answers"]["codes"] == "-,-,s,d,s"
+    assert got["detail"]["unresolved"] == [0, 1]
+    assert got["detail"]["reason"].startswith("malformed answers: ")
+    assert got["detail"]["reason"].endswith("2 left without a well-formed answer") or (
+        got["detail"]["reason"].endswith("2 of the 5 answers are not in the form the brief gives")
+    )
