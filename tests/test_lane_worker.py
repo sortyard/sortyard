@@ -2925,3 +2925,119 @@ def test_a_credential_path_in_the_project_agent_layer_is_refused() -> None:
         "subPath": "a.json",
         "readOnly": True,
     } in agent["volumeMounts"]
+
+
+# sy-fix-answers-reprompt: a fix whose answers are malformed, or name fewer findings than it was
+# handed, is asked once, in the same Job, to say its answers again.
+FIVE = [{"key": f"metrics-only-{n}", "text": f"finding {n}"} for n in range(5)]
+FIXING_TAKES = ["fixed", "no-change", "replied", "stuck", "unresolved"]
+
+
+def _answers(keys: list[str]) -> str:
+    return json.dumps({"answers": {k: {"answer": "disagree", "reason": "not so"} for k in keys}})
+
+
+def _fix_job(tmp_path: pathlib.Path, said: list[str]) -> tuple[dict[str, Any], int, str]:
+    """A fix of the five findings run by the real entry point with a fake fixer whose n-th run
+    prints the n-th of `said`: its brief, the worker's status and the result it reported."""
+    bare = make_remote(tmp_path)
+    author = tmp_path / "author"
+    worker_git("clone", "--quiet", bare.as_uri(), str(author), cwd=tmp_path)
+    worker_git("checkout", "--quiet", "-b", branch("ITEM-1"), cwd=author)
+    worker_git("push", "--quiet", "origin", branch("ITEM-1"), cwd=author)
+    head = worker_git("rev-parse", "HEAD", cwd=author)
+    fixer = agent_command(tmp_path, "say-each:" + json.dumps(said), "fix")
+    git_url = f"{tmp_path.as_uri()}/{{repository}}.git"
+    config = WorkerConfig(agents={**AGENTS, "fix": fixer}, git_url=git_url)
+    stay = {"head": head, "finding": FIVE[0]["key"], "findings": FIVE, "outcomes": FIXING_TAKES}
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 3, detail=stay))
+        name = job_name(TENANT, "ITEM-1", 3)
+        brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
+    return brief, status, text
+
+
+def _runs(tmp_path: pathlib.Path) -> int:
+    return int((tmp_path / "fix.json.runs").read_text())
+
+
+def _stay(text: str) -> dict[str, Any]:
+    return {"head": json.loads(text)["head"], "findings": FIVE, "outcomes": FIXING_TAKES}
+
+
+def test_a_fix_whose_answers_close_early_is_asked_once_and_its_five_answers_are_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: the answers object closed after the first of five findings (12-15,
+    sy-observability-export-v2: codes f,-,-,-,-); the fixer is asked once to say them again and
+    its second answer names all five: five answers, and nothing for a person."""
+    keys = [f["key"] for f in FIVE]
+    first = {k: {"answer": "disagree", "reason": "not so"} for k in keys}
+    rest = ",".join(f"{json.dumps(k)}:{json.dumps(first[k])}" for k in keys[1:])
+    early = f'{{"answers":{{{json.dumps(keys[0])}:{json.dumps(first[keys[0]])}}},{rest}}}'
+    assert json.loads(early)["answers"].keys() == {keys[0]}  # it parses, with one answer
+    brief, status, text = _fix_job(
+        tmp_path, ["I answered every finding.\n" + early, _answers(keys)]
+    )
+    assert status == 0, text
+    assert _runs(tmp_path) == 2  # asked once more, in the same Job
+    told = seen(tmp_path, "fix")
+    assert told["stdin"].startswith(brief["text"])
+    assert "YOUR ANSWERS COULD NOT BE READ" in told["stdin"]
+    assert "names 1 of the 5 findings" in told["stdin"] and keys[4] in told["stdin"]
+    assert told["env"]["SORTYARD_REPROMPT"] == "1"
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "replied", got
+    assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
+    assert "unresolved" not in got["detail"] and "reason" not in got["detail"]
+
+
+def test_a_fix_that_says_the_same_malformed_answers_again_is_unresolved_naming_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: asked once, the fixer says the same malformed answer again: the findings are left
+    to a person as before, and the reason names malformed answers. It is never asked twice."""
+    keys = [f["key"] for f in FIVE]
+    bad = json.dumps({"answers": {k: {"answer": "maybe"} for k in keys}})
+    _, status, text = _fix_job(tmp_path, [bad, bad, _answers(keys)])
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "unresolved", got
+    assert got["detail"]["answers"]["codes"] == "-,-,-,-,-"
+    assert got["detail"]["unresolved"] == [0, 1, 2, 3, 4]
+    assert got["detail"]["reason"].startswith("malformed answers: ")
+
+
+def test_a_fix_whose_final_message_refers_to_earlier_answers_is_asked_to_repeat_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2b: the final message refers to answers given in an earlier message (12-15,
+    rove-secret-url-any-browser-v2: codes -,-,-,- after two pushed commits); it is asked once
+    to repeat the answers object in its final message, and that answer is read."""
+    keys = [f["key"] for f in FIVE]
+    said = "Both commits are pushed; the answers are in my earlier message above."
+    _, status, text = _fix_job(tmp_path, [said, "Again:\n" + _answers(keys)])
+    assert status == 0, text
+    assert _runs(tmp_path) == 2
+    told = seen(tmp_path, "fix")["stdin"]
+    assert "no answers object" in told and "earlier message are not read" in told
+    assert said in told  # its earlier final message, as data
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "replied", got
+    assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"
+
+
+def test_a_fix_with_a_well_formed_answer_for_every_finding_is_never_asked_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: a well-formed answer for every finding is read as it is, never re-prompted."""
+    keys = [f["key"] for f in FIVE]
+    _, status, text = _fix_job(tmp_path, [_answers(keys), "{}"])
+    assert status == 0, text
+    assert _runs(tmp_path) == 1
+    assert "SORTYARD_REPROMPT" not in seen(tmp_path, "fix")["env"]
+    got = outcome_of("fixing", text, 0.0, _stay(text))
+    assert got is not None and got["outcome"] == "replied", got
+    assert got["detail"]["answers"]["codes"] == "d,d,d,d,d"

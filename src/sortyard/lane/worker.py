@@ -1804,6 +1804,10 @@ def outcome_of(
     for key in ("answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
+    if result.get("unresolved") and isinstance(result.get("reason"), str) and result["reason"]:
+        # Why the findings are left: a fix asked again whose answers still could not be read
+        # (sy-fix-answers-reprompt) says so.
+        detail["reason"] = result["reason"][:600]
     outcome = str(result["outcome"])
     # The stay's contract (SY-DEC-043), whatever worker image ran it: a fix its state asks for
     # answers ends with an answer per finding, or a person sees what is left.

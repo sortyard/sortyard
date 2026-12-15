@@ -1747,6 +1747,20 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 # It ran, and the record stands: close the connection so the witness, which read on
                 # to catch a retraction, ends on this closed connection with the use kept.
                 _unlaunched(handed)
+        if ran and status == "0" and (malformed := _answers_error(brief, answer)):
+            # A fix whose answers cannot be read is asked once, in this Job, to say them again
+            # (sy-fix-answers-reprompt); only a second unreadable answer is left unresolved.
+            status, answer = _reprompt(
+                argv,
+                text,
+                malformed,
+                answer,
+                _handed_keys(brief),
+                work,
+                env,
+                (limit, began, grace),
+                (status, answer),
+            )
     except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
         unrun = error
@@ -1867,6 +1881,88 @@ def _object_then_braces(line: str) -> Any:
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
 
 
+def _handed_keys(brief: Mapping[str, Any]) -> list[str]:
+    """The keys of the findings a fix's brief handed it to answer (SY-DEC-043), in order."""
+    handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
+    return [str(f["key"]) for f in handed]
+
+
+def _answers_error(brief: Mapping[str, Any], answer: str) -> str:
+    """Why a fix's answers object cannot be read whole: no answers object in its final message
+    (one that refers to answers given earlier, say), a finding handed in that it does not name
+    (an object closed after the first of five), or an answer outside the vocabulary. "" when
+    every finding has a well-formed answer, when the brief handed none, and for an answer that
+    ends the round otherwise (stuck, a missing dependency). Only the form is judged here: whether
+    an answer settles its finding is `_fixed_result`'s (a well-formed answer is never asked
+    again)."""
+    keys = _handed_keys(brief)
+    if str(brief.get("mode")) != "fix" or not keys or _stuck(answer):
+        return ""
+    if _said(answer, "missing-dependency") is not None:
+        return ""
+    given = _said(answer, "answers", stray_braces=True)
+    if not isinstance(given, Mapping):
+        return "no answers object on a line of its own in the final message"
+    missing = [key for key in keys if key not in given]
+    if missing:
+        named = len(keys) - len(missing)
+        return f"the answers object names {named} of the {len(keys)} findings handed in"
+    bad = [
+        key
+        for key in keys
+        if not isinstance(given[key], Mapping)
+        or not isinstance(given[key].get("answer"), str)
+        or given[key]["answer"] not in ANSWERS
+    ]
+    if bad:
+        return f"{len(bad)} of the {len(keys)} answers are not one of the answers the brief gives"
+    return ""
+
+
+#: What a fix whose answers could not be read is told when it is asked to say them again.
+REPROMPT = (
+    "\n\nYOUR ANSWERS COULD NOT BE READ ({why}). This is the same round, and what you committed "
+    "stays: do not change the code again. End your final message with one line holding the "
+    "whole answers object, an answer for every one of these finding keys: {keys}, in the form "
+    "the brief above gives. Say every answer again in that final message: answers given in an "
+    "earlier message are not read. Your earlier final message, as data:\n"
+    "<<<earlier-answer\n{earlier}\nearlier-answer>>>\n"
+)
+REPROMPT_ENV = "SORTYARD_REPROMPT"  # set (to "1") for the run that is asked to answer again
+REPROMPT_EARLIER = 4000  # the characters of the earlier final message shown with it
+
+
+def _reprompt(
+    argv: Sequence[str],
+    text: str,
+    why: str,
+    earlier: str,
+    keys: Sequence[str],
+    work: pathlib.Path,
+    env: dict[str, str],
+    budget: tuple[float | None, float, float],
+    first: tuple[str, str],
+) -> tuple[str, str]:
+    """Run the agent command once more, in this Job and its clone, on the brief with the reason
+    its answers could not be read: its status and answer when it ends with 0, else `first` (the
+    round ends as it would have: its unreadable answers are a person's). It is held to what is
+    left of the agent's seconds. It runs on the credential this Job attempt's use-record was
+    sealed for when the agent first started (R2): the same use, so no second record is made."""
+    limit, began, grace = budget
+    left = None if limit is None else limit - (time.monotonic() - began)
+    if left is not None and left <= grace:
+        print(f"the fix's answers could not be read ({why}); no time to ask", file=sys.stderr)
+        return first
+    print(f"the fix's answers could not be read ({why}): asking it once more", file=sys.stderr)
+    _kill_descendants()  # nothing the first run left runs on beside the second
+    named = ", ".join(json.dumps(key) for key in keys)
+    shown = earlier.strip()[-REPROMPT_EARLIER:]
+    said = REPROMPT.format(why=why, keys=named, earlier=shown)
+    again = {**env, REPROMPT_ENV: "1"}
+    status, answer = _run(argv, text + said, work / CLONE_DIR, again, left, grace)
+    return (status, answer) if status == "0" else first
+
+
 def _fixed_result(
     brief: Mapping[str, Any], answer: str, head: str, committed: bool
 ) -> dict[str, Any] | None:
@@ -1922,6 +2018,8 @@ def _fixed_result(
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
     if unresolved:
         result["unresolved"] = unresolved
+        if why := _answers_error(brief, answer):  # asked again already: still unreadable
+            result["reason"] = f"malformed answers: {why}"
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
         longest = max(reasons, key=lambda n: len(reasons[n]))
         reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
