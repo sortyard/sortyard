@@ -55,7 +55,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -93,6 +93,22 @@ REFUSALS = "refusals"
 REFUSED_LIMIT = 3
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
+# The conclusion of a run stopped before it gave a result (a newer push, a person, a runner
+# lost): not a result of the change, so the CI adapter re-runs it rather than read it as red
+# (owner intent I128 and its addendum; lifts SY-DEC-040's `rerun = 0` for cancelled runs only).
+CANCELLED = "cancelled"
+# The checking stay's detail key keeping the cancelled runs re-run on a head ({"head", "count",
+# "said"}, `said` the JSON of {"asked": {name: [run ids]}, "refused": [run ids]}): a run id is
+# re-run at most once, and a check at most `RERUNS_PER_HEAD` times on one head.
+RERUNS = "reruns"
+RERUNS_PER_HEAD = 2
+RERUN_ASKED = "cancelled: re-run requested"
+# What a re-run asks of a token, and GitHub's answers that refuse it (never retried).
+RERUN_WRITES: Mapping[str, str] = {"actions": "write"}
+RERUN_REFUSED = frozenset({403, 404, 422})
+# How many heads' re-runs a CI adapter remembers apart from the stay's detail (a retried stay
+# is a new one, whose detail starts empty).
+KNOWN_HEADS = 512
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
@@ -215,6 +231,10 @@ class Check:
     def failed(self) -> bool:
         return self.done and self.conclusion not in PASSED
 
+    @property
+    def cancelled(self) -> bool:
+        return self.done and self.conclusion == CANCELLED
+
 
 @dataclass(frozen=True)
 class Ref:
@@ -244,6 +264,10 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
+
+    def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
+        """Re-run the GitHub Actions job a check run is (its id is the job's id), on a token
+        with actions: write."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -635,6 +659,10 @@ class HttpGitHub:
                 return tuple(found)
             query["page"] += 1
 
+    def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
+        # A write: sent once (`_call`), so the same job is never asked to re-run twice here.
+        self._call("POST", f"/repos/{repository}/actions/jobs/{int(run_id)}/rerun", token.value)
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
@@ -806,13 +834,22 @@ class _Adapter:
         return {"finding": CHECKS_FAILED + ", ".join(names), "failed": names, "output": said}
 
     def _checks(
-        self, token: Token, target: Target, pull: Pull, ran: dict[str, Check] | None = None
+        self,
+        token: Token,
+        target: Target,
+        pull: Pull,
+        ran: dict[str, Check] | None = None,
+        *,
+        cancelled: bool = False,
     ) -> tuple[str, list[str], dict[str, bool]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts. The
         third is the detail entry saying whether those names are configured (`CHECKS_CONFIGURED`):
         with none configured they are the names GitHub reported for the head's runs. `ran`, when
-        given, is filled with the latest run of each wanted name, whatever the head's state."""
+        given, is filled with the latest run of each wanted name, whatever the head's state.
+        With `cancelled`, a head whose failed checks' latest runs were all cancelled is
+        `cancelled` (with those checks), not red; one with a check that failed otherwise is red
+        on the checks that failed otherwise only."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
@@ -823,12 +860,37 @@ class _Adapter:
         if ran is not None:
             ran.update((name, latest[name]) for name in wanted if name in latest)
         failed = [name for name in wanted if name in latest and latest[name].failed]
+        if cancelled and failed:
+            genuine = [name for name in failed if not latest[name].cancelled]
+            return ("red", genuine, named) if genuine else (CANCELLED, failed, named)
         if failed:
             return "red", failed, named
         # A wanted check with no run has not reported: it is pending, not passed.
         if any(name not in latest or not latest[name].done for name in wanted):
             return "pending", wanted, named
         return ("pending" if names is None and not wanted else "green"), wanted, named
+
+
+def _reruns_of(kept: Any, head: str) -> dict[str, Any]:
+    """The re-runs a stay's detail (`RERUNS`) keeps for `head`: {"asked": {check: [run ids]},
+    "refused": [run ids]}; none for another head, or for what cannot be read."""
+    found: dict[str, Any] = {"asked": {}, "refused": []}
+    if not isinstance(kept, Mapping) or kept.get("head") != head:
+        return found
+    try:
+        said = json.loads(str(kept.get("said") or ""))
+    except ValueError:
+        return found
+    if not isinstance(said, Mapping):
+        return found
+    asked, refused = said.get("asked"), said.get("refused")
+    if isinstance(asked, Mapping):
+        for name, ids in asked.items():
+            if isinstance(ids, list):
+                found["asked"][str(name)] = [i for i in ids if type(i) is int]
+    if isinstance(refused, list):
+        found["refused"] = [i for i in refused if type(i) is int]
+    return found
 
 
 def readable(output: Any) -> bool:
@@ -905,7 +967,13 @@ class CiAdapter(_Adapter):
     does what it does without this read. Operational: the head is read as usual, and a head with
     no check run at all is red (output-unavailable on a stay that takes it: there is no output
     for a fix). A red head first seen unread at the limit is read once more there, the limit
-    being the stay's last look. No write to GitHub restarts CI; the fix pushes a commit.
+    being the stay's last look.
+
+    A head whose failed checks' latest runs were all cancelled is not red: no fix is sent. Each
+    cancelled run is re-run once (`rerun_job`, on a token with actions: write), a check at most
+    `RERUNS_PER_HEAD` times on a head, and the look waits (`cancelled: re-run requested`), the
+    re-run ids kept in the stay's detail (`RERUNS`). That is the one write that restarts CI; a
+    failed run is never re-run, and a head with a check that failed otherwise is red on it.
     """
 
     def __init__(
@@ -919,6 +987,9 @@ class CiAdapter(_Adapter):
     ) -> None:
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
+        # The re-runs asked on each (repository, head), the newest `KNOWN_HEADS`: what a stay's
+        # detail keeps, kept here too for the stay its default retries (a new stay).
+        self._reruns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:
@@ -936,7 +1007,7 @@ class CiAdapter(_Adapter):
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         ran: dict[str, Check] = {}
-        state, names, named = self._checks(token, target, pull, ran)
+        state, names, named = self._checks(token, target, pull, ran, cancelled=True)
         # Every wanted check's run counts, not only the ones that say red: a slow check that
         # passed beside a quick failure is the one the limit must fit.
         self._keep(target.repository, pull, list(ran.values()))
@@ -958,6 +1029,9 @@ class CiAdapter(_Adapter):
                 "check for it until the base is merged into the branch"
             )
             return Observation("red", {**seen, "finding": CONFLICTED + pull.head, "reason": why})
+        if state == CANCELLED:
+            # Not a result of the change: never red, so no fix is sent on it.
+            return self._rerun(call, stay, target, pull, [ran[n] for n in names], seen, named)
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -1070,6 +1144,94 @@ class CiAdapter(_Adapter):
             BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
+
+    def _rerun(
+        self,
+        call: Payload,
+        stay: Mapping[str, Any],
+        target: Target,
+        pull: Pull,
+        runs: list[Check],
+        seen: dict[str, Any],
+        named: dict[str, bool],
+    ) -> Observation:
+        """A head whose failed checks were all cancelled: each cancelled run is asked to re-run
+        once (`rerun_job`), a check at most `RERUNS_PER_HEAD` times on the head, and the look
+        waits. A run already re-run, one GitHub refused to re-run (never asked again), or a check
+        re-run as often as it may be, is not re-run: the look waits, and the stay's limit and
+        default do what they do. Nothing here raises on GitHub's refusal."""
+        held = (target.repository, pull.head)
+        kept = _reruns_of(stay.get(RERUNS), pull.head)
+        for name, ids in _reruns_of(self._reruns.get(held), pull.head)["asked"].items():
+            kept["asked"].setdefault(name, [])
+            kept["asked"][name] += [i for i in ids if i not in kept["asked"][name]]
+        before = _reruns_of(self._reruns.get(held), pull.head)["refused"]
+        kept["refused"] += [i for i in before if i not in kept["refused"]]
+        asked = {i for ids in kept["asked"].values() for i in ids}
+        refused = set(kept["refused"])
+        todo: list[Check] = []
+        said: list[str] = []
+        for run in runs:
+            if run.id in refused:
+                said.append(f"GitHub refused the re-run of {run.name} (run {run.id}); not retried")
+            elif run.id in asked:
+                said.append(RERUN_ASKED.removeprefix("cancelled: "))
+            elif len(kept["asked"].get(run.name, [])) >= RERUNS_PER_HEAD:
+                said.append(
+                    f"{run.name} was re-run {RERUNS_PER_HEAD} times on this head already; "
+                    "not re-run again"
+                )
+            elif not run.id:
+                said.append(f"{run.name}'s run has no id to re-run it by")
+            else:
+                todo.append(run)
+        changed = False
+        if todo:
+            try:
+                token = self._port.token(target.repository, permissions_for(RERUN_WRITES, False))
+            except GitHubError as error:
+                # Not this change's failure either: no token may re-run (the App's Actions
+                # permission), so the stay's limit and default apply as before this re-run.
+                said.append(f"no token to re-run it with ({error})")
+                todo = []
+            for run in todo:
+                try:
+                    self._port.rerun_job(token, target.repository, run.id)
+                except GitHubError as error:
+                    if error.status not in RERUN_REFUSED:  # no answer, or one that may pass
+                        said.append(f"the re-run of {run.name} was not taken ({error})")
+                        continue
+                    kept["refused"].append(run.id)
+                    said.append(f"GitHub refused the re-run of {run.name} ({error}); not retried")
+                else:
+                    kept["asked"].setdefault(run.name, []).append(run.id)
+                    said.append(RERUN_ASKED.removeprefix("cancelled: "))
+                changed = True
+        text = json.dumps(kept, sort_keys=True, separators=(",", ":"))
+        count = None
+        if changed:
+            self._reruns[held] = {"head": pull.head, "said": text}
+            self._reruns.move_to_end(held)
+            while len(self._reruns) > KNOWN_HEADS:
+                self._reruns.popitem(last=False)
+            count = self._count(call, RERUNS, pull.head, text)
+        if count is None:
+            before_count = stay.get(RERUNS) if isinstance(stay, Mapping) else None
+            count = 0
+            if isinstance(before_count, Mapping) and before_count.get("head") == pull.head:
+                with suppress(TypeError, ValueError):
+                    count = max(0, int(before_count.get("count") or 0))
+            count += changed
+        unique = list(dict.fromkeys(said))
+        why = "cancelled: " + "; ".join(unique)
+        return _waiting(
+            why,
+            **seen,
+            **named,
+            cancelled=[run.name for run in runs],
+            rerun=sorted({i for ids in kept["asked"].values() for i in ids}),
+            **{RERUNS: {"head": pull.head, "count": count, "said": text}},
+        )
 
     def _keep(self, repository: str, pull: Pull, runs: list[Check]) -> None:
         """What the head's wanted checks took, those that have ended: kept, so the next item of

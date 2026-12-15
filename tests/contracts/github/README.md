@@ -28,3 +28,9 @@ refers to, which is what `extract.py` now cuts. A port call to a new endpoint ne
 `DELETE /installation/token` (`apps/revoke-installation-access-token`: no parameters, no body,
 204 with no content) was added to the fragment by hand, as the description publishes it, for the
 revocation of an earlier stay's tokens (plan item X2); a refresh cuts it with the others.
+
+`POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun` (`actions/re-run-job-for-workflow-run`:
+an optional body with `enable_debug_logging`, 201 with an empty object, 403 when GitHub will not
+re-run the job) was added by hand from the same description, for the CI adapter's re-run of a
+cancelled check run (`rerun_job`, sy-hiccups-cancelled-rerun); it is in `OPERATIONS`, so a
+refresh keeps it.

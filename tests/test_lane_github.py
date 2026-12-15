@@ -249,7 +249,8 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
         # The finding is the same for the same failing checks on a later commit, so the
         # workflow can tell a fix that changed nothing; and differs when the failure differs.
         head = w.fake.push(w.repo, BRANCH)
-        for conclusion in ("timed_out", "cancelled", "action_required"):
+        # (A cancelled run is not red: it is re-run, tests/test_ci_cancelled_rerun.py.)
+        for conclusion in ("timed_out", "action_required"):
             w.fake.check(w.repo, head, "lint", conclusion)
             again = ci(checking)
             assert again is not None and again["detail"]["finding"] == red["detail"]["finding"]
