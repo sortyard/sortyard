@@ -43,7 +43,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import redaction
+from sortyard import layers, redaction
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
@@ -74,11 +74,16 @@ ENVIRONMENT = "environment"
 #: check's output and the evidence that made it known-flaky. Read where it is used, never pinned at
 #: admission, so a signature adopted later applies to items admitted earlier (`sortyard.flakes`).
 FLAKE_SIGNATURES = "flake-signatures"
+#: The ordered layers a Job's context is composed from, and which it may write
+#: (sy-layered-persistence, migration 0041; `sortyard.layers`).
+LAYER_STACK = "layer-stack"
 #: The kinds the registry API serves and a scope adopts.
-KINDS = (STATE_TABLE, DECISION_POLICY, FLAKE_SIGNATURES, ENVIRONMENT)
+KINDS = (STATE_TABLE, DECISION_POLICY, FLAKE_SIGNATURES, ENVIRONMENT, LAYER_STACK)
+#: The kinds an adoption checks against each other (`nobody_to_answer`).
+PAIRED = (STATE_TABLE, DECISION_POLICY)
 #: Every kind admission pins: a dependency set always as the default (the lane file). Not the
 #: flake signatures, which apply as they are now.
-PINNED = (STATE_TABLE, DECISION_POLICY, ENVIRONMENT, DEPENDENCY_SET)
+PINNED = (STATE_TABLE, DECISION_POLICY, ENVIRONMENT, LAYER_STACK, DEPENDENCY_SET)
 #: Every kind of the registry.
 ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: The image's flake signatures: none.
@@ -143,9 +148,10 @@ TABLE_FOLLOWS = {
     FOLLOW_SPEC_STAGE: states.spec_stage_text,
     FOLLOW_DESIGN_STAGE: states.design_stage_text,
 }
-#: The kinds a scope can follow the default of: the table and the policy. The image's dependency
-#: set is no set at all (the lane's file), which no stored text says to an earlier release.
-FOLLOWABLE = (STATE_TABLE, DECISION_POLICY)
+#: The kinds a scope can follow the default of: the table, the policy and the layer stack. The
+#: image's dependency set is no set at all (the lane's file), which no stored text says to an
+#: earlier release.
+FOLLOWABLE = (STATE_TABLE, DECISION_POLICY, LAYER_STACK)
 
 
 class Refused(ValueError):
@@ -534,6 +540,9 @@ def check(
         found, record = environment_errors(text)
     elif kind == FLAKE_SIGNATURES:
         found, record = _signature_errors(text)
+    elif kind == LAYER_STACK:
+        found = layers.errors(text)
+        record = None if found else layers.to_record(layers.load(text))
     elif kind == DEPENDENCY_SET:
         try:
             found, record = [], capabilities.set_record(text)
@@ -846,6 +855,8 @@ def image_text(kind: str) -> str:
         return environment_shipped_text()
     if kind == FLAKE_SIGNATURES:
         return FLAKE_SIGNATURES_TEXT
+    if kind == LAYER_STACK:
+        return layers.image_text()
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
     if configured:
         return pathlib.Path(configured).read_text()
@@ -865,6 +876,8 @@ def default(kind: str) -> Definition:
         return Definition(kind, "default", None, None, text, checked)
     if kind == FLAKE_SIGNATURES:
         return Definition(kind, "default", None, None, text, {"signatures": []})
+    if kind == LAYER_STACK:
+        return Definition(kind, "default", None, None, text, layers.to_record(layers.load(text)))
     record = (
         states.to_record(states.load(text))
         if kind == STATE_TABLE
@@ -1031,7 +1044,7 @@ def _checked_adopt(
     taken before it is checked against the definitions it pairs with: two adoptions that pass
     alone but not together (a table and a policy, a workspace's and a project's) cannot both
     be checked against what the other replaces; the second waits, then sees the first."""
-    if kind in FOLLOWABLE:
+    if kind in PAIRED:
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definitions-paired:{workspace}",)
         )
