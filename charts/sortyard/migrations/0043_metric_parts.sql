@@ -1,4 +1,4 @@
--- 0041: the parts of an item the kernel's meter has counted (SY-DEC-036 item 13, the metrics
+-- 0043: the parts of an item the kernel's meter has counted (SY-DEC-036 item 13, the metrics
 -- half of components/04; sy-observability-export-v2).
 --
 -- sortyard.metric_part_counted is one row per part whose metric points the exporter queued:

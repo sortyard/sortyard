@@ -597,7 +597,7 @@ _COUNTED_READY = False
 
 
 def counted_ready(conn: Conn) -> bool:
-    """Whether the database keeps which parts of an item the meter counted (migration 0041);
+    """Whether the database keeps which parts of an item the meter counted (migration 0043);
     once seen, kept."""
     global _COUNTED_READY
     if not _COUNTED_READY:
