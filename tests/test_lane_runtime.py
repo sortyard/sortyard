@@ -1758,3 +1758,87 @@ def test_a_merged_items_end_collects_and_deletes_every_job_before_the_merge_is_r
             assert left_in_cluster(w, "M")["job"] == []
 
     asyncio.run(scenario())
+
+
+def test_a_head_a_stuck_job_pushed_gets_its_pull_request_or_the_stay_names_the_missing_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-branch-reuse-after-merge, CASE 3: the executor's look opens the pull request of any
+    head an ended Job's own result shows it pushed (here a fix that answered stuck), not only of
+    a built or fixed report; when GitHub refuses to open it (403), the stay ends by its failure
+    route with a reason naming the missing pull request, never an exception out of the look."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.capabilities import Repository
+    from sortyard.kernel.item import ENDED
+    from sortyard.lane.github import branch_of
+    from sortyard.lane.runtime import build
+    from tests.test_lane_github import REPO as REPOSITORY
+    from tests.test_lane_github import call
+    from tests.test_lane_github import world as github_world
+
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: Repository(REPOSITORY)})
+    spec = SimpleNamespace(
+        lane="l",
+        repository=REPOSITORY,
+        base="main",
+        needs=(),
+        spec={},
+        item="ITEM-1",
+        title="t",
+        admitted=None,
+    )
+    items = MagicMock()
+    items.spec = lambda t, i: spec
+    monkeypatch.setattr(runtime, "Items", lambda connect: items)
+    made: dict[str, Any] = {}
+    replies: list[Any] = []
+
+    def launcher(*args: Any, **kwargs: Any) -> Any:
+        fake = MagicMock()
+        fake.owners.return_value = {}
+
+        def observe(stay: Any) -> Any:  # the Job ended: its audit, then its reply
+            kwargs["acted"]("acme", stay["item"], "fix", stay["dispatch"], 1, "job", made["acts"])
+            return replies.pop(0)
+
+        fake.observe.side_effect = observe
+        return fake
+
+    monkeypatch.setattr(runtime, "Launcher", launcher)
+    with github_world() as w:
+        built = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
+        )
+        fixing = call("fixing")
+        owner = built.looks[fixing["owner"]]
+
+        def look(stay: Any) -> Any:
+            return owner(stay)
+
+        head = w.fake.push(w.repo, branch_of("ITEM-1"))
+        made["acts"] = {"report": "stuck", "pushed": head}
+        stuck = {"outcome": "stuck", "detail": {"reason": "the same red"}}
+        replies.append(stuck)
+        assert look(fixing)["outcome"] == "stuck"
+        pull = w.repo.pull_of(branch_of("ITEM-1"))
+        assert pull.open and pull.head == head  # checks run on the pushed head
+
+        pull.open = False  # gone again, and now GitHub refuses to open one
+        w.fake.refuse_once("pulls/create", 403)
+        replies.append(stuck)
+        ended = look(fixing)
+        assert ended["outcome"] == ENDED and ended["detail"]["route"] == "failure"
+        assert "no pull request for branch sortyard/ITEM-1" in ended["detail"]["reason"]
+        assert "stuck" in ended["detail"]["reason"]
+
+        made["acts"] = {"report": "built", "pushed": None}  # nothing pushed: nothing opened
+        replies.append({"outcome": "stuck", "detail": {}})
+        assert look(fixing)["outcome"] == "stuck"

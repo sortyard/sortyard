@@ -67,6 +67,7 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -81,6 +82,7 @@ from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
+    ENDED,
     JOB_ENDED,
     LIMIT_STATUS,
     PERSON_OWNER,
@@ -108,6 +110,7 @@ from sortyard.kernel.store import (
     ItemSpec,
     JobLogs,
     PgGapRegistry,
+    StoredBranches,
     StoredReruns,
     merged_of,
     pins_ready,
@@ -130,7 +133,9 @@ from sortyard.lane.github import (
     Target,
     base_green,
     branch_of,
+    missing_pull,
     observe_external_merge,
+    refused,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
@@ -283,7 +288,32 @@ def build(
     the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
     project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
-    push = PushAdapter(github)  # the item's branch for its admission, and its pull request
+    # The item's branch for its admission, kept in the database once named, and its pull request.
+    push = PushAdapter(github, StoredBranches(connect))
+    # The heads ended Jobs' own results show they pushed, by (tenant, item, dispatch), from the
+    # launcher's audit of each ended Job (`worker_acts`): whatever the Job reported (built, fixed,
+    # stuck, stopped at its limit), a pushed head gets its pull request (`worked`).
+    pushes: dict[tuple[str, str, int], str] = {}
+    pushes_lock = threading.Lock()
+
+    def acted(
+        tenant: str,
+        item: str,
+        stage: str,
+        dispatch: int,
+        attempt: int,
+        name: str,
+        acts: Mapping[str, Any],
+    ) -> Any:
+        if isinstance(head := acts.get("pushed"), str):
+            with pushes_lock:
+                pushes[(tenant, item, dispatch)] = head
+        return (
+            None
+            if worker_acts is None
+            else worker_acts(tenant, item, stage, dispatch, attempt, name, acts)
+        )
+
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
     # Held around every worker Job's create (the launcher's and the planner's probes): refused
@@ -366,7 +396,7 @@ def build(
         traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,
-        acted=worker_acts,
+        acted=acted,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
         drained=lambda tenant, item, dispatch, job, status=None: log_drained(
             tenant, item, dispatch, job, status
@@ -440,17 +470,43 @@ def build(
     )
 
     def worked(stay: Payload) -> Payload | None:
+        """The executor's look. A Job whose own result shows it pushed a head (whatever it
+        reported: built, fixed, stuck or stopped at its limit), or that reported a change pushed,
+        gets its branch's pull request opened, so checks run on it. When GitHub refuses to open
+        one (`refused`), the stay ends by its failure route with a reason naming the missing
+        pull request; an answer that may pass is raised, and the next look tries again."""
+        tenant, item = str(stay["tenant"]), str(stay["item"])
         reply = launcher.observe(stay)
-        if reply is not None and reply["outcome"] in PUSHED:
-            spec = items.spec(str(stay["tenant"]), str(stay["item"]))
-            if spec.repository not in lanes[spec.lane].repositories:
-                # Admitted under an adopted dependency set (before audit S2): the lane file is
-                # the only source now, and it does not declare this repository. No token is
-                # asked for and no pull request opened.
-                raise ValueError(
-                    f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
-                )
+        with pushes_lock:  # this stay's Job's, and any earlier Job's a sweep collected now
+            heads = [pushes.pop(key) for key in list(pushes) if key[:2] == (tenant, item)]
+        if not heads and (reply is None or reply["outcome"] not in PUSHED):
+            return reply
+        spec = items.spec(tenant, item)
+        if spec.repository not in lanes[spec.lane].repositories:
+            # Admitted under an adopted dependency set (before audit S2): the lane file is
+            # the only source now, and it does not declare this repository. No token is
+            # asked for and no pull request opened.
+            raise ValueError(
+                f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
+            )
+        try:
             ensure_pull(github, spec, push)
+        except GitHubError as error:
+            if reply is None or not refused(error):
+                # Tried again on the next look, or (an earlier Job's push, collected while this
+                # stay's Job runs) when this one ends: the stay is told then.
+                if heads:
+                    with pushes_lock:
+                        pushes.setdefault((tenant, item, int(stay["dispatch"])), heads[-1])
+                if reply is None:
+                    return None
+                raise
+            with pushes_lock:
+                pushes.pop((tenant, item, int(stay["dispatch"])), None)
+            branch = push.branch(spec.repository, item, spec.admitted)
+            missing = missing_pull(branch, error).detail
+            said = f"{missing['reason']} (the Job reported {reply['outcome']})"
+            return {"outcome": ENDED, "detail": {**missing, "reason": said[:500]}}
         return reply
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
@@ -459,15 +515,15 @@ def build(
         # A pushed head with no pull request is never left waiting: one is opened, or the stay
         # ends naming the missing pull request (sy-branch-reuse-after-merge).
         now = push.look(adapter, stay, target(tenant, item), title=spec.title, body=pull_body(spec))
-        if not now.detail.get("closed"):
+        if not now.detail.get("closed") or stay.get("cause") == LIMIT_STATUS:
             return now.reply()
         why = "pull request closed unmerged again"  # opened again once only: no third one
         try:
             if now.detail["closed"] < 2:  # closed unmerged: opened again for the next pass
                 ensure_pull(github, spec, push)
                 return None
-        except GitHubError as error:  # 422: GitHub will not open one (its branch is gone, say)
-            if error.status != 422:
+        except GitHubError as error:  # GitHub will not open one (its branch is gone, say)
+            if not refused(error):
                 raise
             why = str(error)
         return Observation(now.outcome or "red", {**now.detail, "finding": why}).reply()
@@ -535,7 +591,8 @@ def build(
         DESIGNER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DESIGN_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: collecting(
-            lambda stay: ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+            # The limit's probe too: a pushed head with no pull request is never left there.
+            lambda stay: reopened(ci, stay)
         ),
         MERGE_OWNER: collecting(lambda stay: reopened(merge, stay)),
         PERSON_OWNER: manual_merge,

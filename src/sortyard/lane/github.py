@@ -837,17 +837,67 @@ NO_PULL = "no_pull"
 BRANCH_ROUNDS = 50
 
 
-def _opened_before(pull: Pull, admitted: datetime) -> bool:
-    """Whether the pull request was opened before the second the item was admitted in: then it
-    is an earlier admission's (GitHub keeps whole seconds; one opened in the same second, or
-    whose time is unknown, counts as this admission's)."""
+def refused(error: GitHubError) -> bool:
+    """Whether GitHub's answer is a refusal that asking again will not change: a 4xx other than
+    a timeout (408), a rate limit (429, or a 403 that says the rate limit is spent). No answer
+    (0) and a 5xx may pass."""
+    if not 400 <= error.status < 500 or error.status in (408, 429):
+        return False
+    return "rate limit" not in error.said.lower()
+
+
+def _opened_after(pull: Pull, admitted: datetime) -> bool:
+    """Whether the pull request was opened after the second the item was admitted in: only then
+    can it be this admission's (GitHub keeps whole seconds). One opened in that second or before
+    it, or whose time is not known, is taken for an earlier admission's, whatever its state."""
     try:
         created = datetime.fromisoformat(pull.created.replace("Z", "+00:00"))
     except ValueError:
         return False
     if created.tzinfo is None or admitted.tzinfo is None:
         return False
-    return created < admitted.replace(microsecond=0)
+    return created > admitted.replace(microsecond=0)
+
+
+class Branches(Protocol):
+    """Where an admission's branch is kept once named (`PushAdapter.branch`): in the database
+    (`sortyard.kernel.store.StoredBranches`, migration 0046), so a restart, another replica and
+    every later Job and look read the same name, whatever pull requests are opened after."""
+
+    def kept(self, repository: str, item: str, admitted: datetime) -> str | None:
+        """The branch kept for the admission; None: none yet."""
+
+    def taken(self, repository: str, branch: str) -> bool:
+        """Whether the branch name is kept for any admission."""
+
+    def keep(self, repository: str, item: str, admitted: datetime, branch: str) -> str | None:
+        """Keep `branch` for the admission unless it has one kept already or the name is
+        another's; the admission's kept branch after (None: the name was another's)."""
+
+
+class MemoryBranches:
+    """`Branches` in this process only: for tests, and a database without migration 0046."""
+
+    def __init__(self) -> None:
+        self._kept: dict[tuple[str, str, datetime], str] = {}
+        self._lock = threading.Lock()
+
+    def kept(self, repository: str, item: str, admitted: datetime) -> str | None:
+        with self._lock:
+            return self._kept.get((repository, item, admitted))
+
+    def taken(self, repository: str, branch: str) -> bool:
+        with self._lock:
+            return any(r == repository and b == branch for (r, _, _), b in self._kept.items())
+
+    def keep(self, repository: str, item: str, admitted: datetime, branch: str) -> str | None:
+        with self._lock:
+            key = (repository, item, admitted)
+            if key not in self._kept and not any(
+                r == repository and b == branch for (r, _, _), b in self._kept.items()
+            ):
+                self._kept[key] = branch
+            return self._kept.get(key)
 
 
 class PushAdapter:
@@ -855,34 +905,37 @@ class PushAdapter:
 
     A build never pushes to a branch whose pull request belongs to an earlier admission (one
     merged, closed, or left open): `branch` names the item's branch for its admission, the first
-    of `sortyard/<item>`, `sortyard/<item>+2`, ... with no pull request opened before the item was
-    admitted. The answer never changes for an admission (no pull request is opened in the past),
-    so it is kept once found. `ensure` opens the branch's pull request unless it has one open or
-    merged, and `look` makes sure a checking stay never waits on a pushed head with no pull
-    request: it opens one, or ends the stay with a reason naming the missing pull request."""
+    of `sortyard/<item>`, `sortyard/<item>+2`, ... that is kept for no other admission and has no
+    pull request opened before the second after the item was admitted (`_opened_after`). The
+    name is kept (`Branches`, in the database) the first time it is asked for, before any Job of
+    the admission is briefed, and read back from there ever after: a pull request opened later on
+    another name, a restart or another replica never moves the admission to another branch, so
+    its pushed commits stay where its next build and its checks look (R5). `ensure` opens the
+    branch's pull request unless it has one open or merged, and `look` makes sure a checking stay
+    never waits on a pushed head with no pull request: it opens one, or ends the stay with a
+    reason naming the missing pull request."""
 
-    def __init__(self, port: GitHub) -> None:
+    def __init__(self, port: GitHub, branches: Branches | None = None) -> None:
         self._port = port
-        self._known: dict[tuple[str, str, datetime], str] = {}
-        self._lock = threading.Lock()
+        self._branches: Branches = MemoryBranches() if branches is None else branches
 
     def branch(
         self, repository: str, item: str, admitted: datetime | None, token: Token | None = None
     ) -> str:
         if admitted is None:  # admitted before this was recorded: the one name there was
             return branch_of(item)
-        key = (repository, item, admitted)
-        with self._lock:
-            if key in self._known:
-                return self._known[key]
+        if (kept := self._branches.kept(repository, item, admitted)) is not None:
+            return kept
         token = token or self._port.token(repository, {"pull_requests": "read"})
         for round in range(1, BRANCH_ROUNDS + 1):
             name = branch_of(item, round)
+            if self._branches.taken(repository, name):
+                continue
             found = self._port.find_pull(token, repository, name)
-            if found is None or not _opened_before(found, admitted):
-                with self._lock:
-                    self._known[key] = name
-                return name
+            if found is not None and not _opened_after(found, admitted):
+                continue
+            if (kept := self._branches.keep(repository, item, admitted, name)) is not None:
+                return kept  # this name, or the one another look kept a moment before
         raise ValueError(f"every branch name of {item} has an earlier admission's pull request")
 
     def ensure(
@@ -920,9 +973,10 @@ class PushAdapter:
         self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
     ) -> Observation:
         """The adapter's look at the stay, and when it found no pull request for the item's
-        branch, one opened for it: the stay waits for the next look. When GitHub will not open
-        one (no such branch, say), the stay ends now, by its table's failure route, with a reason
-        naming the missing pull request; it never waits out its limit for one."""
+        branch, one opened for it: the stay waits for the next look. When GitHub refuses to open
+        one (no such branch, no permission: `refused`), the stay ends now, by its table's failure
+        route, with a reason naming the missing pull request; it never waits out its limit for
+        one. An answer that may pass (none, a 5xx, a rate limit) waits for the next look."""
         seen = adapter.observe(call)
         branch = seen.detail.get(NO_PULL)
         if seen.outcome is not None or not isinstance(branch, str):
@@ -930,11 +984,19 @@ class PushAdapter:
         try:
             self.ensure(target.repository, branch, base=target.base, title=title, body=body)
         except GitHubError as error:
-            if error.status not in (404, 422):
-                raise
-            why = f"no pull request for branch {branch}, and GitHub would not open one: {error}"
-            return Observation(ENDED, {"reason": why[:500], "route": "failure", NO_PULL: branch})
+            if not refused(error):
+                return _waiting(
+                    f"no pull request for branch {branch}: {error}", **{NO_PULL: branch}
+                )
+            return missing_pull(branch, error)
         return _waiting(f"pull request opened for branch {branch}", **{NO_PULL: branch})
+
+
+def missing_pull(branch: str, error: GitHubError) -> Observation:
+    """The stay ends, by its table's failure route, naming the pull request GitHub would not
+    open for the pushed head on `branch`."""
+    why = f"no pull request for branch {branch}, and GitHub would not open one: {error}"
+    return Observation(ENDED, {"reason": why[:500], "route": "failure", NO_PULL: branch})
 
 
 @dataclass(frozen=True)
