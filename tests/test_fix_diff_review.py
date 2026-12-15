@@ -548,4 +548,115 @@ def test_repeat_finding_counts_the_fix_rounds_a_key_was_sent() -> None:
     assert repeat_finding(reply, twice, ["approved", "findings"]) is None
     found = repeat_finding(reply, twice, takes)
     assert found is not None and found["outcome"] == "repeat-finding"
-    assert found["detail"]["repeated"] == ["k"] and len(found["detail"]["history"]) == 2
+    assert found["detail"]["repeated"] == [0] and len(found["detail"]["history"]) == 2
+    assert found["detail"]["findings"] == [{"key": "k", "repeated": True}]
+
+
+@requires_postgres
+def test_a_finding_raised_again_after_two_fix_rounds_on_the_shipped_table_goes_to_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 without opting in: the shipped table has no designer, so the re-raised finding
+    goes to a person, whose answers never send it to a third fix."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-reraise-security",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                sent = {"answer": "direct", "reason": "Log no token anywhere."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+
+                def held_again() -> bool:
+                    return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
+
+                await drive(w, service, held_again, "the second held review")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path.count("fixing") == 2, path
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            assert stop["fired"]["outcome"] == "repeat-finding", stop
+            again = {"answer": "direct", "reason": "One more fix."}
+            refused = w.api.ws("POST", "/items/ITEM-1/requests", "operator", again)
+            assert refused.status == 422, refused.body
+
+    asyncio.run(scenario())
+
+
+def test_a_repeat_finding_never_drops_another_blocking_finding_or_a_cut_report() -> None:
+    """R9: a new security finding beside the repeated one holds for a person (the rule
+    fix-diff-review's hold is kept); a report cut to fit is not redesigned from; every finding
+    the review raised reaches the redesign, credential-shaped text masked (R7)."""
+    from sortyard.lane.worker import fix_diff_bounded, repeat_finding
+
+    takes = ["approved", "findings", "repeat-finding", "unanswered-after-fix"]
+    secret = "ghp_" + "a" * 36
+    old = {"key": "k", "kind": "security", "text": "leak " + secret}
+    rounds = [{"findings": [old]}, {"findings": [old]}]
+    new = {"key": "n", "kind": "data-loss", "text": "drops rows"}
+    reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [old, new]}}
+    bounded = fix_diff_bounded(reply, [old], takes)
+    assert bounded is not None and bounded["outcome"] == "unanswered-after-fix"
+    assert repeat_finding(reply, rounds, takes, bounded) is None
+    cut = {"outcome": "findings", "detail": {"findings": [old], "dropped": 1}}
+    assert repeat_finding(cut, rounds, takes, fix_diff_bounded(cut, [old], takes)) is None
+    minor = {"key": "m", "kind": "other", "text": "a nit"}
+    alone = {"outcome": "findings", "detail": {"findings": [old, minor]}}
+    found = repeat_finding(alone, rounds, takes, fix_diff_bounded(alone, [old], takes))
+    assert found is not None and found["detail"]["repeated"] == [0]
+    assert [f["key"] for f in found["detail"]["findings"]] == ["k", "m"]
+    assert secret not in json.dumps(found)
+
+
+def test_growth_the_scan_could_not_list_is_never_accepted() -> None:
+    """CASE 2: an `unlisted` entry (growth past the listed ones) holds even when accepted."""
+    from sortyard.lane.worker import growth_accepted
+
+    grown = [{"id": "retry:a.py", "kind": "retry"}, {"id": "unlisted:3", "kind": "unlisted"}]
+    reply = {"outcome": "approved", "detail": {"head": "a" * 40}}
+    held = growth_accepted(reply, grown, ["retry:a.py", "unlisted:3"], ["unanswered-after-fix"])
+    assert held is not None and held["outcome"] == "unanswered-after-fix"
+    assert held["detail"]["scope_growth"]["unaccepted"] == ["unlisted:3"]
+
+
+def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: a bounded retry loop and a second Job launched through `launch` are growth; a
+    comment saying nothing retries is not; a spec saying `stable` does not name a new table;
+    past the limit, the rest is one `unlisted` entry."""
+    import subprocess
+
+    from sortyard.services.worker import GROWTH_LIMIT, scope_growth
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    git("init", "-q")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "0")
+    before = git("rev-parse", "HEAD")
+    (tmp_path / "a.py").write_text("for attempt in range(3):\n    pass\n")
+    (tmp_path / "b.py").write_text("self.launch(call)\n")
+    (tmp_path / "c.py").write_text("# this never retries\nx = 1\n")
+    (tmp_path / "d.sql").write_text("CREATE TABLE t (id int);\n")
+    for n in range(GROWTH_LIMIT + 2):
+        (tmp_path / f"r{n}.py").write_text("retry_write()\n")
+    git("add", ".")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "1")
+    head = git("rev-parse", "HEAD")
+    few = scope_growth(tmp_path, before, head, {"outcome": "a stable widget"})
+    ids = [e["id"] for e in few]
+    assert {"retry:a.py", "agent-invocation:b.py", "new-table:d.sql"} <= set(ids), ids
+    assert not any(i.endswith(":c.py") for i in ids), ids
+    assert len(few) == GROWTH_LIMIT + 1 and few[-1]["kind"] == "unlisted", ids

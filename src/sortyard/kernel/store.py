@@ -483,44 +483,79 @@ class Items:
 
     def fix_rounds(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The item's fix rounds of review findings since it last went back to its designer
-        from a review (sy-repeat-finding-redesign), oldest first: each fixing stay's sequence and
-        the findings it was handed (key, kind, text). What a review of a fix's diff counts a
-        re-raised finding's rounds by."""
+        from a review (sy-repeat-finding-redesign), oldest first: each round's first fixing
+        stay's sequence and the findings it was handed (key, kind, text). A round is the fixing
+        stays between two reviews: a fix interrupted and resumed (a capacity wait, a person's
+        continue, a new attempt of the same dispatch) is one round, however many stays it took."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT r.sequence, r.detail->'findings' FROM sortyard.item_run AS r"
-                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.state = 'fixing'"
+                "SELECT r.sequence, r.state, r.detail->'findings' FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.state IN ('fixing', 'reviewing')"
                 "   AND r.sequence > COALESCE((SELECT max(d.sequence) FROM sortyard.item_run AS d"
                 "     WHERE d.workspace_id = %(w)s AND d.item_id = %(i)s"
                 "       AND d.state = 'designing' AND d.from_state = 'reviewing'), 0)"
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()
-        return [
-            {
-                "sequence": int(sequence),
-                "findings": [
-                    {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-                    for f in (found if isinstance(found, list) else [])
-                    if isinstance(f, dict) and f.get("key")
-                ],
-            }
-            for sequence, found in rows
-        ]
+        rounds: list[dict[str, Any]] = []
+        open_round = False
+        for sequence, state, found in rows:
+            if state != "fixing":
+                open_round = False
+                continue
+            if not open_round:
+                rounds.append({"sequence": int(sequence), "findings": []})
+                open_round = True
+            keys = {f["key"] for f in rounds[-1]["findings"]}
+            for f in found if isinstance(found, list) else []:
+                if isinstance(f, dict) and f.get("key") and str(f["key"]) not in keys:
+                    keys.add(str(f["key"]))
+                    rounds[-1]["findings"].append(
+                        {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+                    )
+        return rounds
 
     def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
-        """The scope growth (sy-repeat-finding-redesign, CASE 2) the item's last fix round's
-        push found in that fix's diff, as its outcome recorded it; empty when none."""
+        """The scope growth (sy-repeat-finding-redesign, CASE 2) the pushes of every fix round
+        since the item's diff was last approved (its last move from reviewing to merging) found,
+        as their outcomes recorded it, each entry once by id: a review of a fix's diff covers
+        every fix since, so it is told of all of their growth. Empty when none."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
+                "   AND r.cause = 'outcome'"
+                "   AND r.sequence > COALESCE((SELECT max(a.sequence) FROM sortyard.item_run AS a"
+                "     WHERE a.workspace_id = %(w)s AND a.item_id = %(i)s"
+                "       AND a.state = 'merging' AND a.from_state = 'reviewing'), 0)"
+                " ORDER BY r.sequence",
+                {"w": tenant, "i": item},
+            ).fetchall()
+        seen: dict[str, dict[str, Any]] = {}
+        for (found,) in rows:
+            for e in found if isinstance(found, list) else []:
+                if isinstance(e, dict) and str(e.get("id")) not in seen:
+                    seen[str(e.get("id"))] = dict(e)
+        return list(seen.values())
+
+    def pending_redesign(self, tenant: str, item: str) -> dict[str, Any] | None:
+        """The detail a review's `repeat-finding` sent the item back to its designer with
+        (sy-repeat-finding-redesign, CASE 1), while that redesign is not yet built: the item has
+        not entered building since. None otherwise. What keeps a revised redesign a redesign."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
-                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'fixing'"
-                "   AND r.cause = 'outcome'"
+                "SELECT r.detail FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.state = 'designing' AND r.from_state = 'reviewing'"
+                "   AND r.detail->>'rule' = 'repeat-finding'"
+                "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS b"
+                "     WHERE b.workspace_id = r.workspace_id AND b.item_id = r.item_id"
+                "       AND b.state = 'building' AND b.sequence > r.sequence)"
                 " ORDER BY r.sequence DESC LIMIT 1",
-                (tenant, item),
+                {"w": tenant, "i": item},
             ).fetchone()
-        found = row[0] if row else None
-        return [dict(e) for e in (found if isinstance(found, list) else []) if isinstance(e, dict)]
+        return dict(row[0]) if row and isinstance(row[0], dict) else None
 
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""

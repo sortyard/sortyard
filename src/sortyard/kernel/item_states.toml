@@ -356,7 +356,7 @@ review = { blocking = ["security", "data-loss"] }
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", refused = "decision" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", refused = "decision", repeat-finding = "decision" }
 
 [states.fixing]
 owner = "executor"
@@ -429,7 +429,7 @@ next = { operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix", "result-unreadable"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix", "repeat-finding", "result-unreadable"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
@@ -460,6 +460,11 @@ request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw"
 # decision's default answers resume, one more review of the same head, and a second refusal
 # straight after escalates to a person, who is offered these.
 refused = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+# A finding the review of a fix's diff raised again after two fix rounds (sy-repeat-finding-
+# redesign): on a table with no designer, a person decides, never by a third fix (no answer
+# here goes to @fix): build again from the base with the smallest change that closes the class
+# (restart), narrow the item by withdrawing it for a narrower one, or wait.
+repeat-finding = ["restart", "withdraw", "wait"]
 
 [states.escalated]
 owner = "person"

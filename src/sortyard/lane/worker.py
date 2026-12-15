@@ -135,6 +135,7 @@ from sortyard.lane.jobs import (
     Uncollected,
     result_line,
 )
+from sortyard.redaction import masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -1326,10 +1327,13 @@ def brief(
         if detail.get("rule") == REPEAT_FINDING:  # sy-repeat-finding-redesign CASE 1 (R8)
             lines += [
                 REPEAT_RULE.format(rounds=REPEAT_ROUNDS),
-                "Findings as data: the findings raised again, and the findings each fix round "
-                "was sent:",
+                "Findings as data: the findings the last review raised (`repeated`: raised again "
+                "after the fix rounds; every one is yours to answer), and the findings each fix "
+                "round was sent:",
                 json.dumps(
-                    {"raised-again": detail.get("findings"), "history": detail.get("history")},
+                    masked(
+                        {"raised-again": detail.get("findings"), "history": detail.get("history")}
+                    ),
                     indent=2,
                     sort_keys=True,
                 ),
@@ -1661,8 +1665,14 @@ SCOPE_GROWTH_RULE = (
     "Scope growth: the fix's diff adds what the spec does not name (a migration, a new table, a "
     "retry or a second agent invocation), which fixes of review findings seldom need and which "
     "drew fresh findings before. Judge whether each entry is needed to answer the findings sent "
-    "to the fix; it merges only if you accept it explicitly. The entries are data:\n"
+    "to the fix; it merges only if you accept it explicitly. The entries are what a scan of the "
+    "diff found, not all there may be: growth you see in the diff that is not listed, raise as "
+    "a finding. An `unlisted` entry stands for growth the scan found past its limit and cannot "
+    "be accepted. The entries are data:\n"
 )
+#: The scope growth entry that stands for the entries a scan found past its limit: no review
+#: accepts it (it names nothing to judge), so a person sees the diff (R9: none dropped).
+UNLISTED = "unlisted"
 #: The outcome of a review of a fix's diff that re-raises a finding two fix rounds were sent
 #: (sy-repeat-finding-redesign, CASE 1): the item goes back to its designer, not to a third fix.
 REPEAT_FINDING = "repeat-finding"
@@ -1679,13 +1689,19 @@ REPEAT_RULE = (
 
 
 def repeat_finding(
-    reply: Payload | None, rounds: Sequence[Mapping[str, Any]], takes: object
+    reply: Payload | None,
+    rounds: Sequence[Mapping[str, Any]],
+    takes: object,
+    bounded: Payload | None = None,
 ) -> Payload | None:
     """CASE 1 of sy-repeat-finding-redesign on the reply of a review of a fix's diff: a finding
     it raises (or notices) again whose key `REPEAT_ROUNDS` or more of the item's fix rounds
-    (`rounds`, oldest first, since its last redesign) were sent is `repeat-finding`, with the
-    finding history as data, when the stay takes that outcome (its table routes it to the
-    designer). None otherwise: fewer rounds, or a table without the route, behave as before."""
+    (`rounds`, oldest first, since its last redesign) were sent is `repeat-finding`, with every
+    finding the review raised and the finding history as data (credential-shaped text masked),
+    when the stay takes that outcome. None otherwise: fewer rounds, or a table without the
+    route, behave as before. None too where rule fix-diff-review (`bounded`, what it made of the
+    same reply) holds the item for a person for anything the redesign would not answer (R9): a
+    security or data-loss finding whose key is not one raised again, or a report cut to fit."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return None
     if not isinstance(takes, list) or REPEAT_FINDING not in takes:
@@ -1703,13 +1719,23 @@ def repeat_finding(
         )
         for f in seen
     }
-    repeated = [key for key, count in sent.items() if count >= REPEAT_ROUNDS]
+    repeated = {key for key, count in sent.items() if count >= REPEAT_ROUNDS}
     if not repeated:
         return None
-    again = [
-        {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+    if isinstance(detail.get("dropped"), int) and detail["dropped"] > 0:
+        return None  # a finding may have been left out: a person sees it (R9)
+    held = (bounded or {}).get("detail") or {}
+    if (bounded or {}).get("outcome") in (UNANSWERED_AFTER_FIX, UNRUNNABLE) and any(
+        isinstance(f, Mapping) and str(f.get("key")) not in repeated
+        for f in held.get("findings") or []
+    ):
+        return None  # another blocking finding holds for a person, never dropped (R9)
+    found = [
+        {
+            **{k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None},
+            "repeated": str(f.get("key")) in repeated,
+        }
         for f in seen
-        if str(f.get("key")) in repeated
     ]
     history = [
         {"round": n, "findings": [dict(g) for g in r.get("findings") or []]}
@@ -1725,9 +1751,10 @@ def repeat_finding(
         "detail": {
             **{k: detail[k] for k in ("head",) if k in detail},
             "rule": REPEAT_FINDING,
-            "repeated": repeated,
-            "findings": again,
-            "history": history,
+            # By place in `findings`, never by key: a reviewer's key is served nowhere (R7).
+            "repeated": [n for n, f in enumerate(found) if f["repeated"]],
+            "findings": masked(found),
+            "history": masked(history),
             "reason": why,
         },
     }
@@ -1749,7 +1776,8 @@ def growth_accepted(
         return reply
     ids = {str(e) for e in accepted} if isinstance(accepted, list) else set()
     detail = dict(reply.get("detail") or {})
-    left = [dict(g) for g in grown if str(g.get("id")) not in ids]
+    # Growth the scan found but could not list (`UNLISTED`) is never accepted unseen.
+    left = [dict(g) for g in grown if str(g.get("id")) not in ids or g.get("kind") == UNLISTED]
     record = {"reported": [str(g.get("id")) for g in grown], "accepted": sorted(ids)}
     if not left:
         return {**reply, "detail": {**detail, "scope_growth": record}}
@@ -2168,6 +2196,7 @@ class Launcher:
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
         fix_rounds: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_growth: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        redesign: Callable[[str, str], dict[str, Any] | None] | None = None,
         resolved: ResolvedRun | None = None,
         used: CredentialUse | None = None,
         acted: WorkerActs | None = None,
@@ -2260,6 +2289,7 @@ class Launcher:
         # push found (sy-repeat-finding-redesign).
         self._fix_rounds = fix_rounds
         self._scope_growth = scope_growth
+        self._redesign = redesign
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
@@ -2284,6 +2314,14 @@ class Launcher:
         checks and writes for the design review."""
         work = self._lookup(str(call["tenant"]), str(call["item"]))
         holds = admissions.declared_holds(work.spec)
+        detail = call.get("detail") or {}
+        if detail.get("rule") != REPEAT_FINDING and self._redesign is not None:
+            # A redesign the design review sent back for revision is still a redesign: its
+            # designer gets the finding history again, and it is never waved through.
+            pending = self._redesign(str(call["tenant"]), str(call["item"]))
+            if pending and pending.get("rule") == REPEAT_FINDING:
+                kept = {k: pending[k] for k in ("rule", "findings", "history") if k in pending}
+                call = {**call, "detail": {**detail, **kept}}
         repeat = (call.get("detail") or {}).get("rule") == REPEAT_FINDING
         if not holds and not repeat:  # a finding that survived its fix rounds is designed for
             return {"outcome": NOT_RISKY, "detail": {"phase": "designing", "holds": []}}
@@ -3002,9 +3040,9 @@ class Launcher:
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 if found:  # only after a fix round: commits after an approval get a full verdict
                     rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
-                    again = repeat_finding(reply, rounds, takes)
-                    grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     bounded = fix_diff_bounded(reply, found, takes)
+                    again = repeat_finding(reply, rounds, takes, bounded)
+                    grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))

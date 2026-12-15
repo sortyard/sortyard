@@ -191,11 +191,13 @@ elif action.startswith("fix-or-stuck:"):
         answer_the_brief()
 elif action.startswith("commit-growth:"):
     # A fix that grows the item (sy-repeat-finding-redesign, CASE 2): a migration adding a
-    # table, and a retry, none of which the spec names; then it answers the findings.
+    # table, and a retry loop in code, none of which the spec names; then it answers the findings.
     path = pathlib.Path(action.split(":", 1)[1])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("CREATE TABLE fix_attempts (id integer);\n-- retry the write on conflict\n")
-    git("add", str(path))
+    code = pathlib.Path("fix_write.py")
+    code.write_text("for attempt in range(3):  # bounded\n    pass\n")
+    git("add", str(path), str(code))
     git("commit", "-q", "-m", "add " + str(path))
     answer_the_brief()
 elif action.startswith("stuck-until-answered:"):

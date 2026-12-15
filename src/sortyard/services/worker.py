@@ -2162,20 +2162,41 @@ def _report(
 
 #: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
 #: answering findings seldom needs, and that drew fresh findings in fix rounds of 12-14/15 (new
-#: state, retries, processes). Each kind: the words in the spec that name it (then it is the
-#: item's, not growth), and what in the diff shows it: an added path, or an added line.
-GROWTH_KINDS: tuple[tuple[str, tuple[str, ...], str | None, str | None], ...] = (
-    ("migration", ("migration",), r"(^|/)(migrations?|alembic|versions)/|migration", None),
-    ("new-table", ("table",), None, r"\bcreate\s+(unlogged\s+)?table\b"),
-    ("retry", ("retry", "retries", "retried"), None, r"\bretr(y|ies|ied|ying)\b"),
+#: state, retries, processes). Each kind: the phrase in the spec that names it (then it is the
+#: item's, not growth; matched as whole words), and what in the diff shows it: an added path, or
+#: an added line's code (its comment cut off first, so words in a comment never count).
+GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None], ...] = (
+    (
+        "migration",
+        r"\bmigrations?\b",
+        r"(^|/)(migrations?|alembic|versions)/|migration",
+        r"\b(alter|create)\s+(table|index|type|schema)\b|\bop\.(add|create|alter)_",
+    ),
+    (
+        "new-table",
+        r"\b(new|create[sd]?)\s+(\w+\s+)?tables?\b",
+        None,
+        r"\bcreate\s+(unlogged\s+|temp(orary)?\s+)?table\b|\bop\.create_table\b",
+    ),
+    (
+        "retry",
+        r"\bretr(y|ies|ied|ying)\b",
+        None,
+        r"\bretr(y|ies|ied|ying)|\bbackoff\b|\btenacity\b|\bfor\s+\w*(attempt|try|tries)\w*\s+in\b"
+        r"|\bwhile\b.*\b\w*(attempt|tries)\w*\b|\bmax_attempts\b|\battempts?\s*[+-]=",
+    ),
     (
         "agent-invocation",
-        ("agent invocation", "second agent", "invokes the agent", "agent job"),
+        r"\b(agent invocations?|second agent|invokes? the agent|agent jobs?)\b",
         None,
-        r"\b(run_claude|run_codex|run_attested|estate-agent|codex\s+exec|claude\s+-p)\b",
+        r"\b(run_claude|run_codex|run_attested|estate-agent|codex\s+exec|claude\s+-p)\b"
+        r"|\.launch\(|\bcreate_namespaced_job\b|\bLauncher\(|\bsubprocess\.(run|Popen)\(",
     ),
 )
-GROWTH_LIMIT = 8  # entries reported, each with a path and a line or two of what was added
+GROWTH_LIMIT = 8  # entries listed, each with a path and a line of what was added
+#: An added line's comment (cut off before a line is matched), by the commenting forms of the
+#: languages a diff here holds; a line that is all comment has nothing left to match.
+_COMMENT = re.compile(r"^\s*(\*|/\*).*$|(^|\s)(#|//|/\*|--(\s|$)).*$")
 
 
 def scope_growth(
@@ -2183,14 +2204,16 @@ def scope_growth(
 ) -> list[dict[str, str]]:
     """What the fix's diff (`before`..`head`, read in the trusted bare clone, never the agent's
     workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
-    and path, `{"id", "kind", "path", "added"}`. Empty when none, or when the diff cannot be
-    read (the review then reads the diff as it always did)."""
+    and path, `{"id", "kind", "path", "added"}`, the first `GROWTH_LIMIT` of them, and past it
+    one `unlisted` entry counting the rest (no review accepts it, so none is dropped unseen).
+    Empty when none, or when the diff cannot be read (the review then reads the diff as it
+    always did)."""
     named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
     try:
         diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
     except WorkerError:
         return []
-    kinds = [k for k in GROWTH_KINDS if not any(word in named for word in k[1])]
+    kinds = [k for k in GROWTH_KINDS if not re.search(k[1], named)]
     found: dict[tuple[str, str], dict[str, str]] = {}
     path = ""
     for line in diff.splitlines():
@@ -2202,15 +2225,28 @@ def scope_growth(
             continue
         if not line.startswith("+") or not path:
             continue
+        code = _COMMENT.sub("", line[1:])
         for kind, _, _, by_line in kinds:
-            if by_line and re.search(by_line, line, re.IGNORECASE):
+            if by_line and re.search(by_line, code, re.IGNORECASE):
                 entry = found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
-                entry["added"] = entry["added"] or line[1:].strip()[:200]
-    entries = list(found.values())[:GROWTH_LIMIT]
-    return [
+                entry["added"] = entry["added"] or code.strip()[:200]
+    entries = list(found.values())
+    listed = [
         masked({"id": f"{e['kind']}:{e['path'][:150]}", **e, "path": e["path"][:150]})
-        for e in entries
+        for e in entries[:GROWTH_LIMIT]
     ]
+    if len(entries) > GROWTH_LIMIT:
+        rest = len(entries) - GROWTH_LIMIT
+        listed.append(
+            {
+                "id": f"unlisted:{rest}",
+                "kind": "unlisted",
+                "path": "",
+                "added": f"{rest} more entr(ies) past the first {GROWTH_LIMIT}: a person reads "
+                "the diff",
+            }
+        )
+    return listed
 
 
 def _accepted_growth(answer: str) -> list[str] | None:
