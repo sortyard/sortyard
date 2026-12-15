@@ -32,6 +32,7 @@ OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/commits/{ref}/check-runs"),
     ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}"),
     ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"),
+    ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}"),
     ("post", "/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/update-branch"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/merge"),

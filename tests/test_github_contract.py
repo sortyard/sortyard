@@ -81,9 +81,27 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     (queued,) = port.checks(token, REPO, head)
     assert queued.status == "queued" and repo.reruns == [failed.id]
     assert refused(lambda: port.rerun_job(actions, REPO, queued.id)) == 403
+    # The evidence for a failed attempt (sy-hiccups-infra-steps): its job, the workflow run the
+    # job names, and that run's workflow file at the commit it ran on.
+    # (A disabled workflow, so the red-main observer's reads below list one live workflow.)
+    workflow = fake.workflow(repo, ".github/workflows/ci.yml", name="CI", state="disabled_manually")
+    ran = fake.workflow_run(repo, workflow, "failure", branch="sortyard/ITEM-1", head=head)
+    repo.texts[(head, ".github/workflows/ci.yml")] = b"name: CI\njobs: {}\n"
     fake.check(
-        repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n"
+        repo,
+        head,
+        "test",
+        "failure",
+        output={"title": "T", "summary": "S"},
+        log=b"one\0\ntwo\n",
+        steps=[("Tests", "failure")],
+        workflow_run=ran,
     )
+    (evidenced,) = port.checks(token, REPO, head)
+    attempt = port.attempt(REPO, evidenced.id, {"begun": time.monotonic()})
+    assert attempt is not None and (attempt.run, attempt.run_head) == (ran, head)
+    assert attempt.steps == (("Tests", "failure"),)
+    assert attempt.workflow == {"name": "CI", "jobs": {}}
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (
@@ -287,6 +305,12 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
             None,
             {"repositories": ["app"], "permissions": {"actions": "write"}},
         ),
+        (
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            None,
+            {"repositories": ["app"], "permissions": {"actions": "read", "contents": "read"}},
+        ),
     ]
     rerun = sent("actions/re-run-job-for-workflow-run")[0]
     assert rerun[0] == "POST" and rerun[1].endswith("/rerun") and rerun[2:] == (None, None)
@@ -330,8 +354,9 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
         assert scheme == "Bearer"
         if seen.operation.startswith("apps/"):
             assert credential.count(".") == 2 and credential != token.value
-        else:  # the Actions token reads the job and its log
-            assert credential == token.value or seen.operation.startswith("actions/")
+        else:  # the Actions token reads the job and its log, and the evidence's workflow file
+            evidence = seen.operation == "repos/get-content" and "ref" in seen.query
+            assert credential == token.value or seen.operation.startswith("actions/") or evidence
 
 
 def test_the_checks_of_a_commit_are_read_across_pages() -> None:

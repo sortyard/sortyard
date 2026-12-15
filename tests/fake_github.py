@@ -98,6 +98,7 @@ NEEDS = {
     "repos/get-content": ("contents", "read"),
     "actions/list-repo-workflows": ("actions", "read"),
     "actions/list-workflow-runs": ("actions", "read"),
+    "actions/get-workflow-run": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "actions/get-job-for-workflow-run": ("actions", "read"),
     "actions/re-run-job-for-workflow-run": ("actions", "write"),
@@ -304,6 +305,8 @@ class FakeRepo:
     # Actions: the workflows GitHub lists, the files on the default branch, the workflow runs.
     workflows: list[dict[str, Any]] = field(default_factory=list)
     files: set[str] = field(default_factory=set)
+    # Files at a commit, by (commit, path): what the contents API serves at that ref.
+    texts: dict[tuple[str, str], bytes] = field(default_factory=dict)
     actions: list[dict[str, Any]] = field(default_factory=list)
     # The job ids GitHub was asked to re-run and took, in order, and the re-runs taken whose new
     # run has not been listed yet (`FakeGitHub.slow_reruns`): (commit, name).
@@ -488,12 +491,14 @@ class FakeGitHub:
         steps: Sequence[tuple[str, str | None]] = (),
         took: int = 0,
         queued: bool = False,
+        workflow_run: int | None = None,
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress (or
         `queued`: not started).
         `took` is the seconds it ran: it started that long before it completed.
         `output` is the run's output (title, summary), `log` the log of its job, `steps` its
         job's steps (name, conclusion); the run's `id` is the job id they are read by.
+        `workflow_run` is the id of the workflow run (`workflow_run`) its job was part of.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
@@ -504,6 +509,7 @@ class FakeGitHub:
             "output": output,
             "log": log,
             "steps": list(steps),
+            "run_id": workflow_run,
             "name": name,
             "status": "completed" if conclusion else ("queued" if queued else "in_progress"),
             "conclusion": conclusion,
@@ -548,9 +554,11 @@ class FakeGitHub:
         event: str = "push",
         branch: str = "main",
         at: str | None = None,
+        head: str | None = None,
     ) -> int:
         """A run of a workflow; with no conclusion it is still in progress. `at` is when it
-        was created (default: one second after the one made before it)."""
+        was created (default: one second after the one made before it); `head` the commit it
+        ran on (default: the branch's head)."""
         self._count += 1
         identifier = 50_000 + self._count
         run = {
@@ -559,7 +567,7 @@ class FakeGitHub:
             "conclusion": conclusion,
             "event": event,
             "branch": branch,
-            "head": repo.refs.get(f"refs/heads/{branch}", "0" * 40),
+            "head": head or repo.refs.get(f"refs/heads/{branch}", "0" * 40),
             "at": at
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
             "status": "in_progress",  # until it has a conclusion (`_status`)
@@ -1075,7 +1083,25 @@ class FakeGitHub:
     def _repos_get_content(
         self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
     ) -> Any:
-        """A directory of the default branch: the files directly in it."""
+        """A directory of the default branch: the files directly in it; or a file at a commit
+        (`FakeRepo.texts`), with its content."""
+        text = repo.texts.get((query.get("ref", ""), params["path"]))
+        if text is not None:
+            url = f"{self.url}/repos/{repo.full_name}/contents/{params['path']}"
+            return 200, {
+                "type": "file",
+                "encoding": "base64",
+                "size": len(text),
+                "name": params["path"].rsplit("/", 1)[-1],
+                "path": params["path"],
+                "content": base64.b64encode(text).decode(),
+                "sha": hashlib.sha1(text).hexdigest(),
+                "url": url,
+                "git_url": None,
+                "html_url": None,
+                "download_url": None,
+                "_links": {"git": None, "html": None, "self": url},
+            }
         if query.get("ref", "main") != "main":
             raise Refused(404, "No commit found for the ref")
         directory = params["path"].strip("/")
@@ -1148,6 +1174,15 @@ class FakeGitHub:
             ],
         }
 
+    def _actions_get_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """The workflow run of an id, as the listing gives it."""
+        found = [run for run in repo.actions if str(run["id"]) == params["run_id"]]
+        if not found:
+            raise Refused(404, "Not Found")
+        return 200, self._run(repo, found[0])
+
     def _actions_download_job_logs_for_workflow_run(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
     ) -> Any:
@@ -1161,19 +1196,26 @@ class FakeGitHub:
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
     ) -> Any:
         """The job a check run's id names, with its steps, as GitHub documents it."""
-        runs = [run for each in repo.runs.values() for run in each]
-        found = [r for r in runs if r["log"] is not None and str(r["id"]) == params["job_id"]]
+        found = [
+            (sha, r)
+            for sha, each in repo.runs.items()
+            for r in each
+            if r["log"] is not None and str(r["id"]) == params["job_id"]
+        ]
         if not found:
             raise Refused(404, "Not Found")
-        run, url = found[0], f"{API}/repos/{repo.full_name}/actions"
+        (sha, run), url = found[0], f"{API}/repos/{repo.full_name}/actions"
+        workflow_run = run.get("run_id") or 9000
         steps = [
             {"name": name, "number": at + 1, "status": "completed", "conclusion": conclusion}
             for at, (name, conclusion) in enumerate(run["steps"])
         ]
         return 200, {
-            **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": 9000, "name": run["name"]},
-            **{"run_url": f"{url}/runs/9000", "url": f"{url}/jobs/{run['id']}", "html_url": None},
-            **{"head_sha": "0" * 40, "workflow_name": "CI", "head_branch": None, "labels": []},
+            **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": workflow_run},
+            "name": run["name"],
+            **{"run_url": f"{url}/runs/{workflow_run}", "url": f"{url}/jobs/{run['id']}"},
+            "html_url": None,
+            **{"head_sha": sha, "workflow_name": "CI", "head_branch": None, "labels": []},
             **{"status": run["status"], "conclusion": run["conclusion"], "steps": steps},
             **{"started_at": run["at"], "completed_at": run["at"], "created_at": run["at"]},
             "check_run_url": f"{API}/repos/{repo.full_name}/check-runs/{run['id']}",

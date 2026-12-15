@@ -7301,6 +7301,49 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/actions/runs/{run_id}": {
+   "get": {
+    "operationId": "actions/get-workflow-run",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "run_id",
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "exclude_pull_requests",
+      "schema": {
+       "default": false,
+       "type": "boolean"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/workflow-run"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/actions/workflows": {
    "get": {
     "operationId": "actions/list-repo-workflows",
