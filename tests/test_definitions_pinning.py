@@ -495,3 +495,35 @@ def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_
             "SELECT decision_policy FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
         ).fetchone()
     assert row == (None,)  # the deployment's policy answers it, as it did the first attempt
+
+
+@requires_postgres
+def test_admission_pins_no_flake_signatures_and_a_later_signature_applies(
+    api: Api, starts: FakeStarts
+) -> None:
+    """CASE 4 (sy-concierge-routine-stops): an item pins the state table, decision policy and
+    dependency set as before, and no flake signatures; a signature adopted after it was admitted
+    is the one it is matched against."""
+    from sortyard import flakes
+
+    admit_ok(api, "ITEM-1")
+    pinned_kinds = {d.STATE_TABLE, d.DECISION_POLICY, d.DEPENDENCY_SET}
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT definitions FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert row is not None and set(row[0]) == pinned_kinds
+    assert set(api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]) == pinned_kinds
+    test, output = "tests/test_x.py::test_y", "E   TimeoutError: read timed out\n"
+    text = (
+        f"[[signature]]\ntest = '{test}'\npattern = 'TimeoutError: read timed out'\n"
+        "evidence = 'Times out on the shared runner one run in thirty.'\n"
+    )
+    assert adopt(api, text, project="proj-a", kind=d.FLAKE_SIGNATURES) == 1
+    with api.db() as conn:
+        signatures = d.resolve(conn, WS, d.FLAKE_SIGNATURES, "proj-a")
+    assert signatures.version == 1
+    found = flakes.match(signatures.record, test, output)
+    assert found is not None and found["test"] == test
+    # The item admitted before still pins only what it pinned.
+    assert set(api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]) == pinned_kinds

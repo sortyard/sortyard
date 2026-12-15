@@ -29,9 +29,9 @@ held to by `item.register`).
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
 import pathlib
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -54,10 +54,26 @@ STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: item pins the default, the lane file itself (an empty record). A row a release before stored
 #: is never read.
 DEPENDENCY_SET = "dependency-set"
+#: The known-flake signature registry (design of record docs/decisions/concierge-routine-stops.md,
+#: build step 1; migration 0039): [[signature]] entries of a test id, a regular expression over a
+#: check's output and the evidence that made it known-flaky. Read where it is used, never pinned at
+#: admission, so a signature adopted later applies to items admitted earlier (`sortyard.flakes`).
+FLAKE_SIGNATURES = "flake-signatures"
 #: The kinds the registry API serves and a scope adopts.
-KINDS = (STATE_TABLE, DECISION_POLICY)
-#: Every kind admission pins: a dependency set always as the default (the lane file).
+KINDS = (STATE_TABLE, DECISION_POLICY, FLAKE_SIGNATURES)
+#: Every kind admission pins: a dependency set always as the default (the lane file). Not the
+#: flake signatures, which apply as they are now.
+PINNED = (STATE_TABLE, DECISION_POLICY, DEPENDENCY_SET)
+#: Every kind of the registry.
 ALL_KINDS = (*KINDS, DEPENDENCY_SET)
+#: The image's flake signatures: none.
+FLAKE_SIGNATURES_TEXT = (
+    "# Known-flake signatures: [[signature]] entries, each with test (the test id), pattern (a\n"
+    "# regular expression found in the check's output) and evidence (what made it known-flaky).\n"
+    "# The image's default has none.\n"
+)
+#: The longest pattern and evidence a signature holds, in characters.
+PATTERN_LIMIT, EVIDENCE_LIMIT = 512, 2000
 #: Why a dependency set is refused adoption.
 LANE_FILE_ONLY = (
     "a dependency set is not adopted: the lane's capability file is its only source"
@@ -380,6 +396,73 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     return errors, (record if not errors else None)
 
 
+def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Every broken rule of a flake-signatures text, each signature named by its index (from 1),
+    and its record ({"signatures": [{test, pattern, evidence}, ...]}) when it breaks none."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return [f"not TOML: {error}"], None
+    errors = [
+        f"unknown key {key!r}: a text holds [[signature]] entries"
+        for key in doc
+        if key != "signature"
+    ]
+    entries = doc.get("signature", [])
+    if not isinstance(entries, list):
+        return [*errors, "signature is a list of [[signature]] tables"], None
+    signatures: list[dict[str, str]] = []
+    seen: dict[tuple[str, str], int] = {}
+    for index, entry in enumerate(entries, start=1):
+        where = f"signature {index}"
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: is not a table")
+            continue
+        errors += [
+            f"{where}: unknown key {key!r} (test, pattern, evidence)"
+            for key in entry
+            if key not in ("test", "pattern", "evidence")
+        ]
+        test, pattern, evidence = (entry.get(k) for k in ("test", "pattern", "evidence"))
+        if not isinstance(test, str) or not test.strip():
+            errors.append(f"{where}: test is the failed test's id, a non-empty string")
+        if not isinstance(pattern, str) or not pattern:
+            errors.append(f"{where}: pattern is a regular expression, a non-empty string")
+        elif len(pattern) > PATTERN_LIMIT:
+            errors.append(f"{where}: pattern is longer than {PATTERN_LIMIT} characters")
+        else:
+            # Compiled only, never run: an operator's pattern is not evaluated in the API
+            # process (a pattern can cost unbounded time even on empty input). The matcher, not
+            # the check, keeps a test id alone from matching (`sortyard.flakes`).
+            try:
+                re.compile(pattern)
+            except (re.error, RecursionError, OverflowError) as error:
+                errors.append(f"{where}: pattern does not compile: {error}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            errors.append(f"{where}: evidence is missing: say what made it known-flaky")
+        elif len(evidence) > EVIDENCE_LIMIT:
+            errors.append(f"{where}: evidence is longer than {EVIDENCE_LIMIT} characters")
+        if isinstance(test, str) and isinstance(pattern, str):
+            first = seen.setdefault((test, pattern), index)
+            if first != index:
+                errors.append(f"{where}: the same test and pattern as signature {first}")
+        if isinstance(test, str) and isinstance(pattern, str) and isinstance(evidence, str):
+            signatures.append({"test": test, "pattern": pattern, "evidence": evidence})
+    return errors, (None if errors else {"signatures": signatures})
+
+
+def _holds_nul(value: Any) -> bool:
+    """Whether a checked record holds an actual NUL character in any string, key or value, at
+    any depth (a TOML escape decodes to one; the printed text `\\u0000` is not one)."""
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, Mapping):
+        return any(_holds_nul(k) or _holds_nul(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_holds_nul(v) for v in value)
+    return False
+
+
 def check(
     kind: str, text: str, levels: tuple[int, ...] | None = None
 ) -> tuple[list[str], dict[str, Any] | None]:
@@ -395,6 +478,8 @@ def check(
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
         found, record = _table_errors(text, levels)
+    elif kind == FLAKE_SIGNATURES:
+        found, record = _signature_errors(text)
     elif kind == DEPENDENCY_SET:
         try:
             found, record = [], capabilities.set_record(text)
@@ -403,7 +488,7 @@ def check(
     else:
         found = policy.errors(text)
         record = None if found else _policy_record(policy.load(text))
-    if record is not None and "\\u0000" in json.dumps(record):
+    if record is not None and _holds_nul(record):
         return ["the definition holds a NUL character (\\u0000), which cannot be stored"], None
     return found, record
 
@@ -416,6 +501,8 @@ def image_text(kind: str) -> str:
         return states.shipped_text()
     if kind == DEPENDENCY_SET:  # the item's lane file is the set: nothing of the registry's
         return ""
+    if kind == FLAKE_SIGNATURES:
+        return FLAKE_SIGNATURES_TEXT
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
     if configured:
         return pathlib.Path(configured).read_text()
@@ -428,6 +515,8 @@ def default(kind: str) -> Definition:
     text = image_text(kind)
     if kind == DEPENDENCY_SET:
         return Definition(kind, "default", None, None, text, {})
+    if kind == FLAKE_SIGNATURES:
+        return Definition(kind, "default", None, None, text, {"signatures": []})
     record = (
         states.to_record(states.load(text))
         if kind == STATE_TABLE
