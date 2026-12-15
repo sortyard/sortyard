@@ -98,9 +98,15 @@ message gives none that can be read. The worker entry point reports it as the ou
 and the kernel parks the item until then (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258). Any other
 failure is exit 1, as before.
 
+When Codex refuses a review (its turn fails with its own cybersecurity-risk refusal, matched
+narrowly: `refusal`), the command exits 76 (REFUSED_STATUS) and the last line of its standard
+output is `{"refused":{"reason":"<Codex's words, scrubbed, cut to TAIL>"}}`, with no verdict. The
+worker entry point reports it as the outcome `refused` (sortyard SY-REVIEW-REFUSAL-OUTCOME). Only
+review mode reads a refusal; in every other mode it is exit 1.
+
 Standard library, and AttestedOutput of the Sortyard worker entry point. Exit status: 0 done,
 1 failed (the reason is the last line on standard error), 2 usage, 75 the model account is out
-of capacity, 124 the time limit passed or the run was stopped (for a build or fix: with its
+of capacity, 76 Codex refused the review, 124 the time limit passed or the run was stopped (for a build or fix: with its
 work committed and every guard passed), 128 + N stopped by signal N otherwise.
 """
 
@@ -564,6 +570,16 @@ CODEX_RETRY = re.compile(
 ZONE_TEXT = 64  # the longest zone name read
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
+# Codex 0.172.0's own words when it refuses a turn as a possible cybersecurity risk, as the
+# exact opening sentence of the terminal turn.failed message (codex-rs protocol/src/error.rs at
+# rust-v0.172.0, the cyber-policy error; the request form is the pinned fallback). Nothing else
+# is a refusal: a message that only mentions a policy, or quotes the sentence later on, is not.
+REFUSAL = re.compile(
+    r"(?:This content was flagged for possible cybersecurity risk\."
+    r"|This request has been flagged for possible cybersecurity risk\.)(?=\s|$)"
+)
+REFUSED_STATUS = 76  # read by the worker entry point with the refused line
+
 _FORMS: tuple[bytes, ...] = ()  # the credential and its base64 forms, longest first
 
 
@@ -586,6 +602,24 @@ class Capacity(AgentError):
     def __init__(self, message: str, reset: str | None) -> None:
         super().__init__(f"the model account is out of capacity: {message}")
         self.reset = reset
+
+
+class Refused(AgentError):
+    """Codex refused the review. `reason` is its words, scrubbed and cut to TAIL."""
+
+    status = REFUSED_STATUS
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Codex refused the review: {reason}")
+        self.reason = reason
+
+
+def refusal(text: str) -> str | None:
+    """`text`, a Codex turn.failed message, when it is Codex's refusal; None otherwise."""
+    text = text.strip()
+    if not text or not REFUSAL.match(text):
+        return None
+    return text
 
 
 def reset_time(message: str, now: datetime) -> str | None:
@@ -1391,9 +1425,10 @@ def codex_events(said: str) -> list[Mapping[str, object]]:
     return events
 
 
-def run_codex(prompt: str, auth: str, limit: float) -> str:
+def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> str:
     """Codex's answer to `prompt` (its last agent message), or AgentError. The login is
-    written into a Codex home made for this run and removed after it, whatever happens."""
+    written into a Codex home made for this run and removed after it, whatever happens.
+    With `refusable` (the review), a terminal failed turn that is Codex's refusal is `Refused`."""
     binary = os.environ.get("ESTATE_AGENT_CODEX") or "codex"
     home = agent_home()
     codex_home = pathlib.Path(tempfile.mkdtemp(dir=home, prefix="codex-home-"))  # 0700
@@ -1438,6 +1473,9 @@ def run_codex(prompt: str, auth: str, limit: float) -> str:
     if failed or status != 0:
         # Codex's own attested words: its failed turn, or, with no event at all, its output.
         limit_said(*(failed[-1:] if failed else ([] if events else [said])))
+    if refusable and failed and events[-1].get("type") == "turn.failed" and refusal(failed[-1]):
+        # Scrubbed of the login's tokens, the original and any refreshed one, before the cut.
+        raise Refused(tail(failed[-1]))
     if not events:
         shown = tail(said) or tail(complained)
         raise AgentError(f"Codex exited {status} with no result: {shown}")
@@ -1701,7 +1739,7 @@ def review(brief: str, auth: str, limit: float) -> int:
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit)
+    answer = run_codex(prompt, auth, limit, refusable=True)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head
@@ -1915,6 +1953,8 @@ def main(argv: list[str] | None = None) -> int:
         print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)
         if isinstance(error, Capacity):  # the worker reads this last line (SORTYARD-258)
             print(json.dumps({"capacity": {"reset": error.reset}}), flush=True)
+        if isinstance(error, Refused) and args.mode == "review":  # the worker reads this line
+            print(json.dumps({"refused": {"reason": error.reason}}), flush=True)
         return error.status
 
 

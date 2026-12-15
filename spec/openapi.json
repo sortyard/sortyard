@@ -22352,7 +22352,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           }
         }
@@ -22435,7 +22436,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           }
         }
@@ -22507,7 +22509,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           }
         }
@@ -22591,7 +22594,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given; `follow` is accepted for `state-table` and `decision-policy` only, and a `flake-signatures` version is always `text` (a request to follow the default is refused with 422, `definition`). An environment (`environment`) is likewise adopted by its TOML `text` alone; its scope resolves to the image's environment by adopting nothing. For `state-table`, `decision-policy` and `environment`, new items of the scope are admitted under it (a lane's check-limit still applies on top) and items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). `flake-signatures` is never pinned at admission: a version applies from its adoption to every item of the scope, those admitted before it included. A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given; `follow` is accepted for `state-table`, `decision-policy` and `layer-stack` only (a project or workspace that adopted a layer stack returns to the image's stack, src/sortyard/layer_stack.toml, by adopting `follow: \"default\"`), and a `flake-signatures` version is always `text` (a request to follow the default is refused with 422, `definition`). An environment (`environment`) is likewise adopted by its TOML `text` alone; its scope resolves to the image's environment by adopting nothing. For `state-table`, `decision-policy`, `layer-stack` and `environment`, new items of the scope are admitted under it (a lane's check-limit still applies on top) and items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). `flake-signatures` is never pinned at admission: a version applies from its adoption to every item of the scope, those admitted before it included. A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
         "security": [
           {
             "operatorSession": [
@@ -22704,7 +22707,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           }
         },
@@ -22795,7 +22799,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           }
         }
@@ -25196,7 +25201,8 @@
               "state-table",
               "decision-policy",
               "flake-signatures",
-              "environment"
+              "environment",
+              "layer-stack"
             ]
           },
           "scope": {
@@ -25416,7 +25422,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other. `environment` (docs/decisions/environments-per-job-class.md) is the environment the item's jobs run in, as admission resolved it (the project's latest version, else the workspace's, else the image's); absent for an item admitted before environments.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other. `environment` (docs/decisions/environments-per-job-class.md) is the environment the item's jobs run in, as admission resolved it (the project's latest version, else the workspace's, else the image's); absent for an item admitted before environments. `layer-stack` (sy-layered-persistence, docs/decisions/layered-persistence.md) is the layer stack the item's Jobs are composed from: the project's or workspace's adopted version, else the image's (scope default, version null); absent for an item admitted before layer stacks, which reads as the image's.",
         "additionalProperties": false,
         "required": [
           "state-table",
@@ -25442,7 +25448,8 @@
                   "state-table",
                   "decision-policy",
                   "dependency-set",
-                  "environment"
+                  "environment",
+                  "layer-stack"
                 ]
               },
               "scope": {
@@ -25486,7 +25493,8 @@
                   "state-table",
                   "decision-policy",
                   "dependency-set",
-                  "environment"
+                  "environment",
+                  "layer-stack"
                 ]
               },
               "scope": {
@@ -25530,7 +25538,8 @@
                   "state-table",
                   "decision-policy",
                   "dependency-set",
-                  "environment"
+                  "environment",
+                  "layer-stack"
                 ]
               },
               "scope": {
@@ -25574,7 +25583,53 @@
                   "state-table",
                   "decision-policy",
                   "dependency-set",
-                  "environment"
+                  "environment",
+                  "layer-stack"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "project",
+                  "workspace",
+                  "default"
+                ]
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          },
+          "layer-stack": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "scope",
+              "project_id",
+              "version"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "state-table",
+                  "decision-policy",
+                  "dependency-set",
+                  "environment",
+                  "layer-stack"
                 ]
               },
               "scope": {

@@ -1620,6 +1620,75 @@ class ModelCapacity(Case):
         self.assertEqual(self.git("ls-remote", self.origin.as_uri()), remote)
 
 
+def refused_line(done):
+    """The reason the command reported Codex refused with: its last line of standard output."""
+    last = [line for line in done.stdout.splitlines() if line.strip()][-1]
+    said = json.loads(last)
+    assert set(said) == {"refused"} and set(said["refused"]) == {"reason"}, last
+    return said["refused"]["reason"]
+
+
+class ReviewRefused(Case):
+    """sy-review-refusal-outcome CASES 1-2: a review Codex refuses (its own cybersecurity-risk
+    message on the terminal failed turn, worker_agent_contract.json `refusal_cases`, played by
+    the strict Codex stand-in) exits 76 with the refused line last and no verdict; any other
+    failure, or an answer with no verdict line, is exit 1 with no refused line."""
+
+    def test_each_recorded_message_is_a_refusal_or_an_ordinary_failure(self):
+        self.checkout("review")
+        cases = CONTRACT["refusal_cases"]
+        self.assertEqual({case["refused"] for case in cases}, {True, False})
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(agent.refusal(case["message"]) is not None, case["refused"])
+                done = self.run_agent("review", "limit", FAKE_CLAUDE_ANSWER=case["message"])
+                self.assert_fake_accepted()
+                self.assertNotIn('"verdict"', done.stdout)
+                self.assertNotIn('"capacity"', done.stdout)
+                if case["refused"]:
+                    self.assertEqual(done.returncode, agent.REFUSED_STATUS, done.stderr)
+                    self.assertEqual(refused_line(done), case["message"])
+                    self.assertIn("Codex refused the review", done.stderr)
+                else:
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertNotIn('"refused"', done.stdout)
+
+    def test_the_reason_is_scrubbed_of_the_login_and_its_refreshed_tokens_then_cut(self):
+        self.checkout("review")
+        opening = CONTRACT["refusal_cases"][0]["message"]
+        new = "eyJhbGciOiJSUzI1NiJ9.FAKE-refreshed-before-refusal-5a7c1e"
+        message = f"{opening} seen with {{old}} and {{new}} and {{old-refresh}}"
+        done = self.run_agent(
+            "review", "refresh-fail", FAKE_CLAUDE_ANSWER=message, FAKE_CODEX_NEW=new
+        )
+        self.assert_fake_accepted()
+        self.assertEqual(done.returncode, agent.REFUSED_STATUS, done.stderr)
+        reason = refused_line(done)
+        for secret in (new, new + "-refresh", CODEX_TOKEN, CODEX_REFRESH):
+            self.assertNotIn(secret, done.stdout + done.stderr)
+        self.assertEqual(reason, f"{opening} seen with *** and *** and ***")
+        # Long words are cut to the tail, after the scrub.
+        long = f"{opening} {{old}} " + "x" * 600
+        done = self.run_agent("review", "refresh-fail", FAKE_CLAUDE_ANSWER=long, FAKE_CODEX_NEW=new)
+        self.assertEqual(done.returncode, agent.REFUSED_STATUS, done.stderr)
+        self.assertEqual(refused_line(done), "x" * agent.TAIL)
+
+    def test_a_refusal_with_an_answer_after_it_or_no_verdict_line_is_exit_1(self):
+        self.checkout("review")
+        # An answer with no verdict line, though it quotes the refusal: exit 1, no line.
+        quoted = CONTRACT["refusal_cases"][0]["message"]
+        done = self.run_agent("review", "answer", FAKE_CLAUDE_ANSWER=quoted)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertNotIn('"refused"', done.stdout)
+
+    def test_a_refusal_outside_review_mode_is_an_ordinary_failure(self):
+        self.checkout("build")
+        message = CONTRACT["refusal_cases"][0]["message"]
+        done = self.run_agent("build", "limit", FAKE_CLAUDE_ANSWER=message)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertNotIn('"refused"', done.stdout)
+
+
 class Progress(Case):
     """Lead direction 2026-12-08 6:45 PM ET (I123): a build or fix shows what Claude Code is
     doing while it runs, in the log, masked, and leaves its turns, tool calls and compactions for

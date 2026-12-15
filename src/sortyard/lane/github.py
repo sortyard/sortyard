@@ -78,6 +78,7 @@ from sortyard.kernel.item import (
     Payload,
     logged,
 )
+from sortyard.kernel.item import MERGE_OWNER as MERGE_OWNER  # the owner this module is
 from sortyard.kernel.preflight import ProbeResult
 from sortyard.lane.retry import STANDARD, Policy, Retryable, retry
 
@@ -86,7 +87,6 @@ GITHUB_COMMITTER = "noreply@github.com"
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
-MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
 # The merging stay's detail key that counts GitHub's refusals of one head ({"head", "count"}),
 # and how many in a row, with no branch update between, are a finding.
