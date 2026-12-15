@@ -70,6 +70,9 @@ class Admission:
     blocked_by: tuple[str, ...] = ()
     risk_tier: str = "medium"
     milestone: str | None = None
+    #: The milestone is a backlog entry's label (sy-backlog-milestones), not a record of the
+    #: milestone table: it is not looked up there.
+    milestone_label: bool = False
     replaces: str | None = None
     #: The repositories (and optionally paths) it may change (plan item X1); None: its own
     #: repository. Every repository named must be one of the lane's.
@@ -608,7 +611,8 @@ def check(
         reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
     if not ref_safe(asked.item):
         reasons.append(f"unsafe-id: sortyard/{asked.item} is not a branch name git accepts")
-    for kind, wanted in (("project", asked.project), ("milestone", asked.milestone)):
+    milestone = None if asked.milestone_label else asked.milestone
+    for kind, wanted in (("project", asked.project), ("milestone", milestone)):
         if (
             wanted is not None
             and not conn.execute(

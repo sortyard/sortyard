@@ -3140,6 +3140,8 @@ def admit_follow_up(
         "base": found["base"],
         "risk_tier": found["risk_tier"],
         "milestone_id": found["milestone_id"],
+        # As the item it follows carries it: a backlog entry's label is not looked up again.
+        "milestone_label": True,
         "replaces": None,
     }
     in_project_scope(req.principal, found["project_id"])
@@ -3971,6 +3973,7 @@ def admit(
         blocked_by=tuple(lists["blocked_by"]),
         risk_tier=text["risk_tier"],
         milestone=text["milestone_id"],
+        milestone_label=bool(text.get("milestone_label")),
         replaces=text["replaces"],
         scope=text.get("scope"),
     )
@@ -4046,11 +4049,19 @@ BACKLOG_STATES = ("open", "admitted", "dropped")
 RANK_STEP = 1024.0
 RANK_MIN_GAP = 1e-6
 _BACKLOG_OPTIONAL = ("lane", "repository", "base", "risk_tier")
-_BACKLOG_EDITABLE = {"title", "spec", "blocked_by", "needs", *_BACKLOG_OPTIONAL}
+_BACKLOG_EDITABLE = {"title", "spec", "blocked_by", "needs", "milestone", *_BACKLOG_OPTIONAL}
+#: A milestone is a label, a slug (sy-backlog-milestones; migration 0046).
+MILESTONE_SLUG = re.compile(r"[a-z0-9-]{1,64}")
+
+
+def is_milestone(value: object) -> bool:
+    return isinstance(value, str) and MILESTONE_SLUG.fullmatch(value) is not None
+
+
 #: An entry, and for an admitted one its item's id and current state (sortyard.item).
 _BACKLOG_ROW = (
     "SELECT b.id, b.project_id, b.title, b.spec, b.lane, b.repository, b.base, b.risk_tier,"
-    "       b.blocked_by, b.needs, b.rank, b.state, b.drop_reason, b.source,"
+    "       b.blocked_by, b.needs, b.milestone, b.rank, b.state, b.drop_reason, b.source,"
     "       b.created_at, b.updated_at,"
     "       CASE WHEN b.state = 'admitted' THEN b.id END AS item_id,"
     "       i.state AS item_state, i.state_kind AS item_state_kind"
@@ -4086,6 +4097,13 @@ def backlog_fields(body: Doc) -> Doc:
         if not (isinstance(value, list) and all(isinstance(each, str) and each for each in value)):
             raise unprocessable("needs must be a list of non-empty strings")
         fields["needs"] = list(dict.fromkeys(value))  # as declared, without repeats
+    if "milestone" in body:
+        value = body["milestone"]
+        if value is not None and not is_milestone(value):
+            raise unprocessable(
+                "milestone must be a slug (a-z, 0-9 and -, 1 to 64 characters) or null"
+            )
+        fields["milestone"] = value
     return fields
 
 
@@ -4223,13 +4241,26 @@ def list_backlog(req: Request) -> Reply:
     state = req.query.get("state")
     if state is not None and state not in BACKLOG_STATES:
         raise store.bad_request(f"unknown state {state!r}")
+    milestone = req.query.get("milestone")
+    if milestone is not None and not is_milestone(milestone):
+        raise store.bad_request("milestone must be a slug (a-z, 0-9 and -, 1 to 64 characters)")
     paging = store.Page.parse(req.query)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             _BACKLOG_ROW + " WHERE b.workspace_id = %s AND b.project_id = %s"
             " AND (%s::text IS NULL OR b.state = %s::text)"
+            " AND (%s::text IS NULL OR b.milestone = %s::text)"
             " ORDER BY b.state <> 'open', b.rank, b.id LIMIT %s OFFSET %s",
-            (req.workspace_id, project_id, state, state, paging.limit + 1, paging.offset),
+            (
+                req.workspace_id,
+                project_id,
+                state,
+                state,
+                milestone,
+                milestone,
+                paging.limit + 1,
+                paging.offset,
+            ),
         ).fetchall()
     items = [entry_doc(row) for row in rows[: paging.limit]]
     more = len(rows) > paging.limit
@@ -4267,10 +4298,16 @@ def create_backlog_entry(req: Request) -> Reply:
         )
     in_project_scope(req.principal, project_id)
     needs = asked.pop("needs", [])
-    # Needs are hashed only when there are some, so a create from before entries kept them
-    # (the same body, no needs) still compares equal to the entry it made.
+    milestone = asked.pop("milestone", None)
+    # Needs and a milestone are hashed only when there are some, so a create from before
+    # entries kept them (the same body, none) still compares equal to the entry it made.
     created_hash = store.content_hash(
-        {"id": entry_id, **asked, **({"needs": needs} if needs else {})}
+        {
+            "id": entry_id,
+            **asked,
+            **({"needs": needs} if needs else {}),
+            **({"milestone": milestone} if milestone is not None else {}),
+        }
     )
     if not store.exists(req.conn, "project", req.workspace_id, project_id):
         raise unprocessable(f"no project {project_id!r} in this workspace", "unknown_ref")
@@ -4299,8 +4336,8 @@ def create_backlog_entry(req: Request) -> Reply:
     rank, renumbered = place(req, project_id, entry_id, ("to", "bottom"))
     inserted = req.conn.execute(
         "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
-        " repository, base, risk_tier, blocked_by, needs, rank, source, created_hash)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " repository, base, risk_tier, blocked_by, needs, milestone, rank, source, created_hash)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT DO NOTHING RETURNING id",
         (
             req.workspace_id,
@@ -4311,6 +4348,7 @@ def create_backlog_entry(req: Request) -> Reply:
             *(asked[key] for key in _BACKLOG_OPTIONAL),
             asked["blocked_by"],
             needs,
+            milestone,
             rank,
             asked["source"],
             created_hash,
@@ -4415,7 +4453,11 @@ def admit_backlog_entry(req: Request) -> Reply:
     # feeder's, a person's plain admit) starts the item the entry describes, needs included.
     kept = {"blocked_by": entry["blocked_by"], "needs": entry["needs"]}
     asked = {**{key: entry[key] for key in fields}, **kept, **body}
+    # The entry's milestone is its item's (sy-backlog-milestones): a label, not a record of the
+    # legacy milestone table, so admission does not look it up there.
+    asked["milestone_id"] = entry["milestone"]
     text, lists, spec = admission_request({k: v for k, v in asked.items() if v is not None})
+    text["milestone_label"] = True
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)

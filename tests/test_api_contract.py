@@ -316,6 +316,7 @@ BODIES: dict[str, Any] = {
         "title": "A backlog entry",
         "lane": "example",
         "blocked_by": ["item-1"],
+        "milestone": "contract-milestone",
         "spec": {
             "outcome": "the contract test writes a backlog entry",
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is listed"}],
@@ -335,7 +336,7 @@ BODIES: dict[str, Any] = {
     "updateItemCredentialSetting": {"credential_pin": "byos/claude/team", "credential_kind": None},
     "startClaudeSignIn": {"name": "contract"},
     "submitClaudeSignIn": {"code": "good-code"},
-    "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
+    "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None, "milestone": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
     "admitBacklogEntry": {"repository": "example/app", "needs": []},
@@ -607,6 +608,26 @@ def test_list_runs_is_in_the_spec_and_the_permission_table() -> None:
     assert (routed.method, routed.path) == (method, path)
     assert routed.roles == permissions.OPERATIONS["listItemRuns"].roles
     assert set(op["x-sortyard-roles"]) == set(SPEC_OPS["listItemRuns"][2]["x-sortyard-roles"])
+
+
+def test_a_backlog_entry_milestone_is_in_the_spec() -> None:
+    """CASE 6 (sy-backlog-milestones): a backlog entry carries `milestone`, a slug or null, set
+    by createBacklogEntry and updateBacklogEntry, and listBacklog filters by it."""
+    slug = "^[a-z0-9-]{1,64}$"
+    entry = OPENAPI["components"]["schemas"]["BacklogEntry"]
+    assert "milestone" in entry["required"]
+    assert entry["properties"]["milestone"]["type"] == ["string", "null"]
+    assert entry["properties"]["milestone"]["pattern"] == slug
+    for name in ("createBacklogEntry", "updateBacklogEntry"):
+        body = SPEC_OPS[name][2]["requestBody"]["content"]["application/json"]["schema"]
+        assert body["properties"]["milestone"]["pattern"] == slug, name
+        assert body["properties"]["milestone"]["type"] == ["string", "null"], name
+    method, _, op = SPEC_OPS["listBacklog"]
+    assert method == "GET"
+    named = {p.get("name") or p["$ref"].rsplit("/", 1)[-1]: p for p in op["parameters"]}
+    assert set(named) == {"state", "milestone", "cursor", "limit"}
+    assert named["milestone"]["in"] == "query"
+    assert named["milestone"]["schema"]["pattern"] == slug
 
 
 def persisted(api: Api) -> dict[str, str]:
