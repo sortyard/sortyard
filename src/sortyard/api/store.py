@@ -256,8 +256,9 @@ def exists(conn: Conn, table: str, workspace_id: str, oid: str) -> bool:
 #: housekeeping, the system itself) is on behalf of (SY-DEC-028 (4).2): one per workspace, the
 #: entry's own workspace naming which.
 SYSTEM_PRINCIPAL: Doc = {"kind": "system", "id": "system"}
-#: The reserved principal a human operator token acts for until the session cutover (build
-#: entry 8): an operator token names no principal, and the party is never left empty.
+#: The reserved principal a filer token from before build entry 6 was renewed for (it named no
+#: human, and the party is never left empty). Since the session cutover (build entry 8) a human
+#: token that names no one is refused, so only such renewed tokens still act for it.
 LEGACY_OPERATOR: Doc = {"kind": "legacy_operator", "id": "legacy_operator"}
 
 
