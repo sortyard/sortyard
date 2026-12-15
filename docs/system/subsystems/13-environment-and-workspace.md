@@ -173,9 +173,10 @@ flowchart TD
 ```
 
 The brief is built from the item's latest inputs ([`Items.spec`](../../../src/sortyard/kernel/store.py#L247)
-reads the latest `item_input` version), so an amended spec reaches the next Job. A fix sees the
-round history only on tables that send it (fixing and fixing-checks); a build sees earlier work
-only through the branch it continues. When the brief would exceed the ConfigMap's 1 MiB, check
+reads the latest `item_input` version), so an amended spec reaches the next Job. A build or fix sees
+the round history only on states whose table sends it (on the shipped table: building, fixing
+and fixing-checks), as data; a fix also gets each round's diffs, and a build sees earlier work
+otherwise only through the branch it continues. When the brief would exceed the ConfigMap's 1 MiB, check
 output is replaced by a marker ([`CONFIGMAP`](../../../src/sortyard/lane/worker.py#L457)). Layer by layer
 against the vision, see the table in [component 6](../components/06-layered-persistence.md).
 

@@ -34,7 +34,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
-from sortyard.kernel.states import StateTable, load, shipped
+from sortyard.kernel.states import StateTable, load, shipped, shipped_text
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
 from tests.old_tables import old_table
 from tests.verify_table import verify_table, verify_table_text
@@ -2600,3 +2600,101 @@ def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() 
         old.script["reviewing"].append(on(STALE, verify("11", outcome="approved")))
         old.script["reviewing"].append(on(E, verify("11", outcome="approved")))
         assert stopped_or_merged(old, V7_TABLE) == "merged" and decided(old) == []
+
+
+# The shipped table before builds carried the item's rounds (sy-item-layer-prior-attempts-v2):
+# the same table with no history on building. An item pinned to it keeps it.
+BUILD_COLD = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
+
+
+def _stopped_then_answered(
+    table: StateTable, answer: str, *, said: str = "the fix needs the spec changed", reds: int = 1
+) -> Fakes:
+    """An item on `table`: built, checked red, its fix stuck; the stop answered `answer` by a
+    person, after which every owner gives the happy reply."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 30}}
+    fakes = Fakes(
+        script={
+            "building": [{"outcome": "built", "detail": {"head": "a" * 40}}],
+            "checking": [red] * reds,
+            "fixing-checks": [{"outcome": "stuck", "detail": {"head": "b" * 40, "reason": said}}],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with kernel(fakes, table) as k:
+            identifier = await k.start(table=table)
+            await k.idle_in(identifier, "escalated")
+            fakes.decisions.append({"answer": answer, "reverse": "Send the item another answer."})
+            await send_request(
+                k.engine, identifier, request_id="r1", answer=answer, reason="go on", by=OPERATOR
+            )
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    return fakes
+
+
+def test_a_rebuild_after_a_stuck_fix_and_a_restart_carries_the_recorded_rounds() -> None:
+    """CASE 1: on the shipped table, the second build after a restart gets the rounds the
+    recorder kept (the build, then the stuck fix with its reason) as its history; the first
+    build had none. The restart answer itself is no round."""
+    fakes = _stopped_then_answered(shipped(), "restart")
+    first, second = fakes.calls_for("building")
+    assert first["history"] == []
+    built = {"state": "building", "outcome": "built", "head": "a" * 40}
+    after = {"finding": "checks failed: test", "output": "E" * 30}
+    stuck = {
+        "state": "fixing-checks",
+        "outcome": "stuck",
+        "head": "b" * 40,
+        "start": "a" * 40,
+        "reason": "the fix needs the spec changed",
+    }
+    assert second["history"] == [{**built, **after}, stuck]
+    assert "stuck" not in second["detail"]["outcomes"]  # a build gains no outcome
+
+
+def test_a_continued_fix_carries_the_same_rounds_and_no_decision_entry() -> None:
+    """CASE 2: building, checking red, a stuck fix, continue, the fix again: the second fix's
+    history is the first's with the stuck round after it, in order; the answer adds nothing."""
+    fakes = _stopped_then_answered(shipped(), "continue")
+    first, second = fakes.calls_for("fixing-checks")
+    assert len(fakes.calls_for("building")) == 1
+    assert second["history"][: len(first["history"])] == first["history"]
+    assert [(r["state"], r["outcome"]) for r in second["history"]] == [
+        ("building", "built"),
+        ("fixing-checks", "stuck"),
+    ]
+
+
+def test_an_item_pinned_to_the_earlier_table_rebuilds_without_history() -> None:
+    """CASE 4: the earlier shipped table has no history on building: its rebuild after a
+    restart is dispatched with no history key, as before; its fixes keep theirs."""
+    table = load(BUILD_COLD)
+    assert not table.state("building").history and shipped().state("building").history
+    fakes = _stopped_then_answered(table, "restart")
+    assert len(fakes.calls_for("building")) == 2
+    assert all("history" not in c for c in fakes.calls_for("building"))
+    assert fakes.calls_for("fixing-checks")[0]["history"]
+
+
+def test_the_rounds_a_build_carries_stay_bounded_by_keep_and_said() -> None:
+    """CASE 5: with keep = 2 a third round drops the oldest, and a stuck's reason longer than
+    said is cut to said characters."""
+    text = shipped_text().replace("keep = 20", "keep = 2").replace("said = 1000", "said = 12")
+    assert "keep = 2\n" in text and "said = 12\n" in text
+    fakes = _stopped_then_answered(load(text), "restart", said="r" * 40, reds=2)
+    second = fakes.calls_for("building")[1]
+    assert [(r["state"], r["outcome"]) for r in second["history"]] == [
+        ("building", "built"),
+        ("fixing-checks", "stuck"),
+    ]
+    assert second["history"][1]["reason"] == "r" * 12
+    assert second["history"][0]["output"] == "E" * 12
+    # The rebuild ends a third round, checked red: its fix sees only the last two.
+    _, fix = fakes.calls_for("fixing-checks")
+    assert [(r["state"], r["outcome"]) for r in fix["history"]] == [
+        ("fixing-checks", "stuck"),
+        ("building", "built"),
+    ]

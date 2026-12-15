@@ -482,3 +482,26 @@ def test_checkings_time_limit_and_an_unanswered_escalations_limit_still_apply() 
         ("fixing", "outcome", "escalate", "escalation"),
         ("escalated", "limit", "withdraw", "policy"),
     ]
+
+
+def test_the_shipped_and_derived_tables_load_with_history_on_building() -> None:
+    """CASE 6 (sy-item-layer-prior-attempts-v2): the shipped table loads and is adopted at the
+    current rules level with history on building, and the spec and design stage tables derived
+    from it carry it too; the earlier shipped table, kept for pinned items, has none there."""
+    from sortyard import definitions
+    from sortyard.kernel import states
+
+    text = shipped_text()
+    table = states.load(text)
+    errors, record = definitions.check(definitions.STATE_TABLE, text)
+    assert errors == [] and record is not None
+    assert table.version == max(definitions.READ) == 9
+    assert table.state("building").history
+    assert {"building", "fixing", "fixing-checks"} <= {
+        s.name for s in table.states.values() if s.history
+    }
+    for derived in (states.spec_stage_text(), states.design_stage_text()):
+        assert definitions.check(definitions.STATE_TABLE, derived)[0] == []
+        assert states.load(derived).state("building").history
+    earlier = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
+    assert not load(earlier).state("building").history

@@ -326,6 +326,7 @@ next = { dispatched = "building" }
 
 [states.building]
 owner = "executor"
+history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
