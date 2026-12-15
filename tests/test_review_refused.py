@@ -49,7 +49,7 @@ async def _run(
         # (`item.merge_bound`) was in force; the rule is back for the run, as a release has it.
         rule = item.merge_bound
         if saved is not None:
-            item.merge_bound = lambda version, merges: True  # type: ignore[assignment]
+            item.merge_bound = lambda version, merges: True
             body = {"text": saved, "reason": "saved before the refusal rule"}
             reply = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
             assert reply.status == 201, reply.body
@@ -63,7 +63,7 @@ async def _run(
         try:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
         finally:
-            item.merge_bound = rule  # type: ignore[assignment]
+            item.merge_bound = rule
         assert admitted.status == 201, admitted.body
         service = Service(w)
         try:
@@ -431,9 +431,11 @@ def test_a_saved_legacy_pin_that_declares_refused_takes_a_refusal_as_a_failed_re
 
     def check(w: World, path: list[str]) -> None:
         with w.connect() as conn:
-            (pinned,) = conn.execute(
+            row = conn.execute(
                 "SELECT table_record FROM sortyard.item_pin WHERE item_id = 'ITEM-1'"
             ).fetchone()
+        assert row is not None
+        pinned = row[0]
         merging = pinned["states"]["merging"]["next"]
         assert "refused" in pinned["states"]["reviewing"]["next"] and "unreviewed" not in merging
         assert "merging" not in path and "checking-after-fix" not in path, path
@@ -462,6 +464,21 @@ def test_a_refusal_is_routed_only_by_a_table_whose_merge_is_bound_to_the_reviewe
     assert not item.refusal_routed(load(without), "reviewing")
     assert not item.merge_bound(8, [{"unreviewed": "reviewing"}])
     assert not item.merge_bound(True, [{"unreviewed": "reviewing"}])
-    assert not item.merge_bound(9, [])
+    assert item.merge_bound(9, [])  # no merge adapter: a person merges
     assert not item.merge_bound(9, [{"unreviewed": "reviewing"}, {"checks-failed": "fixing"}])
     assert item.merge_bound(9, [{"unreviewed": "reviewing"}])
+
+
+def test_a_refusal_reason_holding_a_nul_is_kept_without_it() -> None:
+    """jsonb stores no NUL: a refusal's reason is kept without one, so the stay can end; a
+    reason that is nothing but NULs and spaces is no reason, so no refused outcome."""
+    from sortyard.lane.worker import outcome_of
+
+    head = "a" * 40
+    said = json.dumps({"outcome": "refused", "head": head, "reason": "flag\x00ged"})
+    assert outcome_of("reviewing", said, 0.0) == {
+        "outcome": "refused",
+        "detail": {"head": head, "reason": "flagged"},
+    }
+    empty = json.dumps({"outcome": "refused", "head": head, "reason": "\x00 "})
+    assert outcome_of("reviewing", empty, 0.0) is None

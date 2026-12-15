@@ -349,16 +349,15 @@ MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.git
 
 def merge_bound(version: object, merges: Iterable[object]) -> bool:
     """Whether a table's merge is bound to the head the last review gave its verdict on: rules
-    level 9 on (a stay is sent its outcomes), at least one merge-adapter state, and the `next` of
-    every one takes `unreviewed` (T2). `merges` are those states' `next` maps. Anything else is
-    the legacy merge path, where the merge adapter reads the stay's own head as the reviewed one."""
-    nexts = list(merges)
+    level 9 on (a stay is sent its outcomes) and the `next` of every merge-adapter state takes
+    `unreviewed` (T2); a table with none merges by a person alone. `merges` are those states'
+    `next` maps. Anything else is the legacy merge path, where the merge adapter reads the
+    stay's own head as the reviewed one."""
     return (
         isinstance(version, int)
         and not isinstance(version, bool)
         and version > 8
-        and bool(nexts)
-        and all(isinstance(n, Mapping) and UNREVIEWED in n for n in nexts)
+        and all(isinstance(n, Mapping) and UNREVIEWED in n for n in merges)
     )
 
 

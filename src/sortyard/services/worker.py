@@ -758,6 +758,7 @@ def _refused(answer: str, head: str) -> dict[str, Any]:
         said = None
     refused = said.get("refused") if isinstance(said, Mapping) and len(said) == 1 else None
     reason = refused.get("reason") if isinstance(refused, Mapping) else None
+    reason = reason.replace("\x00", "") if isinstance(reason, str) else None  # jsonb takes none
     if not isinstance(reason, str) or not reason.strip():
         raise WorkerError(f"the agent command exited {REFUSED_STATUS} with no refused line")
     return {"outcome": "refused", "head": head, "reason": reason.strip()[-REFUSED_REASON:]}

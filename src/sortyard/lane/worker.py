@@ -1655,7 +1655,8 @@ def outcome_of(
         else:
             return None
     elif result["outcome"] == REFUSED:  # Codex's words, as data: it says why, or is none
-        if not (reason := str(result.get("reason") or "").strip()):
+        # No NUL (jsonb cannot store one, and the stay could not then end).
+        if not (reason := str(result.get("reason") or "").replace("\x00", "").strip()):
             return None
         detail["reason"] = reason[:REFUSED_REASON]
     elif result["outcome"] in (NEEDS_SPEC, INFEASIBLE):  # it says why, or it is no outcome
