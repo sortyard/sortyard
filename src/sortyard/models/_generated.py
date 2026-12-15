@@ -308,11 +308,12 @@ class AuditLogEntry(Model):
 @dataclass(frozen=True, kw_only=True)
 class OnBehalfOf(Model):
     """The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the
-    workspace's reserved system principal (pre-run machine actions), or its reserved
-    legacy_operator principal (a human operator token, until the session cutover). Never empty.
+    workspace's reserved system principal (pre-run machine actions), its reserved legacy_operator
+    principal (a human operator token, until the session cutover), or the named human a break-
+    glass operator token was issued on behalf of (SY-DEC-028 (4).3). Never empty.
     """
 
-    kind: Literal["principal", "system", "legacy_operator"]
+    kind: Literal["principal", "system", "legacy_operator", "human"]
     id: str
 
 

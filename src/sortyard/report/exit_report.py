@@ -105,8 +105,10 @@ def _transition(event: Mapping[str, Any]) -> dict[str, Any]:
         "decided_by": decision.get("source") if isinstance(decision, Mapping) else None,
         "lifecycle": (facts.get("lifecycle") or {}).get("kind"),
         "requested": _requested(facts),
-        # A service account (the worker's push and report on the item's run) is no person.
-        "operator": actor.get("kind") not in ("system", "agent"),
+        "transition": move.get("name"),
+        # A service account (the worker's push and report on the item's run) is no person, and
+        # admitting the item (its `admit` Event) is how it starts, not a hand.
+        "operator": actor.get("kind") not in ("system", "agent") and move.get("name") != "admit",
         # A review of a fix's diff: the places of the findings sent to the fix it found
         # answered and unanswered (rule fix-diff-review; recorded, neither holds the merge).
         "fix_diff": facts.get("fix_diff") if isinstance(facts.get("fix_diff"), Mapping) else None,
