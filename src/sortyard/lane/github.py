@@ -67,6 +67,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
+from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,
     HEAD,
@@ -152,8 +153,6 @@ BASE_GREEN = "base-green"
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # What GitHub answers a revocation of a token that is expired or revoked already: done.
 REVOKED = frozenset({401, 404})
-# How many merges of the base on top of the reviewed commit are followed before giving up.
-BASE_MERGES = 10
 _Read = TypeVar("_Read")
 
 
@@ -1432,27 +1431,6 @@ class MergeAdapter(_Adapter):
             )
         return self._stuck(f"GitHub will not merge: {said}", **seen)
 
-    def _reviewed(
-        self, token: Token, repository: str, pull: Pull, reviewed: Any, signed: bool = False
-    ) -> bool:
-        """Whether the head is the reviewed commit, or the reviewed commit with only merges of
-        the base branch on top: a moved base does not ask for another review (3.6). `signed`
-        (trust T2): only merges GitHub made, a branch update's, count as merges of the base; a
-        merge a worker pushed can hold any change, and is reviewed."""
-        sha = pull.head
-        for _ in range(BASE_MERGES):
-            if sha == reviewed or not isinstance(reviewed, str):
-                break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
-                return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            if signed and not self._port.made_by_github(token, repository, sha):
-                return False
-            sha = parents[0]
-        return bool(sha == reviewed)
-
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
@@ -1468,14 +1446,24 @@ class MergeAdapter(_Adapter):
             reviewed = self._reviewed_of(str(call["tenant"]), str(call["item"]))
         else:
             reviewed = stay.get("head")
+        # The head the item's workflow recorded for this stay as approved (R9; APPROVED in
+        # sortyard.kernel.item): its sole merge authorization, on every stay, whatever table or
+        # time recorded it. The live head must be it exactly, a base update's merge included.
+        # A stay that names none (one recorded before the merge gate, a missing or malformed
+        # candidate, None) never merges and never falls back to the stay's head: it goes back
+        # to a review, or, on a table whose merging cannot send it there, to a person.
+        authorized = stay.get(APPROVED_HEAD)
+        bound = isinstance(authorized, str) and bool(HEAD.fullmatch(authorized))
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if not self._reviewed(token, repository, pull, reviewed, signed=checked):
-            if checked:
+        if not bound or pull.head != authorized:
+            if isinstance(takes, list) and UNREVIEWED in takes:
                 since = {"since": reviewed} if isinstance(reviewed, str) else {}
                 return Observation(UNREVIEWED, {**seen, **since})
-            return Observation("moved", seen)
+            if bound:  # a table whose merging takes no `unreviewed`: back to its checks
+                return Observation("moved", seen)
+            return self._stuck("no review approved the head to merge", **seen)
         if pull.mergeable is False:
             return self._stuck(f"merge conflict with {pull.base}", **seen)
         if pull.mergeable is None or pull.mergeable_state == "unknown":

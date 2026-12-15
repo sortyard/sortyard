@@ -126,6 +126,13 @@ def _seen(fakes: Fakes) -> tuple[list[Any], list[Any], list[Any]]:
     for c in fakes.calls:
         if "outcomes" in c["detail"]:
             assert c["detail"].pop("outcomes") == sorted(V9.states[c["state"]].next)
+    # A level 9 merge stay names the head a review approved exactly (R9; the merge gate of
+    # sy-refusal-after-findings-waive): it is that stay's head, and set aside too. Version 8
+    # has no merge gate, so its calls never carry it.
+    for c in fakes.calls:
+        if "approved_head" in c["detail"]:
+            assert c["state"] == "merging", c
+            assert c["detail"].pop("approved_head") == c["detail"]["head"]
     calls = [
         (c["state"], c["cause"], c.get("action"), c["detail"], c.get("history"))
         for c in fakes.calls
@@ -140,6 +147,9 @@ def test_a_trace_runs_the_same_on_version_8_and_on_level_9(trace: str) -> None:
     for table in (V8, V9):
         fakes = TRACES[trace]()
         end = stopped_or_merged(fakes, table)
+        if table is V8:  # no merge gate on version 8: nothing it pins names an approved head
+            assert all("approved_head" not in c["detail"] for c in fakes.calls)
+            assert all("approved_head" not in (e.get("detail") or {}) for e in fakes.events)
         runs.append((end, *_seen(fakes)))
     assert runs[0] == runs[1]
 

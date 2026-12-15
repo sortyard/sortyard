@@ -341,7 +341,8 @@ def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
     """CASE 4 on a pin adopted with this change, with a policy rule for a refusal: the
     reviewing state declares `refused = "decision"`, so the refusal is given as `refused` and
     routed as declared, and the policy's answer is the decision's. The shipped merging state
-    sends the head no review approved back to a review (`unreviewed`), which approves."""
+    sends the head no review approved to a review (`unreviewed`), which approves; the merge gate
+    does so before any merge stay is entered for it (sy-refusal-after-findings-waive)."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
     assert 'refused = "decision" }' in text and 'unreviewed = "reviewing" }' in text
 
@@ -351,9 +352,9 @@ def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
         assert refused["to"] == "decision" and refused.get("cause") != "owner-failed", refused
         (answered,) = [m for m in _moves(w) if m.get("from") == "decision"]
         assert answered["to"] == "checking-after-fix" and "waive" in json.dumps(answered), _moves(w)
-        # The merge adapter takes the green head no review approved back to a review first.
+        # The merge gate takes the green head no review approved to a review first (R9).
         at = path.index("checking-after-fix")
-        assert path[at:] == ["checking-after-fix", "merging", "reviewing", "merging", "merged"]
+        assert path[at:] == ["checking-after-fix", "reviewing", "merging", "merged"]
         _no_finding_recorded(w)
 
     asyncio.run(_run(tmp_path, 1, check, adopted=text, policy=WAIVE_REFUSALS))
