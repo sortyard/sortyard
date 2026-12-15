@@ -85,6 +85,34 @@ def test_case_1_a_failure_route_to_a_legacy_merge_is_rejected_at_check() -> None
         assert word in error, (word, error)
 
 
+@pytest.mark.parametrize("token", states.RESOLVED)
+def test_case_1_the_witness_never_follows_a_resolved_decision_target(token: str) -> None:
+    """CASE 1, its witness: a decision answer the workflow resolves (`@origin`, `@asked`,
+    `@fix`) is never followed as a transition, even where a declared state bears its name. Here
+    the initial state is named after it and leads to the legacy merge in one step, so following
+    decision's answer to it would report a route the item never takes; the witness is the
+    named one through waive and checking-after-fix."""
+    text = _legacy_route_table().replace(
+        'then = "checking-after-fix", action = "review-failed"',
+        'then = "decision", action = "review-failed"',
+    )
+    text = text.replace('next = { closed = "planning" }', 'next = { closed = "admitted" }')
+    planning = '[states.planning]\ninitial = true\nowner = "dependency-planner"\nslot = "release"\n'
+    assert text.count(planning) == 1
+    text = text.replace(
+        planning, f'[states."{token}"]\ninitial = true\nowner = "dependency-planner"\n'
+    )
+    text = text.replace('prerequisite = "admitted"', 'prerequisite = "legacy-merge"')
+    assert "planning" not in [line.strip('"') for line in text.split('"')]
+    assert states.load(text).initial == token
+    errors, record = definitions.check(definitions.STATE_TABLE, text)
+    assert record is None
+    assert len(errors) == 1, errors
+    assert errors[0].endswith(
+        "reviewing -default.then-> decision -waive-> checking-after-fix -green-> legacy-merge"
+    ), errors[0]
+
+
 @requires_postgres
 def test_case_1_a_failure_route_to_a_legacy_merge_is_rejected_at_adoption(api: Api) -> None:
     """CASE 1 at adoption: 422 with exactly the check's errors, and nothing adopted."""

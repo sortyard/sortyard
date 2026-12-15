@@ -38,7 +38,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
-from typing import Any
+from typing import Any, TypeGuard
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -510,7 +510,7 @@ def _edges(state: Mapping[str, Any]) -> list[tuple[str, object]]:
 def _failure_route(body: Mapping[str, Any], review: str, goal: str) -> list[str] | None:
     """The first route, breadth first, from review state `review`'s declared failure route
     (default.to or default.then) to state `goal`: [review, label, state, label, ..., goal], or
-    None when its failure route never reaches it. Only named states are followed."""
+    None when its failure route never reaches it. Only named states are followed (`_named`)."""
     state = body.get(review)
     default = state.get("default") if isinstance(state, Mapping) else None
     if not isinstance(default, Mapping):
@@ -519,7 +519,7 @@ def _failure_route(body: Mapping[str, Any], review: str, goal: str) -> list[str]
     seen: set[str] = set()
     for key in ("to", "then"):
         target = default.get(key)
-        if isinstance(target, str) and target in body and target not in seen:
+        if _named(target, body) and target not in seen:
             seen.add(target)
             queue.append([review, f"default.{key}", target])
     while queue:
@@ -531,10 +531,17 @@ def _failure_route(body: Mapping[str, Any], review: str, goal: str) -> list[str]
         if not isinstance(here, Mapping):
             continue
         for label, target in _edges(here):
-            if isinstance(target, str) and target in body and target not in seen:
+            if _named(target, body) and target not in seen:
                 seen.add(target)
                 queue.append([*route, label, target])
     return None
+
+
+def _named(target: object, body: Mapping[str, Any]) -> TypeGuard[str]:
+    """Whether a transition target is a declared state the item goes to as written: never a
+    target the workflow resolves (`@origin`, `@asked`, `@fix`), even where a state bears its
+    name, since the item goes where the workflow resolves it, not to that state."""
+    return isinstance(target, str) and target not in states.RESOLVED and target in body
 
 
 def _route_text(route: list[str]) -> str:

@@ -372,8 +372,9 @@ def _legacy_refusing(text: str) -> str:
 def test_a_legacy_merge_table_may_not_declare_refused_at_check() -> None:
     """CASE 6 at check (R9): a table that declares `refused` on a review stay is refused unless
     every merging state binds the merge to the reviewed head (`unreviewed`, rules level 9 on),
-    whatever its decision answers; the same table without `refused` is accepted, and its
-    refusals end as a failed review did."""
+    whatever its decision answers. At rules level 9 the same table without `refused` is still
+    refused, for its merging state's next not taking `unreviewed`
+    (sy-review-failure-route-legacy-merge); the historical level-8 fixture passes as before."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
     legacy = _legacy_refusing(text)
     errors, record = definitions.check(definitions.STATE_TABLE, legacy)
