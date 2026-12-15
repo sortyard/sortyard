@@ -47,7 +47,7 @@ def refused_on(head: str) -> dict[str, Any]:
     return {"outcome": "refused", "detail": {"head": head, "reason": WHY}}
 
 
-def _history(after_waive: list[dict[str, Any]], reviews: list[dict[str, Any]]) -> Fakes:
+def _history(after_waive: list[Any], reviews: list[Any]) -> Fakes:
     """Findings on H, a fix that leaves H as it was, the checks again, a review of H refused,
     and the automatic waive: then `after_waive` from the checks after it."""
     return Fakes(
