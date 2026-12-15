@@ -1709,7 +1709,9 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
-        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
+        body = str(brief.get("text") or "") + changes
+        tail = _deadline_said(deadline, brief.get("mode"))  # always the brief's last line (R6)
+        text = body + tail
         env = _agent_env(brief, work, deadline)
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
@@ -1744,10 +1746,16 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 # Job, on the credential already sealed for it: the command runs again, told so.
                 print(f"the agent named a file in its own clone as missing: {own}", file=sys.stderr)
                 _kill_descendants()
+                # The first run exited 0, so the estate agent's credential guard ran on what it
+                # committed: that head is kept, and pushed whatever the second run ends on (R5).
+                first = (status, answer, _clone_head(work / CLONE_DIR))
                 left = None if limit is None else max(0.0, limit - (time.monotonic() - began))
                 said = OWN_NEED_ANSWER.format(path=own)
-                again = text + said + _named_in_spec(brief, own, work / CLONE_DIR)
-                status, answer = _run(argv, again, work / CLONE_DIR, env, left, grace)
+                again = body + said + _named_in_spec(brief, own, work / CLONE_DIR) + tail
+                try:
+                    status, answer = _run(argv, again, work / CLONE_DIR, env, left, grace)
+                finally:
+                    status, answer = _kept(first, status, answer, work / CLONE_DIR)
         finally:
             if not ran:
                 # The program was not executed: either it was sealed just before `exec` and that
@@ -1792,16 +1800,53 @@ OWN_NEED_ANSWER = (
 )
 
 
+def _clone_head(clone: pathlib.Path) -> str | None:
+    """The commit the clone's HEAD is at, read from git with no hook or configuration of the
+    agent's run (`git rev-parse` runs none); None when it has none."""
+    try:
+        return git("rev-parse", "--verify", "HEAD^{commit}", cwd=clone)
+    except (OSError, WorkerError):
+        return None
+
+
+def _kept(
+    first: tuple[str, str, str | None], status: str, answer: str, clone: pathlib.Path
+) -> tuple[str, str]:
+    """What is sealed after the second run of a build told its own file is its to write. A run
+    whose commits are pushed (it exited 0, or 124 at its limit: the estate agent's credential
+    guard ran on them) stands. Any other end (out of capacity, stopped by force, refused, failed,
+    not run) would push nothing, so the first run's checked head and its exit stand instead
+    (R5): the clone is put back at that head, and what the second run committed on top, which no
+    guard checked, is recorded lost."""
+    if status in ("0", LIMIT_STATUS):
+        return status, answer
+    was, answer_was, head = first
+    print(
+        f"the second run ended {status[:40]}; the first run's checked head {head} is kept and "
+        "what the second run committed after it is lost: the credential guard did not run on it",
+        file=sys.stderr,
+    )
+    if head is not None:
+        # Detached at the head, written without a hook: only the commit HEAD names is fetched.
+        git("-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "HEAD", head, cwd=clone)
+    return was, answer_was
+
+
 def _in_clone(need: str, clone: pathlib.Path) -> str | None:
-    """The path a `data:` need names when it is inside the clone (relative paths are read from
-    the clone, where the agent runs), else None. Nothing on disk is read: the file is absent."""
+    """The path a `data:` need names when where it resolves is inside the clone (relative paths
+    are read from the clone, where the agent runs), else None. Symbolic links are followed as
+    far as the path exists (the file itself is absent), so a link in the clone to a system
+    directory is outside it, and a path that reaches the clone through a link is inside it."""
     if not need.startswith("data:"):
         return None
     path = need[len("data:") :].strip()
-    if not path:
+    if not path or "\0" in path:
         return None
-    root = os.path.normpath(os.path.abspath(clone))
-    full = os.path.normpath(os.path.join(root, path))
+    root = os.path.realpath(clone)
+    try:
+        full = os.path.realpath(os.path.join(root, path))
+    except (OSError, ValueError):
+        return None
     if full == root or os.path.commonpath([root, full]) != root:
         return None
     return path
@@ -1816,8 +1861,8 @@ def _named_in_spec(brief: Mapping[str, Any], path: str, clone: pathlib.Path) -> 
         for entry in (acceptance if isinstance(acceptance, list) else [])
         if isinstance(entry, Mapping) and isinstance(entry.get("test"), str) and entry["test"]
     }
-    root = os.path.normpath(os.path.abspath(clone))
-    if os.path.relpath(os.path.normpath(os.path.join(root, path)), root) in named:
+    root = os.path.realpath(clone)
+    if os.path.relpath(os.path.realpath(os.path.join(root, path)), root) in named:
         return f"It is {path}, the acceptance test the spec names: write it.\n"
     return ""
 
