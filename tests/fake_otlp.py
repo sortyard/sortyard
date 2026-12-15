@@ -1,7 +1,8 @@
 """A fake OTLP/HTTP trace collector (SigNoz's ingest), held to the vendored OTLP definitions.
 
-`FakeCollector` serves, over real HTTP in this process, the one operation a trace exporter
-uses: `POST /v1/traces` with an `ExportTraceServiceRequest` in OTLP's JSON encoding. Nothing in
+`FakeCollector` serves, over real HTTP in this process, the operations the kernel's exporters
+use: `POST /v1/traces` with an `ExportTraceServiceRequest`, and `POST /v1/metrics` with an
+`ExportMetricsServiceRequest`, in OTLP's JSON encoding. Nothing in
 it is written by hand from memory: the message shapes are read from the opentelemetry-proto
 `.proto` files vendored in `tests/contracts/otlp/` (see the README there), and a request body is
 checked against them with OTLP's JSON rules (OTLP specification, "JSON Protobuf Encoding"):
@@ -15,7 +16,8 @@ checked against them with OTLP's JSON rules (OTLP specification, "JSON Protobuf 
 A request that breaks a rule, or comes to another path, method or media type, is refused (400,
 404, 405, 415) and kept in `violations`. One that passes is answered as a collector does, 200
 with an empty `ExportTraceServiceResponse`, and its spans are kept (`spans`, each with its
-resource's and its scope's attributes) as are the raw bodies (`bodies`), so a test can look for
+resource's and its scope's attributes), and its metric points (`points`, each with its
+metric's name, type and resource), as are the raw bodies (`bodies`), so a test can look for
 text that must never be sent. `refuse` makes it answer 503 for a while, as a collector that is
 down does.
 """
@@ -37,6 +39,9 @@ from typing import Any
 PROTO_ROOT = pathlib.Path(__file__).parent / "contracts" / "otlp"
 REQUEST = "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest"
 PATH = "/v1/traces"
+METRICS_REQUEST = "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest"
+METRICS_PATH = "/v1/metrics"
+REQUESTS = {PATH: REQUEST, METRICS_PATH: METRICS_REQUEST}  # the services it serves, by path
 _TOKEN = re.compile(r"\s*(?:([A-Za-z_][\w.]*)|(0x[0-9A-Fa-f]+|-?\d+)|(\"[^\"]*\")|(\S))")
 _INT32 = {"int32", "uint32", "sint32", "fixed32", "sfixed32"}
 _INT64 = {"int64", "uint64", "sint64", "fixed64", "sfixed64"}
@@ -142,7 +147,7 @@ class Protos:
                 oneof, at = tokens[at + 1], at + 3
             else:
                 repeated = word == "repeated"
-                at += repeated
+                at += repeated or word == "optional"  # proto3 `optional`: presence only
                 kind, field_name = tokens[at], tokens[at + 1]
                 each = Field(field_name, kind, repeated, oneof)
                 message.fields[each.json_name] = each
@@ -264,6 +269,32 @@ class Span:
         return decoded(self.raw.get("attributes", []))
 
 
+@dataclass
+class Point:
+    """A metric data point the collector took, with its metric, its type and its resource."""
+
+    metric: dict[str, Any]
+    kind: str  # sum | histogram | gauge
+    data: dict[str, Any]  # the Sum, Histogram or Gauge it is a point of
+    raw: dict[str, Any]
+    resource: dict[str, Any]
+
+    @property
+    def name(self) -> str:
+        return str(self.metric["name"])
+
+    @property
+    def attributes(self) -> dict[str, Any]:
+        return decoded(self.raw.get("attributes", []))
+
+    @property
+    def value(self) -> float:
+        """A sum's value, or a histogram's sum."""
+        if self.kind == "histogram":
+            return float(self.raw["sum"])
+        return float(self.raw["asInt"] if "asInt" in self.raw else self.raw["asDouble"])
+
+
 def decoded(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     """OTLP KeyValues as a dict of plain values (int64 strings as ints)."""
     out: dict[str, Any] = {}
@@ -278,6 +309,8 @@ class FakeCollector:
         self.spans: list[Span] = []
         self.bodies: list[bytes] = []
         self.violations: list[str] = []
+        self.points: list[Point] = []
+        self.paths: list[str] = []  # the path of each request taken
         self.refusing = False
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -306,7 +339,8 @@ class FakeCollector:
                 data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 with collector._lock:
                     collector.bodies.append(data)
-                if self.path.split("?", 1)[0] != PATH:
+                expected = REQUESTS.get(self.path.split("?", 1)[0])
+                if expected is None:
                     collector._refuse(f"POST to {self.path}")
                     return self._answer(404, {"code": 5, "message": "not found"})
                 media = (self.headers.get("Content-Type") or "").split(";")[0].strip()
@@ -320,11 +354,12 @@ class FakeCollector:
                 except ValueError:
                     collector._refuse("a body that is not JSON")
                     return self._answer(400, {"code": 3, "message": "not JSON"})
-                broken = PROTOS.check(request)
+                broken = PROTOS.check(request, expected)
                 if broken:
                     collector._refuse(*broken)
                     return self._answer(400, {"code": 3, "message": "invalid request"})
                 collector._keep(request)
+                collector.paths.append(self.path)
                 return self._answer(200, {})
 
         return Handler
@@ -340,6 +375,17 @@ class FakeCollector:
                 for scope in resource.get("scopeSpans", []):
                     named = scope.get("scope", {})
                     self.spans += [Span(s, held, named) for s in scope.get("spans", [])]
+            for resource in request.get("resourceMetrics", []):
+                held = decoded(resource.get("resource", {}).get("attributes", []))
+                for scope in resource.get("scopeMetrics", []):
+                    for metric in scope.get("metrics", []):
+                        for kind in ("sum", "histogram", "gauge"):
+                            data = metric.get(kind)
+                            if data is not None:
+                                self.points += [
+                                    Point(metric, kind, data, p, held)
+                                    for p in data.get("dataPoints", [])
+                                ]
 
     def sent(self) -> str:
         """Every body sent, as text: what a test searches for what must never be sent."""

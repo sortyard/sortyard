@@ -47,7 +47,8 @@ FIRST = ["installation", "workspace"]
 # credential slot's write revision and value pointer, and the values written (migration
 # 0032), and why the feeder is not admitting a backlog entry (migration 0035),
 # and the operator drain (migration 0036), and held eval run requests (migration 0042),
-# and the cancelled check runs the CI adapter re-ran (migration 0043).
+# and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
+# item the kernel's meter has counted (migration 0044).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -85,6 +86,7 @@ INFRASTRUCTURE = {
     "trace_job",
     "trace_sent",
     "trace_part_sent",
+    "metric_part_counted",
     "withdrawn_pull",
     "model_credential",
     "credential_setting",

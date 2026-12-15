@@ -41,8 +41,10 @@ optional credentials.
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
   OTEL_EXPORTER_OTLP_ENDPOINT                 an OTLP/HTTP collector (SigNoz): each item's
                                               trace goes to <it>/v1/traces (sortyard.telemetry;
-                                              chart observability.otlpEndpoint). Unset: none
+                                              chart observability.otlpEndpoint), its metrics
+                                              to <it>/v1/metrics. Unset: none
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT          the traces URL in full, instead
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT         the metrics URL in full, instead
   OTEL_EXPORTER_OTLP_HEADERS                  headers sent with each export (k=v,k=v)
   SORTYARD_OTLP_PROXY                         an HTTP proxy the exports alone go through (chart
                                               observability.otlpProxy)
@@ -224,6 +226,9 @@ class Settings:
     otlp_endpoint: str | None = None
     otlp_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     otlp_proxy: str | None = None
+    # Where the kernel's metrics are sent (OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, or the base
+    # endpoint + /v1/metrics; SY-DEC-036 item 13); none: no metric is built.
+    otlp_metrics_endpoint: str | None = None
     # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
     # never run on a credential the registry holds as personal or as another workspace's.
     credential_workspace: str | None = None
@@ -264,8 +269,10 @@ class Settings:
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
         proxy = telemetry.proxy_of(env)
-        try:
+        try:  # each error names no URL's user information (telemetry._split)
             telemetry.proxy_host(proxy)
+            otlp_endpoint = telemetry.endpoint_of(env)
+            otlp_metrics_endpoint = telemetry.metrics_endpoint_of(env)
         except ValueError as error:
             raise SettingsError(str(error)) from None
         return cls(
@@ -291,9 +298,10 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
-            otlp_endpoint=telemetry.endpoint_of(env),
+            otlp_endpoint=otlp_endpoint,
             otlp_headers=telemetry.headers_of(env),
             otlp_proxy=proxy,
+            otlp_metrics_endpoint=otlp_metrics_endpoint,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
@@ -413,9 +421,14 @@ def finding_filer(settings: Settings) -> FindingFiler:
     return FindingFiler(connect, web_of(settings.github_api_url))
 
 
-def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runtime:
+def assemble(
+    settings: Settings,
+    tracer: telemetry.Tracer | None = None,
+    meter: telemetry.Meter | None = None,
+) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
-    cluster, each item's trace sent through `tracer` when given. Nothing is contacted here."""
+    cluster, each item's trace sent through `tracer` and its metric points through `meter`
+    when given. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
     pool = credential_pool(settings, jobs)
@@ -444,6 +457,7 @@ def assemble(settings: Settings, tracer: telemetry.Tracer | None = None) -> Runt
         policy=settings.decisions,
         ci_outage=github_actions_outage,
         tracer=tracer,
+        meter=meter,
         filed=source_finding(connect),
     )
 
@@ -470,7 +484,17 @@ async def serve(
         if settings.otlp_endpoint
         else None
     )
-    runtime = assemble(settings, tracer)
+    meter = (
+        telemetry.Meter(
+            SERVICE,
+            settings.otlp_metrics_endpoint,
+            headers=settings.otlp_headers,
+            proxy=settings.otlp_proxy,
+        )
+        if settings.otlp_metrics_endpoint
+        else None
+    )
+    runtime = assemble(settings, tracer, meter)
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
@@ -481,7 +505,7 @@ async def serve(
             runtime.observer(engine).run(settings.interval, sleep), name="observer"
         ),
     ]
-    if runtime.exporter is not None:  # each item's trace, once it has ended (I123, traces)
+    if runtime.exporter is not None:  # each item's trace and metrics (I123; SY-DEC-036 13)
         tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
     if runtime.closer is not None:  # a withdrawn item's open pull request, closed with why
         tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
@@ -520,9 +544,11 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
-        if runtime.exporter is not None and tracer is not None:  # sent before it stops
+        if runtime.exporter is not None:  # sent before it stops
             await asyncio.to_thread(runtime.exporter.run_pass)
-            await asyncio.to_thread(tracer.close)
+            for sender in (tracer, meter):
+                if sender is not None:
+                    await asyncio.to_thread(sender.close)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:

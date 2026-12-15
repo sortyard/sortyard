@@ -14,7 +14,7 @@ Each names the commit it was checked against. Words are as in [Concepts](../conc
 | 1 | [Job runner](01-job-runner.md) | One job to completion in isolation: start, stop, collect, delete | **Built** |
 | 2 | [Orchestration](02-orchestration.md) | Scheduling across items and lanes, dependencies, slots, retries, limits | **Partial**: no drain, no budget gate; installs outside |
 | 3 | [Runtime harness](03-runtime-harness.md) | The agent in the job: brief, command, deadline, attested answer | **Partial**: one image, briefs in kernel code, no adapter contract |
-| 4 | [Synthetics](04-synthetics.md) | Traces, logs, stats, red-main, canaries, reports | **Partial**: traces and logs; no metrics; report not running |
+| 4 | [Synthetics](04-synthetics.md) | Traces, logs, stats, red-main, canaries, reports | **Partial**: traces, logs and first metrics; report not running |
 | 5 | [Workflow system](05-workflow-system.md) | Declarative state tables and decision policies, pinned per item | **Partial**: one workflow ("change") |
 | 6 | [Layered persistence](06-layered-persistence.md) | Each job's file view from ordered layers | **Not built**: checkout plus brief |
 | 7 | [Memory systems](07-memory-systems.md) | Lessons across jobs, promoted by review | **Not built** |
