@@ -18,6 +18,11 @@
   "getDefinitionVersion": [
    "project_id"
   ],
+  "getDefinitionVersionOutcomes": [
+   "eval_id",
+   "eval_version",
+   "project_id"
+  ],
   "getDeploymentConfig": [],
   "getDrain": [],
   "getEffectiveDefinition": [
