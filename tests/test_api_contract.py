@@ -504,6 +504,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getProjectHandActions", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
+    ("listItemRequests", "viewer", 200),
     ("listItemRuns", "grooming-agent", 200),
     ("listRuns", "filer", 200),
     ("getItemFindings", "viewer", 200),
@@ -1087,3 +1088,14 @@ def test_lists_paginate(api: Api) -> None:
     filtered = api.ws("GET", "/tasks?project_id=proj-b", "viewer").body["items"]
     assert {t["project_id"] for t in filtered} == {"proj-b"}
     assert api.ws("GET", "/tasks?limit=0", "viewer").status == 400
+
+
+def test_list_item_requests_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 7 (sy-asks-inbox): listItemRequests reads the path requestItemChange posts to, for
+    admin, operator and viewer, in the spec and in the permission table alike."""
+    (method, path, op) = SPEC_OPS["listItemRequests"]
+    assert method == "GET" and path.endswith("/items/{item_id}/requests")
+    assert set(op["x-sortyard-roles"]) == {"admin", "operator", "viewer"}
+    table = permissions.OPERATIONS["listItemRequests"]
+    assert table.method == "GET"
+    assert set(table.roles) == {"admin", "operator", "viewer"}
