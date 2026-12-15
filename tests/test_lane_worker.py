@@ -2937,7 +2937,7 @@ FIVE = [
 ]
 
 
-def _fix_once(tmp_path: pathlib.Path, name: str, said: str) -> tuple[dict[str, Any], str]:
+def _fix_once(tmp_path: pathlib.Path, name: str, said: str) -> tuple[Mapping[str, Any], str]:
     """One fix round through the lane and the real worker, with a fake fixer that commits a
     fix and prints `said` as its final message; one invocation. The stay's outcome and the
     head the worker pushed."""
