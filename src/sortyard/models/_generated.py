@@ -1714,10 +1714,12 @@ class Workflow(Model):
     src/sortyard/kernel/item_states.toml) or the decision policy its decision step consults
     (`decision-policy`, the format of decision_policy.toml), or the dependencies a lane's work
     runs with (`dependency-set`: the lane capability file's defaults, repositories, secrets,
-    services and check-limit; plan item G1, migration 0023), or the environment its jobs run in
+    services and check-limit; plan item G1, migration 0023), or the known-flake signatures
+    (`flake-signatures`: [[signature]] entries of a test id, a pattern over a check's output and
+    its evidence; migration 0039, never pinned at admission), or the environment its jobs run in
     (`environment`: toolchain, services, network and sandbox-profile, never a credential and
     never a profile weaker than the agent container's floor; docs/decisions/environments-per-job-
-    class.md, migration 0039), in the scope of a workspace or, with project_id, of one project.
+    class.md, migration 0040), in the scope of a workspace or, with project_id, of one project.
     `text` is the TOML as adopted; `record` is the checked record the item workflow runs on.
     Versions are numbered per scope and kind from 1 and are never changed. A project resolves to
     its latest version, else its workspace's, else the image's file. An item pins the state table
@@ -1739,7 +1741,7 @@ class Workflow(Model):
     content_hash: str | None = None
     #: Where the version was materialised from (§5.1: git mode or DB-only mode).
     source: Literal["git", "db"] | None = None
-    kind: Literal["state-table", "decision-policy", "dependency-set", "environment"]
+    kind: Literal["state-table", "decision-policy", "dependency-set", "flake-signatures", "environment"]
     #: What the definition is of. The first slice has one: `item`, the delivery item's state table
     #: and its decision policy.
     name: str | None = None
@@ -1749,11 +1751,10 @@ class Workflow(Model):
     #: except on a version that follows the default, whose text is empty.
     text: str
     #: On a version that holds no text: what its scope follows instead (sy-definitions-follow-
-    #: default). `default` (a state table or a decision policy; an environment never follows the
-    #: default, it is adopted by its text): the image's definition, as the running release ships it;
-    #: `spec-stage` (a state table only, SY-DEC-045): the image's table with the spec stage;
-    #: `design-stage` (a state table only, SY-DEC-046): the image's table with the design workflow.
-    #: Such a version's text is empty and its record {}.
+    #: default). `default`: the image's definition, as the running release ships it; `spec-stage` (a
+    #: state table only, SY-DEC-045): the image's table with the spec stage; `design-stage` (a state
+    #: table only, SY-DEC-046): the image's table with the design workflow. Such a version's text is
+    #: empty and its record {}.
     follow: Literal["default", "spec-stage", "design-stage"] | None = None
     #: The checked record: for a state table, sortyard.kernel.states.to_record; for a decision
     #: policy, {version, rules}.

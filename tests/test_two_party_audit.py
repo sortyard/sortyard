@@ -298,34 +298,183 @@ def test_case_4b_an_operator_token_with_no_named_human_still_records_legacy_oper
     assert "break_glass" not in event["facts"]
 
 
-def test_case_5_a_protected_read_writes_a_read_entry_with_both_parties_and_no_content(
+def reads(api: Api, kind: str, oid: str) -> list[dict[str, Any]]:
+    """Every ``read`` AuditLog entry for the object, whoever the actor."""
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = %s"
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = 'read'",
+            [kind, oid],
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def all_reads(api: Api) -> int:
+    """How many ``read`` AuditLog entries the test database holds, of every object and actor."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'read'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def read_once(
+    api: Api,
+    rest: str,
+    token: str,
+    kind: str,
+    oid: str,
+    expected: tuple[Any, Any, Any],
+    identity: str | None = None,
+    break_glass: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """GET ``rest`` and the one read entry for the object it added (counting every actor, and
+    every read entry in the database). The entry is exactly the audit metadata: its id and
+    time, the workspace, the two parties ``expected``, the channel, the action, the object,
+    null ``before`` and ``after`` and, for a break-glass caller, the flag; no other field (a
+    ``reason``, say) where any of the resource's content could be carried."""
+    before, total = reads(api, kind, oid), all_reads(api)
+    status, body = call(api, "GET", rest, token, None, identity)
+    assert status == 200, (rest, body)
+    after = reads(api, kind, oid)
+    kept = {e["id"] for e in before}
+    added = [e for e in after if e["id"] not in kept]
+    assert len(after) == len(before) + 1 and len(added) == 1, (rest, added)
+    assert all_reads(api) == total + 1, rest
+    entry = added[0]
+    actor, on_behalf_of, acting_identity_id = expected
+    metadata: dict[str, Any] = {
+        "id": entry["id"],
+        "workspace_id": WS,
+        "ts": entry["ts"],
+        "actor": actor,
+        "on_behalf_of": on_behalf_of,
+        "acting_identity_id": acting_identity_id,
+        "channel": "api",
+        "action": "read",
+        "object": {"kind": kind, "id": oid},
+        "before": None,
+        "after": None,
+    }
+    if break_glass:
+        metadata["break_glass"] = True
+    assert entry == metadata, (rest, entry)
+    assert isinstance(entry["id"], str) and entry["id"].startswith("audit")
+    assert isinstance(entry["ts"], str) and dt.datetime.fromisoformat(entry["ts"])
+    return body, entry
+
+
+def owner_parties(pid: str) -> tuple[Any, Any, Any]:
+    return ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
+
+
+def test_read_case_1_get_item_adds_one_read_entry_with_both_parties_and_no_content(
     api: Api, person: tuple[str, str]
 ) -> None:
     pid, token = person
-    status, item = call(api, "GET", f"/items/{ITEM}", token)
-    assert status == 200, item
-    entry, _ = trail(api, "item", ITEM, "read", pid)
-    assert parties(entry) == (
-        {"kind": "operator", "id": pid},
-        {"kind": "principal", "id": pid},
-        None,
-    )
-    assert entry["object"] == {"kind": "item", "id": ITEM}
-    assert entry["before"] is None and entry["after"] is None
-    assert "An item" not in json.dumps(entry)  # the item's title: no content of the resource
+    item, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, owner_parties(pid))
+    assert parties(entry) == owner_parties(pid)
+    assert item["title"] and item["title"] not in json.dumps(entry)
 
-    # The admin token is a break-glass operator token (--on-behalf-of "test-operator"): its
-    # protected read is on behalf of that named human and carries the break_glass flag.
-    status, listed = call(api, "GET", "/credentials", api.tokens["admin"])
-    assert status == 200, listed
-    entry, _ = trail(api, "credentials", WS, "read")
-    assert parties(entry) == (
+
+def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    line = "worker printed: the-secret-log-line-7f3a"
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+            " VALUES (%s, %s, 1) ON CONFLICT DO NOTHING",
+            [WS, ITEM],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.job_log_line"
+            " (workspace_id, item_id, dispatch, seq, container, at, text)"
+            " VALUES (%s, %s, 1, 1, 'agent', now(), %s) ON CONFLICT DO NOTHING",
+            [WS, ITEM, line],
+        )
+    log, entry = read_once(
+        api, f"/items/{ITEM}/log?dispatch=1", token, "item_log", ITEM, owner_parties(pid)
+    )
+    assert [served["text"] for served in log["lines"]] == [line]  # the read served the line
+    assert parties(entry) == owner_parties(pid)
+    assert "the-secret-log-line" not in json.dumps(entry)
+
+
+def test_read_case_3_get_view_adds_one_read_entry_holding_none_of_the_definition(
+    api: Api, person: tuple[str, str]
+) -> None:
+    from sortyard.console import views
+
+    pid, token = person
+    view_id, definition = next(iter(sorted(views.builtin_views().items())))
+    with api.db() as conn:
+        stored = conn.execute(
+            "SELECT count(*) FROM sortyard.console_view WHERE workspace_id = %s AND id = %s",
+            [WS, view_id],
+        ).fetchone()
+    assert stored is not None and stored[0] == 0  # the built-in is what is served
+    view, entry = read_once(api, f"/views/{view_id}", token, "view", view_id, owner_parties(pid))
+    assert view == definition
+    assert parties(entry) == owner_parties(pid)
+    text = json.dumps(entry)
+    assert view["title"] not in text
+    assert json.dumps(view["spec"]) not in text and "spec" not in entry
+
+
+def test_read_case_4_list_credentials_by_break_glass_admin_names_the_human_and_the_flag(
+    api: Api,
+) -> None:
+    expected = (
         {"kind": "operator", "id": "op-admin"},
         {"kind": "human", "id": "test-operator"},
         None,
     )
+    _, entry = read_once(
+        api, "/credentials", api.tokens["admin"], "credentials", WS, expected, break_glass=True
+    )
+    assert parties(entry) == expected
     assert entry.get("break_glass") is True
-    assert entry["before"] is None and entry["after"] is None
+
+
+def test_read_case_5_a_read_through_an_acting_identity_names_the_identity_and_its_principal(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    with api.db() as conn:
+        owner = p.member(conn, WS, pid)
+        assert owner is not None
+        reader = p.create_identity(conn, owner, "agent", "olivia-view-only", {p.VIEW})
+    expected = (
+        {"kind": "identity", "id": reader.id},
+        {"kind": "principal", "id": pid},
+        reader.id,
+    )
+    _, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, expected, reader.id)
+    assert parties(entry) == expected
+
+
+def test_read_case_6_a_refused_read_adds_no_read_entry(api: Api, person: tuple[str, str]) -> None:
+    pid, token = person
+    with api.db() as conn:
+        owner = p.member(conn, WS, pid)
+        assert owner is not None
+        starter = p.create_identity(conn, owner, "agent", "olivia-start-only", {p.START_STAGE})
+    from sortyard.console import views
+
+    view_id = min(views.builtin_views())
+    for rest in (
+        f"/items/{ITEM}",
+        f"/items/{ITEM}/log",
+        f"/views/{view_id}",
+        "/credentials",
+    ):
+        before = all_reads(api)  # every read entry in the test database, of any object or actor
+        status, answer = call(api, "GET", rest, token, None, starter.id)
+        assert status == 403, (rest, answer)
+        assert all_reads(api) == before, rest
 
 
 def read_events(api: Api, oid: str, workspace: str = WS) -> list[dict[str, Any]]:
