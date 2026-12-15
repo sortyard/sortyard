@@ -105,7 +105,12 @@ def test_an_items_trace_goes_through_the_proxy_the_kernel_is_given(
                     await service.kill()
                 assert otlp.violations == []
                 assert [s for s in otlp.spans if s.parent is None], otlp.spans
-                assert seen and set(seen) == {f"POST http://{NAME}:{port}/v1/traces"}, seen
+                # The kernel's metrics (SY-DEC-036 item 13) go the same way, to /v1/metrics.
+                assert otlp.points, "no metric point went through the proxy"
+                assert set(seen) == {
+                    f"POST http://{NAME}:{port}/v1/traces",
+                    f"POST http://{NAME}:{port}/v1/metrics",
+                }, seen
 
     asyncio.run(scenario())
 
