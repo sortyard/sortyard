@@ -724,6 +724,9 @@ class Event(Model):
 class EventObject(Model):
     #: Domain object kind, e.g. task, chain, stage_run, decision.
     kind: str
+    #: The object's id: a common id, or on a stream of its own (e.g. protected_read) `<resource
+    #: kind>:<resource id>`, a kind of at most 31 characters before the colon and a common id after
+    #: it, so the pattern is the common id's with 32 more characters.
     id: str
 
 
