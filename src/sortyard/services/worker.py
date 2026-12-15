@@ -1770,6 +1770,27 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "agent-ended", "status": status}
 
 
+def _in_clone(need: str, clone: pathlib.Path) -> str | None:
+    """The path, relative to the clone, a `data:` need names when where it resolves is inside
+    the clone (relative paths are read from the clone, where the agent runs), else None.
+    Symbolic links are followed as far as the path exists (the file itself is absent), so a
+    link in the clone to a system directory is outside it, and a path that reaches the clone
+    through a link is inside it."""
+    if not need.startswith("data:"):
+        return None
+    path = need[len("data:") :].strip()
+    if not path or "\0" in path:
+        return None
+    root = os.path.realpath(clone)
+    try:
+        full = os.path.realpath(os.path.join(root, path))
+    except (OSError, ValueError):
+        return None
+    if full == root or os.path.commonpath([root, full]) != root:
+        return None
+    return os.path.relpath(full, root)
+
+
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
 ) -> tuple[str, str, dict[str, int]]:
@@ -2037,6 +2058,22 @@ def _report(
     if brief.get("missing") and mode in ("build", "fix") and status == "0":
         found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
         if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
+            if (own := _in_clone(found["need"], work / CLONE_DIR)) is not None:
+                # A file in its own clone is never waited on (sy-build-own-clone-not-dependency):
+                # it is the build's to write (above all an acceptance test the spec names). An
+                # ordinary failed build, so the rebuild path applies, and told what to write.
+                # Exit 0 vouches the estate agent's credential guard ran on the checkout's HEAD:
+                # what it committed is pushed, as a build stopped at its limit's is, and the
+                # next build starts from it (R5).
+                said = f"need is inside the clone: write {own[:200]}"
+                clone = (work / CLONE_DIR).as_uri()
+                git("fetch", "--quiet", "--no-tags", clone, "HEAD", cwd=origin)
+                head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
+                if int(git("rev-list", "--count", f"{before}..{head}", cwd=origin)) == 0:
+                    raise WorkerError(said)
+                ref = f"refs/heads/{branch}"
+                _push_head(url, origin, branch, ref, seen, head)
+                raise Pushed(f"{said}; its work was pushed to {branch} at {head}", head)
             output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
             return {
                 "outcome": "missing-dependency",

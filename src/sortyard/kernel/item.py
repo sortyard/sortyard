@@ -1203,6 +1203,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             cause = "limit" if route == "retry" else "owner-failed"
             if route != "retry":  # the table's failure destination: no retry is spent on it
                 retries_used[state.name] = FAILED_ROUTE
+                if state.name in rules.history_to:  # a round that failed, and why: the next
+                    # build or fix is told (sy-build-own-clone-not-dependency: the path to write)
+                    failed = {
+                        "state": state.name,
+                        "outcome": "failed",
+                        "reason": ended[: rules.said],
+                    }
+                    history = [*history, failed][-rules.keep :]
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
