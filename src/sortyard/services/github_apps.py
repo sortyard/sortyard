@@ -136,6 +136,9 @@ class Apps(Generic[C]):
     ) -> dict[str, Any] | str:
         return self.of(repository).failed_output(token, repository, sha, names, call)
 
+    def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
+        self.of(repository).rerun_job(token, repository, run_id)
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
 
