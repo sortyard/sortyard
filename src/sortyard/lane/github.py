@@ -933,14 +933,19 @@ class _Adapter:
 
 
 def readable(output: Any) -> bool:
-    """Whether a red head's `output` (a port's `failed_output`) carries every failed check's log
-    as read, so a fix can see what failed: each entry's job was read (it has its `failure`) and
-    says something (failed tests, failed steps or log text). Text alone (not read, no room), no
-    entries, an entry that only says why its read failed, or a read that came back empty, and
-    so one failed check's output read while another's was not, are not."""
+    """Whether a red head's `output` (a port's `failed_output`) shows what failed, so a fix can
+    see it: a failed check whose log was read and names failed tests is enough
+    (sy-ci-readable-failure-not-unavailable: the change is red on them, whatever another failed
+    check's read said); otherwise every failed check's log was read, each entry's job was read
+    (it has its `failure`) and says something (failed steps or log text). Text alone (not read,
+    no room), no entries, an entry that only says why its read failed (GitHub gave no log: 404,
+    410), or a read that came back empty, and so one failed check's output read while another's
+    was not, are not."""
     checks = output.get("checks") if isinstance(output, Mapping) else None
     if not isinstance(checks, list) or not checks:
         return False
+    if any(failed_tests(output).values()):
+        return True
     for entry in checks:
         failure = entry.get("failure") if isinstance(entry, Mapping) else None
         if not isinstance(failure, Mapping):

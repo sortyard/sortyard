@@ -1,0 +1,161 @@
+"""Acceptance (sy-ci-readable-failure-not-unavailable): a readable failure is red, not unavailable.
+
+A failed check whose log GitHub returns and which names failing tests is red for the change: the
+red finding carries those tests (and the run's summary line) in its read output, so the item goes
+to a fix round whose brief has them, never output-unavailable, whatever another failed check's
+read said. Actions' log begins with a byte-order mark, which hides no line from the reader.
+Output-unavailable is kept for logs GitHub does not return (404, 410). A long log keeps its tail,
+and the summary line read from the whole stream is in the finding even when later steps pushed
+it out of that tail. What the log said stays under the detail's `output` (sy-ci-logs-withheld):
+the finding's text names the failed checks only.
+
+Seen on sy-refusal-after-findings-waive (PR #376, run 49505432622): the test job failed with two
+readable pytest failures and the item stopped as output-unavailable, fault pipeline.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE
+from sortyard.lane.github import CHECKS_FAILED, CiAdapter, readable
+from sortyard.lane.worker import FIX, Work, WorkerConfig, brief
+from tests.fake_github import Fault
+from tests.test_item_workflow import stopped_or_merged
+from tests.test_lane_github import LANE, REPO, World, red_world
+from tests.test_red_carries_failure import TABLE, Looks, OnGitHub, ci_on, world
+
+ONE = "tests/test_review_refused.py::test_a_refusal_after_findings_is_waived"
+TWO = "tests/test_review_refused.py::test_waive_keeps_the_findings[merge]"
+TOTAL = "2 failed, 2981 passed, 14 skipped in 312.45s (0:05:12)"
+STAMP = "2026-12-15T09:41:07.1234567Z "
+DOWNLOAD = "actions/download-job-logs-for-workflow-run"
+
+
+def actions_log(*lines: str) -> bytes:
+    """A job log as Actions serves it: a byte-order mark, each line timestamped, pytest's
+    colours."""
+    return ("﻿" + "".join(f"{STAMP}{line}\n" for line in lines)).encode()
+
+
+PYTEST = (
+    "\x1b[36m===================== short test summary info =====================\x1b[0m",
+    f"\x1b[31mFAILED\x1b[0m {ONE} - AssertionError: assert 'refused' == 'waived'",
+    f"\x1b[31mFAILED\x1b[0m {TWO} - KeyError: 'findings'",
+    f"\x1b[31m================= {TOTAL} =================\x1b[0m",
+    "##[error]Process completed with exit code 1.",
+)
+CALL = {"tenant": "acme", "item": "ITEM-1", "state": "checking", "dispatch": 4}
+
+
+def stay(state: str = "checking") -> dict[str, Any]:
+    return {"outcomes": sorted(TABLE.states[state].next)}
+
+
+def look(ci: CiAdapter, cause: str = "outcome") -> Any:
+    return ci.observe({**CALL, "cause": cause, "detail": stay()})
+
+
+def read(red: Any, check: str = "test") -> dict[str, Any]:
+    """What the red finding read from `check`'s log: its failed tests and summary line."""
+    (entry,) = [e for e in red.detail["output"]["checks"] if e.get("check") == check]
+    failure = entry["failure"]
+    return {"tests": [t["test"] for t in failure["failed_tests"]], **failure, "entry": entry}
+
+
+def test_case_1_a_failed_test_job_naming_pytest_failures_is_red_with_them_in_the_finding() -> None:
+    with world() as w:
+        _, head = red_world(
+            w,
+            ["test"],
+            output={"title": "", "summary": ""},
+            log=actions_log(
+                *(f"tests/test_{n}.py ....................  [ {n}%]" for n in range(100)), *PYTEST
+            ),
+        )
+        ci = ci_on(w, Looks())
+        red = look(ci)
+        assert red.outcome == "red", red.detail
+        assert red.detail["finding"] == CHECKS_FAILED + "test"
+        assert read(red)["tests"] == [ONE, TWO] and read(red)["summary_line"] == TOTAL
+        assert red.detail["failed"] == ["test"] and readable(red.detail["output"])
+        # The look at the limit answers the same: red, never output-unavailable.
+        assert look(ci_on(w, Looks()), LIMIT_STATUS).outcome == "red"
+        # Through the item: the checking stay goes to a fix round whose brief has the tests.
+        fakes = OnGitHub(
+            script={"fixing-checks": [{"outcome": "stuck", "detail": {"reason": "stop here"}}]},
+            ci=ci_on(w, Looks()),
+        )
+        assert stopped_or_merged(fakes, TABLE) == "escalated"
+        assert fakes.states()[3:5] == ["checking", "fixing-checks"]
+        assert OUTPUT_UNAVAILABLE not in [e.get("outcome") for e in fakes.events]
+        (fix,) = fakes.calls_for("fixing-checks")
+        assert fix["detail"]["head"] == head and fix["detail"]["failed"] == ["test"]
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        made = brief(FIX, Work(LANE, REPO, {"outcome": "o"}), dict(fix), config)
+        assert ONE in made["text"] and TWO in made["text"] and TOTAL in made["text"]
+
+
+def test_case_1_a_readable_failure_is_red_though_another_failed_checks_log_is_not_given() -> None:
+    with world() as w:
+        _, head = red_world(
+            w, ["test"], output={"title": "T", "summary": "S"}, log=actions_log(*PYTEST)
+        )
+        # A second failed check GitHub gives no log for (not an Actions job, say).
+        w.fake.check(w.repo, head, "lint", "failure", output={"title": "L", "summary": "S"})
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert red.detail["failed"] == ["lint", "test"]
+        assert read(red)["tests"] == [ONE, TWO] and readable(red.detail["output"])
+        (lint,) = [e for e in red.detail["output"]["checks"] if e.get("check") == "lint"]
+        assert "failure" not in lint  # GitHub gave no log for it
+
+
+def unread_twice(w: World, status: int) -> Any:
+    """GitHub answers `status` for the log at both looks: output-unavailable at the second."""
+    w.fake.fail_next(
+        Fault(status, message="Gone"), Fault(status, message="Gone"), operation=DOWNLOAD
+    )
+    ci = ci_on(w, Looks())
+    first = look(ci)
+    assert first.outcome is None and "read again next" in first.detail["waiting"]
+    return look(ci)
+
+
+def test_case_2_a_failed_job_whose_log_github_answers_404_or_410_for_is_output_unavailable() -> (
+    None
+):
+    for status in (404, 410):
+        with world() as w:
+            red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=actions_log(*PYTEST))
+            seen = unread_twice(w, status)
+            assert seen.outcome == OUTPUT_UNAVAILABLE, (status, seen.detail)
+            assert seen.detail["fault"] == "pipeline" and seen.detail["failed"] == ["test"]
+            assert not readable(seen.detail["output"])
+            (entry,) = seen.detail["output"]["checks"]
+            assert "failure" not in entry and entry["log"].startswith("output unavailable: ")
+    # A job GitHub has no log for at all (404 on the job and its log) is the same.
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"})
+        ci = ci_on(w, Looks())
+        assert look(ci).outcome is None
+        assert look(ci).outcome == OUTPUT_UNAVAILABLE
+
+
+def test_case_3_a_long_readable_log_keeps_its_tail_and_the_summary_line_in_the_finding() -> None:
+    cleanup = [f"Post job cleanup: removing container sortyard-ci-{n:05d}" for n in range(30_000)]
+    noise = [
+        f"tests/test_{n % 400}.py ........................................ [ 50%]"
+        for n in range(40_000)
+    ]
+    log = actions_log(*noise, *PYTEST, *cleanup)
+    assert len(log) > 3_000_000
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log)
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, TWO] and read(red)["summary_line"] == TOTAL
+        entry = read(red)["entry"]
+        # The log's tail is kept: its last line, cut before.
+        assert entry["log"].rstrip().endswith(cleanup[-1]) and "cut" in entry["log"]
+        assert TOTAL not in entry["log"]  # the summary was pushed out of the tail kept

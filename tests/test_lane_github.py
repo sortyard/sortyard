@@ -1932,7 +1932,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
         [{"total_count": 101, "check_runs": [one] * 100}, GitHubError(0, "GET", "", "lost")]
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
-    client._log = lambda *a: ("log", [])  # type: ignore[method-assign]
+    client._log = lambda *a: ("log", [], "")  # type: ignore[method-assign]
     client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
