@@ -1,8 +1,9 @@
 """Acceptance (sy-build-own-clone-not-dependency): a build never waits on a file in its own clone.
 
 A build reported missing-dependency on `data:/work/clone/tests/...`, the spec's own acceptance
-test that it was to write, and its item waited 2h+. Now the worker answers such a need once, in
-the same Job, that the file is the build's to write, and the item goes on; a need outside the
+test that it was to write, and its item waited 2h+. Now the worker records such a need as an
+ordinary failed build, "need is inside the clone: write <path>", pushing nothing, and the
+rebuild it gets is told so: the item never waits on it. A need outside the
 clone (a system library) still sends the item to waiting. The build brief says that acceptance
 test files named in the spec are written by the build.
 
@@ -36,12 +37,13 @@ def _runs(root: pathlib.Path) -> list[str]:
 
 
 @requires_postgres
-def test_a_missing_file_in_its_own_clone_is_answered_once_in_the_same_job_and_the_item_goes_on(
+def test_a_missing_file_in_its_own_clone_is_a_failed_build_never_a_wait(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 1 and CASE 3. The builder reports missing-dependency on data:<its clone>/<the spec's
-    acceptance test>. The worker answers it once, in the same Job, that the file is its to
-    write; the builder writes it, the work is pushed, and the item merges without waiting."""
+    """CASE 1 and CASE 3. The builder commits, then reports missing-dependency on data:<its
+    clone>/<the spec's acceptance test>. The worker records an ordinary failed build, "need is
+    inside the clone: write <path>", and pushes nothing: the item takes a failed build's route
+    (the decision, which rebuilds it once, then a person) and never goes to waiting."""
 
     async def scenario() -> None:
         actions = {"build": f"missing-own:{TEST}"}
@@ -49,22 +51,21 @@ def test_a_missing_file_in_its_own_clone_is_answered_once_in_the_same_job_and_th
             assert w.admit("OWN").status == 201
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states().get("OWN") == "merged", "OWN merged")
+                await drive(w, service, lambda: w.states().get("OWN") == "escalated", "OWN up")
             finally:
                 await service.kill()
             path = w.path("OWN")
             assert "waiting" not in path, path
+            # Failed, rebuilt by the table's answer (resume), failed again: a person decides.
+            assert path.count("building") == 2, path
             builds = [b for b in w.ran if b["item"] == "OWN" and b["mode"] == "build"]
-            assert len(builds) == 1, "the answer came in the same Job"
+            assert len(builds) == 2
             # CASE 3: the build brief says the spec's acceptance test files are the build's.
             text = builds[0]["text"]
             assert "Acceptance test files named in the spec are written by the build" in text
-            # CASE 1: answered once, with the file named as its to write.
-            first, second = _runs(tmp_path)
-            assert "is yours to write" not in first
-            assert "is yours to write" in second and TEST in second
-            assert "the acceptance test the spec names" in second
-            assert second.startswith(first.rsplit("\nYour deadline:", 1)[0])
+            # Nothing it committed was pushed.
+            assert remote_head(w.bare, builds[0]["branch"]) is None
+            assert len(_runs(tmp_path)) == 2
 
     asyncio.run(scenario())
 
@@ -128,38 +129,20 @@ def _shown(bare: pathlib.Path, head: str) -> list[str]:
     return git("ls-tree", "-r", "--name-only", head, cwd=bare).splitlines()
 
 
-def test_the_deadline_stays_the_last_line_of_the_answered_brief(tmp_path: pathlib.Path) -> None:
-    """CASE 1 (R6): the brief of the run told the file is its to write still ends on its
-    deadline, as the first run's did."""
+def test_an_own_clone_need_is_a_failed_build_that_pushes_nothing(tmp_path: pathlib.Path) -> None:
+    """CASE 1 (R5): the builder committed and named its own acceptance test as missing. The
+    worker never answers missing-dependency for it: the build fails, saying the file is its to
+    write, and nothing is pushed."""
     bare = make_remote(tmp_path)
     agent = agent_command(tmp_path, f"missing-own:{TEST}", "build")
-    status, text = run_worker(tmp_path / "job", _brief(bare, agent, agent_seconds=600))
-    assert status == 0, text
-    assert json.loads(text)["outcome"] == "built"
-    first, second = _runs(tmp_path)
-    for told in (first, second):
-        assert told.rstrip("\n").splitlines()[-1].startswith("Your deadline: ")
-        assert told.count("Your deadline: ") == 1
-    assert "is yours to write" in second.rsplit("Your deadline: ", 1)[0]
-
-
-def test_a_second_run_out_of_capacity_keeps_the_first_runs_checked_commits(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1 (R5): the first run committed (its guard ran: it exited 0) and named its own file;
-    told to write it, the second run runs out of capacity. The first run's head is pushed; what
-    the second committed after it, which no guard checked, is not."""
-    bare = make_remote(tmp_path)
-    agent = agent_command(tmp_path, f"missing-own-via:capacity:{TEST}", "build")
     status, text = run_worker(tmp_path / "job", _brief(bare, agent))
-    assert status == 0, text
+    assert status == 1, text
     result = json.loads(text)
-    assert result["outcome"] == "built", result
-    head = remote_head(bare, BRANCH)
-    assert head is not None and result["pushed"] == head
-    files = _shown(bare, head)
-    assert "first.txt" in files and "second.txt" not in files
-    assert len(_runs(tmp_path)) == 2
+    assert result["outcome"] == "failed", result
+    assert f"need is inside the clone: write {TEST}" in result["reason"]
+    assert "pushed" not in result
+    assert remote_head(bare, BRANCH) is None
+    assert len(_runs(tmp_path)) == 1
 
 
 @pytest.mark.parametrize(
@@ -171,19 +154,19 @@ def test_where_the_need_resolves_decides_not_its_text(
 ) -> None:
     """CASE 1 and CASE 2: a need under a link in the clone to a directory outside it (a vendor
     link to a system library) is outside, and waits; a need that reaches the clone through a link
-    outside it is the build's own file, and is answered once."""
+    outside it is the build's own file: a failed build that names it. Neither pushes."""
     bare = make_remote(tmp_path)
     name = "libwidget.so.3" if how == "outlink" else TEST
     agent = agent_command(tmp_path, f"missing-own-via:{how}:{name}", "build")
     status, text = run_worker(tmp_path / "job", _brief(bare, agent))
-    assert status == 0, text
     result = json.loads(text)
     if waits:
+        assert status == 0, text
         assert result["outcome"] == "missing-dependency", result
         assert result["need"].endswith("/vendor/libwidget.so.3")
-        assert len(_runs(tmp_path)) == 1
-        assert remote_head(bare, BRANCH) is None
     else:
-        assert result["outcome"] == "built", result
-        assert len(_runs(tmp_path)) == 2
-        assert TEST in _shown(bare, str(remote_head(bare, BRANCH)))
+        assert status == 1, text
+        assert result["outcome"] == "failed", result
+        assert f"need is inside the clone: write {TEST}" in result["reason"]
+    assert len(_runs(tmp_path)) == 1
+    assert remote_head(bare, BRANCH) is None

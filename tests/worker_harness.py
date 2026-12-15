@@ -135,28 +135,15 @@ elif action.startswith("missing-once:"):
         marker.write_text(need)
         print("ran the deploy step; the cluster API refused the connection")
         print(json.dumps({"missing-dependency": {"need": need, "output": "connection refused"}}))
-elif action.startswith("missing-own:"):
-    # missing-own:<file>: a builder that takes a file of its own clone for a missing dependency
-    # until it is told the file is its to write; then it writes and commits it. Each run is
-    # counted (and what it was told kept), so a test sees how often it was answered.
-    name = action.split(":", 1)[1]
-    told = json.loads(seen.read_text())["stdin"]
-    runs = seen.with_name(seen.name + ".runs")
-    runs.write_text((runs.read_text() if runs.exists() else "") + json.dumps(told) + "\n")
-    if "is yours to write" in told:
-        pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
-        commit(name)
-        answer_the_brief()
-    else:
-        need = "data:" + os.path.join(os.getcwd(), name)
-        print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
-elif action.startswith("missing-own-via:"):
-    # missing-own-via:<how>:<file>: as missing-own, where the need is reached another way.
-    # capacity: the first run commits first.txt; told to write the file, the second commits
-    # second.txt and then finds its model account out of capacity. outlink: the need is under a
-    # link in the clone to a directory outside it. inlink: the need names the file through a
-    # link outside the clone to the clone.
-    _, how, name = action.split(":", 2)
+elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
+    # missing-own:<file>: a builder that commits first.txt, then takes a file of its own clone
+    # for a missing dependency. Each run is counted (and what it was told kept).
+    # missing-own-via:<how>:<file>: the need is reached another way.
+    # outlink: under a link in the clone to a directory outside it. inlink: through a link
+    # outside the clone to the clone.
+    how, name = ("", action.split(":", 1)[1])
+    if action.startswith("missing-own-via:"):
+        _, how, name = action.split(":", 2)
     told = json.loads(seen.read_text())["stdin"]
     runs = seen.with_name(seen.name + ".runs")
     runs.write_text((runs.read_text() if runs.exists() else "") + json.dumps(told) + "\n")
@@ -172,18 +159,8 @@ elif action.startswith("missing-own-via:"):
         if not alias.is_symlink():
             alias.symlink_to(os.getcwd())
         need = "data:" + os.path.join(str(alias), name)
-    if "is yours to write" not in told:
-        if how == "capacity":
-            commit("first.txt")
-        print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
-    elif how == "capacity":
-        commit("second.txt")
-        print(json.dumps({"capacity": {"reset": None}}))
-        sys.exit(75)
-    else:
-        pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
-        commit(name)
-        answer_the_brief()
+    commit("first.txt")
+    print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
 elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
     handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
     stash = handoff / "stash"

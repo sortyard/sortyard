@@ -1709,9 +1709,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
-        body = str(brief.get("text") or "") + changes
-        tail = _deadline_said(deadline, brief.get("mode"))  # always the brief's last line (R6)
-        text = body + tail
+        text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
@@ -1739,23 +1737,6 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 seal_before_exec,
                 began_on_credential,
             )
-            own = _own_need(brief, status, answer, work / CLONE_DIR)
-            if own is not None:
-                # A need inside its own clone is no missing dependency: it is the build's to
-                # write (above all an acceptance test the spec names). Answered once, in this
-                # Job, on the credential already sealed for it: the command runs again, told so.
-                print(f"the agent named a file in its own clone as missing: {own}", file=sys.stderr)
-                _kill_descendants()
-                # The first run exited 0, so the estate agent's credential guard ran on what it
-                # committed: that head is kept, and pushed whatever the second run ends on (R5).
-                first = (status, answer, _clone_head(work / CLONE_DIR))
-                left = None if limit is None else max(0.0, limit - (time.monotonic() - began))
-                said = OWN_NEED_ANSWER.format(path=own)
-                again = body + said + _named_in_spec(brief, own, work / CLONE_DIR) + tail
-                try:
-                    status, answer = _run(argv, again, work / CLONE_DIR, env, left, grace)
-                finally:
-                    status, answer = _kept(first, status, answer, work / CLONE_DIR)
         finally:
             if not ran:
                 # The program was not executed: either it was sealed just before `exec` and that
@@ -1789,54 +1770,12 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "agent-ended", "status": status}
 
 
-# What a build or a fix that named a file in its own clone as a missing dependency is told, once,
-# in the same Job (sy-build-own-clone-not-dependency): the file is its to write.
-OWN_NEED_ANSWER = (
-    "\n\nYou ended your answer with a missing-dependency on {path}. That path is inside your own "
-    "clone of the repository, so it is not a missing dependency: it is yours to write. "
-    "Acceptance test files named in the spec are written by the build. Write the file (and "
-    "whatever else the spec asks), make the spec's acceptance tests pass, and commit your work. "
-    "Do not answer missing-dependency for a path inside the clone.\n"
-)
-
-
-def _clone_head(clone: pathlib.Path) -> str | None:
-    """The commit the clone's HEAD is at, read from git with no hook or configuration of the
-    agent's run (`git rev-parse` runs none); None when it has none."""
-    try:
-        return git("rev-parse", "--verify", "HEAD^{commit}", cwd=clone)
-    except (OSError, WorkerError):
-        return None
-
-
-def _kept(
-    first: tuple[str, str, str | None], status: str, answer: str, clone: pathlib.Path
-) -> tuple[str, str]:
-    """What is sealed after the second run of a build told its own file is its to write. A run
-    whose commits are pushed (it exited 0, or 124 at its limit: the estate agent's credential
-    guard ran on them) stands. Any other end (out of capacity, stopped by force, refused, failed,
-    not run) would push nothing, so the first run's checked head and its exit stand instead
-    (R5): the clone is put back at that head, and what the second run committed on top, which no
-    guard checked, is recorded lost."""
-    if status in ("0", LIMIT_STATUS):
-        return status, answer
-    was, answer_was, head = first
-    print(
-        f"the second run ended {status[:40]}; the first run's checked head {head} is kept and "
-        "what the second run committed after it is lost: the credential guard did not run on it",
-        file=sys.stderr,
-    )
-    if head is not None:
-        # Detached at the head, written without a hook: only the commit HEAD names is fetched.
-        git("-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "HEAD", head, cwd=clone)
-    return was, answer_was
-
-
 def _in_clone(need: str, clone: pathlib.Path) -> str | None:
-    """The path a `data:` need names when where it resolves is inside the clone (relative paths
-    are read from the clone, where the agent runs), else None. Symbolic links are followed as
-    far as the path exists (the file itself is absent), so a link in the clone to a system
-    directory is outside it, and a path that reaches the clone through a link is inside it."""
+    """The path, relative to the clone, a `data:` need names when where it resolves is inside
+    the clone (relative paths are read from the clone, where the agent runs), else None.
+    Symbolic links are followed as far as the path exists (the file itself is absent), so a
+    link in the clone to a system directory is outside it, and a path that reaches the clone
+    through a link is inside it."""
     if not need.startswith("data:"):
         return None
     path = need[len("data:") :].strip()
@@ -1849,34 +1788,7 @@ def _in_clone(need: str, clone: pathlib.Path) -> str | None:
         return None
     if full == root or os.path.commonpath([root, full]) != root:
         return None
-    return path
-
-
-def _named_in_spec(brief: Mapping[str, Any], path: str, clone: pathlib.Path) -> str:
-    """The line that says the path is a test the spec's acceptance names, when it is."""
-    spec = brief.get("spec")
-    acceptance = spec.get("acceptance") if isinstance(spec, Mapping) else None
-    named = {
-        os.path.normpath(str(entry["test"]))
-        for entry in (acceptance if isinstance(acceptance, list) else [])
-        if isinstance(entry, Mapping) and isinstance(entry.get("test"), str) and entry["test"]
-    }
-    root = os.path.realpath(clone)
-    if os.path.relpath(os.path.realpath(os.path.join(root, path)), root) in named:
-        return f"It is {path}, the acceptance test the spec names: write it.\n"
-    return ""
-
-
-def _own_need(
-    brief: Mapping[str, Any], status: str, answer: str, clone: pathlib.Path
-) -> str | None:
-    """The path of a build's or a fix's missing-dependency that is inside its own clone, else
-    None: only an answer the push step would read as one (G3)."""
-    if not brief.get("missing") or brief.get("mode") not in ("build", "fix") or status != "0":
-        return None
-    found = _said(answer, "missing-dependency")
-    need = found.get("need") if isinstance(found, Mapping) else None
-    return _in_clone(need, clone) if isinstance(need, str) else None
+    return os.path.relpath(full, root)
 
 
 def _sealed(
@@ -2145,13 +2057,12 @@ def _report(
         raise WorkerError(f"the agent command exited {status[:40]}")
     if brief.get("missing") and mode in ("build", "fix") and status == "0":
         found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
-        if (
-            isinstance(found, Mapping)
-            and isinstance(found.get("need"), str)
-            and found["need"]
-            # A file in its own clone is never waited on: what it did is handled as any answer.
-            and _in_clone(found["need"], work / CLONE_DIR) is None
-        ):
+        if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
+            if (own := _in_clone(found["need"], work / CLONE_DIR)) is not None:
+                # A file in its own clone is never waited on (sy-build-own-clone-not-dependency):
+                # it is the build's to write (above all an acceptance test the spec names). An
+                # ordinary failed build, pushing nothing, so the rebuild path applies.
+                raise WorkerError(f"need is inside the clone: write {own[:200]}")
             output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
             return {
                 "outcome": "missing-dependency",
