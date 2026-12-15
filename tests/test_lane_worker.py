@@ -2925,3 +2925,124 @@ def test_a_credential_path_in_the_project_agent_layer_is_refused() -> None:
         "subPath": "a.json",
         "readOnly": True,
     } in agent["volumeMounts"]
+
+
+# sy-fix-answers-reprompt-v2: a fixer's answers read tolerantly from its final message (R9).
+FIVE = [
+    {"key": "metrics-only-a", "text": "t"},
+    {"key": "metrics-only-b", "text": "t"},
+    {"key": "metrics-only-c", "text": "t", "kind": "security"},
+    {"key": "metrics-only-d", "text": "t"},
+    {"key": "metrics-only-e", "text": "t", "kind": "data-loss"},
+]
+
+
+def _fix_once(tmp_path: pathlib.Path, name: str, said: str) -> tuple[dict[str, Any], str]:
+    """One fix round through the lane and the real worker, with a fake fixer that commits a
+    fix and prints `said` as its final message; one invocation. The stay's outcome and the
+    head the worker pushed."""
+    root = tmp_path / name
+    root.mkdir()
+    bare = make_remote(root)
+    work = root / "author"
+    worker_git("clone", "--quiet", bare.as_uri(), str(work), cwd=root)
+    worker_git("checkout", "--quiet", "-b", branch("ITEM-1"), cwd=work)
+    (work / "feature.txt").write_text("feature\n")
+    worker_git("add", ".", cwd=work)
+    worker_git("commit", "--quiet", "-m", "feature", cwd=work)
+    worker_git("push", "--quiet", "origin", branch("ITEM-1"), cwd=work)
+    agents = {**AGENTS, "fix": agent_command(root, "commit-say:fix.txt:" + said, "fix")}
+    config = WorkerConfig(agents=agents, git_url=f"{root.as_uri()}/{{repository}}.git")
+    takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
+    detail = {"finding": FIVE[0]["key"], "findings": FIVE, "outcomes": takes}
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 7, detail=detail))
+        job = job_name(TENANT, "ITEM-1", 7)
+        brief = json.loads(w.cluster.get("configmap", job)["data"][BRIEF_KEY])
+        status, text = run_worker(root / job, brief, w.cluster.secret_value(job, TOKEN_KEY))
+    assert status == 0, text
+    assert [f["key"] for f in brief["answers"]] == [f["key"] for f in FIVE]
+    got = outcome_of("fixing", text, 0.0, detail)
+    assert got is not None, text
+    pushed = remote_head(bare, branch("ITEM-1"))
+    assert pushed is not None
+    return got, pushed
+
+
+def _entries(keys: list[str]) -> list[str]:
+    return [json.dumps(k) + ":" + json.dumps({"answer": "fixed"}) for k in keys]
+
+
+def test_a_fixers_answers_that_close_early_and_continue_as_objects_are_all_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: the fixer answered all five findings, but its answers object closed after the
+    first (`...}},"metrics-only-b":{...}`) and the rest came as consecutive objects; all five
+    answers are recorded and the item goes on (fixed), not to a person."""
+    keys = [f["key"] for f in FIVE]
+    a, b, c, d, e = _entries(keys)
+    said = '{"answers":{' + a + "}}," + b + "}" + " {" + c + "," + d + "}{" + e + "}}"
+    got, head = _fix_once(tmp_path, "case1", "working on it\n" + said)
+    assert got == {
+        "outcome": "fixed",
+        "detail": {"head": head, "answers": {"codes": "f,f,f,f,f", "reasons": {}}},
+    }
+    # Two objects one after the other, each holding `answers`, read as one map.
+    split = '{"answers":{' + ",".join([a, b, c]) + '}} {"answers":{' + ",".join([d, e]) + "}}"
+    got, head = _fix_once(tmp_path, "case1b", split)
+    assert got == {
+        "outcome": "fixed",
+        "detail": {"head": head, "answers": {"codes": "f,f,f,f,f", "reasons": {}}},
+    }
+
+
+def test_a_finding_the_final_message_does_not_answer_stays_unresolved(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2 (R9): a finding with no answer in the final message stays unresolved and goes to
+    the decision as today; only the final message is read (earlier messages never reach the
+    worker), and a security finding left unanswered holds for a person."""
+    keys = [f["key"] for f in FIVE]
+    a, b, c, d, e = _entries(keys)
+    final = '{"answers":{' + a + "}}," + b + "}" + " {" + d + "}{" + e + "}}"
+    got, head = _fix_once(tmp_path, "case2", "I answered all five earlier.\n" + final)
+    assert got == {
+        "outcome": "unresolved",
+        "detail": {
+            "head": head,
+            "answers": {"codes": "f,f,-,f,f", "reasons": {}},
+            "unresolved": [2],
+        },
+    }
+    # Two different entries for one finding answer neither: it is left unanswered.
+    twice = '{"answers":{' + ",".join([a, b, c, d, e]) + "}}," + json.dumps(keys[1]) + ":"
+    twice += json.dumps({"answer": "disagree", "reason": "r"}) + "}"
+    got, head = _fix_once(tmp_path, "case2b", twice)
+    assert got == {
+        "outcome": "unresolved",
+        "detail": {
+            "head": head,
+            "answers": {"codes": "f,-,f,f,f", "reasons": {}},
+            "unresolved": [1],
+        },
+    }
+
+
+def test_a_well_formed_final_answers_object_is_read_unchanged(tmp_path: pathlib.Path) -> None:
+    """CASE 3: a well-formed answers object (with the stray closing brace already tolerated)
+    yields the same codes and reasons as before."""
+    keys = [f["key"] for f in FIVE]
+    stale = {"answer": "stale", "reason": "already so at this head"}
+    answers = {k: {"answer": "fixed"} for k in keys} | {keys[1]: stale}
+    for name, said in (
+        ("case3", json.dumps({"answers": answers})),
+        ("case3b", json.dumps({"answers": answers}) + "}\nestate-agent: committed"),
+    ):
+        got, head = _fix_once(tmp_path, name, said)
+        assert got == {
+            "outcome": "fixed",
+            "detail": {
+                "head": head,
+                "answers": {"codes": "f,s,f,f,f", "reasons": {"1": stale["reason"]}},
+            },
+        }, name
