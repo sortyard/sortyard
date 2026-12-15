@@ -36,9 +36,9 @@ nothing and the stay stays open. `observe` is the same look for a poller: it ret
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
 dispatch: nothing is remembered between calls (what must be, the merge adapter saves on the
 stay), and the pull request of an item is found each
-time by its branch name: `sortyard/<item id>`, or, when a pull request of an earlier admission
-is on that one, the next of `sortyard/<item id>+2`, `+3`, ... that has none (`PushAdapter`,
-which also opens the pull request of a pushed head: sy-branch-reuse-after-merge).
+time by its branch name, `sortyard/<item id>-a<admission>` (`branch_of`: the admission's
+sequence number, so no admission pushes to a branch an earlier one's pull request is on;
+`PushAdapter` opens the pull request of a pushed head: sy-branch-reuse-after-merge).
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
 `GitHubError` carries only the status, the method, the path and GitHub's own message.
@@ -203,7 +203,6 @@ class Pull:
     head_ref: str | None = None
     head_repository: str | None = None
     base_repository: str | None = None
-    created: str = ""  # when it was opened (GitHub's created_at); empty: not known
 
 
 @dataclass(frozen=True)
@@ -335,7 +334,6 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
         head_ref=raw["head"].get("ref"),
         head_repository=(raw["head"].get("repo") or {}).get("full_name"),
         base_repository=(raw["base"].get("repo") or {}).get("full_name"),
-        created=str(raw.get("created_at") or ""),
     )
 
 
@@ -745,7 +743,7 @@ class Target:
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
     resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
-    #: The item's branch for this admission (`PushAdapter.branch`); None: `branch_of(item)`.
+    #: The item's branch for this admission (`branch_of(item, admission)`); None: `branch_of(item)`.
     branch: str | None = None
 
     def branch_of(self, item: str) -> str:
@@ -824,17 +822,19 @@ class MemoryReruns:
 Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
-def branch_of(item: str, round: int = 1) -> str:
-    """The branch name of an item's change, for the `round`-th admission that could not take
-    the ones before it (`PushAdapter.branch`). `+` is in no item id, so a name with a suffix is
-    never another item's."""
-    return f"sortyard/{item}" if round <= 1 else f"sortyard/{item}+{round}"
+def branch_of(item: str, admission: int | None = None) -> str:
+    """The branch an item's change is pushed to; its pull request is found by this name. It is
+    named for the item's admission (`admission`, its sequence number: `ItemSpec.admission`), so
+    an item admitted again never pushes to the branch of an earlier admission's pull request,
+    merged or closed (sy-branch-reuse-after-merge).
+    The same admission always gets the same name: nothing is kept for it. The suffix is all
+    digits after the last `-a`, so a name is one (item, admission)'s only. None: no admission
+    known (a test's stand-in), the one name there was before."""
+    return f"sortyard/{item}" if admission is None else f"sortyard/{item}-a{admission}"
 
 
 #: The detail key of a look that found no pull request for the item's branch (its name).
 NO_PULL = "no_pull"
-#: How many branch names `PushAdapter.branch` tries for one admission before it gives up.
-BRANCH_ROUNDS = 50
 
 
 def refused(error: GitHubError) -> bool:
@@ -846,97 +846,16 @@ def refused(error: GitHubError) -> bool:
     return "rate limit" not in error.said.lower()
 
 
-def _opened_after(pull: Pull, admitted: datetime) -> bool:
-    """Whether the pull request was opened after the second the item was admitted in: only then
-    can it be this admission's (GitHub keeps whole seconds). One opened in that second or before
-    it, or whose time is not known, is taken for an earlier admission's, whatever its state."""
-    try:
-        created = datetime.fromisoformat(pull.created.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if created.tzinfo is None or admitted.tzinfo is None:
-        return False
-    return created > admitted.replace(microsecond=0)
-
-
-class Branches(Protocol):
-    """Where an admission's branch is kept once named (`PushAdapter.branch`): in the database
-    (`sortyard.kernel.store.StoredBranches`, migration 0046), so a restart, another replica and
-    every later Job and look read the same name, whatever pull requests are opened after."""
-
-    def kept(self, repository: str, item: str, admitted: datetime) -> str | None:
-        """The branch kept for the admission; None: none yet."""
-
-    def taken(self, repository: str, branch: str) -> bool:
-        """Whether the branch name is kept for any admission."""
-
-    def keep(self, repository: str, item: str, admitted: datetime, branch: str) -> str | None:
-        """Keep `branch` for the admission unless it has one kept already or the name is
-        another's; the admission's kept branch after (None: the name was another's)."""
-
-
-class MemoryBranches:
-    """`Branches` in this process only: for tests, and a database without migration 0046."""
-
-    def __init__(self) -> None:
-        self._kept: dict[tuple[str, str, datetime], str] = {}
-        self._lock = threading.Lock()
-
-    def kept(self, repository: str, item: str, admitted: datetime) -> str | None:
-        with self._lock:
-            return self._kept.get((repository, item, admitted))
-
-    def taken(self, repository: str, branch: str) -> bool:
-        with self._lock:
-            return any(r == repository and b == branch for (r, _, _), b in self._kept.items())
-
-    def keep(self, repository: str, item: str, admitted: datetime, branch: str) -> str | None:
-        with self._lock:
-            key = (repository, item, admitted)
-            if key not in self._kept and not any(
-                r == repository and b == branch for (r, _, _), b in self._kept.items()
-            ):
-                self._kept[key] = branch
-            return self._kept.get(key)
-
-
 class PushAdapter:
-    """The item's branch and its pull request (sy-branch-reuse-after-merge).
+    """The pull request of the item's branch (sy-branch-reuse-after-merge).
 
-    A build never pushes to a branch whose pull request belongs to an earlier admission (one
-    merged, closed, or left open): `branch` names the item's branch for its admission, the first
-    of `sortyard/<item>`, `sortyard/<item>+2`, ... that is kept for no other admission and has no
-    pull request opened before the second after the item was admitted (`_opened_after`). The
-    name is kept (`Branches`, in the database) the first time it is asked for, before any Job of
-    the admission is briefed, and read back from there ever after: a pull request opened later on
-    another name, a restart or another replica never moves the admission to another branch, so
-    its pushed commits stay where its next build and its checks look (R5). `ensure` opens the
-    branch's pull request unless it has one open or merged, and `look` makes sure a checking stay
-    never waits on a pushed head with no pull request: it opens one, or ends the stay with a
-    reason naming the missing pull request."""
+    The branch is the admission's own (`branch_of`). After every push, `ensure` opens the
+    branch's pull request unless it has one open or merged, so checks run on the head; and
+    `look` makes sure a checking stay never waits on a pushed head with no pull request: it
+    opens one, or ends the stay with a reason naming the missing pull request."""
 
-    def __init__(self, port: GitHub, branches: Branches | None = None) -> None:
+    def __init__(self, port: GitHub) -> None:
         self._port = port
-        self._branches: Branches = MemoryBranches() if branches is None else branches
-
-    def branch(
-        self, repository: str, item: str, admitted: datetime | None, token: Token | None = None
-    ) -> str:
-        if admitted is None:  # admitted before this was recorded: the one name there was
-            return branch_of(item)
-        if (kept := self._branches.kept(repository, item, admitted)) is not None:
-            return kept
-        token = token or self._port.token(repository, {"pull_requests": "read"})
-        for round in range(1, BRANCH_ROUNDS + 1):
-            name = branch_of(item, round)
-            if self._branches.taken(repository, name):
-                continue
-            found = self._port.find_pull(token, repository, name)
-            if found is not None and not _opened_after(found, admitted):
-                continue
-            if (kept := self._branches.keep(repository, item, admitted, name)) is not None:
-                return kept  # this name, or the one another look kept a moment before
-        raise ValueError(f"every branch name of {item} has an earlier admission's pull request")
 
     def ensure(
         self,

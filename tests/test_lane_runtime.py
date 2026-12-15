@@ -36,9 +36,9 @@ from sortyard.kernel import drain, preflight
 from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.states import shipped
-from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry, StoredBranches
+from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
-from sortyard.lane.github import GitHubError, PushAdapter, branch_of
+from sortyard.lane.github import GitHubError, branch_of
 from sortyard.lane.jobs import BRIEF_KEY, ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
@@ -112,7 +112,7 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
             (pull,) = w.repo.pulls
             (opened,) = w.fake.seen("pulls/create")
             assert opened.body["title"] == "Count to ten" and "ITEM-1" in opened.body["body"]
-            assert (opened.body["head"], opened.body["base"]) == (branch_of("ITEM-1"), "main")
+            assert (opened.body["head"], opened.body["base"]) == (w.branch("ITEM-1"), "main")
             # (The owner and a pass of the observer may both ask GitHub to merge; GitHub
             # carries out one, and every ask names the reviewed head.)
             assert pull.merged and pull.merges == 1
@@ -171,7 +171,7 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
                 ["build"] * 10 + ["review"] * 10 + ["fix"]
             )
             # Every item has one pull request, merged once.
-            assert sorted(pull.branch for pull in w.repo.pulls) == sorted(map(branch_of, items))
+            assert sorted(pull.branch for pull in w.repo.pulls) == sorted(map(w.branch, items))
             assert all(pull.merged and pull.merges == 1 for pull in w.repo.pulls)
             # No item was dispatched while two others held the lane's slots. Read from the
             # ledger: walk every transition in order, counting the items in work.
@@ -337,12 +337,12 @@ def test_the_service_is_stopped_mid_build_and_mid_check_and_every_item_still_mer
             second = Service(w)
             w.held = {"C:review"}
             await drive(w, second, lambda: w.states()["C"] == "reviewing", "C in review")
-            w.repo.pull_of(branch_of("C")).computing = 10_000  # reads that answer "not yet"
+            w.repo.pull_of(w.branch("C")).computing = 10_000  # reads that answer "not yet"
             w.held = set()
             await drive(w, second, lambda: w.states()["C"] == "merging", "C merging")
-            assert not w.repo.pull_of(branch_of("C")).merged
+            assert not w.repo.pull_of(w.branch("C")).merged
             await second.kill()
-            w.repo.pull_of(branch_of("C")).computing = 0
+            w.repo.pull_of(w.branch("C")).computing = 0
 
             third = Service(w)
             try:
@@ -417,7 +417,7 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             )
             await service.kill()
             waited = w.api.ws("GET", "/items/W", "viewer").body["detail"]["left_open"]
-            assert (waited["repository"], waited["branch"]) == (OTHER_REPO, branch_of("W"))
+            assert (waited["repository"], waited["branch"]) == (OTHER_REPO, w.branch("W"))
             assert isinstance(waited["pull_request"], str) and "404" in waited["pull_request"]
             assert (waited["pull_state"], waited["pull_number"]) == ("not read", None)
 
@@ -446,7 +446,7 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             await drive(w, service, lambda: w.states() == parked, "C and D queued")
             running = {item: left_in_cluster(w, item) for item in "AB"}
             assert all(len(names) == 1 for held in running.values() for names in held.values())
-            pull = w.repo.pull_of(branch_of("B"))
+            pull = w.repo.pull_of(w.branch("B"))
             assert pull.open and len(w.repo.pulls) == 1
 
             # A request the policy does not grant (resume): on a table that lists no answers
@@ -525,12 +525,12 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             # (open). A had none. Closing it is the withdrawn-pull loop's
             # (tests/test_withdraw_closes_pull.py).
             assert not pull.merged and pull.merges == 0
-            assert [p.branch for p in w.repo.pulls if p.merged] == [branch_of("C")]
+            assert [p.branch for p in w.repo.pulls if p.merged] == [w.branch("C")]
             read = {item: w.api.ws("GET", f"/items/{item}", "viewer").body for item in "AB"}
             assert read["B"]["state"] == read["A"]["state"] == "withdrawn"
             assert read["B"]["detail"]["left_open"] == {
                 "repository": REPO,
-                "branch": branch_of("B"),
+                "branch": w.branch("B"),
                 "pull_request": pull.number,
                 "pull_state": "open",
                 "pull_number": pull.number,
@@ -607,7 +607,7 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
             try:
                 # Launched, not only recorded: R's refused delete below must be its withdrawal's.
                 await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
-                merged, kept = w.repo.pull_of(branch_of("M")), w.repo.pull_of(branch_of("R"))
+                merged, kept = w.repo.pull_of(w.branch("M")), w.repo.pull_of(w.branch("R"))
                 assert merged.open and kept.open
 
                 # M's pull request is merged outside the kernel, then M is withdrawn.
@@ -624,7 +624,7 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 )
                 assert left_open(w, "M") == {
                     "repository": REPO,
-                    "branch": branch_of("M"),
+                    "branch": w.branch("M"),
                     "pull_request": None,  # as before: M has no open pull request
                     "pull_state": "merged",
                     "pull_number": merged.number,
@@ -657,7 +657,7 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 await service.kill()
             assert left_open(w, "R") == {
                 "repository": REPO,
-                "branch": branch_of("R"),
+                "branch": w.branch("R"),
                 "pull_request": kept.number,
                 "pull_state": "open",
                 "pull_number": kept.number,
@@ -711,7 +711,7 @@ def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
             try:
                 await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 assert w.admit("X").status == 201
-                pull = w.repo.pull_of(branch_of("R"))
+                pull = w.repo.pull_of(w.branch("R"))
 
                 # GitHub is read; the cluster refuses deletes. R ends, X takes its slot.
                 w.cluster.refuse[("DELETE", "job")] = 403
@@ -1166,18 +1166,19 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
     async def scenario() -> None:
         async with world(tmp_path) as w:
             assert w.admit("P", title="A pull request").status == 201
-            w.fake.push(w.repo, branch_of("P"))
             port = CheckOutput(APP_ID, PEM, base_url=w.fake.url)
             spec = Items(w.connect).spec(WS, "P")
-            # The runtime's push adapter: the branch named once is kept in the database.
-            push = PushAdapter(port, StoredBranches(w.connect))
-            ensure = functools.partial(ensure_pull, port, spec, push)
+            # The admission's own branch, named for its sequence number (item.position).
+            branch = branch_of("P", spec.admission)
+            assert spec.admission is not None and branch == f"sortyard/P-a{spec.admission}"
+            w.fake.push(w.repo, branch)
+            ensure = functools.partial(ensure_pull, port, spec)
             with ThreadPoolExecutor(6) as pool:
                 for done in [pool.submit(ensure) for _ in range(6)]:
                     done.result()
             ensure()
             (pull,) = w.repo.pulls
-            assert (pull.title, pull.base, pull.branch) == ("A pull request", "main", "sortyard/P")
+            assert (pull.title, pull.base, pull.branch) == ("A pull request", "main", branch)
             created = [status for name, status, _ in w.fake.replies if name == "pulls/create"]
             assert created.count(201) == 1  # the others were refused, and found it there
             # Closed without merging (someone closed it): the next ensure opens another.
@@ -1186,7 +1187,7 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
             assert [each.open for each in w.repo.pulls] == [False, True]
             # A branch that was never pushed cannot have one: the refusal is raised, not hidden.
             with pytest.raises(GitHubError) as refused:
-                ensure_pull(port, replace(spec, item="NEVER-PUSHED"), push)
+                ensure_pull(port, replace(spec, item="NEVER-PUSHED"))
             assert refused.value.status == 422
             assert len(w.repo.pulls) == 2
 
@@ -1219,8 +1220,8 @@ def test_a_pull_request_closed_unmerged_while_checking_is_reopened_or_answered_o
                 w.fake.close(w.repo, closed)
                 await service.run_pass()  # one pass, and nothing outside moves meanwhile
                 assert [(pull.open, pull.branch) for pull in w.repo.pulls] == [
-                    (False, branch_of("C")),
-                    (True, branch_of("C")),
+                    (False, w.branch("C")),
+                    (True, w.branch("C")),
                 ]
                 assert w.states()["C"] == "checking"
                 w.ci_held = False
@@ -1303,7 +1304,7 @@ def test_a_pull_request_closed_unmerged_again_after_it_was_opened_again_is_answe
                 # Closed once: that pass opens one again for the branch, and the item stays in
                 # checking, with no limit passed and no decision.
                 first, second = w.repo.pulls
-                assert second.open and (first.branch, second.branch) == (branch_of("T"),) * 2
+                assert second.open and (first.branch, second.branch) == (w.branch("T"),) * 2
                 assert w.states()["T"] == "checking"
                 w.fake.close(w.repo, second)
                 await service.run_pass()
@@ -1442,7 +1443,7 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
                         process.wait(30)
             assert w.path("K") == HAPPY
             assert [brief["mode"] for brief in w.ran] == ["build", "review"]
-            assert len(job_creates(w)) == 2 and w.repo.pull_of(branch_of("K")).merges == 1
+            assert len(job_creates(w)) == 2 and w.repo.pull_of(w.branch("K")).merges == 1
 
     asyncio.run(scenario())
 
@@ -1489,7 +1490,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         spec={},
         item="ITEM-1",
         title="t",
-        admitted=None,
+        admission=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1594,7 +1595,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         spec={},
         item="ITEM-1",
         title="t",
-        admitted=None,
+        admission=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1762,19 +1763,18 @@ def test_a_merged_items_end_collects_and_deletes_every_job_before_the_merge_is_r
     asyncio.run(scenario())
 
 
-def test_a_head_a_stuck_job_pushed_gets_its_pull_request_or_the_stay_names_the_missing_one(
+def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """sy-branch-reuse-after-merge, CASE 3: the executor's look opens the pull request of any
-    head an ended Job's own result shows it pushed (here a fix that answered stuck), not only of
-    a built or fixed report; when GitHub refuses to open it (403), the stay ends by its failure
-    route with a reason naming the missing pull request, never an exception out of the look."""
+    """sy-branch-reuse-after-merge, CASE 3: the executor's look opens the pull request of the
+    head a built Job pushed, on the admission's own branch; when GitHub refuses to open it (403),
+    the stay ends by its failure route with a reason naming the missing pull request, never an
+    exception out of the look and never a wait in checking."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from sortyard.kernel.capabilities import Repository
     from sortyard.kernel.item import ENDED
-    from sortyard.lane.github import branch_of
     from sortyard.lane.runtime import build
     from tests.test_lane_github import REPO as REPOSITORY
     from tests.test_lane_github import call
@@ -1789,23 +1789,17 @@ def test_a_head_a_stuck_job_pushed_gets_its_pull_request_or_the_stay_names_the_m
         spec={},
         item="ITEM-1",
         title="t",
-        admitted=None,
+        admission=7,
     )
     items = MagicMock()
     items.spec = lambda t, i: spec
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
-    made: dict[str, Any] = {}
     replies: list[Any] = []
 
     def launcher(*args: Any, **kwargs: Any) -> Any:
         fake = MagicMock()
         fake.owners.return_value = {}
-
-        def observe(stay: Any) -> Any:  # the Job ended: its audit, then its reply
-            kwargs["acted"]("acme", stay["item"], "fix", stay["dispatch"], 1, "job", made["acts"])
-            return replies.pop(0)
-
-        fake.observe.side_effect = observe
+        fake.observe.side_effect = lambda stay: replies.pop(0)
         return fake
 
     monkeypatch.setattr(runtime, "Launcher", launcher)
@@ -1819,28 +1813,25 @@ def test_a_head_a_stuck_job_pushed_gets_its_pull_request_or_the_stay_names_the_m
             probes={"runner-pool": MagicMock()},
             choose=MagicMock(),
         )
-        fixing = call("fixing")
-        owner = built.looks[fixing["owner"]]
+        building = call("building")
+        owner = built.looks[building["owner"]]
 
         def look(stay: Any) -> Any:
             return owner(stay)
 
-        head = w.fake.push(w.repo, branch_of("ITEM-1"))
-        made["acts"] = {"report": "stuck", "pushed": head}
-        stuck = {"outcome": "stuck", "detail": {"reason": "the same red"}}
-        replies.append(stuck)
-        assert look(fixing)["outcome"] == "stuck"
-        pull = w.repo.pull_of(branch_of("ITEM-1"))
+        head = w.fake.push(w.repo, "sortyard/ITEM-1-a7")
+        replies.append({"outcome": "built", "detail": {}})
+        assert look(building)["outcome"] == "built"
+        pull = w.repo.pull_of("sortyard/ITEM-1-a7")
         assert pull.open and pull.head == head  # checks run on the pushed head
 
         pull.open = False  # gone again, and now GitHub refuses to open one
         w.fake.refuse_once("pulls/create", 403)
-        replies.append(stuck)
-        ended = look(fixing)
+        replies.append({"outcome": "built", "detail": {}})
+        ended = look(building)
         assert ended["outcome"] == ENDED and ended["detail"]["route"] == "failure"
-        assert "no pull request for branch sortyard/ITEM-1" in ended["detail"]["reason"]
-        assert "stuck" in ended["detail"]["reason"]
+        assert "no pull request for branch sortyard/ITEM-1-a7" in ended["detail"]["reason"]
+        assert "built" in ended["detail"]["reason"]
 
-        made["acts"] = {"report": "built", "pushed": None}  # nothing pushed: nothing opened
-        replies.append({"outcome": "stuck", "detail": {}})
-        assert look(fixing)["outcome"] == "stuck"
+        replies.append({"outcome": "stuck", "detail": {}})  # nothing pushed: nothing opened
+        assert look(building)["outcome"] == "stuck"

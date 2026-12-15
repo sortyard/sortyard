@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import Mock
@@ -2149,228 +2149,165 @@ def test_a_merge_state_github_has_not_recomputed_after_green_checks_is_read_agai
         assert w.calls("pulls/merge") == 0 and not pull.merged
 
 
-# --- sy-branch-reuse-after-merge: a build never reuses a branch an earlier admission's pull
-# request is on, and a pushed head always has an open pull request (checks always run).
+# --- sy-branch-reuse-after-merge: an admission pushes to its own branch, named for its sequence
+# number (`branch_of(item, admission)`), never one an earlier admission's pull request is on; and
+# a pushed head always has an open pull request (checks always run).
 
-EARLIER = "2026-01-01T00:00:00Z"  # an earlier admission's pull request was opened then
+ADMISSIONS = {"ITEM-1": 7, "ITEM-2": 8, "ITEM-3": 9}  # each item's admission sequence number
 
 
 def _earlier_pull(w: World, branch: str, *, merged: bool) -> FakePull:
     """A pull request of an earlier admission of the item, on `branch`, merged or closed."""
     head = w.fake.push(w.repo, branch)
     main = w.repo.refs["refs/heads/main"]
-    pull = FakePull(len(w.repo.pulls) + 1, branch, "main", "earlier", head, main, created=EARLIER)
+    pull = FakePull(len(w.repo.pulls) + 1, branch, "main", "earlier", head, main)
     pull.open, pull.merged = False, merged
     pull.merge_sha = head if merged else None
     w.repo.pulls.append(pull)
     return pull
 
 
-def _brief_branch(branch: Callable[[], str]) -> str:
-    """The work branch a build's brief names: the one the worker's push goes to."""
+def _target_of(tenant: str, item: str) -> Target:
+    """The runtime's target: the item's branch is its admission's own."""
+    assert tenant == TENANT
+    return Target(REPO, "main", branch=branch_of(item, ADMISSIONS[item]))
+
+
+def _brief_branch(item: str, admission: int) -> str:
+    """The work branch a build's brief names, as the runtime gives it: the worker pushes there."""
     from sortyard.lane.worker import BUILD, FIX, REVIEW, Work, WorkerConfig, brief
 
     AGENTS = {mode: ("agent",) for mode in (BUILD, FIX, REVIEW)}
-    work = Work(LANE, REPO, {"outcome": "x"}, "main", branch=branch)
-    made = brief(
-        BUILD, work, {**call("building"), "limit_seconds": 600}, WorkerConfig(agents=AGENTS)
-    )
-    return str(made["branch"])
+    work = Work(LANE, REPO, {"outcome": "x"}, "main", branch=branch_of(item, admission))
+    asked = {**call("building", item=item), "limit_seconds": 600}
+    return str(brief(BUILD, work, asked, WorkerConfig(agents=AGENTS))["branch"])
 
 
 def test_an_item_whose_branch_has_a_merged_pull_request_pushes_to_a_new_branch_and_opens_one() -> (
     None
 ):
     """CASE 1. The item's default branch name has a merged pull request (an earlier admission's,
-    as sy-layered-persistence's #328): the push adapter names a new branch for this admission,
-    the build is briefed to push there, and the pull request it opens is for that branch, so
-    checks run on it."""
-    from sortyard.lane.github import MemoryBranches, PushAdapter
+    as sy-layered-persistence's #328), and so has an earlier admission's own name: this
+    admission's branch is named for its sequence number, the build is briefed to push there,
+    the pull request opened is for that branch, and its checks decide checking. The name is the
+    same on every ask (a restarted kernel's too): nothing is kept for it."""
+    from sortyard.lane.github import PushAdapter
 
     with world() as w:
-        old = _earlier_pull(w, BRANCH, merged=True)
-        admitted, kept = datetime.now(UTC), MemoryBranches()  # `kept`: the database's rows
-        push = PushAdapter(w.port, kept)
-        branch = push.branch(REPO, ITEM, admitted)
-        assert branch != BRANCH and branch == branch_of(ITEM, 2) == "sortyard/ITEM-1+2"
-        assert _brief_branch(lambda: push.branch(REPO, ITEM, admitted)) == branch
+        default = _earlier_pull(w, BRANCH, merged=True)
+        before = _earlier_pull(w, branch_of(ITEM, 3), merged=True)
+        branch = branch_of(ITEM, ADMISSIONS[ITEM])
+        assert branch == "sortyard/ITEM-1-a7" and branch not in (default.branch, before.branch)
+        assert _brief_branch(ITEM, ADMISSIONS[ITEM]) == branch
 
         head = w.fake.push(w.repo, branch)  # what the worker's push leaves
+        push = PushAdapter(w.port)
         push.ensure(REPO, branch, base="main", title="the item", body="Sortyard item ITEM-1.")
         new = w.repo.pull_of(branch)
         assert (new.open, new.head, new.base, new.title) == (True, head, "main", "the item")
-        assert (old.open, old.merged, old.head) == (False, True, old.head)  # left as it was
+        for old in (default, before):  # left as they were
+            assert (old.open, old.merged) == (False, True)
 
         # The ci-adapter looks at the new pull request, and its checks decide.
-        target = replace(w.target_of(TENANT, ITEM), branch=branch)
-        ci = CiAdapter(w.port, lambda tenant, item: target)
+        ci = CiAdapter(w.port, _target_of)
+        assert ci(call("checking")) is None  # no checks yet: checking waits on this head
         w.fake.check(w.repo, head, "test")
         green = ci(call("checking"))
         assert green is not None and green["outcome"] == "green"
         assert green["detail"]["pull"] == new.number and green["detail"]["head"] == head
-        # The answer holds for the admission: the same name for a restarted adapter.
-        assert PushAdapter(w.port, kept).branch(REPO, ITEM, admitted) == branch
-
-
-@pytest.mark.parametrize("merged", [True, False], ids=["merged", "closed"])
-def test_a_branch_whose_pull_request_ended_in_the_admissions_own_second_is_not_reused(
-    merged: bool,
-) -> None:
-    """A pull request opened in the second the item was admitted in (the timestamps tied), and
-    merged or closed already, is not this admission's: its branch is not briefed, `ensure` opens
-    a new pull request for the new branch, and checking waits on the new head, not the old."""
-    from sortyard.lane.github import MemoryBranches, PushAdapter
-
-    with world() as w:
-        admitted = datetime.now(UTC).replace(microsecond=999_999)
-        old = _earlier_pull(w, BRANCH, merged=merged)
-        old.created = admitted.strftime("%Y-%m-%dT%H:%M:%SZ")  # the same second
-        push = PushAdapter(w.port, MemoryBranches())
-        branch = push.branch(REPO, ITEM, admitted)
-        assert branch == branch_of(ITEM, 2)
-        assert _brief_branch(lambda: push.branch(REPO, ITEM, admitted)) == branch
-        head = w.fake.push(w.repo, branch)
+        # Restarted, or a later pull request opened on the default name: the same branch.
+        w.open(ITEM)
+        assert branch_of(ITEM, ADMISSIONS[ITEM]) == branch == _target_of(TENANT, ITEM).branch
         push.ensure(REPO, branch, base="main", title="the item", body="")
-        assert w.repo.pull_of(branch).open and w.repo.pull_of(branch).head == head
-        target = replace(w.target_of(TENANT, ITEM), branch=branch)
-        seen = CiAdapter(w.port, lambda tenant, item: target).observe(call("checking"))
-        assert seen.detail["head"] == head != old.head
-        assert not old.open and old.merged is merged
-
-
-def test_an_admissions_branch_holds_after_a_restart_when_a_later_pull_request_opens_elsewhere() -> (
-    None
-):
-    """R5: the branch an admission pushed its work to is kept when named, so a fresh adapter (a
-    restarted kernel) names the same one even after a pull request was opened later on the
-    default name: checking and the next build follow the commits already pushed."""
-    from sortyard.lane.github import MemoryBranches, PushAdapter
-
-    with world() as w:
-        _earlier_pull(w, BRANCH, merged=True)
-        admitted, kept = datetime.now(UTC) - timedelta(minutes=5), MemoryBranches()
-        branch = PushAdapter(w.port, kept).branch(REPO, ITEM, admitted)
-        assert branch == branch_of(ITEM, 2)
-        saved = w.fake.push(w.repo, branch)
-        w.open(ITEM)  # a later pull request, on the default name, opened after the admission
-        assert w.repo.pull_of(BRANCH).open
-        restarted = PushAdapter(w.port, kept)
-        assert restarted.branch(REPO, ITEM, admitted) == branch
-        assert _brief_branch(lambda: restarted.branch(REPO, ITEM, admitted)) == branch
-        restarted.ensure(REPO, branch, base="main", title="t", body="")
-        assert w.repo.pull_of(branch).head == saved
-        # Another admission never takes a name kept for this one.
-        later = PushAdapter(w.port, kept).branch(REPO, ITEM, datetime.now(UTC))
-        assert later not in (BRANCH, branch)
-
-
-@requires_postgres
-def test_an_admissions_branch_is_kept_in_the_database_across_restarts() -> None:
-    """The kept branch lives in sortyard.item_branch (migration 0046): a fresh store on the same
-    database reads it back, and a name is kept for one admission only."""
-    from sortyard.kernel.store import StoredBranches
-    from sortyard.lane.github import PushAdapter
-
-    for connect in database():
-        with world() as w:
-            _earlier_pull(w, BRANCH, merged=True)
-            admitted = datetime.now(UTC) - timedelta(minutes=5)
-            branch = PushAdapter(w.port, StoredBranches(connect)).branch(REPO, ITEM, admitted)
-            assert branch == branch_of(ITEM, 2)
-            w.open(ITEM)  # opened later on the default name
-            restarted = StoredBranches(connect)
-            assert restarted.kept(REPO, ITEM, admitted) == branch
-            assert PushAdapter(w.port, restarted).branch(REPO, ITEM, admitted) == branch
-            other = datetime.now(UTC)
-            assert restarted.keep(REPO, ITEM, other, branch) is None  # another admission's name
-            assert restarted.keep(REPO, ITEM, admitted, branch_of(ITEM, 3)) == branch
+        assert [p.branch for p in w.repo.pulls if p.open] == [branch, BRANCH]
+        assert w.repo.pull_of(branch).head == head
 
 
 def test_an_item_readmitted_after_withdrawal_does_not_push_to_its_earlier_closed_pull_request() -> (
     None
 ):
-    """CASE 2. An item admitted again after a withdrawal whose pull request was closed: the
-    branch of that closed pull request is not pushed to or reopened; a name taken by an earlier
-    admission too is skipped as well. Its own pull request, closed after its admission, keeps
-    its branch (it is opened again there, as before)."""
-    from sortyard.lane.github import MemoryBranches, PushAdapter
+    """CASE 2. An item admitted again after a withdrawal whose pull request was closed: it has a
+    new admission sequence number, so its branch is a new one; the closed pull request's branch
+    is not briefed, pushed to or reopened. A merged one of the default name is skipped too."""
+    from sortyard.lane.github import PushAdapter
 
     with world() as w:
-        closed = _earlier_pull(w, BRANCH, merged=False)
-        taken = _earlier_pull(w, branch_of(ITEM, 2), merged=False)  # a second earlier admission
-        admitted, kept = datetime.now(UTC), MemoryBranches()
-        push = PushAdapter(w.port, kept)
-        branch = push.branch(REPO, ITEM, admitted)
-        assert branch == branch_of(ITEM, 3) and branch not in (closed.branch, taken.branch)
-        assert _brief_branch(lambda: push.branch(REPO, ITEM, admitted)) == branch
+        merged = _earlier_pull(w, BRANCH, merged=True)
+        withdrawn = _earlier_pull(w, branch_of(ITEM, 4), merged=False)  # closed at withdrawal
+        withdrawn_head = withdrawn.head
+        again = ADMISSIONS[ITEM]  # the admission after the withdrawal
+        branch = branch_of(ITEM, again)
+        assert branch not in (merged.branch, withdrawn.branch)
+        assert _brief_branch(ITEM, again) == branch
 
-        w.fake.push(w.repo, branch)
-        push.ensure(REPO, branch, base="main", title="again", body="Sortyard item ITEM-1.")
-        assert w.repo.pull_of(branch).open
-        assert not closed.open and not taken.open  # neither earlier pull request reopened
+        head = w.fake.push(w.repo, branch)
+        PushAdapter(w.port).ensure(
+            REPO, branch, base="main", title="again", body="Sortyard item ITEM-1."
+        )
+        assert w.repo.pull_of(branch).open and w.repo.pull_of(branch).head == head
+        assert not withdrawn.open and withdrawn.head == withdrawn_head  # not pushed or reopened
+        assert not merged.open and merged.merged
         assert [p.branch for p in w.repo.pulls if p.open] == [branch]
-
-        # Its own pull request closed after its admission: still its branch, after a restart.
-        mine = w.repo.pull_of(branch)
-        mine.open = False
-        assert PushAdapter(w.port, kept).branch(REPO, ITEM, admitted) == branch
-        # Admitted before this was recorded (no admission time): the one name there was.
-        assert push.branch(REPO, ITEM, None) == BRANCH
+        seen = CiAdapter(w.port, _target_of).observe(call("checking"))
+        assert seen.detail["head"] == head and seen.detail["pull"] == w.repo.pull_of(branch).number
 
 
 def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> None:
-    """CASE 3. A checking stay whose pushed head has no pull request: the push adapter opens one
-    (the stay waits for the next look, which sees its checks), or, when GitHub refuses to open
-    one (no branch: 422; no permission: 403), the stay ends at once by its failure route with a
-    reason naming the missing pull request; it never waits out its limit in checking. An answer
-    that may pass (a 502) waits for the next look. The limit's probe looks the same way."""
+    """CASE 3. A checking stay whose pushed head (on its admission's branch) has no pull request:
+    the push adapter opens one (the stay waits for the next look, which sees its checks), or,
+    when GitHub refuses to open one (no branch: 422; no permission: 403), the stay ends at once
+    by its failure route with a reason naming the missing pull request; it never waits out its
+    limit in checking. An answer that may pass (a 502) waits for the next look. The limit's
+    probe looks the same way."""
     from sortyard.kernel.item import ENDED
     from sortyard.lane.github import NO_PULL, PushAdapter
     from tests.fake_github import Fault
 
     with world() as w:
-        push, ci, checking = PushAdapter(w.port), CiAdapter(w.port, w.target_of), call("checking")
-        target = w.target_of(TENANT, ITEM)
-        head = w.fake.push(w.repo, BRANCH)  # pushed, and no pull request
-        assert ci(checking) is None and ci.observe(checking).detail[NO_PULL] == BRANCH
+        push, ci, checking = PushAdapter(w.port), CiAdapter(w.port, _target_of), call("checking")
+        mine = branch_of(ITEM, ADMISSIONS[ITEM])
+        head = w.fake.push(w.repo, mine)  # pushed, and no pull request
+        assert ci(checking) is None and ci.observe(checking).detail[NO_PULL] == mine
 
-        look = push.look(ci, checking, target, title="the item", body="Sortyard item ITEM-1.")
-        assert look.outcome is None and "opened" in look.detail["waiting"]
-        pull = w.repo.pull_of(BRANCH)
+        def look(adapter: CiAdapter, asked: dict[str, Any]) -> Any:
+            target = _target_of(TENANT, asked["item"])
+            return push.look(adapter, asked, target, title="the item", body="Sortyard item.")
+
+        opened = look(ci, checking)
+        assert opened.outcome is None and "opened" in opened.detail["waiting"]
+        pull = w.repo.pull_of(mine)
         assert (pull.open, pull.head, pull.base) == (True, head, "main")
         w.fake.check(w.repo, head, "test")
-        green = push.look(ci, checking, target, title="the item", body="")
+        green = look(ci, checking)
         assert green.outcome == "green" and green.detail["pull"] == pull.number
         assert len(w.repo.pulls) == 1  # opened once, however often it looks
 
         # GitHub will not open one (the branch is not there): the stay ends, naming it.
-        other = call("checking", item="ITEM-2")
-        ended = push.look(ci, other, target, title="t", body="")
-        reply = ended.reply()
+        reply = look(ci, call("checking", item="ITEM-2")).reply()
         assert reply is not None and reply["outcome"] == ENDED
         assert reply["detail"]["route"] == "failure"
-        assert "no pull request for branch sortyard/ITEM-2" in reply["detail"]["reason"]
+        assert "no pull request for branch sortyard/ITEM-2-a8" in reply["detail"]["reason"]
         assert len(w.repo.pulls) == 1
 
         # A permanent refusal of the create (403), at a look and at the limit's probe alike.
         third = "ITEM-3"
-        w.fake.push(w.repo, branch_of(third))
+        w.fake.push(w.repo, branch_of(third, ADMISSIONS[third]))
         probe = {**call("checking", item=third), "cause": LIMIT_STATUS}
-        limit = CiAdapter(w.port, w.target_of, lambda: False)  # the CI provider is up
+        limit = CiAdapter(w.port, _target_of, lambda: False)  # the CI provider is up
         for adapter, asked in ((ci, call("checking", item=third)), (limit, probe)):
             w.fake.refuse_once("pulls/create", 403)
-            refusal = push.look(adapter, asked, target, title="t", body="").reply()
+            refusal = look(adapter, asked).reply()
             assert refusal is not None and refusal["outcome"] == ENDED, asked
             assert refusal["detail"]["route"] == "failure"
-            assert "no pull request for branch sortyard/ITEM-3" in refusal["detail"]["reason"]
+            assert "no pull request for branch sortyard/ITEM-3-a9" in refusal["detail"]["reason"]
             assert "403" in refusal["detail"]["reason"]
         # One that may pass waits, and the next look opens it.
         w.fake.fail_next(*[Fault(502)] * 8, operation="pulls/create")
-        waits = push.look(ci, call("checking", item=third), target, title="t", body="")
-        assert waits.outcome is None and waits.detail[NO_PULL] == branch_of(third)
+        waits = look(ci, call("checking", item=third))
+        assert waits.outcome is None and waits.detail[NO_PULL] == "sortyard/ITEM-3-a9"
         w.fake._faults.clear()
-        push.look(ci, call("checking", item=third), target, title="t", body="")
-        assert w.repo.pull_of(branch_of(third)).open
+        look(ci, call("checking", item=third))
+        assert w.repo.pull_of("sortyard/ITEM-3-a9").open
 
 
 def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay_at_once() -> None:
@@ -2383,15 +2320,16 @@ def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay
 
     events: list[Mapping[str, Any]] = []
     with world() as w:
-        push, ci = PushAdapter(w.port), CiAdapter(w.port, w.target_of)
+        push, ci = PushAdapter(w.port), CiAdapter(w.port, _target_of)
 
         def executor(asked: Mapping[str, Any]) -> Mapping[str, Any]:
-            w.fake.push(w.repo, branch_of(asked["item"]))  # pushed; no pull request opened
+            # Pushed to the admission's branch; no pull request opened.
+            w.fake.push(w.repo, branch_of(asked["item"], ADMISSIONS[asked["item"]]))
             w.fake.refuse_once("pulls/create", 403)
             return {"outcome": "built"}
 
         def checking(asked: Mapping[str, Any]) -> Mapping[str, Any] | None:
-            target = w.target_of(asked["tenant"], asked["item"])
+            target = _target_of(asked["tenant"], asked["item"])
             return push.look(ci, asked, target, title="t", body="").reply()
 
         scripted = Owners(decisions=[{"answer": "wait", "reverse": "send another answer"}])
@@ -2425,6 +2363,6 @@ def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay
 
         asyncio.run(scenario())
         (ended,) = [e for e in events if e.get("ended")]
-        assert "no pull request for branch sortyard/ITEM-1" in ended["ended"]
+        assert "no pull request for branch sortyard/ITEM-1-a7" in ended["ended"]
         assert ended["cause"] == "owner-failed" and ended.get("outcome") != "@ended"
         assert not w.repo.pulls

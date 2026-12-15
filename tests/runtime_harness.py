@@ -27,6 +27,7 @@ import functools
 import json
 import os
 import pathlib
+import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -41,6 +42,8 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable
+from sortyard.kernel.store import Items
+from sortyard.lane.github import branch_of
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
 from sortyard.lane.worker import START_KEY_ENV
 from sortyard.services import kernel
@@ -153,6 +156,10 @@ class World:
         }
         return self.api.ws("POST", "/items", role, body)
 
+    def branch(self, item: str) -> str:
+        """The item's branch: its admission's own (`branch_of(item, admission)`)."""
+        return branch_of(item, Items(self.connect).spec(WS, item).admission)
+
     def states(self) -> dict[str, str | None]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -239,7 +246,8 @@ class World:
         for pull in self.repo.pulls:
             # GitHub starts no pull_request workflow for a pull request in conflict with its base.
             if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
-                item = pull.branch.removeprefix("sortyard/")
+                # The item's id: the branch's name less `sortyard/` and its `-a<admission>`.
+                item = re.sub(r"-a[0-9]+$", "", pull.branch.removeprefix("sortyard/"))
                 failing = item in self.red_once or item in self.red_always
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 

@@ -16,9 +16,9 @@ Three things happen here that no single adapter owns:
   before the outcome is sent. Finding it first, and looking again when GitHub refuses the
   create, keeps that to one pull request however often it runs. One found closed unmerged in
   checking or merging is opened again in that pass, once; closed again or refused, a finding.
-  The branch is the item's for its admission (`PushAdapter.branch`), never one an earlier
-  admission's pull request (merged, closed or open) is on; and a checking or merging look that
-  finds no pull request for it opens one, or ends the stay naming the missing pull request.
+  The branch is the item's for its admission (`branch_of(item, admission)`), never one an
+  earlier admission's pull request (merged, closed or open) is on; and a checking or merging
+  look that finds no pull request for it opens one, or ends the stay naming the missing one.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
   stopped between closing the gap item and telling the item) still returns to planning (to
@@ -67,7 +67,6 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
-import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -110,7 +109,6 @@ from sortyard.kernel.store import (
     ItemSpec,
     JobLogs,
     PgGapRegistry,
-    StoredBranches,
     StoredReruns,
     merged_of,
     pins_ready,
@@ -181,14 +179,15 @@ def pull_body(spec: ItemSpec) -> str:
     return f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
 
 
-def ensure_pull(port: GitHub, spec: ItemSpec, push: PushAdapter | None = None) -> None:
-    """Open the item's pull request unless its branch (for this admission: `PushAdapter.branch`)
-    has one that is open or merged."""
-    push = push or PushAdapter(port)
-    token = port.token(spec.repository, {"pull_requests": "write", "contents": "read"})
-    branch = push.branch(spec.repository, spec.item, spec.admitted, token)
-    push.ensure(
-        spec.repository, branch, base=spec.base, title=spec.title, body=pull_body(spec), token=token
+def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
+    """Open the item's pull request unless its branch (its admission's: `branch_of`) has one
+    that is open or merged."""
+    PushAdapter(port).ensure(
+        spec.repository,
+        branch_of(spec.item, spec.admission),
+        base=spec.base,
+        title=spec.title,
+        body=pull_body(spec),
     )
 
 
@@ -288,32 +287,7 @@ def build(
     the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
     project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
-    # The item's branch for its admission, kept in the database once named, and its pull request.
-    push = PushAdapter(github, StoredBranches(connect))
-    # The heads ended Jobs' own results show they pushed, by (tenant, item, dispatch), from the
-    # launcher's audit of each ended Job (`worker_acts`): whatever the Job reported (built, fixed,
-    # stuck, stopped at its limit), a pushed head gets its pull request (`worked`).
-    pushes: dict[tuple[str, str, int], str] = {}
-    pushes_lock = threading.Lock()
-
-    def acted(
-        tenant: str,
-        item: str,
-        stage: str,
-        dispatch: int,
-        attempt: int,
-        name: str,
-        acts: Mapping[str, Any],
-    ) -> Any:
-        if isinstance(head := acts.get("pushed"), str):
-            with pushes_lock:
-                pushes[(tenant, item, dispatch)] = head
-        return (
-            None
-            if worker_acts is None
-            else worker_acts(tenant, item, stage, dispatch, attempt, name, acts)
-        )
-
+    push = PushAdapter(github)  # the pull request of a pushed head (sy-branch-reuse-after-merge)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
     paused = drain.in_force(connect)
     # Held around every worker Job's create (the launcher's and the planner's probes): refused
@@ -332,10 +306,7 @@ def build(
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         found = None if filed is None else filed(tenant, item)
-
-        def branch() -> str:  # read only for a brief: the branch for this admission
-            return push.branch(spec.repository, item, spec.admitted)
-
+        branch = branch_of(item, spec.admission)  # the admission's own
         return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch)
 
     def target(tenant: str, item: str) -> Target:
@@ -343,7 +314,7 @@ def build(
         lane = lane_of(tenant, item, spec)
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
-        branch = push.branch(spec.repository, item, spec.admitted)
+        branch = branch_of(item, spec.admission)
         return Target(
             spec.repository, spec.base, declared.workflow_files, declared.checks, resolver, branch
         )
@@ -396,7 +367,7 @@ def build(
         traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,
-        acted=acted,
+        acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
         drained=lambda tenant, item, dispatch, job, status=None: log_drained(
             tenant, item, dispatch, job, status
@@ -470,26 +441,14 @@ def build(
     )
 
     def worked(stay: Payload) -> Payload | None:
-        """The executor's look. A Job whose own result shows it pushed a head (whatever it
-        reported: built, fixed, stuck or stopped at its limit), or that reported a change pushed,
-        gets its branch's pull request opened, so checks run on it. When GitHub refuses to open
-        one (`refused`), the stay ends by its failure route with a reason naming the missing
-        pull request; an answer that may pass is raised, and the next look tries again."""
-        tenant, item = str(stay["tenant"]), str(stay["item"])
-        mine = (tenant, item, int(stay["dispatch"]))
+        """The executor's look. A Job that reported a change pushed gets its branch's pull
+        request opened, so checks run on it. When GitHub refuses to open one (`refused`), the
+        stay ends by its failure route with a reason naming the missing pull request; an answer
+        that may pass is raised, and the next look tries again."""
         reply = launcher.observe(stay)
-        with pushes_lock:
-            # Only this stay's Job's push counts: an earlier Job's was handled when its own stay
-            # ended, and a sweep that collects it again opens nothing (a pull request closed
-            # unmerged twice is never opened a third time).
-            head = pushes.pop(mine, None)
-            for key in [key for key in pushes if key[:2] == (tenant, item)]:
-                del pushes[key]
-        if reply is None:
-            return None  # the Job runs: its push, if any, is handled when it ends
-        if head is None and reply["outcome"] not in PUSHED:
+        if reply is None or reply["outcome"] not in PUSHED:
             return reply
-        spec = items.spec(tenant, item)
+        spec = items.spec(str(stay["tenant"]), str(stay["item"]))
         if spec.repository not in lanes[spec.lane].repositories:
             # Admitted under an adopted dependency set (before audit S2): the lane file is
             # the only source now, and it does not declare this repository. No token is
@@ -498,12 +457,11 @@ def build(
                 f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
             )
         try:
-            ensure_pull(github, spec, push)
+            ensure_pull(github, spec)
         except GitHubError as error:
             if not refused(error):
-                raise  # may pass: the next look reads the ended Job, and its push, again
-            branch = push.branch(spec.repository, item, spec.admitted)
-            missing = missing_pull(branch, error).detail
+                raise  # may pass: the next look reads the ended Job again
+            missing = missing_pull(branch_of(spec.item, spec.admission), error).detail
             said = f"{missing['reason']} (the Job reported {reply['outcome']})"
             return {"outcome": ENDED, "detail": {**missing, "reason": said[:500]}}
         return reply
@@ -519,7 +477,7 @@ def build(
         why = "pull request closed unmerged again"  # opened again once only: no third one
         try:
             if now.detail["closed"] < 2:  # closed unmerged: opened again for the next pass
-                ensure_pull(github, spec, push)
+                ensure_pull(github, spec)
                 return None
         except GitHubError as error:  # GitHub will not open one (its branch is gone, say)
             if not refused(error):
@@ -734,10 +692,9 @@ def build(
             return ledger.record(transition)
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
-        branch = branch_of(item)  # recorded as the name when GitHub cannot be read
+        branch = branch_of(item, spec.admission)
         try:
             token = github.token(spec.repository, {"pull_requests": "read"})
-            branch = push.branch(spec.repository, item, spec.admitted, token)
             found = github.find_pull(token, spec.repository, branch)
             pull: Any = found.number if found is not None and found.open else None
         except GitHubError as error:  # the item ends all the same; the record says why not

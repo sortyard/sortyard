@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
-from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -211,8 +210,9 @@ class ItemSpec:
     spec: Mapping[str, Any]
     #: The repositories and paths it may change of now (plan item X1), never None.
     scope: Mapping[str, Any] = field(default_factory=dict)
-    #: When it was admitted (item_spec.admitted_at); None: not known.
-    admitted: datetime | None = None
+    #: Its admission's sequence number (item.position, given once when it is admitted and
+    #: never reused): its branch is named for it (`github.branch_of`). None: not known.
+    admission: int | None = None
 
 
 class Hold:
@@ -311,70 +311,6 @@ class StoredReruns:
                 )
 
 
-_BRANCHES_READY = False
-
-
-def branches_ready(conn: Conn) -> bool:
-    """Whether the database keeps admissions' branches (migration 0046); once seen, kept."""
-    global _BRANCHES_READY
-    if not _BRANCHES_READY:
-        row = conn.execute("SELECT to_regclass('sortyard.item_branch') IS NOT NULL").fetchone()
-        _BRANCHES_READY = bool(row and row[0])
-    return _BRANCHES_READY
-
-
-class StoredBranches:
-    """The push adapter's kept branches (`sortyard.lane.github.Branches`) in
-    sortyard.item_branch (migration 0046): what one admission is named holds across looks,
-    Jobs, replicas and kernel restarts. Before 0046 they are kept in this process only."""
-
-    def __init__(self, connect: Connect) -> None:
-        self._connect = connect
-        self._memory: dict[tuple[str, str, datetime], str] = {}  # before 0046
-
-    def kept(self, repository: str, item: str, admitted: datetime) -> str | None:
-        with self._connect() as conn:
-            if not branches_ready(conn):
-                return self._memory.get((repository, item, admitted))
-            row = conn.execute(
-                "SELECT branch FROM sortyard.item_branch"
-                " WHERE repository = %s AND item_id = %s AND admitted_at = %s",
-                (repository, item, admitted),
-            ).fetchone()
-        return None if row is None else str(row[0])
-
-    def taken(self, repository: str, branch: str) -> bool:
-        with self._connect() as conn:
-            if not branches_ready(conn):
-                return any(r == repository and b == branch for (r, _, _), b in self._memory.items())
-            row = conn.execute(
-                "SELECT 1 FROM sortyard.item_branch WHERE repository = %s AND branch = %s",
-                (repository, branch),
-            ).fetchone()
-        return row is not None
-
-    def keep(self, repository: str, item: str, admitted: datetime, branch: str) -> str | None:
-        with self._connect() as conn:
-            if not branches_ready(conn):
-                key = (repository, item, admitted)
-                if not any(
-                    r == repository and b == branch for (r, _, _), b in self._memory.items()
-                ):
-                    self._memory.setdefault(key, branch)
-                return self._memory.get(key)
-            conn.execute(
-                "INSERT INTO sortyard.item_branch (repository, item_id, admitted_at, branch)"
-                " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                (repository, item, admitted, branch),
-            )
-            row = conn.execute(
-                "SELECT branch FROM sortyard.item_branch"
-                " WHERE repository = %s AND item_id = %s AND admitted_at = %s",
-                (repository, item, admitted),
-            ).fetchone()
-        return None if row is None else str(row[0])
-
-
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -384,7 +320,7 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}, s.admitted_at"
+                f" {scope_of('s', scope_ready(conn))}, i.position"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
