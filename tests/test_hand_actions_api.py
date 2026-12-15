@@ -222,6 +222,32 @@ def test_case_2_one_amendment_after_the_merge_is_one_hand_and_the_item_stays_mer
     assert found["hand_count"] == reply.body["totals"]["hands"] == 1
 
 
+@requires_postgres
+def test_case_5_reads_by_a_person_are_no_hand_and_do_not_break_the_run(api: Api) -> None:
+    # A protected read writes an AuditLog read entry and a read-stream ledger Event (object
+    # kind protected_read): neither is a hand, in the exit report and the API alike.
+    seed = Seed(api)
+    seed.item("read-a", STRAIGHT)
+    seed.item("read-b", STRAIGHT)
+    for _ in range(5):
+        assert api.ws("GET", "/items/read-a", "operator").status == 200
+        assert api.ws("GET", "/items/read-a/log", "operator").status == 200
+    with seed.connect() as conn:
+        (reads,) = conn.execute(
+            "SELECT count(*) FROM sortyard.event WHERE object_kind = 'protected_read'"
+            " AND object_id IN ('item:read-a', 'item_log:read-a')"
+        ).fetchone() or (0,)
+        assert reads == 10
+        until = datetime.now(UTC) + timedelta(days=1)
+        found = report(conn, WS, PROJECT, START, until)
+    reply = _window(api, START.isoformat(), until.isoformat())
+    assert reply.status == 200, reply.body
+    assert found["hand_count"] == reply.body["totals"]["hands"] == 0
+    assert by_id(reply.body)["read-a"]["hand_count"] == 0
+    assert by_id(reply.body)["read-a"]["merged"] is True
+    assert found["longest_hands_off_run"] == {"length": 2, "items": ["read-a", "read-b"]}
+
+
 def _window(api: Api, since: str, until: str | None) -> Any:
     query = f"since={quote(since)}" + ("" if until is None else f"&until={quote(until)}")
     return api.call("GET", f"/v1/workspaces/{WS}/projects/{PROJECT}/hand-actions?{query}", "viewer")
@@ -252,3 +278,34 @@ def test_the_window_is_half_open_at_the_ledgers_precision_and_bad_bounds_are_ref
         ("2026-12-07", None),
     ):
         assert _window(api, since, until).status == 400, (since, until)
+
+
+@requires_postgres
+def test_case_7_an_admit_event_is_no_hand_an_update_after_it_is_one(api: Api) -> None:
+    """Admission as admitItem records it (SY-DEC-028 (4).4): the item's create entry and its
+    `admit` Event by a person. Neither is a hand, in the exit report and the API alike; a
+    person's update of the item after admission is still one hand (its entry and Event one)."""
+    seed = Seed(api)
+    seed.item("admitted-only", STRAIGHT)
+    seed.item("updated", STRAIGHT)
+    with seed.connect() as conn:
+        for item in ("admitted-only", "updated"):
+            store.record(
+                conn, WS, OPERATOR, "item", item,
+                action="create", transition="admit", before=None, after={"id": item},
+            )  # fmt: skip
+        store.record(
+            conn, WS, OPERATOR, "item", "updated",
+            action="update", transition="update", before=None, after={"title": "renamed"},
+        )  # fmt: skip
+        found = report(conn, WS, PROJECT, START, UNTIL)
+    reply = hand_actions(api)
+    assert reply.status == 200, reply.body
+    items = by_id(reply.body)
+    assert items["admitted-only"]["hand_count"] == 0
+    assert items["updated"]["hand_count"] == 1
+    assert [hand["kind"] for hand in items["updated"]["hands"]] == ["operator"]
+    reported = {entry["item"]: entry for entry in found["items"]}
+    assert reported["admitted-only"]["hands"] == [] and reported["admitted-only"]["hands_off"]
+    assert len(reported["updated"]["hands"]) == 1
+    assert found["hand_count"] == reply.body["totals"]["hands"] == 1

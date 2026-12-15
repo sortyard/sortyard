@@ -49,6 +49,7 @@ from sortyard.lane.github import (
     branch_of,
     observe_external_merge,
 )
+from sortyard.lane.retry import Policy
 from sortyard.services import check_output
 from sortyard.services.check_output import (
     CAP,
@@ -181,7 +182,9 @@ class World:
 def world() -> Iterator[World]:
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        yield World(fake, CheckOutput(APP_ID, PEM, base_url=url), fake.repo(REPO))
+        # A lost read is tried again at once: no test waits (tests/test_github_retry.py).
+        port = CheckOutput(APP_ID, PEM, base_url=url, sleep=lambda seconds: None)
+        yield World(fake, port, fake.repo(REPO))
     fake.verify()
 
 
@@ -1078,7 +1081,8 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        port = CheckOutput(APP_ID, PEM, base_url=url)
+        # One try per call: each error here is the one a single try raises.
+        port = CheckOutput(APP_ID, PEM, base_url=url, retries=Policy(attempts=1))
         repo = fake.repo(REPO)
         fake.repo("walwarden/deploy")
         token = port.token(REPO, {"contents": "read", "pull_requests": "read"})
@@ -1646,7 +1650,7 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         def lose_first(seen: Any) -> None:
             nonlocal pages
             pages += seen.operation == "checks/list-for-ref"
-            w.fake.truncate = pages == 2
+            w.fake.truncate = pages >= 2  # and on every try again
 
         w.fake.arriving = lose_first
         with pytest.raises(GitHubError):

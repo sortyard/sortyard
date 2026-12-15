@@ -310,6 +310,20 @@ class FakeRepo:
 
 
 @dataclass(frozen=True)
+class Fault:
+    """How the fake answers one request in place of serving it: `status` None drops the
+    connection with no answer; otherwise that status, `headers`, and GitHub's error body
+    carrying `message`."""
+
+    status: int | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    message: str = "Injected by the test"
+
+
+DROP = Fault()
+
+
+@dataclass(frozen=True)
 class Seen:
     """One request the fake received."""
 
@@ -354,7 +368,15 @@ class FakeGitHub:
         self.short_logs = False  # a download that ends before its Content-Length
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
-        self._lock = threading.Lock()
+        # The shape of the installation tokens minted from then on: "legacy" (`ghs_` and 36
+        # characters), "stateless" (`ghs_`, the App's id, `_` and a dotted web token, as
+        # GitHub's newer ones are), or "opaque" (no shape a pattern knows: only a port that
+        # remembers what it minted can tell it is a token).
+        self.token_shape = "legacy"
+        # Faults for the next requests (`fail_next`): a dropped connection, or a status with
+        # headers, each answered in place of the request (which is still kept in `requests`).
+        self._faults: list[tuple[str | None, Fault]] = []
+        self._lock = threading.RLock()
         self._count = 0
 
     # What a test arranges.
@@ -542,13 +564,49 @@ class FakeGitHub:
         runs = [run for each in self.repos.values() for r in each.runs.values() for run in r]
         return bytes(next(run["log"] for run in runs if str(run["id"]) == job_id))
 
+    def fail_next(self, *faults: Fault, operation: str | None = None) -> None:
+        """Answer the next requests (of `operation`, its operationId, when given) with
+        `faults`, one each, in order: `DROP` closes the connection with no answer,
+        `Fault(502)` or `Fault(429, {"x-ratelimit-remaining": "0", ...})` answers that."""
+        with self._lock:
+            self._faults += [(operation, fault) for fault in faults]
+
+    def faulted(self) -> int:
+        """How many faults are still to be answered."""
+        return len(self._faults)
+
+    def _fault(self, operation: str) -> Fault | None:
+        for index, (wanted, fault) in enumerate(self._faults):
+            if wanted is None or wanted == operation:
+                del self._faults[index]
+                return fault
+        return None
+
+    def respond(
+        self, method: str, target: str, headers: Mapping[str, str], raw: bytes
+    ) -> tuple[int | None, Any, Mapping[str, str]]:
+        """`handle`, with a fault of `fail_next` in place of the reply when one is due: the
+        status (None: drop the connection), the payload, and headers to send."""
+        with self._lock:
+            before = len(self.requests)
+            status, payload = self.handle(method, target, headers, raw, _faults=True)
+            if len(self.requests) > before and isinstance(payload, Fault):
+                fault = payload
+                return fault.status, self._error(fault.message), fault.headers
+            return status, payload, {}
+
     def seen(self, operation: str) -> list[Seen]:
         return [request for request in self.requests if request.operation == operation]
 
     # The API.
 
     def handle(
-        self, method: str, target: str, headers: Mapping[str, str], raw: bytes
+        self,
+        method: str,
+        target: str,
+        headers: Mapping[str, str],
+        raw: bytes,
+        _faults: bool = False,
     ) -> tuple[int, Any]:
         with self._lock:
             split = urlsplit(target)
@@ -568,6 +626,10 @@ class FakeGitHub:
             )
             if self.arriving is not None:
                 self.arriving(self.requests[-1])
+            if _faults:
+                fault = self._fault(operation.id)
+                if fault is not None:  # answered in place of the request: not served
+                    return 0, fault
             problems = self.contract.request_errors(operation, query, body)
             if lowered.get("accept") != "application/vnd.github+json":
                 problems.append("no Accept: application/vnd.github+json")
@@ -709,7 +771,16 @@ class FakeGitHub:
             LEVELS[level] > LEVELS.get(granted.get(name, ""), 0) for name, level in asked.items()
         ):
             raise Refused(422, "The permissions requested are not granted to this installation.")
-        value = "ghs_" + hashlib.sha256(f"token {len(self.tokens)}".encode()).hexdigest()[:36]
+        seed = hashlib.sha256(f"token {len(self.tokens)}".encode())
+        if self.token_shape == "stateless":
+            parts = (b'{"alg":"RS256","typ":"JWT"}', b'{"iid":%d}' % installation, seed.digest())
+            value = f"ghs_{app}_" + ".".join(
+                base64.urlsafe_b64encode(part).rstrip(b"=").decode() for part in parts
+            )
+        elif self.token_shape == "opaque":
+            value = "tok" + seed.hexdigest()[:40]
+        else:
+            value = "ghs_" + seed.hexdigest()[:36]
         expires = self._clock() + 3600
         self.tokens[value] = (names, dict(asked), expires)
         self.minted_by[value] = app
@@ -1397,10 +1468,19 @@ class _Handler(BaseHTTPRequestHandler):
             if "Authorization" in self.headers:
                 self.fake.violations.append("the log download carried the credential")
             status, data = 200, self.fake.download(self.path.rpartition("/")[2])
+            extra: Mapping[str, str] = {}
         else:
-            status, payload = self.fake.handle(self.command, self.path, dict(self.headers), raw)
+            answer, payload, extra = self.fake.respond(
+                self.command, self.path, dict(self.headers), raw
+            )
+            if answer is None:  # a dropped connection: no answer at all
+                self.close_connection = True
+                return
+            status = answer
             data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
+        for name, value in extra.items():
+            self.send_header(name, value)
         if status == 302:
             self.send_header("Location", f"{self.fake.url}/_logs/{self.path.split('/')[-2]}")
         self.send_header("Content-Type", "application/json")

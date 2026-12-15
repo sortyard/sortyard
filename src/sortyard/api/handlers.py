@@ -3829,7 +3829,7 @@ def pin_for(
         return legacy_table(req, asked), None, False
     found = {
         kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
-        for kind in definitions.ALL_KINDS
+        for kind in definitions.PINNED
     }
     stale = [
         f"definition: {d.kind} {d.scope} version {d.version}: {error}"
@@ -3995,7 +3995,7 @@ def admit(
         if created and fresh:  # one that pinned nothing: it runs on what the release before gave
             req.conn.execute("ROLLBACK TO SAVEPOINT admission")
             legacy = admission.Pinned(
-                {kind: definitions.default(kind).ref() for kind in definitions.ALL_KINDS},
+                {kind: definitions.default(kind).ref() for kind in definitions.PINNED},
                 tuple(merged_states()),
                 None,
             )
@@ -4015,8 +4015,18 @@ def admit(
         "workflow_id": workflow_id(req.workspace_id, asked.item),
     }
     if created:
-        store.audit(
-            req.conn, req.workspace_id, req.actor, "create", "item", asked.item, None, admitted
+        # Who admitted the item and for whom: the AuditLog entry and the ledger Event, with the
+        # same two parties (SY-DEC-028 (4).4). Admitting is no hand (exit_report.hands_of).
+        store.record(
+            req.conn,
+            req.workspace_id,
+            req.actor,
+            "item",
+            asked.item,
+            action="create",
+            transition="admit",
+            before=None,
+            after=admitted,
         )
     return created, admitted
 

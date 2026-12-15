@@ -508,8 +508,29 @@ def record(
 
 def audit_read(conn: Conn, workspace_id: str, actor: Doc, kind: str, oid: str) -> Doc:
     """A read of a protected resource: one AuditLog entry, action ``read``, naming the resource
-    and both parties, and none of its content."""
-    return audit(conn, workspace_id, actor, "read", kind, oid, None, None)
+    and both parties, and none of its content; and, in the same transaction, one ledger Event on
+    a read stream of its own (object kind ``protected_read``, id ``<kind>:<id>``), never on the
+    resource's own history, so no reader of an item (which selects object_kind = 'item') sees
+    it. The Event refers to the entry and carries its parties, and no content either."""
+    entry = audit(conn, workspace_id, actor, "read", kind, oid, None, None)
+    append_event(
+        conn,
+        workspace_id,
+        actor,
+        PROTECTED_READ,
+        f"{kind}:{oid}",
+        "read",
+        facts={"resource": {"kind": kind, "id": oid}},
+        refs=[f"audit-log:{entry['id']}"],
+        on_behalf_of=entry["on_behalf_of"],
+        acting_identity_id=entry.get("acting_identity_id"),
+        run_id=entry.get("run_id"),
+    )
+    return entry
+
+
+#: The object kind of the read stream: one ledger Event per answered protected read.
+PROTECTED_READ = "protected_read"
 
 
 def _state(doc: Doc | None) -> str | None:
