@@ -44,6 +44,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import redaction
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
@@ -238,6 +239,9 @@ class Definition:
                 if self.via is not None
                 else None
             ),
+            # An environment's checked record (its loader's, credential-free, R1) is served with
+            # its text: what its jobs run in, as the registry holds it.
+            **({"record": dict(self.record)} if self.kind == ENVIRONMENT else {}),
         }
 
 
@@ -432,8 +436,10 @@ _CREDENTIAL_KEY = re.compile(
     r"|envfrom|valuefrom",
     re.IGNORECASE,
 )
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+/@-]{0,127}")
-_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+#: The longest toolchain name: a program or an absolute path (the need's own form, by kind).
+_NAME_LIMIT = 255
+#: One DNS label (RFC 1123): letters, digits and inner hyphens, 1 to 63 characters.
+_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 def environment_shipped_text() -> str:
@@ -441,18 +447,41 @@ def environment_shipped_text() -> str:
     return resources.files("sortyard").joinpath("environment_default.toml").read_text()
 
 
-def _credential_paths(value: Any, path: str) -> list[str]:
-    """Every field path under `value` whose key names a credential or a Secret."""
+def _credential_shaped(text: str) -> bool:
+    """Whether the one redaction every read uses (`sortyard.redaction`) masks part of `text`."""
+    return bool(redaction.masked(text) != text)
+
+
+def _part(key: object) -> str:
+    """A key as a field path names it: masked when it is itself credential-shaped, so a refusal
+    never echoes a credential back."""
+    return redaction.MASK if _credential_shaped(str(key)) else str(key)
+
+
+def _credential_paths(doc: Mapping[str, Any]) -> list[str]:
+    """Every credential in `doc`, as a refusal naming its field path and never its value: a key
+    that names a credential or a Secret, a key or a string the redaction recognizes as a credential
+    value (a GitHub token, a PEM key...), at any depth. Walked with a stack, not recursion, so a
+    deeply nested document is refused like any other."""
     found: list[str] = []
-    if isinstance(value, dict):
-        for key, inner in value.items():
-            where = f"{path}.{key}" if path else str(key)
-            if _CREDENTIAL_KEY.search(str(key)):
-                found.append(where)
-            found += _credential_paths(inner, where)
-    elif isinstance(value, list):
-        for index, inner in enumerate(value):
-            found += _credential_paths(inner, f"{path}[{index}]")
+    stack: list[tuple[str, Any]] = [("", doc)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, dict):
+            inner = []
+            for key, held in value.items():
+                where = f"{path}.{_part(key)}" if path else _part(key)
+                if _CREDENTIAL_KEY.search(str(key)) or _credential_shaped(str(key)):
+                    found.append(
+                        f"{where} is a credential or Secret-bearing field: an environment holds"
+                        " no credential (R1)"
+                    )
+                inner.append((where, held))
+            stack += reversed(inner)
+        elif isinstance(value, list):
+            stack += reversed([(f"{path}[{index}]", held) for index, held in enumerate(value)])
+        elif isinstance(value, str) and _credential_shaped(value):
+            found.append(f"{path} holds a credential value: an environment holds none (R1)")
     return found
 
 
@@ -461,32 +490,79 @@ def _closed(table: Any, where: str, allowed: tuple[str, ...], errors: list[str])
         errors.append(f"{where} is a table")
         return False
     errors += [
-        f"{where}.{key} is not a field of an environment"
+        f"{where}.{_part(key)} is not a field of an environment"
         for key in table
         if key not in allowed and not _CREDENTIAL_KEY.search(str(key))  # named above as such
     ]
     return True
 
 
+def _toolchain_name(kind: Any, name: Any) -> bool:
+    """Whether `name` is the name a need of `kind` takes (`capabilities.Need.parse`, the one rule
+    of a need's form): a program for a tool, an absolute path for data."""
+    if kind not in TOOLCHAIN_KINDS or not isinstance(name, str) or len(name) > _NAME_LIMIT:
+        return False
+    try:
+        capabilities.Need.parse(f"{kind}:{name}")
+    except capabilities.CapabilityError:
+        return False
+    return True
+
+
+def _host(host: Any) -> bool:
+    """Whether `host` is an IP address (v4 or v6, no zone) or a DNS name: dot-separated labels
+    of RFC 1123, none empty, at most 253 characters, its last label not all digits."""
+    if not isinstance(host, str) or not host or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.split(".")
+    return (
+        len(host) <= 253
+        and all(_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()
+    )
+
+
+def _cidr(block: Any) -> str | None:
+    """`block` as an ordinary CIDR block (address/prefix, no host bits, no zone), else None."""
+    if not isinstance(block, str) or "/" not in block or "%" in block:
+        return None
+    try:
+        return str(ipaddress.ip_network(block))
+    except ValueError:
+        return None
+
+
 def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of `text` as an environment, and its record when it breaks none. The one
     loader of the kind: the shipped file, a check and an adoption all go through it. Closed: every
-    table refuses a key it does not declare. Refused: a credential or Secret-bearing field at any
-    depth, a toolchain entry of kind credential (R1), a sandbox-profile that sets a floor key
-    (AGENT_SECURITY) to anything but the floor's value (R10), and the dependency set's keys."""
+    table refuses a key it does not declare. Refused: a credential or Secret-bearing field, or a
+    credential value the redaction recognizes, at any depth and in a comment, a toolchain entry of
+    kind credential (R1), a sandbox-profile that sets a floor key (AGENT_SECURITY) to anything but
+    the floor's value (R10), and the dependency set's keys. No refusal echoes a value."""
     try:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         return [f"the environment is not TOML: {error}"], None
-    errors = [
-        f"{path} is a credential or Secret-bearing field: an environment holds no credential (R1)"
-        for path in _credential_paths(doc, "")
-    ]
+    except RecursionError:  # nested past the parser's depth: refused, never a crash
+        return ["the environment is not TOML: it is nested too deeply"], None
+    errors = _credential_paths(doc)
+    if not errors and _credential_shaped(text):  # the stored text is served whole, comments too
+        errors.append(
+            "the environment's text holds a credential value outside its fields (a comment):"
+            " an environment holds none (R1)"
+        )
     for key in doc:
         if key in DEPENDENCY_SET_KEYS:
             errors.append(f"{key} is a dependency-set key, not an environment's")
         elif key not in ENVIRONMENT_SECTIONS and not _CREDENTIAL_KEY.search(key):
-            errors.append(f"{key} is not a field of an environment: {list(ENVIRONMENT_SECTIONS)}")
+            errors.append(
+                f"{_part(key)} is not a field of an environment: {list(ENVIRONMENT_SECTIONS)}"
+            )
     record: dict[str, Any] = {}
     toolchain = doc.get("toolchain", [])
     if not isinstance(toolchain, list):
@@ -504,8 +580,9 @@ def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             )
         elif kind not in TOOLCHAIN_KINDS:
             errors.append(f"{where}.kind is one of {list(TOOLCHAIN_KINDS)}")
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            errors.append(f"{where}.name is the tool's or data's name")
+        elif not _toolchain_name(kind, name):
+            form = "an absolute path" if kind == "data" else "a program's name"
+            errors.append(f"{where}.name is {form}")
         record["toolchain"].append({"kind": kind, "name": name})
     services = doc.get("services", [])
     if not isinstance(services, list):
@@ -517,8 +594,8 @@ def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         if not _closed(entry, where, ("host", "port"), errors):
             continue
         host, port = entry.get("host"), entry.get("port")
-        if not isinstance(host, str) or not _HOST.fullmatch(host):
-            errors.append(f"{where}.host is a host name or address")
+        if not _host(host):
+            errors.append(f"{where}.host is a DNS name or an IP address")
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             errors.append(f"{where}.port is a port, 1 to 65535")
         record["services"].append({"host": host, "port": port})
@@ -530,12 +607,11 @@ def environment_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             errors.append("network.egress is a list of CIDR blocks")
             egress = []
         for index, block in enumerate(egress):
-            try:
-                if not isinstance(block, str):
-                    raise ValueError(block)
-                record["network"]["egress"].append(str(ipaddress.ip_network(block)))
-            except ValueError:
-                errors.append(f"network.egress[{index}] is a CIDR block")
+            cidr = _cidr(block)
+            if cidr is None:
+                errors.append(f"network.egress[{index}] is a CIDR block (address/prefix)")
+            else:
+                record["network"]["egress"].append(cidr)
     profile = doc.get("sandbox-profile", {})
     record["sandbox-profile"] = {}
     if _closed(profile, "sandbox-profile", (*AGENT_SECURITY, "runAsUser"), errors):

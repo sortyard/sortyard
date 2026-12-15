@@ -22588,7 +22588,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. In place of `text`, `follow: \"default\"` adopts a version that holds no text and says the scope follows the image's default (sy-definitions-follow-default): the scope then resolves to the default as the running release ships it, so a later release's default reaches it with no adoption; a project that follows the default gets the image's, not its workspace's. Exactly one of `text` and `follow` is given. Only a state table and a decision policy follow the default: an environment (`environment`) is adopted by its TOML `text` alone, and `follow` for it is refused with 422 (`definition`); its scope resolves to the image's environment by adopting nothing. New items of the scope are admitted under it (a lane's check-limit still applies on top); items already running keep the version they were admitted under for their life (getItem and getItemTimeline name it). A dependency set (`dependency-set`) is never adopted: the lane's capability file is its only source, and a request to adopt one is refused with 422 (`definition`; audit of 2026-12-07, S2).",
         "security": [
           {
             "operatorSession": [
@@ -25250,6 +25250,100 @@
               null
             ],
             "description": "On a version that holds no text (`text` empty): what its scope follows, `default` (sy-definitions-follow-default). Null otherwise."
+          },
+          "record": {
+            "type": "object",
+            "description": "On an environment only (and on every environment): the record its loader checked the text into, with `toolchain` ({kind, name} entries: kind tool with a program's name, or data with an absolute path), `services` ({host, port} entries), `network` (`egress`, CIDR blocks) and `sandbox-profile` (the agent container's floor keys at their floor values, and `runAsUser`). Never a credential (R1). Absent on every other kind.",
+            "additionalProperties": false,
+            "required": [
+              "toolchain",
+              "services",
+              "network",
+              "sandbox-profile"
+            ],
+            "properties": {
+              "toolchain": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "tool",
+                        "data"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "services": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "host",
+                    "port"
+                  ],
+                  "properties": {
+                    "host": {
+                      "type": "string"
+                    },
+                    "port": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    }
+                  }
+                }
+              },
+              "network": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "egress"
+                ],
+                "properties": {
+                  "egress": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "sandbox-profile": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "runAsNonRoot": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "readOnlyRootFilesystem": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "allowPrivilegeEscalation": {
+                    "type": "boolean",
+                    "const": false
+                  },
+                  "runAsUser": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
           },
           "followed_by": {
             "type": [

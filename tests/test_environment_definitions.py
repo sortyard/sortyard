@@ -119,11 +119,13 @@ def test_case_1_the_default_environment_is_served_and_resolved(api: Api) -> None
     assert default["kind"] == "environment"
     assert default["scope"] == "default" and default["version"] is None
     assert default["text"] == d.environment_shipped_text()
-    assert d.default(d.ENVIRONMENT).record["sandbox-profile"] == {}
+    assert default["record"] == dict(d.default(d.ENVIRONMENT).record)
+    assert default["record"]["sandbox-profile"] == {}
     for project in ("proj-a", None):
         resolved = effective(api, project)
         assert resolved["kind"] == "environment" and resolved["scope"] == "default"
         assert resolved["text"] == default["text"]
+        assert resolved["record"] == default["record"]  # the checked record, as served
         assert "[[rules]]" not in resolved["text"]  # never the decision policy's text
 
 
@@ -136,6 +138,7 @@ def test_case_2_adoption_is_version_1_and_resolves_project_workspace_image(api: 
     assert first is not None and first["toolchain"] == [{"kind": "tool", "name": "node"}]
     assert first["sandbox-profile"] == {"runAsUser": 10001}
     assert effective(api, "proj-a")["text"] == NODE
+    assert effective(api, "proj-a")["record"] == first
     assert effective(api, "proj-b")["scope"] == "default"
     workspace = adopt(api, PYTHON)
     assert workspace.status == 201 and workspace.body["version"] == 1
@@ -146,8 +149,16 @@ def test_case_2_adoption_is_version_1_and_resolves_project_workspace_image(api: 
     assert effective(api)["text"] == PYTHON
     listed = get(api, f"{BASE}/versions?project_id=proj-a")
     assert [v["version"] for v in listed["items"]] == [1]
+    followed = api.ws("POST", f"{BASE}/versions", "operator", {"follow": "default"})
+    assert followed.status == 422, followed.body  # an environment is adopted by text alone
+    assert any("does not follow the default" in e for e in followed.body["errors"])
+    contract = CONTRACT.find("POST", f"/v1/workspaces/{WS}{BASE}/versions")
+    assert contract is not None
+    found = CONTRACT.response_errors(contract[0], 422, "application/problem+json", followed.body)
+    assert found == []
 
 
+GH_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 REFUSED_CREDENTIALS = [
     ('[[toolchain]]\nkind = "credential"\nname = "anthropic"\n', "toolchain[0].kind"),
     ('[[services]]\nhost = "db"\nport = 5432\npassword = "x"\n', "services[0].password"),
@@ -158,6 +169,13 @@ REFUSED_CREDENTIALS = [
     ),
     ('[network]\negress = []\nauth = "bearer"\n', "network.auth"),
     ('secrets = ["claude"]\n', "secrets"),
+    # A credential value the redaction recognizes, wherever it sits (named, never echoed).
+    (f'[[toolchain]]\nkind = "tool"\nname = "{GH_TOKEN}"\n', "toolchain[0].name"),
+    (f'[[toolchain]]\nkind = "data"\nname = "/srv/{GH_TOKEN}"\n', "toolchain[0].name"),
+    (f'[[services]]\nhost = "{GH_TOKEN}"\nport = 1\n', "services[0].host"),
+    (f'[network]\negress = ["{GH_TOKEN}"]\n', "network.egress[0]"),
+    (f"[sandbox-profile]\n{GH_TOKEN} = 1\n", "sandbox-profile.***"),
+    (f"toolchain = []\n# {GH_TOKEN}\n", "a comment"),
 ]
 
 
@@ -172,8 +190,23 @@ def test_case_3_a_credential_is_refused_with_the_field_named(
     reply = adopt(api, text, "proj-a")
     assert reply.status == 422, reply.body
     assert any(field in error for error in reply.body["errors"]), reply.body
+    assert GH_TOKEN not in str(checked) and GH_TOKEN not in str(reply.body)  # never echoed
     assert stored(api) == 0
     assert effective(api, "proj-a")["scope"] == "default"
+
+
+@requires_postgres
+def test_case_3_a_deeply_nested_text_is_refused_not_crashed(api: Api) -> None:
+    for text in (
+        "[sandbox-profile]\nx = " + "[" * 30000 + "]" * 30000 + "\n",
+        "[sandbox-profile]\nx = " + "{a = " * 9000 + "1" + "}" * 9000 + "\n",
+        "[sandbox-profile]\n" + "x = " + "[" * 400 + "]" * 400 + "\n",
+    ):
+        checked = check(api, text)
+        assert checked["ok"] is False and checked["errors"], checked
+        reply = adopt(api, text, "proj-a")
+        assert reply.status == 422, reply.body
+    assert stored(api) == 0
 
 
 def test_case_3_the_dependency_set_keys_and_undeclared_keys_are_refused() -> None:
@@ -184,9 +217,33 @@ def test_case_3_the_dependency_set_keys_and_undeclared_keys_are_refused() -> Non
         ("[toolchain2]\nx = 1\n", "toolchain2"),
         ("[sandbox-profile]\nprivileged = true\n", "sandbox-profile.privileged"),
         ('[network]\negress = ["not-a-cidr"]\n', "network.egress[0]"),
+        ('[network]\negress = ["fe80::%eth0/64"]\n', "network.egress[0]"),
+        ('[network]\negress = ["10.0.0.1/8"]\n', "network.egress[0]"),
+        ('[[toolchain]]\nkind = "data"\nname = "srv/frames"\n', "toolchain[0].name"),
+        ('[[toolchain]]\nkind = "data"\nname = "/srv/../etc"\n', "toolchain[0].name"),
+        ('[[toolchain]]\nkind = "tool"\nname = "/usr/bin/node"\n', "toolchain[0].name"),
+        ('[[services]]\nhost = "db..example"\nport = 1\n', "services[0].host"),
+        ('[[services]]\nhost = ".db"\nport = 1\n', "services[0].host"),
+        ('[[services]]\nhost = "fe80::1%eth0"\nport = 1\n', "services[0].host"),
+        ('[[services]]\nhost = "-db.example"\nport = 1\n', "services[0].host"),
     ]:
         errors, record = d.check(d.ENVIRONMENT, text)
         assert record is None and any(named in e for e in errors), (text, errors)
+
+
+def test_case_3_names_and_addresses_take_their_ordinary_forms() -> None:
+    text = (
+        '[[toolchain]]\nkind = "data"\nname = "/srv/frames"\n'
+        '[[toolchain]]\nkind = "tool"\nname = "python3.11"\n'
+        '[[services]]\nhost = "2001:db8::5"\nport = 5432\n'
+        '[[services]]\nhost = "db.ci-1.svc"\nport = 5432\n'
+        '[[services]]\nhost = "10.1.2.3"\nport = 6379\n'
+        '[network]\negress = ["10.0.0.0/8", "2001:db8::/32"]\n'
+    )
+    errors, record = d.check(d.ENVIRONMENT, text)
+    assert errors == [] and record is not None
+    assert record["toolchain"][0] == {"kind": "data", "name": "/srv/frames"}
+    assert record["network"]["egress"] == ["10.0.0.0/8", "2001:db8::/32"]
 
 
 WEAKENED = [
