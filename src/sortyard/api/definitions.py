@@ -115,8 +115,14 @@ def get_definition_version_outcomes(req: Request) -> Reply:
     """The verdicts of one eval version over the items pinned to a stored version: each item's
     latest run counted pass, fail or absent, and the items with no run (sy-tuning-promotion-v2).
     What a proposer reads to compare a candidate with the version it would replace; nothing
-    here compares or adopts. A project-confined reader counts its own project's items only."""
+    here compares or adopts. `items_project_id` counts one project's items only, so a reader can
+    read a project's inherited workspace version beside that project's own candidate; a
+    project-confined reader counts its own project's items only."""
     adopted = _stored_version(req)
+    items = req.query.get("items_project_id")
+    if items is not None:
+        items = _project(req, items)
+    items = items if items is not None else req.principal.project_id
     eval_id, eval_version = req.query.get("eval_id"), req.query.get("eval_version")
     for name, value in (("eval_id", eval_id), ("eval_version", eval_version)):
         if not isinstance(value, str) or not value:
@@ -126,9 +132,7 @@ def get_definition_version_outcomes(req: Request) -> Reply:
         raise not_found("eval", eval_id)
     if store.get_definition(req.conn, "eval", req.workspace_id, eval_id, eval_version) is None:
         raise not_found("eval version", f"{eval_id}@{eval_version}")
-    counts = definitions.outcomes(
-        req.conn, req.workspace_id, adopted, eval_id, eval_version, req.principal.project_id
-    )
+    counts = definitions.outcomes(req.conn, req.workspace_id, adopted, eval_id, eval_version, items)
     return Reply(
         200,
         {**adopted.ref(), "eval": {"id": eval_id, "version": eval_version}, **counts},
@@ -173,6 +177,11 @@ def adopt_definition_version(req: Request) -> Reply:
     reason = body.get("reason")
     if reason is not None and (not isinstance(reason, str) or not reason.strip()):
         raise unprocessable("reason must be a non-empty string")
+    if "evidence" in body and body["evidence"] is None:  # present, it is a list (the schema's)
+        errors = ["evidence is a list of eval run ids; leave it out to adopt without evidence"]
+        raise ApiError(
+            422, "Unprocessable Content", errors[0], definitions.EVIDENCE, {"errors": errors}
+        )
     try:
         adopted, made = definitions.adopt(
             req.conn,
@@ -184,6 +193,7 @@ def adopt_definition_version(req: Request) -> Reply:
             reason=reason,
             follow=follow,
             evidence=body.get("evidence"),
+            reader=req.principal.project_id,
         )
     except definitions.Refused as refused:
         raise ApiError(

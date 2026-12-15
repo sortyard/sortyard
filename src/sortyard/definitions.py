@@ -1001,6 +1001,7 @@ def adopt(
     reason: str | None = None,
     follow: str | None = None,
     evidence: Sequence[str] | None = None,
+    reader: str | None = None,
 ) -> tuple[Definition, bool]:
     """Adopt `text` as the next version of `kind` in a scope, or, with `follow="default"` and
     no text, a version that says the scope follows the image's default. Returns the version and
@@ -1011,6 +1012,9 @@ def adopt(
     `evidence`, when given, names the eval runs that justify the version: each an eval run of
     `workspace` whose verdict is pass or fail, else the adoption is refused (`evidence`). The
     row, the audit entry and the Event name them; the same request again names the same runs.
+    `reader`, for a project-confined adopter, is its project: a run whose subject is no item of
+    that project is out of its reach (as getEvalRun answers it) and is refused as unknown, so
+    the refusal tells it nothing of another project's runs.
 
     The row, the audit entry and the ledger Event are written together or not at all.
     The caller has checked that `project`, when given, is a project of `workspace`."""
@@ -1039,7 +1043,7 @@ def adopt(
     runs = _evidence_shape(evidence)
     # One transaction for the row, its audit entry and its Event: the caller's, which its
     # rollback undoes, or one of its own on an autocommit connection.
-    args = (conn, workspace, kind, text, record, actor, project, reason, follow, runs)
+    args = (conn, workspace, kind, text, record, actor, project, reason, follow, runs, reader)
     if not conn.autocommit:
         return _checked_adopt(*args)
     with conn.transaction():
@@ -1062,19 +1066,33 @@ def _evidence_shape(evidence: Sequence[str] | None) -> tuple[str, ...] | None:
     return tuple(evidence)
 
 
-def _evidence_errors(conn: Conn, workspace: str, runs: tuple[str, ...]) -> list[str]:
-    """Every run of `runs` that is not an eval run of `workspace` with a verdict of pass or
-    fail: an unknown run and another workspace's alike are unknown here."""
+#: The eval runs of a workspace among some ids, with their verdicts; for a project-confined
+#: reader, only those whose subject is an item of its project (the eval runs' project scope,
+#: as listEvalRuns and getEvalRun apply it).
+_EVIDENCE_RUNS = """
+SELECT r.id, r.verdict FROM sortyard.eval_run AS r
+WHERE r.workspace_id = %(workspace)s AND r.id = ANY(%(runs)s)
+  AND (%(reader)s::text IS NULL OR r.subject_ref IN (
+      SELECT i.id FROM sortyard.item AS i
+      WHERE i.workspace_id = %(workspace)s AND i.project_id = %(reader)s::text))
+"""
+
+
+def _evidence_errors(
+    conn: Conn, workspace: str, runs: tuple[str, ...], reader: str | None = None
+) -> list[str]:
+    """Every run of `runs` that is not an eval run of `workspace` (within `reader`'s project,
+    when it is confined to one) with a verdict of pass or fail: an unknown run, another
+    workspace's and one out of the reader's project alike are unknown here."""
     found = dict(
         conn.execute(
-            "SELECT id, verdict FROM sortyard.eval_run WHERE workspace_id = %s AND id = ANY(%s)",
-            (workspace, list(runs)),
+            _EVIDENCE_RUNS, {"workspace": workspace, "runs": list(runs), "reader": reader}
         ).fetchall()
     )
     errors = []
     for run in runs:
         if run not in found:
-            errors.append(f"evidence: {run!r} is not an eval run of this workspace")
+            errors.append(f"evidence: {run!r} is not an eval run this adopter may read")
         elif found[run] not in ("pass", "fail"):
             errors.append(f"evidence: eval run {run!r} has no verdict of pass or fail")
     return errors
@@ -1091,12 +1109,13 @@ def _checked_adopt(
     reason: str | None,
     follow: str | None,
     evidence: tuple[str, ...] | None = None,
+    reader: str | None = None,
 ) -> tuple[Definition, bool]:
     """`_adopt`, a table or policy (of any scope of the workspace) under one workspace lock
     taken before it is checked against the definitions it pairs with: two adoptions that pass
     alone but not together (a table and a policy, a workspace's and a project's) cannot both
     be checked against what the other replaces; the second waits, then sees the first."""
-    if evidence is not None and (errors := _evidence_errors(conn, workspace, evidence)):
+    if evidence is not None and (errors := _evidence_errors(conn, workspace, evidence, reader)):
         raise Refused(errors, EVIDENCE)
     if kind in PAIRED:
         conn.execute(
@@ -1226,14 +1245,15 @@ def policy_of(definition: Definition) -> policy.Policy:
 #: For each item of a workspace whose pin names one stored version of one kind (and, for a
 #: project-confined reader, of its project), the verdict of its latest run of one eval version,
 #: or NULL when it has none: sy-tuning-promotion-v2's outcomes per pinned version. The pin is
-#: sortyard.item_pin's (migration 0021), else the same definitions admission wrote on item_spec
-#: (a kernel without a connection of its own keeps no item_pin row).
+#: the definitions admission wrote on item_spec (migration 0021), the final record of what the
+#: item runs under: sortyard.item_pin is kept before the workflow starts, and an admission that
+#: finds its workflow already started on the image's default records that on item_spec while
+#: the pre-start item_pin row still names the version it never ran under.
 _OUTCOMES = """
 SELECT latest.verdict, count(*)
 FROM sortyard.item AS i
 JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)
-LEFT JOIN sortyard.item_pin AS p ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)
-CROSS JOIN LATERAL (SELECT COALESCE(p.definitions, s.definitions) -> %(kind)s::text AS ref) AS d
+CROSS JOIN LATERAL (SELECT s.definitions -> %(kind)s::text AS ref) AS d
 LEFT JOIN LATERAL (
     SELECT r.verdict FROM sortyard.eval_run AS r
     WHERE r.workspace_id = i.workspace_id AND r.subject_ref = i.id
@@ -1246,7 +1266,7 @@ WHERE i.workspace_id = %(workspace)s
   AND d.ref ->> 'scope' = %(scope)s
   AND (d.ref ->> 'project_id') IS NOT DISTINCT FROM %(project)s::text
   AND d.ref ->> 'version' = %(version)s
-  AND (%(reader)s::text IS NULL OR i.project_id = %(reader)s::text)
+  AND (%(items)s::text IS NULL OR i.project_id = %(items)s::text)
 GROUP BY latest.verdict
 """
 
@@ -1257,12 +1277,13 @@ def outcomes(
     adopted: Definition,
     eval_id: str,
     eval_version: str,
-    reader_project: str | None = None,
+    items_project: str | None = None,
 ) -> dict[str, int]:
     """For one stored version, the items pinned to it counted by the verdict of their latest
     run of eval `eval_id` at `eval_version` (pass, fail, absent), and those with no such run
-    (unrun). `reader_project` confines the items to one project's. The registry serves the
-    counts; it never compares them or adopts by them."""
+    (unrun). `items_project` confines the items to one project's: of a workspace version a
+    project inherits, that project's items only, to read beside its own candidate. The
+    registry serves the counts; it never compares them or adopts by them."""
     assert adopted.version is not None
     counts = {"pass": 0, "fail": 0, "absent": 0, "unrun": 0}
     rows = conn.execute(
@@ -1275,7 +1296,7 @@ def outcomes(
             "version": str(adopted.version),
             "eval_id": eval_id,
             "eval_version": eval_version,
-            "reader": reader_project,
+            "items": items_project,
         },
     ).fetchall()
     for verdict, count in rows:
