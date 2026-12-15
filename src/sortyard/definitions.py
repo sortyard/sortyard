@@ -48,8 +48,15 @@ from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
-from sortyard.lane.worker import AGENT_SECURITY, DESIGN_OWNERS, MODES, SPEC_OWNER
+from sortyard.lane.worker import (
+    AGENT_SECURITY,
+    DESIGN_OWNERS,
+    MODES,
+    REVIEWER_OWNER,
+    SPEC_OWNER,
+)
 
+MERGE_OWNER, REFUSED, UNREVIEWED = item.MERGE_OWNER, item.REFUSED, item.UNREVIEWED
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
 #: repositories, secrets, services and check-limit. The lane's capability file is its only source
@@ -359,7 +366,7 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # table with the design workflow (`states.design_stage_text`).
     workers.update(DESIGN_OWNERS.values())
     decider = next(s.owner for s in image.states.values() if s.decision)
-    owner_of = {"review": "reviewer", "spec": SPEC_OWNER, **DESIGN_OWNERS}
+    owner_of = {"review": REVIEWER_OWNER, "spec": SPEC_OWNER, **DESIGN_OWNERS}
     modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
@@ -402,13 +409,47 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         if not isinstance(state, Mapping) or not isinstance(state.get("next"), Mapping):
             continue
         nexts = state["next"]
-        if not (name == "reviewing" if level != states.RULES_IN_TABLE else "review" in state):
+        if name == "reviewing" if level != states.RULES_IN_TABLE else "review" in state:
+            for verdict in ("approved", "findings"):
+                if verdict not in nexts:
+                    errors.append(
+                        f"state {name!r}: the running workflow reports {verdict!r} from a "
+                        "verify round; next must handle it"
+                    )
+        # A refused review reaches the decision, whose answers (a person's, or a pinned policy's
+        # automatic one: waive...) can lead on to merging by any route. Only a merge bound to the
+        # head the last review gave its verdict on (`item.merge_bound`) keeps that from merging
+        # what no review approved, so only such a table declares refused; the lane forwards a
+        # refusal by the same rule read from the item's pinned table (`item.refusal_routed`).
+        # A table on the legacy merge path takes its refusals as failed reviews (R9), whichever
+        # of its states would declare one.
+        merges = [
+            s.get("next")
+            for s in body.values()
+            if isinstance(s, Mapping) and s.get("owner") == MERGE_OWNER
+        ]
+        if REFUSED in nexts and not item.merge_bound(level, merges):
+            errors.append(
+                f"state {name!r}: next {REFUSED!r} is declared only by a table whose merge "
+                f"is bound to the reviewed head: rules level 9 or later, and every "
+                f"{MERGE_OWNER} state's next takes {UNREVIEWED!r} (the legacy merge path ends "
+                "a refused review as a failed one)"
+            )
+        # Only an approval authorizes a merge: no other way a review ends (a refusal, a
+        # capacity wait, a result that cannot be read...) may lead to the merge adapter, which
+        # would take that outcome's head for the commit the review approved (R9; CASE 6 of
+        # sy-review-refusal-outcome). This holds for every state a review Job runs in (the lane
+        # dispatches one by the state's name or owner) or that carries review rules, whether or
+        # not the optional `review` metadata is present.
+        reviews = "review" in state or REVIEWER_OWNER in (modes.get(name), state.get("owner"))
+        if not reviews:
             continue
-        for verdict in ("approved", "findings"):
-            if verdict not in nexts:
+        for outcome, target in nexts.items():
+            to = body.get(target) if isinstance(target, str) else None
+            if outcome != "approved" and isinstance(to, Mapping) and to.get("owner") == MERGE_OWNER:
                 errors.append(
-                    f"state {name!r}: the running workflow reports {verdict!r} from a "
-                    "verify round; next must handle it"
+                    f"state {name!r}: only approved leads to the merge adapter; next "
+                    f"{outcome!r} = {target!r} would merge a head no review approved"
                 )
     return errors, (record if not errors else None)
 

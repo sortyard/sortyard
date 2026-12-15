@@ -379,3 +379,152 @@ def test_a_design_is_written_once_with_its_round_and_a_second_revise_is_a_person
         }
     assert launched.written[-1]["approved"] == 7 and len(launched.written) == 3
     assert stop["detail"]["holds"] == ["R1"] and stop["detail"]["rounds"] == 2
+
+
+def test_the_rounds_start_again_after_a_follow_up_to_a_direct() -> None:
+    """A direct on an unagreed design, then the designer asks for more direction and a person
+    answers continue (whose detail replaces the direct's): the replacement design is still the
+    first of new rounds, so its first revise goes back to the designer, not to a person."""
+    launched = _Launched(dict(RISKY))
+    launcher = launched.launcher()
+    reply = {"outcome": "designed", "detail": {"head": "a" * 40, "design": DESIGN}}
+    revise = {"outcome": "revise", "detail": {"head": "a" * 40, "reason": "two places"}}
+    launcher._design_stop(_stay("designing", 2), "job", reply)
+    launcher._design_stop(_stay("design-review", 3), "job", revise)
+    launcher._design_stop(_stay("designing", 4), "job", reply)
+    assert launcher._design_stop(_stay("design-review", 5), "job", revise)["outcome"] == "unagreed"
+    asked = {"outcome": "needs-direction", "detail": {"head": "a" * 40, "reason": "which?"}}
+    directed = {**_stay("designing", 6), "detail": {"answered": {"answer": "direct"}}}
+    assert launcher._design_stop(directed, "job", asked)["outcome"] == "needs-direction"
+    followed = {**_stay("designing", 7), "detail": {"answered": {"answer": "continue"}}}
+    launcher._design_stop(followed, "job", reply)
+    assert launched.written[-1]["round"] == 1
+    assert launcher._design_stop(_stay("design-review", 8), "job", revise)["outcome"] == "revise"
+    launcher._design_stop(_stay("designing", 9), "job", reply)
+    assert launched.written[-1]["round"] == 2
+
+
+async def _unagreed(w: World, service: Service, item: str) -> None:
+    """Drive `item` to the person's stop its one revision round ends on (unagreed)."""
+    assert w.admit(item, spec=RISKY).status == 201
+    await drive(w, service, lambda: w.states().get(item) == "escalated", "asked")
+    assert "unagreed" in outcomes(w, item)
+
+
+def _decided(w: World, item: str, answer: str) -> dict[str, Any]:
+    """The facts of the decision that took a person's `answer`, as the item's timeline shows."""
+    found = [
+        event
+        for event in w.timeline(item)
+        if json.dumps(event).count(f'"answer": "{answer}"') and event["transition"]["from"]
+    ]
+    assert found, w.timeline(item)
+    return dict(found[-1])
+
+
+#: The design workflow as an item pinned it before `direct` on unagreed: its unagreed stop
+#: lists continue, withdraw and wait alone.
+PINNED_BEFORE = DESIGN_TABLE.replace(
+    'unagreed = ["continue", "direct", "withdraw", "wait"]',
+    'unagreed = ["continue", "withdraw", "wait"]',
+)
+
+
+def test_an_unagreed_stop_pinned_before_direct_takes_it_its_pin_unchanged() -> None:
+    assert PINNED_BEFORE != DESIGN_TABLE
+    pinned = states.load(PINNED_BEFORE)
+    decider = next(s for s in pinned.states.values() if s.decision)
+    assert "direct" not in decider.answers["unagreed"]
+    offered = states.decision_answers(pinned)
+    assert offered["unagreed"] == ("continue", "withdraw", "wait", "direct")
+    # The other causes are as pinned; a table without the design workflow, as it lists.
+    assert offered["needs-direction"] == tuple(decider.answers["needs-direction"])
+    shipped = states.shipped()
+    plain = next(s for s in shipped.states.values() if s.decision)
+    assert states.decision_answers(shipped) == {k: tuple(v) for k, v in plain.answers.items()}
+
+
+@requires_postgres
+@pytest.mark.parametrize("table", [DESIGN_TABLE, PINNED_BEFORE], ids=["table", "pinned-before"])
+def test_a_person_directs_an_unagreed_design_back_to_its_designer(
+    tmp_path: pathlib.Path, table: str
+) -> None:
+    """CASE 1 (user flow): an item stopped unagreed in design-review takes a person's direct
+    with a reason: it goes back to designing (not to its review), the design's rounds start
+    again, and the designer's brief carries the person's words as direction. The new design is
+    reviewed, agreed, built and merged. So too an item pinned before its unagreed stop listed
+    direct (its pinned workflow otherwise as it was)."""
+
+    async def scenario() -> None:
+        second = {**DESIGN, "place": "src/widget/job.py: job()"}
+        third = {**DESIGN, "place": "src/widget/env.py: environment() and nothing else"}
+        actions = {
+            "design": each({"design": DESIGN}, {"design": second}, {"design": third}),
+            "design-review": each(REVISE, REVISE, APPROVED),
+        }
+        said = "Keep the rule in env.py alone; job.py only calls it."
+        async with world(tmp_path, adopted=table, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _unagreed(w, service, "RISKY-7")
+                sent = {"answer": "direct", "reason": said}
+                reply = w.api.ws("POST", "/items/RISKY-7/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: w.states().get("RISKY-7") == "merged", "merged")
+            finally:
+                await service.kill()
+            modes = [b["mode"] for b in w.ran]
+            assert modes == ["design", "design-review"] * 3 + ["build", "review"], modes
+            path = w.path("RISKY-7")
+            after = path[path.index("escalated") :]
+            # Back to the designer, not to a review of the same design.
+            assert next(s for s in after if s in ("designing", "design-review")) == "designing"
+            directed = w.ran[4]
+            assert "A person's direction for this design" in directed["text"]
+            assert json.dumps(said) in directed["text"]
+            # Under the spec and the doctrine, as data: after both, never in the spec.
+            assert directed["text"].index(said) > directed["text"].index("The item's spec:")
+            assert said not in json.dumps(directed["spec"])
+            # The rounds start again: the directed design is round 1, reviewed as such.
+            assert w.ran[5]["spec"]["design"]["round"] == 1
+            assert latest_spec(w, "RISKY-7")["design"]["place"] == third["place"]
+            decided = _decided(w, "RISKY-7", "direct")
+            assert "designing again" in json.dumps(decided)
+            w.verify()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_continue_on_an_unagreed_design_reviews_the_same_design_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: continue on unagreed keeps today's behaviour, a new design review of the same
+    design, and the decision record says so."""
+
+    async def scenario() -> None:
+        second = {**DESIGN, "place": "src/widget/job.py: job()"}
+        actions = {
+            "design": each({"design": DESIGN}, {"design": second}),
+            "design-review": each(REVISE, REVISE, APPROVED),
+        }
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _unagreed(w, service, "RISKY-8")
+                sent = {"answer": "continue", "reason": "review it again"}
+                reply = w.api.ws("POST", "/items/RISKY-8/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: w.states().get("RISKY-8") == "merged", "merged")
+            finally:
+                await service.kill()
+            modes = [b["mode"] for b in w.ran]
+            assert modes == ["design", "design-review"] * 2 + ["design-review", "build", "review"]
+            again = w.ran[4]
+            assert again["spec"]["design"]["place"] == second["place"]
+            assert again["spec"]["design"]["round"] == 2
+            decided = _decided(w, "RISKY-8", "continue")
+            assert "design-review again, of the same design" in json.dumps(decided)
+            w.verify()
+
+    asyncio.run(scenario())

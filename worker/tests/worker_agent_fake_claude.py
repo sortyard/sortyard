@@ -613,6 +613,25 @@ def play_it():
         (home / "auth.json").write_text(json.dumps(doc))
         print(f"refreshed {os.environ['FAKE_CODEX_NEW']}", file=sys.stderr)
         answer(f"token {os.environ['FAKE_CODEX_NEW']}\n" + os.environ["FAKE_CLAUDE_ANSWER"])
+    if play == "refresh-fail":
+        # Codex refreshed its login during the run, then failed the turn with a message that
+        # quotes the tokens (FAKE_CLAUDE_ANSWER: {old} and {old-refresh} for the login's, {new}
+        # for the refreshed one).
+        home = pathlib.Path(os.environ["CODEX_HOME"])
+        doc = json.loads((home / "auth.json").read_text())
+        old = dict(doc["tokens"])
+        doc["tokens"].update(
+            access_token=os.environ["FAKE_CODEX_NEW"],
+            refresh_token=os.environ["FAKE_CODEX_NEW"] + "-refresh",
+        )
+        (home / "auth.json").write_text(json.dumps(doc))
+        said = (
+            os.environ["FAKE_CLAUDE_ANSWER"]
+            .replace("{old}", old["access_token"])
+            .replace("{old-refresh}", old["refresh_token"])
+            .replace("{new}", os.environ["FAKE_CODEX_NEW"])
+        )
+        answer(said, error=True, status=1)
     if play == "review-edit":
         pathlib.Path("README.md").write_text("changed by the reviewer\n")
         answer('Fixed it myself.\n{"verdict":"approve","checked":["x"],"evidence":["y"]}')
