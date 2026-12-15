@@ -476,10 +476,18 @@ def build(
         one (`refused`), the stay ends by its failure route with a reason naming the missing
         pull request; an answer that may pass is raised, and the next look tries again."""
         tenant, item = str(stay["tenant"]), str(stay["item"])
+        mine = (tenant, item, int(stay["dispatch"]))
         reply = launcher.observe(stay)
-        with pushes_lock:  # this stay's Job's, and any earlier Job's a sweep collected now
-            heads = [pushes.pop(key) for key in list(pushes) if key[:2] == (tenant, item)]
-        if not heads and (reply is None or reply["outcome"] not in PUSHED):
+        with pushes_lock:
+            # Only this stay's Job's push counts: an earlier Job's was handled when its own stay
+            # ended, and a sweep that collects it again opens nothing (a pull request closed
+            # unmerged twice is never opened a third time).
+            head = pushes.pop(mine, None)
+            for key in [key for key in pushes if key[:2] == (tenant, item)]:
+                del pushes[key]
+        if reply is None:
+            return None  # the Job runs: its push, if any, is handled when it ends
+        if head is None and reply["outcome"] not in PUSHED:
             return reply
         spec = items.spec(tenant, item)
         if spec.repository not in lanes[spec.lane].repositories:
@@ -492,17 +500,8 @@ def build(
         try:
             ensure_pull(github, spec, push)
         except GitHubError as error:
-            if reply is None or not refused(error):
-                # Tried again on the next look, or (an earlier Job's push, collected while this
-                # stay's Job runs) when this one ends: the stay is told then.
-                if heads:
-                    with pushes_lock:
-                        pushes.setdefault((tenant, item, int(stay["dispatch"])), heads[-1])
-                if reply is None:
-                    return None
-                raise
-            with pushes_lock:
-                pushes.pop((tenant, item, int(stay["dispatch"])), None)
+            if not refused(error):
+                raise  # may pass: the next look reads the ended Job, and its push, again
             branch = push.branch(spec.repository, item, spec.admitted)
             missing = missing_pull(branch, error).detail
             said = f"{missing['reason']} (the Job reported {reply['outcome']})"

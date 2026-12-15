@@ -36,9 +36,9 @@ from sortyard.kernel import drain, preflight
 from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.states import shipped
-from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
+from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry, StoredBranches
 from sortyard.lane import runtime
-from sortyard.lane.github import GitHubError, branch_of
+from sortyard.lane.github import GitHubError, PushAdapter, branch_of
 from sortyard.lane.jobs import BRIEF_KEY, ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
@@ -1169,7 +1169,9 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
             w.fake.push(w.repo, branch_of("P"))
             port = CheckOutput(APP_ID, PEM, base_url=w.fake.url)
             spec = Items(w.connect).spec(WS, "P")
-            ensure = functools.partial(ensure_pull, port, spec)
+            # The runtime's push adapter: the branch named once is kept in the database.
+            push = PushAdapter(port, StoredBranches(w.connect))
+            ensure = functools.partial(ensure_pull, port, spec, push)
             with ThreadPoolExecutor(6) as pool:
                 for done in [pool.submit(ensure) for _ in range(6)]:
                     done.result()
@@ -1184,7 +1186,7 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
             assert [each.open for each in w.repo.pulls] == [False, True]
             # A branch that was never pushed cannot have one: the refusal is raised, not hidden.
             with pytest.raises(GitHubError) as refused:
-                ensure_pull(port, replace(spec, item="NEVER-PUSHED"))
+                ensure_pull(port, replace(spec, item="NEVER-PUSHED"), push)
             assert refused.value.status == 422
             assert len(w.repo.pulls) == 2
 
