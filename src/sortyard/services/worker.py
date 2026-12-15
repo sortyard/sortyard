@@ -467,7 +467,7 @@ def _verdict(
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
-        return {"outcome": "approved", "head": head}
+        return _approval(head, verdict["checked"])
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
@@ -588,6 +588,27 @@ def _last_json(answer: str) -> Any:
         return json.loads(lines[-1]) if lines else None
     except ValueError:
         return None
+
+
+# A held finding's reference, as a review under the post-fix hold names it resolved at the start
+# of an entry of checked ("held-<run>-<place>: ...", sy-hiccups-recheck-asks).
+HELD_RESOLVED = re.compile(r"\s*(held-[0-9]{1,9}-[0-9]{1,4})(?=[\s:]|$)")
+
+
+def _approval(head: str, checked: Sequence[str]) -> dict[str, Any]:
+    """An approval's result: its head and the held references it names resolved (references
+    only, never the reviewer's words). One that does not fit the message names its whole one
+    (`full`), printed to the Job's log, which the kernel reads back (R9: dispositions whole)."""
+    named = [m.group(1) for entry in checked if (m := HELD_RESOLVED.match(entry))]
+    resolved = sorted(set(named))
+    result: dict[str, Any] = {"outcome": "approved", "head": head}
+    if not resolved:
+        return result
+    whole = {**result, "resolved": resolved}
+    if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
+        return whole
+    digest = {"sha256": full_digest(whole), "findings": 0}
+    return Whole({**result, "full": digest}, whole)
 
 
 class Whole(dict):  # type: ignore[type-arg]

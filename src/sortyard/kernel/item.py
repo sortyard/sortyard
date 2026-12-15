@@ -578,6 +578,55 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
     return [f for f in held["findings"] if isinstance(f, Mapping)]
 
 
+def hold_routed(table: StateTable) -> bool:
+    """Whether the post-fix hold is kept on `table` (sy-hiccups-recheck-asks): its decision
+    offers recheck for unanswered-after-fix. An item pinned to a table that does not replays as
+    it ran: the workflow keeps no hold for it."""
+    return table.version > 8 and any(
+        RECHECK in s.answers.get(UNANSWERED_AFTER_FIX, ()) for s in table.states.values()
+    )
+
+
+def held_ref(item: str, run: int, index: int, kind: Any) -> dict[str, Any]:
+    """A held finding's reference (R7): the item, the review run (the reviewing stay's sequence)
+    and the finding's place in that review's findings, as the item's redacted findings path
+    lists them, and its blocking kind. No text the reviewer wrote."""
+    return {
+        "ref": f"held-{run}-{index}",
+        "item": item,
+        "review_run": run,
+        "index": index,
+        "kind": kind if kind in BLOCKING else None,
+    }
+
+
+def _held_refs(item: str, run: int, found: list[Any], earlier: list[Any]) -> list[Any]:
+    """The references a held review's `found` leaves under the hold: a finding re-raised by an
+    earlier reference (its key is that reference) keeps it, a new one is referenced by this
+    run and its place; every earlier reference stays (R9: none is dropped)."""
+    by_ref = {str(r["ref"]): r for r in earlier}
+    refs: list[Any] = []
+    for index, finding in enumerate(found):
+        if not isinstance(finding, Mapping):
+            continue
+        ref = by_ref.get(str(finding.get("key"))) or held_ref(item, run, index, finding.get("kind"))
+        refs += [ref] if ref["ref"] not in {r["ref"] for r in refs} else []
+    return refs + [r for r in earlier if r["ref"] not in {r["ref"] for r in refs}]
+
+
+def _unresolved(hold: Mapping[str, Any], said: Mapping[str, Any], pinned: Any) -> list[Any]:
+    """The references of the post-fix `hold` an approval (`said`) does not clear: all of them
+    unless it is of the head its stay was pinned to (`pinned`) and not the held head; else each
+    one the approval does not name as resolved. Empty: every held blocker is disposed of."""
+    head = said.get("head")
+    resolved = said.get("resolved")
+    named = {str(r) for r in resolved} if isinstance(resolved, list) else set()
+    refs = list(hold["refs"])
+    if not isinstance(head, str) or head == hold["head"] or pinned != head:
+        return refs
+    return [r for r in refs if r["ref"] not in named]
+
+
 def _asked_needs(question: Payload) -> list[str]:
     """The needs the question a decision answers named (an unknown-need question's `needs`)."""
     held = _asked_detail(question)
@@ -785,12 +834,17 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     routes = gated and bool(deciders) and arg.get(MERGE_GATE) is True
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
-    # The post-fix hold (sy-hiccups-recheck-asks): the head a review of a fix's diff held
-    # (unanswered-after-fix, or the rule's unrunnable on an older table) and the findings it
-    # held, kept here across retries, decisions and head moves until a review approves another
-    # head. `rechecking`: a person answered recheck to it, so a head pushed since is checked and
-    # then reviewed in full against those findings (`hold` on the review stay's detail); the
-    # held head itself is no new input, and goes to the no-progress decision.
+    # The post-fix hold (sy-hiccups-recheck-asks; kept only on a table whose decision offers
+    # recheck for unanswered-after-fix, so an older pin replays as it ran): the head a review of
+    # a fix's diff held and the references of the findings it held (R7: item, review run, place
+    # and kind, never the reviewer's text), kept here, the one authority, across retries,
+    # decisions and head moves. Every review entered under it is a full one handed the hold
+    # (`hold` on its detail); only an approval of the head it was pinned to that names every
+    # reference resolved releases it, and the merge gate authorizes no head under it but the
+    # one a checked admin waiver named (`waived`). `rechecking`: a person answered recheck, so
+    # a head pushed since is checked and then reviewed; the held head itself is no new input,
+    # and goes to the no-progress decision.
+    holds = hold_routed(table)
     post_fix: dict[str, Any] | None = None
     rechecking = False
 
@@ -808,6 +862,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             candidate = detail.get("head")
             valid = isinstance(candidate, str) and HEAD.fullmatch(candidate) is not None
             approved = valid and verdict_of.get(str(candidate)) == "approved"
+            if post_fix is not None:  # under the post-fix hold: only the head a waiver named
+                approved = approved and candidate == post_fix.get("waived")
             detail = {**detail, APPROVED: candidate if approved else None}
             unseen = valid and str(candidate) not in verdict_of
             if routes and not approved and unseen and UNREVIEWED in state.next:
@@ -815,6 +871,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # diff since the last verdict's head, as the merge adapter's `unreviewed`
                 # sends it (T2, the fix-diff baseline); no merge stay is entered for it.
                 since = {"since": last_verdict} if last_verdict is not None else {}
+                since = {} if post_fix is not None else since  # under the hold: a full review
                 detail = {"head": candidate, **since}
                 move = {**move, "cause": UNREVIEWED, "outcome": UNREVIEWED}
                 recorded = None
@@ -854,6 +911,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
             if isinstance(detail.get("findings"), list):
                 handed = list(detail["findings"])
+        if post_fix is not None and (state.name in rules.review or state.owner == REVIEWER_OWNER):
+            # Every review under the post-fix hold, whatever led to it (a recheck's checks, the
+            # merge gate's unreviewed head, a retry, a person's direct): a full review handed
+            # the hold's references, to dispose of each (R9).
+            hold = {"head": post_fix["head"], "refs": [dict(r) for r in post_fix["refs"]]}
+            kept = {k: v for k, v in detail.items() if k != "since"}  # never its diff alone
+            detail, recorded = {**kept, "hold": hold}, None
         if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         # What the record and the owner are sent. From level 9 a review stay's also names the
@@ -982,6 +1046,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # that review's verdict counts as an approval of its exact head, and only that.
                 verdict_of[detail["head"]] = "approved"
                 last_verdict = detail["head"]
+                if post_fix is not None and post_fix["head"] == detail["head"]:
+                    post_fix = {**post_fix, "waived": detail["head"]}  # that head, and only it
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
             worked.clear()  # any decision, a person's too, is a new start for the same work
@@ -1246,6 +1312,40 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1], blocks)
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
+            reviews = state.name in rules.review or state.owner == REVIEWER_OWNER
+            if post_fix is not None and reviews and outcome[0] == "approved":
+                # An approval under the post-fix hold releases it only when it is of the head the
+                # stay was pinned to, not the held one, and names every held reference resolved
+                # (R9): one it leaves out is not answered by omission. Else the review holds for
+                # a person with each reference it did not clear, the hold intact.
+                unresolved = _unresolved(post_fix, outcome[1], detail.get("head"))
+                if not unresolved:
+                    post_fix, rechecking = None, False
+                elif UNANSWERED_AFTER_FIX in state.next:
+                    said = outcome[1].get("head")
+                    why = (
+                        f"rule {FIX_DIFF_RULE}: the review of head {said} under the post-fix hold"
+                        f" approved without resolving {len(unresolved)} held finding(s) on it:"
+                        " a person decides; the hold stays"
+                    )
+                    outcome = (
+                        UNANSWERED_AFTER_FIX,
+                        {
+                            **({"head": said} if isinstance(said, str) else {}),
+                            "rule": FIX_DIFF_RULE,
+                            "cause": UNANSWERED_AFTER_FIX,
+                            "findings": [
+                                {
+                                    "key": r["ref"],
+                                    "kind": r["kind"],
+                                    "text": f"held finding {r['ref']} (review run"
+                                    f" {r['review_run']}, place {r['index']}) not resolved",
+                                }
+                                for r in unresolved
+                            ],
+                            "reason": why,
+                        },
+                    )
             verdict_head = outcome[1].get("head")
             if (
                 outcome[0] in VERDICTS
@@ -1263,25 +1363,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # open, a result not read whole): any earlier approval of it no longer counts;
                 # only a fresh approval or a checked admin waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
-                if outcome[0] == UNANSWERED_AFTER_FIX or outcome[1].get("rule") == FIX_DIFF_RULE:
+                fix_diff = outcome[1].get("rule") == FIX_DIFF_RULE
+                if holds and (outcome[0] == UNANSWERED_AFTER_FIX or fix_diff):
                     found = outcome[1].get("findings")
-                    held_now = (
-                        [f for f in found if isinstance(f, Mapping)]
-                        if isinstance(found, list)
-                        else []
-                    )
-                    if post_fix is not None and not held_now:
-                        held_now = list(post_fix["findings"])  # never dropped (R9)
-                    post_fix = {"head": verdict_head, "findings": held_now}
+                    earlier = list(post_fix["refs"]) if post_fix is not None else []
+                    found = list(found) if isinstance(found, list) else []
+                    refs = _held_refs(item, sequence, found, earlier)
+                    post_fix = {"head": verdict_head, "refs": refs}
                 rechecking = False
-            if (
-                post_fix is not None
-                and outcome[0] == "approved"
-                and isinstance(verdict_head, str)
-                and verdict_head != post_fix["head"]
-                and (state.name in rules.review or state.owner == REVIEWER_OWNER)
-            ):  # a review approved another head (a full one under the hold): the hold is released
-                post_fix, rechecking = None, False
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
@@ -1358,28 +1447,22 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     )
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
                     after = deciders[0].name
-                to = table.state(after)
-                reviews_next = after in rules.review or to.owner == REVIEWER_OWNER
                 if (
                     rechecking
                     and post_fix is not None
-                    and isinstance(head, str)
-                    and (fails or reviews_next)
+                    and head == post_fix["head"]
+                    and table.state(after).owner != CI_OWNER
                 ):
-                    if head == post_fix["head"]:
-                        # A recheck of the post-fix hold with no new head since the held
-                        # review: green or red, nothing changed (sy-recheck-needs-new-input).
-                        why = (
-                            f"no new head: a recheck was asked, but head {head} is the one the"
-                            " held review of the fix gave its verdict on"
-                        )
-                        detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
-                        after = deciders[0].name
-                    elif reviews_next:
-                        # A new head: reviewed in full, pinned to it, against the held findings
-                        # (as data), before any merge (R9).
-                        detail = {**detail, "hold": dict(post_fix)}
-                        recorded = None
+                    # A recheck of the post-fix hold with no new head since the held review:
+                    # whatever the checks say of it (green, red, red on the base, output not
+                    # read), nothing changed (sy-recheck-needs-new-input). A new head goes on as
+                    # its checks send it; its review is entered under the hold.
+                    why = (
+                        f"no new head: a recheck was asked, but head {head} is the one the"
+                        " held review of the fix gave its verdict on"
+                    )
+                    detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
+                    after = deciders[0].name
                 if fails or (isinstance(head, str) and head != failed_on):
                     failed_on = head if fails else None  # a new head is not the failed one
                 if table.state(after).owner not in (CI_OWNER, NEED_OWNER):

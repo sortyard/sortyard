@@ -282,19 +282,26 @@ elif action == "review-introduce-security":
              if "fix-diff-review" in handed.get("text", "") else
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
-elif action == "review-introduce-security-until-secured":
-    # As review-introduce-security; a review the post-fix hold sends after a person's recheck
-    # (its brief hands the held findings as data) re-raises the held finding until the lead's
-    # own commit (secured.txt) is on the head, then approves.
+elif action in ("review-introduce-security-until-secured", "review-held-approve-bare"):
+    # As review-introduce-security; a review under the post-fix hold (its brief hands the held
+    # findings as references, data) re-raises each by its reference until the lead's own commit
+    # (secured.txt) is on the head, then approves naming each resolved. The -bare variant
+    # approves under the hold naming none of them (what an omission must never clear).
     handed = brief()
     text = handed.get("text", "")
-    if "its one fix round is spent" in text:
-        if pathlib.Path("secured.txt").exists():
-            print(json.dumps({"verdict": "approve", "checked": ["leak: secured.txt"],
+    if "reviewed under that hold" in text:
+        refs = sorted(set(re.findall(r"held-[0-9]+-[0-9]+", text)))
+        if action == "review-held-approve-bare":
+            print(json.dumps({"verdict": "approve", "checked": ["the change: looks fine"],
+                              "evidence": ["git log"]}))
+        elif pathlib.Path("secured.txt").exists():
+            print(json.dumps({"verdict": "approve",
+                              "checked": [f"{r}: secured.txt removes it" for r in refs],
                               "evidence": ["ls: secured.txt"]}))
         else:
             print(json.dumps({"verdict": "findings", "findings": [
-                {"key": "leak", "text": "The fix still logs a token.", "kind": "security"}]}))
+                {"key": r, "text": "The fix still logs a token.", "kind": "security"}
+                for r in refs]}))
     else:
         found = ({"key": "leak", "text": "The fix logs a token.", "kind": "security"}
                  if "fix-diff-review" in text else

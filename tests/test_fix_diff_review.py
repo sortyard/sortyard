@@ -11,6 +11,7 @@ item whose reviewer is never done ends in a bounded number of steps, with one fi
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -285,10 +286,12 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
             assert "fix its cause, not only that instance" in text
             assert "The acceptance test covers the class" in text
             assert "Fix this finding and nothing else" not in text
-            # The review of the directed fix checks the findings that fix was handed (the held
-            # one), not the first review's.
+            # The review of the directed fix is under the post-fix hold (sy-hiccups-recheck-asks):
+            # a full review handed the held finding by its reference (R7: as the item's redacted
+            # findings path serves it, never the reviewer's words), not the first review's.
             third = reviews(w)[2]["text"]
-            assert '"key": "leak"' in third and '"key": "keep-me"' not in third, third
+            assert "reviewed under that hold" in third and '"ref": "held-' in third, third
+            assert '"key": "keep-me"' not in third and "logs a token" not in third, third
 
     asyncio.run(scenario())
 
@@ -431,7 +434,12 @@ def test_a_recheck_of_a_held_review_with_a_new_head_reviews_that_head_before_the
             assert after[-2:] == ["merging", "merged"] and "fixing" not in after, after
             last = [b for b in w.ran if b["mode"] == "review"][-1]
             assert last["head"] == head, last  # the review was pinned to the lead's head
-            assert '"key": "leak"' in last["text"] and "Findings, as data" in last["text"]
+            # The held finding is handed as data by its reference, as the item's redacted
+            # findings path serves it (R7): never the reviewer's words or key.
+            text = last["text"]
+            assert "Findings, as data" in text and "reviewed under that hold" in text, text
+            assert '"ref": "held-' in text and '"served": {' in text, text
+            assert "logs a token" not in text and '"leak"' not in text, text
             assert w.repo.pulls[0].merged
 
     asyncio.run(scenario())
@@ -468,3 +476,174 @@ def test_a_recheck_of_a_held_review_with_no_new_head_is_the_no_progress_decision
             assert not w.repo.pulls[0].merged
 
     asyncio.run(scenario())
+
+
+def _ended_after_the_hold(w: World) -> bool:
+    after = _after_the_hold(w)
+    return "escalated" in after or "merged" in after
+
+
+@requires_postgres
+def test_an_approval_under_the_hold_that_names_no_held_finding_resolved_never_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9, held-blockers-cleared-by-omission: the review of the lead's new head approves, but
+    its checked names none of the held findings. Omission is no answer: the item goes to a
+    person, its question unanswered-after-fix, and the head is not merged."""
+
+    async def scenario() -> None:
+        review = "review-held-approve-bare"
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held(w, service)
+                head = _lead_pushes(w, "sortyard/ITEM-1", "secured.txt")
+                _recheck(w)
+                await drive(w, service, lambda: _ended_after_the_hold(w), "the bare approval")
+            finally:
+                await service.kill()
+            after = _after_the_hold(w)
+            assert after[:5] == ["decision", "checking", "reviewing", "decision", "escalated"]
+            assert "merging" not in after and not w.repo.pulls[0].merged, after
+            last = [b for b in w.ran if b["mode"] == "review"][-1]
+            assert last["head"] == head and "reviewed under that hold" in last["text"]
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_waiver_of_the_held_head_authorizes_no_later_head(tmp_path: pathlib.Path) -> None:
+    """R9, hold-bypassed-on-head-move: an admin's checked waiver names the held head, but the
+    branch moved on before the checks. The new head is reviewed under the hold (a full review,
+    the held findings handed by reference), and an approval that disposes of none of them
+    merges nothing."""
+
+    async def scenario() -> None:
+        review = "review-held-approve-bare"
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held(w, service)
+                head = _lead_pushes(w, "sortyard/ITEM-1", "secured.txt")
+                sent = {"answer": "waive", "reason": "the held finding is accepted as is"}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "admin", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, lambda: _ended_after_the_hold(w), "the waived hold")
+            finally:
+                await service.kill()
+            after = _after_the_hold(w)
+            assert "merged" not in after and not w.repo.pulls[0].merged, after
+            # The waiver's checks see the new head; the merge gate sends it to a review, never to
+            # a merge, and that review holds it for a person.
+            assert after[:5] == [
+                "decision",
+                "checking-after-fix",
+                "reviewing",
+                "decision",
+                "escalated",
+            ], after
+            last = [b for b in w.ran if b["mode"] == "review"][-1]
+            assert last["head"] == head and "reviewed under that hold" in last["text"]
+            assert "since" not in last  # a full review, never only the diff since the waiver
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_recheck_with_no_new_head_red_on_the_base_is_the_no_progress_decision(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 8, same-head-recheck-misses-no-progress: no head was pushed since the held review,
+    and the checks of that head now fail as the base's do (red on the base). The recheck is
+    still no new input: the no-progress decision, never the wait on the base."""
+    from tests.test_red_carries_failure import LOG
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": HOLD_REVIEW}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held(w, service)
+                w.fake.granted["walwarden"]["actions"] = "read"
+                said = {"title": "T", "summary": "S"}
+                base = w.repo.refs["refs/heads/main"]
+                w.fake.check(w.repo, base, "test", "failure", output=said, log=LOG)
+                held = w.repo.pulls[0].head
+                w.fake.check(w.repo, held, "test", "failure", again=True, output=said, log=LOG)
+                _recheck(w)
+                await drive(
+                    w, service, lambda: "escalated" in _after_the_hold(w), "the no-progress"
+                )
+            finally:
+                await service.kill()
+            after = _after_the_hold(w)
+            assert after[:4] == ["decision", "checking", "decision", "escalated"], after
+            assert "waiting-on-base" not in after, after
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["question"]["cause"] == "no-progress", item["question"]
+
+    asyncio.run(scenario())
+
+
+def test_the_hold_is_kept_only_on_a_table_that_offers_recheck_after_the_fix() -> None:
+    """post-fix-recheck-changes-pinned-replay: an item pinned to the table before this change
+    (its decision does not offer recheck for unanswered-after-fix) keeps no post-fix hold, so a
+    recheck it could always ask replays as it ran; the shipped table keeps it."""
+    from sortyard.kernel.item import hold_routed
+    from sortyard.kernel.states import load, shipped_text
+
+    text = shipped_text()
+    assert hold_routed(load(text))
+    row = 'unanswered-after-fix = ["recheck", "direct",'
+    assert row in text
+    before = text.replace(row, 'unanswered-after-fix = ["direct",')
+    assert not hold_routed(load(before))
+
+
+def test_an_approval_is_recovered_whole_with_what_it_names_resolved() -> None:
+    """R9, whole-result-recovery-skips-approvals: an approval whose message names a whole result
+    is read back from the kept log (its digest, outcome, head and count checked), and the held
+    references it names resolved come from there; one that does not match goes to a person."""
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.lane.worker import FULL_MARKER, Launcher
+    from sortyard.services import worker as entry
+
+    head = "a" * 40
+    refs = sorted(f"held-{100000 + n}-0" for n in range(300))  # more than a message holds
+    checked = [f"{r}: secured by the lead's commit" for r in refs]
+    said = json.dumps({"verdict": "approve", "checked": checked, "evidence": ["ls"]})
+    result = entry._verdict(said, head)
+    assert isinstance(result, entry.Whole) and "resolved" not in result, result
+    assert result.whole["resolved"] == refs
+    line = FULL_MARKER + entry.full_line(result.whole)
+    reply = {"outcome": "approved", "detail": {"head": head}}
+    stay = {"tenant": "t", "item": "i", "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": ["approved", "findings", RESULT_UNREADABLE]}}  # fmt: skip
+
+    class Kept:
+        def __init__(self, lines: list[tuple[str, str]]) -> None:
+            self._full_log = lambda *_: lines
+
+        @staticmethod
+        def _clock() -> float:
+            return 0.0
+
+    kept: Any = Kept([(RESULT_CONTAINER, line)])
+    got = Launcher._whole(kept, stay, "job", json.dumps(dict(result)), reply)
+    assert got["outcome"] == "approved", got
+    assert got["detail"]["resolved"] == refs
+    # Of another head than the message's: unreadable, a person decides.
+    other = {"outcome": "approved", "detail": {"head": "b" * 40}}
+    seen = Launcher._whole(kept, stay, "job", json.dumps(dict(result)), other)
+    assert seen["outcome"] == RESULT_UNREADABLE, seen
+    # No full-result line kept: unreadable too, never the approval read from its message.
+    gone: Any = Kept([])
+    seen = Launcher._whole(gone, stay, "job", json.dumps(dict(result)), reply)
+    assert seen["outcome"] == RESULT_UNREADABLE, seen

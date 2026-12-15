@@ -577,3 +577,36 @@ def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] |
         return {**{k: ref.get(k) for k in keys}, "served": served}
 
     return lookup
+
+
+def held_findings(
+    connect: Connect,
+) -> Callable[[str, str, Sequence[Mapping[str, Any]]], list[dict[str, Any]]]:
+    """What a review under the post-fix hold reads of the findings the hold references
+    (sy-hiccups-recheck-asks, R7): (tenant, item, references) to each reference with the finding
+    (`served`) exactly as the item's own redacted findings path serves it (GET
+    /items/{id}/findings: its round, list, place, kind and any answer), and nothing more: no key,
+    anchor or text the reviewer wrote reaches the review's brief, which goes into its Job's
+    ConfigMap. A reference to another item (another project's, or one not this item's own
+    record) is served as none."""
+
+    def lookup(tenant: str, item: str, refs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        with connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(handlers.FINDING_RUNS, (tenant, item)).fetchall()
+        rounds = handlers.finding_rounds(
+            [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
+        )
+        keys = ("ref", "item", "review_run", "index", "kind")
+        out = []
+        for ref in refs:
+            served = None
+            index = ref.get("index")
+            for each in rounds if ref.get("item") == item else []:
+                if each.get("sequence") == ref.get("review_run") and each.get("kind") != "fix":
+                    places = each.get("findings") or []
+                    if type(index) is int and 0 <= index < len(places):
+                        served = {"round": each.get("round"), "list": "findings", **places[index]}
+            out.append({**{k: ref.get(k) for k in keys}, "served": served})
+        return out
+
+    return lookup

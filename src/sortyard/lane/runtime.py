@@ -64,6 +64,7 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -253,6 +254,7 @@ def build(
     credential_use: worker.CredentialUse | None = None,
     worker_acts: worker.WorkerActs | None = None,
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    held: Callable[[str, str, Sequence[Mapping[str, Any]]], list[dict[str, Any]]] | None = None,
     layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     compose: worker.Compose | None = None,
 ) -> Runtime:
@@ -273,7 +275,9 @@ def build(
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound. `filed` reads
     the review finding an item admitted from a filed backlog entry came from, by (tenant, item),
-    for its brief (sy-review-findings-filed); none: no item is briefed with one.
+    for its brief (sy-review-findings-filed); none: no item is briefed with one. `held` reads
+    the item's own findings a review under the post-fix hold references, as its redacted
+    findings path serves them (sy-hiccups-recheck-asks, R7); none: each served as none.
     `credential_use` records each worker Job attempt's use of the stored credential it was
     made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
     (`worker.CredentialUse`); none: none recorded.
@@ -303,7 +307,8 @@ def build(
         spec = items.spec(tenant, item)
         lane = lane_of(tenant, item, spec)
         found = None if filed is None else filed(tenant, item)
-        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found)
+        mine = None if held is None else functools.partial(held, tenant, item)
+        return Work(lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, mine)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
