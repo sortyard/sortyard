@@ -304,20 +304,59 @@ def reads(api: Api, kind: str, oid: str) -> list[dict[str, Any]]:
     return [row[0] for row in rows]
 
 
+def all_reads(api: Api) -> int:
+    """How many ``read`` AuditLog entries the test database holds, of every object and actor."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'read'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
 def read_once(
-    api: Api, rest: str, token: str, kind: str, oid: str, identity: str | None = None
+    api: Api,
+    rest: str,
+    token: str,
+    kind: str,
+    oid: str,
+    expected: tuple[Any, Any, Any],
+    identity: str | None = None,
+    break_glass: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
-    """GET ``rest`` and the one read entry for the object it added (counting every actor)."""
-    before = reads(api, kind, oid)
+    """GET ``rest`` and the one read entry for the object it added (counting every actor, and
+    every read entry in the database). The entry is exactly the audit metadata: its id and
+    time, the workspace, the two parties ``expected``, the channel, the action, the object,
+    null ``before`` and ``after`` and, for a break-glass caller, the flag; no other field (a
+    ``reason``, say) where any of the resource's content could be carried."""
+    before, total = reads(api, kind, oid), all_reads(api)
     status, body = call(api, "GET", rest, token, None, identity)
     assert status == 200, (rest, body)
     after = reads(api, kind, oid)
     kept = {e["id"] for e in before}
     added = [e for e in after if e["id"] not in kept]
     assert len(after) == len(before) + 1 and len(added) == 1, (rest, added)
+    assert all_reads(api) == total + 1, rest
     entry = added[0]
-    assert entry["object"] == {"kind": kind, "id": oid}
-    assert entry["before"] is None and entry["after"] is None
+    actor, on_behalf_of, acting_identity_id = expected
+    metadata: dict[str, Any] = {
+        "id": entry["id"],
+        "workspace_id": WS,
+        "ts": entry["ts"],
+        "actor": actor,
+        "on_behalf_of": on_behalf_of,
+        "acting_identity_id": acting_identity_id,
+        "channel": "api",
+        "action": "read",
+        "object": {"kind": kind, "id": oid},
+        "before": None,
+        "after": None,
+    }
+    if break_glass:
+        metadata["break_glass"] = True
+    assert entry == metadata, (rest, entry)
+    assert isinstance(entry["id"], str) and entry["id"].startswith("audit")
+    assert isinstance(entry["ts"], str) and dt.datetime.fromisoformat(entry["ts"])
     return body, entry
 
 
@@ -329,7 +368,7 @@ def test_read_case_1_get_item_adds_one_read_entry_with_both_parties_and_no_conte
     api: Api, person: tuple[str, str]
 ) -> None:
     pid, token = person
-    item, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM)
+    item, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, owner_parties(pid))
     assert parties(entry) == owner_parties(pid)
     assert item["title"] and item["title"] not in json.dumps(entry)
 
@@ -351,7 +390,9 @@ def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
             " VALUES (%s, %s, 1, 1, 'agent', now(), %s) ON CONFLICT DO NOTHING",
             [WS, ITEM, line],
         )
-    log, entry = read_once(api, f"/items/{ITEM}/log?dispatch=1", token, "item_log", ITEM)
+    log, entry = read_once(
+        api, f"/items/{ITEM}/log?dispatch=1", token, "item_log", ITEM, owner_parties(pid)
+    )
     assert [served["text"] for served in log["lines"]] == [line]  # the read served the line
     assert parties(entry) == owner_parties(pid)
     assert "the-secret-log-line" not in json.dumps(entry)
@@ -370,7 +411,7 @@ def test_read_case_3_get_view_adds_one_read_entry_holding_none_of_the_definition
             [WS, view_id],
         ).fetchone()
     assert stored is not None and stored[0] == 0  # the built-in is what is served
-    view, entry = read_once(api, f"/views/{view_id}", token, "view", view_id)
+    view, entry = read_once(api, f"/views/{view_id}", token, "view", view_id, owner_parties(pid))
     assert view == definition
     assert parties(entry) == owner_parties(pid)
     text = json.dumps(entry)
@@ -381,12 +422,15 @@ def test_read_case_3_get_view_adds_one_read_entry_holding_none_of_the_definition
 def test_read_case_4_list_credentials_by_break_glass_admin_names_the_human_and_the_flag(
     api: Api,
 ) -> None:
-    _, entry = read_once(api, "/credentials", api.tokens["admin"], "credentials", WS)
-    assert parties(entry) == (
+    expected = (
         {"kind": "operator", "id": "op-admin"},
         {"kind": "human", "id": "test-operator"},
         None,
     )
+    _, entry = read_once(
+        api, "/credentials", api.tokens["admin"], "credentials", WS, expected, break_glass=True
+    )
+    assert parties(entry) == expected
     assert entry.get("break_glass") is True
 
 
@@ -398,12 +442,13 @@ def test_read_case_5_a_read_through_an_acting_identity_names_the_identity_and_it
         owner = p.member(conn, WS, pid)
         assert owner is not None
         reader = p.create_identity(conn, owner, "agent", "olivia-view-only", {p.VIEW})
-    _, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, reader.id)
-    assert parties(entry) == (
+    expected = (
         {"kind": "identity", "id": reader.id},
         {"kind": "principal", "id": pid},
         reader.id,
     )
+    _, entry = read_once(api, f"/items/{ITEM}", token, "item", ITEM, expected, reader.id)
+    assert parties(entry) == expected
 
 
 def test_read_case_6_a_refused_read_adds_no_read_entry(api: Api, person: tuple[str, str]) -> None:
@@ -412,15 +457,19 @@ def test_read_case_6_a_refused_read_adds_no_read_entry(api: Api, person: tuple[s
         owner = p.member(conn, WS, pid)
         assert owner is not None
         starter = p.create_identity(conn, owner, "agent", "olivia-start-only", {p.START_STAGE})
-    for rest, kind, oid in (
-        (f"/items/{ITEM}", "item", ITEM),
-        (f"/items/{ITEM}/log", "item_log", ITEM),
-        ("/credentials", "credentials", WS),
+    from sortyard.console import views
+
+    view_id = min(views.builtin_views())
+    for rest in (
+        f"/items/{ITEM}",
+        f"/items/{ITEM}/log",
+        f"/views/{view_id}",
+        "/credentials",
     ):
-        before = reads(api, kind, oid)
+        before = all_reads(api)  # every read entry in the test database, of any object or actor
         status, answer = call(api, "GET", rest, token, None, starter.id)
         assert status == 403, (rest, answer)
-        assert len(reads(api, kind, oid)) == len(before), rest
+        assert all_reads(api) == before, rest
 
 
 @pytest.mark.parametrize(
