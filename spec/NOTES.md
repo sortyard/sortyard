@@ -176,6 +176,11 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   they are the tracker's own record of work before admission, not the Phase 1 Task. `lane`,
   `repository`, `base` and `risk_tier` may be null until they are known; `blocked_by` names
   entries or items, and becomes the item's links when it is admitted.
+- `milestone` (`createBacklogEntry`, `updateBacklogEntry`): the milestone an entry belongs to,
+  a short label (a slug: `a-z`, `0-9` and `-`, 1 to 64 characters) or null for none
+  (sy-backlog-milestones, migration 0046). `listBacklog` keeps one milestone when its
+  `milestone` query parameter names it. A label, not a record: the legacy `sortyard.milestone`
+  table is not consulted. The item admitted from an entry carries it as its `milestone_id`.
 - `spec`, `scope`, `blocked_by`, `priority`, `reason` (`amendItem`): a queued item's inputs,
   each given replacing that input whole, and why. Each amendment is a new input version in
   `sortyard.item_input` (migration 0022) beside the write-once `item_spec`; `scope` is the

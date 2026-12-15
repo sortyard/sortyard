@@ -123,6 +123,7 @@
   "listBacklog": [
    "cursor",
    "limit",
+   "milestone",
    "state"
   ],
   "listChains": [

@@ -16755,13 +16755,13 @@
         "tags": [
           "Work"
         ],
-        "description": "Every backlog entry of the project, a page at a time: the open entries first, in rank order (ties by id), then the admitted and dropped ones. `state` keeps the entries in one state. Only entries of this workspace and this project are listed; a project with none, or one that does not exist, lists none.",
+        "description": "Every backlog entry of the project, a page at a time: the open entries first, in rank order (ties by id), then the admitted and dropped ones. `state` keeps the entries in one state; `milestone` keeps one milestone's entries, all in rank order. Only entries of this workspace and this project are listed; a project with none, or one that does not exist, lists none.",
         "parameters": [
           {
             "name": "state",
             "in": "query",
             "required": false,
-            "description": "Keep only the entries in this state.",
+            "description": "Keep only the entries in this state. Given empty, it is refused with 400.",
             "schema": {
               "type": "string",
               "enum": [
@@ -16769,6 +16769,17 @@
                 "admitted",
                 "dropped"
               ]
+            }
+          },
+          {
+            "name": "milestone",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the entries with this milestone (a slug), in rank order whatever their state. Combines with state. Given empty, it is refused with 400.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,64}$",
+              "maxLength": 64
             }
           },
           {
@@ -18686,6 +18697,16 @@
                       "minLength": 1
                     }
                   },
+                  "milestone": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The milestone the entry belongs to: a slug (a-z, 0-9 and -, 1 to 64 characters), or null for none. Anything else is refused with 422 naming the field.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[a-z0-9-]{1,64}$",
+                    "maxLength": 64
+                  },
                   "source": {
                     "x-sortyard-api-defined": true,
                     "description": "Where the entry came from: `native` (the default), or an importer's reference such as plane:WALWARDEN-12. Free text, fixed at creation.",
@@ -18933,6 +18954,16 @@
                       "type": "string",
                       "minLength": 1
                     }
+                  },
+                  "milestone": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The milestone the entry belongs to: a slug (a-z, 0-9 and -, 1 to 64 characters), or null for none. Anything else is refused with 422 naming the field.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[a-z0-9-]{1,64}$",
+                    "maxLength": 64
                   }
                 }
               }
@@ -24808,6 +24839,7 @@
           "risk_tier",
           "blocked_by",
           "needs",
+          "milestone",
           "rank",
           "state",
           "drop_reason",
@@ -24869,6 +24901,15 @@
               "minLength": 1
             },
             "description": "The needs its item lists against its lane's capability file (admitItem `needs`), as declared, without repeats. Admission takes them unless its body names others."
+          },
+          "milestone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9-]{1,64}$",
+            "maxLength": 64,
+            "description": "The milestone the entry belongs to: a short label (a slug: a-z, 0-9 and -, 1 to 64 characters) a person sets when filing or later and filters the backlog by; null for none. The item admitted from it carries it as its milestone_id."
           },
           "rank": {
             "type": "number",
