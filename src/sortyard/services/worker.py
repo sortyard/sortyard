@@ -1737,6 +1737,17 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 seal_before_exec,
                 began_on_credential,
             )
+            own = _own_need(brief, status, answer, work / CLONE_DIR)
+            if own is not None:
+                # A need inside its own clone is no missing dependency: it is the build's to
+                # write (above all an acceptance test the spec names). Answered once, in this
+                # Job, on the credential already sealed for it: the command runs again, told so.
+                print(f"the agent named a file in its own clone as missing: {own}", file=sys.stderr)
+                _kill_descendants()
+                left = None if limit is None else max(0.0, limit - (time.monotonic() - began))
+                said = OWN_NEED_ANSWER.format(path=own)
+                again = text + said + _named_in_spec(brief, own, work / CLONE_DIR)
+                status, answer = _run(argv, again, work / CLONE_DIR, env, left, grace)
         finally:
             if not ran:
                 # The program was not executed: either it was sealed just before `exec` and that
@@ -1768,6 +1779,59 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     if not ran:
         raise WorkerError(f"the agent command could not be run: {unrun}")
     return {"outcome": "agent-ended", "status": status}
+
+
+# What a build or a fix that named a file in its own clone as a missing dependency is told, once,
+# in the same Job (sy-build-own-clone-not-dependency): the file is its to write.
+OWN_NEED_ANSWER = (
+    "\n\nYou ended your answer with a missing-dependency on {path}. That path is inside your own "
+    "clone of the repository, so it is not a missing dependency: it is yours to write. "
+    "Acceptance test files named in the spec are written by the build. Write the file (and "
+    "whatever else the spec asks), make the spec's acceptance tests pass, and commit your work. "
+    "Do not answer missing-dependency for a path inside the clone.\n"
+)
+
+
+def _in_clone(need: str, clone: pathlib.Path) -> str | None:
+    """The path a `data:` need names when it is inside the clone (relative paths are read from
+    the clone, where the agent runs), else None. Nothing on disk is read: the file is absent."""
+    if not need.startswith("data:"):
+        return None
+    path = need[len("data:") :].strip()
+    if not path:
+        return None
+    root = os.path.normpath(os.path.abspath(clone))
+    full = os.path.normpath(os.path.join(root, path))
+    if full == root or os.path.commonpath([root, full]) != root:
+        return None
+    return path
+
+
+def _named_in_spec(brief: Mapping[str, Any], path: str, clone: pathlib.Path) -> str:
+    """The line that says the path is a test the spec's acceptance names, when it is."""
+    spec = brief.get("spec")
+    acceptance = spec.get("acceptance") if isinstance(spec, Mapping) else None
+    named = {
+        os.path.normpath(str(entry["test"]))
+        for entry in (acceptance if isinstance(acceptance, list) else [])
+        if isinstance(entry, Mapping) and isinstance(entry.get("test"), str) and entry["test"]
+    }
+    root = os.path.normpath(os.path.abspath(clone))
+    if os.path.relpath(os.path.normpath(os.path.join(root, path)), root) in named:
+        return f"It is {path}, the acceptance test the spec names: write it.\n"
+    return ""
+
+
+def _own_need(
+    brief: Mapping[str, Any], status: str, answer: str, clone: pathlib.Path
+) -> str | None:
+    """The path of a build's or a fix's missing-dependency that is inside its own clone, else
+    None: only an answer the push step would read as one (G3)."""
+    if not brief.get("missing") or brief.get("mode") not in ("build", "fix") or status != "0":
+        return None
+    found = _said(answer, "missing-dependency")
+    need = found.get("need") if isinstance(found, Mapping) else None
+    return _in_clone(need, clone) if isinstance(need, str) else None
 
 
 def _sealed(
@@ -2036,7 +2100,13 @@ def _report(
         raise WorkerError(f"the agent command exited {status[:40]}")
     if brief.get("missing") and mode in ("build", "fix") and status == "0":
         found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
-        if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
+        if (
+            isinstance(found, Mapping)
+            and isinstance(found.get("need"), str)
+            and found["need"]
+            # A file in its own clone is never waited on: what it did is handled as any answer.
+            and _in_clone(found["need"], work / CLONE_DIR) is None
+        ):
             output = str(found.get("output") or "")[: PROBE_OUTPUT * 5]
             return {
                 "outcome": "missing-dependency",

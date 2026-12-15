@@ -135,6 +135,21 @@ elif action.startswith("missing-once:"):
         marker.write_text(need)
         print("ran the deploy step; the cluster API refused the connection")
         print(json.dumps({"missing-dependency": {"need": need, "output": "connection refused"}}))
+elif action.startswith("missing-own:"):
+    # missing-own:<file>: a builder that takes a file of its own clone for a missing dependency
+    # until it is told the file is its to write; then it writes and commits it. Each run is
+    # counted (and what it was told kept), so a test sees how often it was answered.
+    name = action.split(":", 1)[1]
+    told = json.loads(seen.read_text())["stdin"]
+    runs = seen.with_name(seen.name + ".runs")
+    runs.write_text((runs.read_text() if runs.exists() else "") + json.dumps(told) + "\n")
+    if "is yours to write" in told:
+        pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
+        commit(name)
+        answer_the_brief()
+    else:
+        need = "data:" + os.path.join(os.getcwd(), name)
+        print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
 elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
     handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
     stash = handoff / "stash"

@@ -364,11 +364,19 @@ PUSH = (
     "Commit your work. What you committed is pushed to the work branch when you end, and the "
     "repository's CI on the pull request is the evidence."
 )
+# A build never waits on a file in its own clone (sy-build-own-clone-not-dependency): a build
+# waited 2h+ on missing-dependency for the spec's own acceptance test, which it was to write.
+OWN_TESTS = (
+    "Acceptance test files named in the spec are written by the build: a file inside your "
+    "clone is never a missing dependency."
+)
 BUILD_STEPS = (
     "Work in four steps. 1. Build what the spec asks. 2. Test: "
     + LOCAL_TESTS
     + " 3. Write the item's acceptance test: "
     + ACCEPTANCE
+    + " "
+    + OWN_TESTS
     + " 4. "
     + PUSH
 )
@@ -500,9 +508,11 @@ def _named_steps(mode: str, checks: Sequence[str]) -> str:
     """The build's or the fix's four steps when the spec names its own user-flow check: step 3
     runs that check instead of writing an acceptance test (I123's step for any other spec)."""
     named = (
-        "the spec names it, and the repository already has it: "
+        "the spec names it: "
         + ", ".join(checks)
-        + ". Run it here against your change and make it pass; add no other test for it."
+        + ". When the repository does not have it yet, write it. "
+        + OWN_TESTS
+        + " Run it here against your change and make it pass; add no other test for it."
     )
     first = "Build what the spec asks." if mode == BUILD else "Fix what the findings ask."
     return (
