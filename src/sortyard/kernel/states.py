@@ -830,6 +830,16 @@ def design_stage_text(text: str | None = None) -> str:
     if text.count(reasons) != 1:
         raise ValueError("the table has no single [reasons] to declare the design stage's in")
     text = text.replace(reasons, reasons + said, 1)
+    # A finding raised again after two fix rounds (sy-repeat-finding-redesign) goes back to the
+    # designer, for the smallest change that closes its class or a narrower item.
+    # The shipped table sends it to a person (it has no designer); a table pinned before it
+    # routed it at all gets the route here.
+    routed = ' repeat-finding = "decision", refused = "decision" }'
+    reviewed = ', refused = "decision" }'
+    if text.count(routed) == 1:
+        text = text.replace(routed, ' repeat-finding = "designing", refused = "decision" }')
+    elif text.count(reviewed) == 1:
+        text = text.replace(reviewed, ', repeat-finding = "designing", refused = "decision" }')
     return text.replace("\n[states.building]\n", DESIGN_STAGE + "\n[states.building]\n", 1)
 
 

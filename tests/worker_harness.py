@@ -189,6 +189,17 @@ elif action.startswith("fix-or-stuck:"):
     else:
         commit(action.split(":", 1)[1])
         answer_the_brief()
+elif action.startswith("commit-growth:"):
+    # A fix that grows the item (sy-repeat-finding-redesign, CASE 2): a migration adding a
+    # table, and a retry loop in code, none of which the spec names; then it answers the findings.
+    path = pathlib.Path(action.split(":", 1)[1])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("CREATE TABLE fix_attempts (id integer);\n-- retry the write on conflict\n")
+    code = pathlib.Path("fix_write.py")
+    code.write_text("for attempt in range(3):  # bounded\n    pass\n")
+    git("add", str(path), str(code))
+    git("commit", "-q", "-m", "add " + str(path))
+    answer_the_brief()
 elif action.startswith("stuck-until-answered:"):
     # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
     # then it commits a repair and answers the findings it was handed.
@@ -318,6 +329,18 @@ elif action == "review-introduce-security":
              if "fix-diff-review" in handed.get("text", "") else
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action in ("review-growth-accept", "review-growth-silent"):
+    # The first review finds one ordinary thing; the review of the fix's diff approves, and
+    # (-accept) accepts every scope growth entry its brief names, or (-silent) names none.
+    handed = brief()
+    if "fix-diff-review" in handed.get("text", ""):
+        verdict = {"verdict": "approve", "checked": ["keep-me"], "evidence": ["git diff"]}
+        if action.endswith("-accept"):
+            verdict["scope-growth-accepted"] = handed.get("scope_growth") or []
+        print(json.dumps(verdict))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.
