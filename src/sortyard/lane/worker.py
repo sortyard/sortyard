@@ -2609,7 +2609,9 @@ class Launcher:
             if (since := self._reviewed(tenant, item, head)) and _HEAD.fullmatch(since):
                 call = {**call, "detail": {**detail, "since": since}}  # a verify round's base
         verify = isinstance(detail.get("recorded"), list)
-        if MODES[state] == REVIEW and not verify and self._reviewed_commit is not None:
+        # A recheck's review of a new head is of the whole change (R9): no baseline inferred.
+        whole = detail.get(policies.FULL_REVIEW) is True
+        if MODES[state] == REVIEW and not verify and not whole and self._reviewed_commit:
             since = self._reviewed_commit(tenant, item)
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 earlier = self._last_findings(tenant, item) if self._last_findings else []
@@ -3047,8 +3049,10 @@ class Launcher:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}
             verify = isinstance(detail, Mapping) and isinstance(detail.get("recorded"), list)
+            # A recheck's review of a new head is a full verdict (R9), never a fix-diff one.
+            whole = isinstance(detail, Mapping) and detail.get(policies.FULL_REVIEW) is True
             earlier = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
-            if not verify and earlier is not None:  # a later review: of a fix's diff (T2)
+            if not verify and not whole and earlier is not None:  # of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 if found:  # only after a fix round: commits after an approval get a full verdict

@@ -258,6 +258,16 @@ elif action in ("review-reraise-security", "review-reraise-security-as-other"):
     kind = "other" if again and action.endswith("-as-other") else "security"
     print(json.dumps({"verdict": "findings", "findings": [
         {"key": "token-in-log", "text": "The change logs a token.", "kind": kind}]}))
+elif action == "review-reraise-security-until-lead":
+    # As review-reraise-security, until a person (the lead) pushed lead.txt: a full review of
+    # the change then approves it; a review told the fix-diff rule never does.
+    handed = brief()
+    if pathlib.Path("lead.txt").exists() and "fix-diff-review" not in handed.get("text", ""):
+        print(json.dumps({"verdict": "approve", "checked": ["lead.txt is added"],
+                          "evidence": ["ls: lead.txt"]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security"}]}))
 elif action == "review-reraise-anchored":
     # As review-reraise, its finding anchored in the item's repository and its text echoing a
     # Sortyard API token a check printed; an item whose branch ends -CLEAN is approved at once.
