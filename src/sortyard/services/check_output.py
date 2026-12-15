@@ -26,6 +26,8 @@ only as far as the system resolver's own bound does (see `LOOKUP`).
 
 from __future__ import annotations
 
+import base64
+import binascii
 import http.client
 import io
 import json
@@ -40,12 +42,14 @@ from datetime import datetime
 from typing import Any
 
 import psycopg
+import yaml
 from psycopg.types.json import Jsonb
 
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.lane.github import (
     API_VERSION,
     CHECKS_FAILED,
+    Attempt,
     Check,
     GitHubError,
     HttpGitHub,
@@ -334,6 +338,94 @@ class CheckOutput(HttpGitHub):
         super().__init__(*args, **kw)
         self._reads: dict[tuple[str, int], tuple[str, Read]] = {}
         self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
+
+    def attempt(self, token: Token, repository: str, job: int, head: str) -> Attempt:
+        """The evidence for a failed attempt (sy-hiccups-infra-steps; `GitHub.attempt`): the
+        workflow runs on `head` first (of every workflow GitHub lists), so a head no workflow
+        run is listed for costs no read of its job; then the job, whose run must be one of them;
+        then that run's workflow file at the commit the run ran on, parsed here (the kernel
+        imports no YAML reader)."""
+        runs: dict[int, dict[str, Any]] = {}
+        workflows: list[int] = []
+        query: dict[str, Any] = {"per_page": 100, "page": 1}
+        while True:
+            total, listed = self._read(
+                lambda r: (int(r["total_count"]), [int(w["id"]) for w in r["workflows"]]),
+                "GET",
+                f"/repos/{repository}/actions/workflows",
+                token,
+                query=query,
+            )
+            workflows += listed
+            if not listed or len(workflows) >= total:
+                break
+            query["page"] += 1
+        for workflow in workflows:
+            runs.update(
+                self._read(
+                    lambda r: {int(run["id"]): run for run in r["workflow_runs"]},
+                    "GET",
+                    f"/repos/{repository}/actions/workflows/{workflow}/runs",
+                    token,
+                    query={"head_sha": head, "per_page": 100},
+                )
+            )
+        path = f"/repos/{repository}/actions/jobs/{int(job)}"
+        if not runs:
+            raise GitHubError(0, "GET", path, "no workflow run is listed for the head")
+
+        def shape_job(reply: Any) -> dict[str, Any]:
+            steps = tuple(
+                (str(step["name"]), step.get("conclusion")) for step in reply.get("steps") or ()
+            )
+            return {
+                "job": int(reply["id"]),
+                "name": str(reply["name"]),
+                "head": str(reply["head_sha"]),
+                "status": str(reply["status"]),
+                "conclusion": reply["conclusion"],
+                "steps": steps,
+                "run": int(reply["run_id"]),
+            }
+
+        read = self._read(shape_job, "GET", path, token)
+        found = runs.get(read["run"])
+        if found is None:
+            raise GitHubError(0, "GET", path, "the job's workflow run is not listed for the head")
+        run_head, file = str(found["head_sha"]), str(found["path"])
+
+        def shape_file(reply: Any) -> bytes:
+            if reply["type"] != "file" or reply["encoding"] != "base64":
+                raise TypeError
+            return base64.b64decode(str(reply["content"]))
+
+        try:
+            raw = self._read(
+                shape_file,
+                "GET",
+                f"/repos/{repository}/contents/{file}",
+                token,
+                query={"ref": run_head},
+            )
+        except binascii.Error:
+            raise GitHubError(0, "GET", path, "the workflow file is not base64") from None
+        try:
+            document = yaml.safe_load(raw.decode())
+        except (UnicodeDecodeError, yaml.YAMLError):
+            document = None
+        return Attempt(
+            job=read["job"],
+            name=read["name"],
+            head=read["head"],
+            status=read["status"],
+            conclusion=read["conclusion"],
+            steps=read["steps"],
+            run=read["run"],
+            event=str(found["event"]),
+            run_head=run_head,
+            path=file,
+            workflow=document,
+        )
 
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload

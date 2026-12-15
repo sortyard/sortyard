@@ -115,6 +115,20 @@ RERUN_REFUSED = frozenset({403, 404, 422})
 # `ASKED` (GitHub took it) or `REFUSED`.
 CLAIMED, TAKEN, FULL, UNKEPT = "claimed", "taken", "full", "unkept"
 ASKED, REFUSED = "asked", "refused"
+# A required check whose only failed steps are GitHub infrastructure steps (sy-hiccups-infra-steps,
+# seen on rove-1755 run 49402073780: only actions/upload-artifact failed) is re-run as a cancelled
+# one is, on the same ledger and limits, and the look waits with `INFRA_ASKED`. Only on GitHub's
+# evidence (`hiccup`): the failed attempt ran the change's own workflow file, every failed step
+# is one of `INFRA_ACTIONS`, and every other step of the job succeeded with no continue-on-error.
+INFRA = "infrastructure"
+INFRA_ASKED = "infrastructure: re-run requested"
+INFRA_ACTIONS = re.compile(
+    r"actions/(checkout|upload-artifact|cache(/save|/restore)?|setup-[\w.-]+)@\S+"
+)
+# The events whose workflow run reads its workflow file from the change itself (not from the base,
+# as pull_request_target does), and what a token reading the evidence asks for.
+OWN_REVISION_EVENTS = frozenset({"pull_request", "push"})
+EVIDENCE_READS: Mapping[str, str] = {"actions": "read", "contents": "read"}
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
@@ -238,6 +252,26 @@ class Check:
     @property
     def cancelled(self) -> bool:
         return self.done and self.conclusion == CANCELLED
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """The evidence for one failed attempt of a check run (sy-hiccups-infra-steps), read from
+    GitHub: the Actions job the run is (its steps as GitHub reported them), the workflow run it
+    was part of (its event, the commit it ran on, its workflow file), and that workflow file's
+    text at the commit the run ran on."""
+
+    job: int
+    name: str
+    head: str  # the commit the job ran on (head_sha)
+    status: str
+    conclusion: str | None
+    steps: tuple[tuple[str, str | None], ...]  # (name, conclusion) as GitHub reported them
+    run: int  # the workflow run's id
+    event: str  # the workflow run's event
+    run_head: str  # the commit the workflow run ran on
+    path: str  # the workflow file the run read
+    workflow: Any  # that file at `run_head`, parsed (None: it does not parse as YAML)
 
 
 @dataclass(frozen=True)
@@ -819,6 +853,74 @@ def branch_of(item: str) -> str:
     return f"sortyard/{item}"
 
 
+def hiccup(attempt: Attempt, head: str, name: str) -> tuple[bool, str]:
+    """Whether GitHub's evidence proves a failed check run (`name`, on the pull request's `head`)
+    failed only at GitHub infrastructure steps, and what says so or why not (sy-hiccups-infra-
+    steps). It holds only when: the job is the check's, completed and failed, and it and its
+    workflow run ran on `head`, on an event that reads the change's own workflow file; that
+    file's job of the check's name lists its steps plainly (no reusable workflow, no expression in
+    a step's name, no two steps of one name); every step that failed (or did not succeed) is one
+    of `INFRA_ACTIONS` (or its post step); at least one did; and every other step of the file's
+    job is reported, succeeded, and has no continue-on-error (a step that may fail and report
+    success is no evidence of success). Anything else, or a file that does not parse, is not
+    proven: the check is red as before."""
+    if attempt.name != name or attempt.status != "completed" or attempt.conclusion != "failure":
+        return False, "the job is not the check's failed attempt"
+    if attempt.head != head or attempt.run_head != head:
+        return False, "the attempt did not run on the pull request's head"
+    if attempt.event not in OWN_REVISION_EVENTS:
+        return False, f"a {attempt.event} run does not read the change's own workflow file"
+    document = attempt.workflow
+    jobs = document.get("jobs") if isinstance(document, Mapping) else None
+    if not isinstance(jobs, Mapping):
+        return False, f"{attempt.path} at {head} does not parse as a workflow"
+    spec = [
+        job
+        for key, job in jobs.items()
+        if isinstance(job, Mapping) and name in (str(key), job.get("name"))
+    ]
+    if len(spec) != 1 or not isinstance(spec[0].get("steps"), list):
+        return False, f"{attempt.path} at {head} does not have one job {name} with steps"
+    infra: set[str] = set()
+    others: list[str] = []
+    for step in spec[0]["steps"]:
+        if not isinstance(step, Mapping):
+            return False, f"a step of {name} in {attempt.path} is not a mapping"
+        uses, run = step.get("uses"), step.get("run")
+        shown = step.get("name")
+        if shown is None:
+            shown = f"Run {uses}" if isinstance(uses, str) else None
+            if shown is None and isinstance(run, str) and run.strip():
+                shown = "Run " + run.strip().splitlines()[0]
+        if not isinstance(shown, str) or "${{" in shown or shown in infra or shown in others:
+            return False, f"a step of {name} in {attempt.path} has no name GitHub reports alone"
+        if isinstance(uses, str) and INFRA_ACTIONS.fullmatch(uses.strip()):
+            infra.add(shown)
+            continue
+        if step.get("continue-on-error", False) is not False:
+            return False, f"step {shown!r} has continue-on-error: its success is no evidence"
+        others.append(shown)
+    reported: dict[str, str | None] = {}
+    for step_name, conclusion in attempt.steps:
+        if step_name in reported:
+            return False, f"GitHub reported two steps named {step_name!r}"
+        reported[step_name] = conclusion
+    for shown in others:
+        if reported.get(shown) != "success":
+            return False, f"step {shown!r} did not succeed"
+    failed: list[str] = []
+    for step_name, conclusion in attempt.steps:
+        if conclusion in ("success", "skipped"):
+            continue
+        if step_name in infra or step_name.removeprefix("Post ") in infra:
+            failed.append(step_name)
+            continue
+        return False, f"step {step_name!r} failed and is not a GitHub infrastructure step"
+    if not failed:
+        return False, "no GitHub infrastructure step failed"
+    return True, f"{name} failed only at GitHub infrastructure steps: {', '.join(failed)}"
+
+
 @dataclass(frozen=True)
 class Observation:
     """What one look at GitHub found for a stay. `outcome` is none while the stay is open;
@@ -1030,8 +1132,13 @@ class CiAdapter(_Adapter):
     checks together) at most `RERUNS_PER_HEAD` times, and the look waits (`cancelled: re-run
     requested`). Each re-run is claimed on the re-run ledger (`reruns`) before it is asked, so
     neither looks at once, nor a look after a lost answer, nor a retried stay, nor a restart asks
-    again; the stay's detail shows the claims (`RERUNS`). That is the one write that restarts CI;
-    a failed run is never re-run, and a head with a check that failed otherwise is red on it.
+    again; the stay's detail shows the claims (`RERUNS`). That is the one write that restarts CI.
+
+    A failed run is re-run the same way, on the same ledger and limits, only when GitHub's
+    evidence (`hiccup`, read on a token with actions and contents read) proves it failed only at
+    GitHub infrastructure steps (sy-hiccups-infra-steps): the look waits (`infrastructure:
+    re-run requested`) and no fix is sent. Any other failed run is never re-run, and a head with
+    a check that failed otherwise, or whose evidence cannot be read, is red on it.
     """
 
     def __init__(
@@ -1089,6 +1196,13 @@ class CiAdapter(_Adapter):
         if state == CANCELLED:
             # Not a result of the change: never red, so no fix is sent on it.
             return self._rerun(call, stay, target, pull, [ran[n] for n in names], seen, named)
+        if state == "red":
+            proven = self._hiccups(target, pull, [ran[n] for n in names if n in ran])
+            if proven is not None:
+                # Every check that failed otherwise than cancelled failed only at GitHub
+                # infrastructure steps, on GitHub's evidence: not a result of the change either.
+                runs = [run for run in ran.values() if run.failed]
+                return self._rerun(call, stay, target, pull, runs, seen, named, proven)
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -1202,6 +1316,29 @@ class CiAdapter(_Adapter):
             "reason": why,
         }
 
+    def _hiccups(self, target: Target, pull: Pull, runs: list[Check]) -> dict[str, str] | None:
+        """What proves each of `runs` (the head's checks that failed otherwise than cancelled)
+        failed only at GitHub infrastructure steps (`hiccup`), by check; None unless every one
+        is proven. The port's optional `attempt(token, repository, job, head)` reads it
+        (`CheckOutput.attempt`). Evidence that cannot be read (no token that reads Actions and
+        contents, a port without `attempt`, any read GitHub fails) proves nothing: the head is
+        red as before."""
+        read = getattr(self._port, "attempt", None)
+        if read is None or not runs or not all(run.id for run in runs):
+            return None
+        proven: dict[str, str] = {}
+        try:
+            token = self._port.token(target.repository, dict(EVIDENCE_READS))
+            for run in runs:
+                attempt = read(token, target.repository, run.id, pull.head)
+                ok, why = hiccup(attempt, pull.head, run.name)
+                if not ok:
+                    return None
+                proven[run.name] = why
+        except (GitHubError, ValueError, TypeError, KeyError):
+            return None
+        return proven
+
     def _rerun(
         self,
         call: Payload,
@@ -1211,13 +1348,15 @@ class CiAdapter(_Adapter):
         runs: list[Check],
         seen: dict[str, Any],
         named: dict[str, bool],
+        infrastructure: Mapping[str, str] | None = None,
     ) -> Observation:
-        """A head whose failed checks were all cancelled: each cancelled run not claimed before
-        is claimed on the re-run ledger and then asked to re-run (`rerun_job`), the head at most
-        `RERUNS_PER_HEAD` times, and the look waits. A run claimed before (asked, refused, or
-        sent with no answer read: GitHub may have taken it), or one on a head with its re-runs
-        spent, is not asked: the look waits, and the stay's limit and default do what they do.
-        Nothing here raises on GitHub's refusal."""
+        """A head whose failed checks were all cancelled, or (`infrastructure`, what proves it
+        by check) failed only at GitHub infrastructure steps beside any cancelled: each such run
+        not claimed before is claimed on the re-run ledger and then asked to re-run
+        (`rerun_job`), the head at most `RERUNS_PER_HEAD` times, and the look waits. A run
+        claimed before (asked, refused, or sent with no answer read: GitHub may have taken it),
+        or one on a head with its re-runs spent, is not asked: the look waits, and the stay's
+        limit and default do what they do. Nothing here raises on GitHub's refusal."""
         repository, head = target.repository, pull.head
         kept = self._reruns.kept(repository, head)
         todo: list[Check] = []
@@ -1284,12 +1423,15 @@ class CiAdapter(_Adapter):
                 with suppress(TypeError, ValueError):
                     count = max(0, int(before.get("count") or 0))
             count += changed
-        why = "cancelled: " + "; ".join(dict.fromkeys(said))
+        kind = f"{INFRA}: " if infrastructure else "cancelled: "
+        why = kind + "; ".join(dict.fromkeys(said))
+        more: dict[str, Any] = {INFRA: dict(infrastructure)} if infrastructure else {}
         return _waiting(
             why,
             **seen,
             **named,
-            cancelled=[run.name for run in runs],
+            **more,
+            cancelled=[run.name for run in runs if run.cancelled],
             rerun=sorted(run for run, (_, status) in kept.items() if status != REFUSED),
             **{RERUNS: {"head": head, "count": count, "said": text}},
         )

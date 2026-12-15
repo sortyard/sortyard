@@ -8,7 +8,14 @@ a head, and the look waits with the reason `cancelled: re-run requested`, the re
 the stay's detail. A re-run GitHub refuses is not retried, and the stay's limit and default
 (retry, then the decision with action rerun-checks) apply as before. A head with a check that
 genuinely failed beside a cancelled one is red as before, on the failed one, and nothing is
-re-run. A failed run is never re-run.
+re-run. A failed run is never re-run, but for one exception below.
+
+sy-hiccups-infra-steps (split from sy-hiccups-not-person CASE 12): a required check whose only
+failed steps are GitHub infrastructure steps (actions/upload-artifact, actions/checkout, cache or
+setup actions) is re-run as a cancelled one is, on the same ledger, limits and refusal handling,
+but only when GitHub's evidence proves the failed attempt ran the change's own workflow file and
+every test and build step really succeeded. A continue-on-error test step reporting success, or
+evidence that cannot be read, leaves the check red as before.
 """
 
 from __future__ import annotations
@@ -27,7 +34,15 @@ import psycopg
 from sortyard.kernel.item import LIMIT_STATUS
 from sortyard.kernel.states import load, shipped_text
 from sortyard.kernel.store import StoredReruns
-from sortyard.lane.github import RERUNS, CiAdapter, MemoryReruns, Observation, Reruns
+from sortyard.lane.github import (
+    INFRA,
+    RERUNS,
+    RERUNS_PER_HEAD,
+    CiAdapter,
+    MemoryReruns,
+    Observation,
+    Reruns,
+)
 from tests.fake_github import DROP, Fault
 from tests.pg import migrated_database, requires_postgres
 from tests.test_item_workflow import Fakes, kernel, until
@@ -370,3 +385,183 @@ def test_a_head_is_re_run_twice_whichever_checks_were_cancelled() -> None:
         seen = look(ci, saved)
         assert seen.outcome is None and "not re-run again" in seen.detail["waiting"]
         assert len(w.repo.reruns) == 2 and len(rerun_paths(w)) == 2
+
+
+# sy-hiccups-infra-steps: a check that failed only at GitHub infrastructure steps.
+
+INFRA_ASKED = "infrastructure: re-run requested"
+CI_FILE = ".github/workflows/ci.yml"
+WORKFLOW = b"""name: CI
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: pytest -q
+      - run: python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+"""
+# As GitHub reported rove-1755 run 49402073780: every test and build step passed, the upload not.
+STEPS = (
+    ("Set up job", "success"),
+    ("Run actions/checkout@v4", "success"),
+    ("Run actions/setup-python@v5", "success"),
+    ("Tests", "success"),
+    ("Run python -m build", "success"),
+    ("Run actions/upload-artifact@v4", "failure"),
+    ("Post Run actions/checkout@v4", "success"),
+    ("Complete job", "success"),
+)
+UPLOAD = b"===== 12 passed in 3.1s =====\nError: Failed to CreateArtifact: Unable to make request\n"
+
+
+@contextmanager
+def infra_failed(
+    workflow: bytes | None = WORKFLOW,
+    *,
+    event: str = "pull_request",
+    on_head: bool = True,
+    reruns: Reruns | None = None,
+) -> Iterator[tuple[World, CiAdapter, Saved, str, Callable[[], int]]]:
+    """A pull request whose base requires `test`, whose latest run failed at the upload step
+    only (`STEPS`). Its workflow run (`event`; on the pull request's head unless not `on_head`)
+    read `CI_FILE`, which GitHub serves at the head as `workflow` (None: not there). The last of
+    the five is how another failed attempt of the same run is reported (its new job's id)."""
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "write"
+        w.fake.protect(w.repo, "main", ["test"])
+        pull = w.open()
+        head = pull.head
+        found = w.fake.workflow(w.repo, CI_FILE, name="CI")
+        ran_on = head if on_head else w.repo.refs["refs/heads/main"]
+        run = w.fake.workflow_run(
+            w.repo, found, "failure", event=event, branch=pull.branch, head=ran_on
+        )
+        if workflow is not None:
+            w.repo.texts[(head, CI_FILE)] = workflow
+
+        def fails() -> int:
+            w.fake.check(w.repo, head, "test", "failure", log=UPLOAD, steps=STEPS, workflow_run=run)
+            return run_id(w, head)
+
+        fails()
+        saved = Saved()
+        ci = CiAdapter(w.port, w.target_of, lambda: False, count=saved.count, reruns=reruns)
+        yield w, ci, saved, head, fails
+
+
+def red_as_today(w: World, ci: CiAdapter, saved: Saved) -> Observation:
+    """The look of a red head brought up to date already (GitHub refuses the update): red."""
+    w.fake.fail_next(Fault(422), operation="pulls/update-branch")
+    seen = look(ci, saved)
+    assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
+    assert seen.detail["finding"] == "checks failed: test" and INFRA not in seen.detail
+    assert rerun_paths(w) == [] and w.repo.reruns == []
+    return seen
+
+
+def test_infra_case_1_a_check_failed_only_at_an_upload_step_is_re_run_once_and_waits() -> None:
+    with infra_failed() as (w, ci, saved, head, fails):
+        w.fake.slow_reruns = True
+        first = run_id(w, head)
+        seen = look(ci, saved)
+        # Not red, no fix and no person: one re-run of the failed job, and the look waits.
+        assert seen.outcome is None and seen.detail["waiting"] == INFRA_ASKED
+        assert rerun_paths(w) == [f"/repos/{w.repo.full_name}/actions/jobs/{first}/rerun"]
+        assert seen.detail["rerun"] == [first] and seen.detail["cancelled"] == []
+        assert "Run actions/upload-artifact@v4" in seen.detail[INFRA]["test"]
+        assert str(first) in seen.detail[RERUNS]["said"]
+        # Looked at again while GitHub still lists the failed run: not asked again.
+        again = look(ci, saved)
+        assert again.outcome is None and again.detail["waiting"] == INFRA_ASKED
+        assert w.repo.reruns == [first] and len(rerun_paths(w)) == 1
+        # The head's re-runs are the cancelled re-run's: at most RERUNS_PER_HEAD, then none.
+        w.fake.rerun_listed(w.repo)
+        ids = [first]
+        for _ in range(RERUNS_PER_HEAD):
+            ids.append(fails())
+            seen = look(ci, saved)
+            w.fake.rerun_listed(w.repo)
+        assert w.repo.reruns == ids[:RERUNS_PER_HEAD] and len(ids) == RERUNS_PER_HEAD + 1
+        assert seen.outcome is None and "not re-run again" in seen.detail["waiting"]
+        assert seen.detail["waiting"].startswith("infrastructure: ")
+
+
+def test_infra_case_1_a_re_run_github_refuses_is_named_and_not_retried() -> None:
+    with infra_failed() as (w, ci, saved, _, _):
+        w.fake.fail_next(
+            Fault(403, message="Resource not accessible by integration"), operation=RERUN
+        )
+        seen = look(ci, saved)
+        assert seen.outcome is None
+        why = seen.detail["waiting"]
+        assert why.startswith("infrastructure: GitHub refused the re-run of test")
+        assert "not retried" in why and w.repo.reruns == []
+        again = look(ci, saved)
+        assert again.outcome is None and "refused" in again.detail["waiting"]
+        assert len(rerun_paths(w)) == 1
+
+
+def test_infra_case_1_the_re_run_passes_and_the_item_goes_on_to_reviewing_with_no_fix() -> None:
+    with infra_failed() as (w, ci, saved, head, _):
+
+        def passes() -> None:  # the re-run (queued now) completes green
+            w.fake.check(w.repo, head, "test", "success")
+
+        fakes = OnGitHub(ci=ci, saved=saved, before=[lambda: None, passes])
+
+        async def scenario() -> None:
+            async with kernel(fakes, TABLE) as k:
+                identifier = await k.start(table=TABLE)
+                await k.idle_in(identifier, "checking")
+                assert fakes.looks[-1].detail["waiting"] == INFRA_ASKED
+                await k.clock.advance(TEN)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.states()),
+                    lambda states: "reviewing" in states,
+                    "reviewing",
+                )
+
+        asyncio.run(scenario())
+        states = fakes.states()
+        assert states[states.index("checking") + 1] == "reviewing"
+        assert not fakes.calls_for("fixing-checks") and not fakes.calls_for("fixing")
+        assert len(w.repo.reruns) == 1
+
+
+def test_infra_case_2_a_continue_on_error_test_step_reporting_success_is_red() -> None:
+    lenient = WORKFLOW.replace(
+        b"        run: pytest -q\n", b"        run: pytest -q\n        continue-on-error: true\n"
+    )
+    assert lenient != WORKFLOW
+    with infra_failed(lenient) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+
+
+def test_infra_case_3_evidence_for_the_workflow_revision_not_read_is_red() -> None:
+    # The workflow file cannot be read at the head the attempt ran on.
+    with infra_failed(None) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+        assert w.fake.seen("repos/get-content")  # asked for, and GitHub had none
+    # GitHub fails the read of the file.
+    with infra_failed() as (w, ci, saved, _, _):
+        w.fake.fail_next(Fault(404), operation="repos/get-content")
+        red_as_today(w, ci, saved)
+    # The attempt's workflow run is not of the change's head, or read the base's workflow file.
+    with infra_failed(on_head=False) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+    with infra_failed(event="pull_request_target") as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+    # A test step that failed beside the upload: red as today, nothing re-run.
+    with infra_failed() as (w, ci, saved, head, _):
+        steps = [(n, "failure" if n == "Tests" else c) for n, c in STEPS]
+        w.fake.check(w.repo, head, "test", "failure", log=UPLOAD, steps=steps)
+        red_as_today(w, ci, saved)
