@@ -23,11 +23,13 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard import definitions
-from sortyard.kernel import item
+from sortyard.kernel import item, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import load, shipped
+from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -45,14 +47,6 @@ async def _run(
 ) -> None:
     actions = {"build": "commit:feature.txt", "review": f"review-refuse:{refusals}:{WHY}"}
     async with world(tmp_path, adopted=adopted, actions=actions) as w:
-        # `saved`: a table saved, and an item pinned to it, before the rule held at adoption
-        # (`item.merge_bound`) was in force; the rule is back for the run, as a release has it.
-        rule = item.merge_bound
-        if saved is not None:
-            item.merge_bound = lambda version, merges: True
-            body = {"text": saved, "reason": "saved before the refusal rule"}
-            reply = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
-            assert reply.status == 201, reply.body
         if policy:  # adopted before the item, which pins it: the shipped rules after these
             shipped_policy = policies.shipped_text()
             at = shipped_policy.index("\n[[rules]]") + 1
@@ -60,10 +54,9 @@ async def _run(
             body = {"text": text, "reason": "a policy that answers a refusal itself"}
             reply = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
             assert reply.status == 201, reply.body
-        try:
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-        finally:
-            item.merge_bound = rule
+        if saved is not None:
+            _seed_pin(w, saved)
+        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
         assert admitted.status == 201, admitted.body
         service = Service(w)
         try:
@@ -72,6 +65,31 @@ async def _run(
             await service.kill()
         check(w, w.path("ITEM-1"))
         w.verify()
+
+
+def _seed_pin(w: World, saved: str) -> None:
+    """`saved`: a table an item was pinned to before the rules of today (`item.merge_bound` at
+    adoption, sy-review-failure-route-legacy-merge) were in force. Today's check refuses it,
+    so it is never adopted: its table record, and the decision policy the workspace has, are
+    committed to ITEM-1's pin before the item is admitted, which reads the pin back as an
+    earlier, unfinished admission left it. The validator stays active throughout."""
+    assert definitions.check(definitions.STATE_TABLE, saved)[1] is None  # refused today
+    table = load(saved)
+    with w.connect() as conn:
+        found = {kind: definitions.resolve(conn, WS, kind, None) for kind in definitions.PINNED}
+        conn.execute(
+            "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions, table_record,"
+            " merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)",
+            (
+                WS,
+                "ITEM-1",
+                Jsonb({kind: d.ref() for kind, d in found.items()}),
+                Jsonb(states.to_record(table)),
+                list(states.merged_states(table)),
+                Jsonb(dict(found[definitions.DECISION_POLICY].record)),
+            ),
+        )
+        conn.commit()
 
 
 def _reviews(w: World) -> list[str]:
@@ -313,7 +331,7 @@ def test_an_old_pin_takes_a_refusal_as_a_failed_review_whatever_its_routes_and_p
         assert all(q.get("outcome") != "refused" for q in _questions(w))
         _no_finding_recorded(w)
 
-    asyncio.run(_run(tmp_path, 5, check, adopted=older, policy=WAIVE_REFUSALS))
+    asyncio.run(_run(tmp_path, 5, check, saved=older, policy=WAIVE_REFUSALS))
 
 
 @requires_postgres
@@ -374,12 +392,30 @@ def test_a_legacy_merge_table_may_not_declare_refused_at_check() -> None:
     assert old != text
     errors, _ = definitions.check(definitions.STATE_TABLE, old)
     assert any("next 'refused' is declared only by a table whose merge" in e for e in errors)
-    # Without refused, the legacy merge path is adopted as before.
+    # Without refused, a level-9 table on the legacy merge path is still refused
+    # (sy-review-failure-route-legacy-merge): its merging state must take unreviewed, and the
+    # diagnostic names it, with no refusal diagnostic.
     older = legacy.replace(', refused = "decision" }', " }")
     errors, record = definitions.check(definitions.STATE_TABLE, older)
-    assert record is not None, errors
+    assert record is None
+    assert not any("next 'refused' is declared only" in e for e in errors), errors
+    assert [e for e in errors if e.startswith("state 'merging': ")] == errors, errors
+    assert len(errors) == 1 and "'unreviewed'" in errors[0], errors
     errors, record = definitions.check(definitions.STATE_TABLE, text)
     assert record is not None, errors
+    # The historical level-8 fixture is on the legacy merge path and passes as it did; with a
+    # refused route added, it gets the refusal diagnostic it got before.
+    v8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
+    errors, record = definitions.check(definitions.STATE_TABLE, v8, definitions.READ)
+    assert record is not None, errors
+    start = v8.index("[states.reviewing]")
+    at = v8.index("\nnext = {", start) + len("\nnext = {")
+    routed = v8[:at] + ' refused = "decision",' + v8[at:]
+    errors, record = definitions.check(definitions.STATE_TABLE, routed, definitions.READ)
+    assert record is None
+    assert errors and all(
+        "next 'refused' is declared only by a table whose merge" in e for e in errors
+    ), errors
 
 
 @requires_postgres
