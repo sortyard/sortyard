@@ -80,6 +80,7 @@ from sortyard.kernel.states import (
     ORIGIN,
     PLANNER_OWNER,
     RULES_IN_TABLE,
+    UNAGREED,
     Default,
     State,
     StateTable,
@@ -542,7 +543,13 @@ def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool
     """The state a person's words for the work (`@fix`, D3) send the item to: once the item had
     its review, the fix the review's findings go to; before it, the build, which continues the
     item's branch and goes on to the checks and the review (a fix before the review would lead
-    from its checks straight to the merge). Else the state of the question asked."""
+    from its checks straight to the merge). Else the state of the question asked. A design its
+    one revision round did not agree (`unagreed`, SY-DEC-046) goes back to the designer, the
+    state its review's `revise` leads to: a person's words are direction for a new design."""
+    asked = table.states.get(asked_state(table, question))
+    redesign = asked.next.get("revise") if asked is not None else None
+    if _asked_outcome(question) == UNAGREED and redesign in table.states:
+        return str(redesign)
     if reviewed:
         for name in rules.review:
             fix = table.state(name).next.get("findings")
@@ -858,6 +865,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     "answer": answer,
                     "reverse": reverse,
                     "source": source,
+                    # Where a person's answer to an unagreed design sends it (SY-DEC-046):
+                    # only such an answer's detail names it, so earlier records replay alike.
+                    **({"redesign": detail["redesign"]} if "redesign" in detail else {}),
                 },
             }
             back = origin if origin is not None else table.state(table.initial)
