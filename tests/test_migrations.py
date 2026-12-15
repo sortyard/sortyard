@@ -83,6 +83,7 @@ INFRASTRUCTURE = {
     "trace_job",
     "trace_sent",
     "trace_part_sent",
+    "metric_part_counted",
     "withdrawn_pull",
     "model_credential",
     "credential_setting",

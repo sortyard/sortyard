@@ -22,8 +22,11 @@ comes from.
 Metrics (SY-DEC-036 item 13) go the same way beside them, from a `Meter`: OTLP/HTTP JSON to
 `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/metrics` (or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, the full
 URL), with the same headers, proxy, outbox, requeue and attribute rule, in delta temporality.
-Unset, no metric is built. Each point is recorded where the part of a trace it counts is marked
-sent (`sortyard.lane.traces`), so a stay, a Job or an item is counted once.
+Unset, no metric is built. Each point is recorded once the part of a trace it counts has ended,
+marked counted apart from the spans sent (`sortyard.lane.traces`), so a stay, a Job or an item
+is counted once; its delta window is the meter's own (`Meter`), so a stream's windows never
+overlap. A header that describes the body (`Content-Type` and the like) is never taken from
+`OTEL_EXPORTER_OTLP_HEADERS`: the body is JSON and says so.
 
 An attribute holds a name, a number or a flag only (`attribute`): a string that is not a short
 name, or that the one redaction (`sortyard.redaction.masked`) would mask, is left out of the span.
@@ -40,6 +43,7 @@ import json
 import logging
 import math
 import threading
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -72,6 +76,8 @@ BATCH = 256
 REPLY_BYTES = 64 * 1024  # of a collector's reply, at most this much is read
 TIMEOUT = 10.0  # seconds, per connect, read or write of one export
 INTERVAL = 5.0  # seconds between two sends of what the outbox holds
+INT64_MAX = 2**63 - 1  # an OTLP int (an attribute's intValue, a sum's asInt) is an int64
+FIXED64_MAX = 2**64 - 1  # a time is a fixed64 of nanoseconds since the epoch
 
 # A string attribute is a name: a state, an outcome, a model, an id.
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@_.:/+-")
@@ -94,6 +100,8 @@ def attribute(key: str, value: Any) -> dict[str, Any] | None:
     if isinstance(value, bool):
         return {"key": key, "value": {"boolValue": value}}
     if isinstance(value, int):
+        if not -INT64_MAX - 1 <= value <= INT64_MAX:
+            return None  # not an int64: the collector would refuse the whole batch
         return {"key": key, "value": {"intValue": str(value)}}
     if isinstance(value, float) and math.isfinite(value):
         return {"key": key, "value": {"doubleValue": value}}
@@ -103,7 +111,12 @@ def attribute(key: str, value: Any) -> dict[str, Any] | None:
 
 
 def _nanos(moment: datetime) -> str:
-    return str(int(moment.timestamp() * 1_000_000) * 1000)
+    return _wire_time(int(moment.timestamp() * 1_000_000) * 1000)
+
+
+def _wire_time(nanos: int) -> str:
+    """A time as its fixed64 says it: nanoseconds since the epoch, within the field's range."""
+    return str(min(max(0, nanos), FIXED64_MAX))
 
 
 def _shown(endpoint: str) -> str:
@@ -126,22 +139,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _signal_url(base: str, path: str) -> str:
+    """The base endpoint with a signal's path appended to its path: a query or a fragment the
+    base carries stays the URL's query, and the path still names the signal."""
+    parts = urllib.parse.urlsplit(base)
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/") + path))
+
+
+def _endpoint(env: Mapping[str, str], full: str, path: str) -> str | None:
+    if url := env.get(full, "").strip():
+        return url
+    if base := env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
+        return _signal_url(base, path)
+    return None
+
+
 def endpoint_of(env: Mapping[str, str]) -> str | None:
     """The traces URL the environment names, or None: tracing is off."""
-    if full := env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "").strip():
-        return full
-    if base := env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
-        return base.rstrip("/") + TRACES_PATH
-    return None
+    return _endpoint(env, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", TRACES_PATH)
 
 
 def metrics_endpoint_of(env: Mapping[str, str]) -> str | None:
     """The metrics URL the environment names, or None: no metric is built."""
-    if full := env.get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "").strip():
-        return full
-    if base := env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
-        return base.rstrip("/") + METRICS_PATH
-    return None
+    return _endpoint(env, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", METRICS_PATH)
 
 
 def proxy_of(env: Mapping[str, str]) -> str | None:
@@ -176,6 +196,13 @@ def headers_of(env: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+# Headers that describe the body or how it is carried: the sender sets them for what it sends
+# (JSON, its length), so a configured one is not sent (it would mislabel the body).
+_BODY_HEADERS = frozenset(
+    {"content-type", "content-length", "content-encoding", "transfer-encoding"}
+)
+
+
 class _Sender:
     """Records of one service, queued here and sent in batches by a daemon thread to
     `endpoint` (`PATH` of the signal): the outbox, the batch requeue, the proxy and the
@@ -197,7 +224,10 @@ class _Sender:
     ) -> None:
         self.service, self.endpoint = service, endpoint
         self._opener, self._proxy = _opener(proxy), proxy_host(proxy)
-        self._shown, self._headers = _shown(endpoint), dict(headers or {})
+        self._shown = _shown(endpoint)
+        self._headers = {
+            k: v for k, v in (headers or {}).items() if k.strip().lower() not in _BODY_HEADERS
+        }
         self._outbox: collections.deque[dict[str, Any]] = collections.deque(maxlen=outbox)
         self._lock, self._sending = threading.Lock(), threading.Lock()
         self._wake, self._interval = threading.Event(), interval
@@ -206,9 +236,12 @@ class _Sender:
 
     def _queue(self, record: dict[str, Any]) -> None:
         with self._lock:
-            if len(self._outbox) == self._outbox.maxlen:
-                self.dropped += 1  # the oldest goes
-            self._outbox.append(record)
+            self._queue_locked(record)
+
+    def _queue_locked(self, record: dict[str, Any]) -> None:
+        if len(self._outbox) == self._outbox.maxlen:
+            self.dropped += 1  # the oldest goes
+        self._outbox.append(record)
 
     def payload(self, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         raise NotImplementedError
@@ -356,13 +389,25 @@ class Tracer(_Sender):
 class Meter(_Sender):
     """Metric points of one service (OTLP metrics, delta temporality), queued here and sent by
     a daemon thread to `endpoint`. Each point is one recorded value: a histogram point of one
-    observation, or a sum point of what was added, over [start, end]. The caller records each
-    thing it counts once (`sortyard.lane.traces`, where each part of a trace is marked sent),
-    so delta points never count it twice. Its attributes follow `attribute` as a span's do."""
+    observation, or a sum point of what was added. The caller records each thing it counts
+    once (`sortyard.lane.traces`, where each part of a trace is marked sent), so delta points
+    never count it twice. Its attributes follow `attribute` as a span's do.
+
+    A point's window is the meter's, not what it counts: a stream (a name and its attributes)
+    starts when the meter does, and each of its points starts where its last one ended and ends
+    when it is recorded (later by a nanosecond at least). A stream's windows therefore follow
+    each other without overlap whatever the order things are counted in (two Jobs that ran at
+    the same time, a stay counted after a longer one), as a collector's delta-to-cumulative
+    step requires; the outbox keeps them in that order."""
 
     KIND = "metric"
     UNIT = "points"
     REJECTED = "rejectedDataPoints"
+
+    def __init__(self, service: str, endpoint: str, **settings: Any) -> None:
+        self._started = time.time_ns()
+        self._ends: dict[tuple[str, str], int] = {}  # stream -> where its last window ended
+        super().__init__(service, endpoint, **settings)
 
     @classmethod
     def from_env(cls, service: str, env: Mapping[str, str]) -> Meter | None:
@@ -373,59 +418,40 @@ class Meter(_Sender):
         return cls(service, endpoint, headers=headers_of(env), proxy=proxy_of(env))
 
     def histogram(
-        self,
-        name: str,
-        value: float,
-        *,
-        unit: str,
-        start: datetime,
-        end: datetime,
-        attributes: Mapping[str, Any],
+        self, name: str, value: float, *, unit: str, attributes: Mapping[str, Any]
     ) -> None:
         """Queue one observation of `value` as its own histogram point; never raises."""
-        self._point(name, "histogram", value, unit, start, end, attributes)
+        self._point(name, "histogram", value, unit, attributes)
 
-    def add(
-        self,
-        name: str,
-        value: int,
-        *,
-        unit: str,
-        start: datetime,
-        end: datetime,
-        attributes: Mapping[str, Any],
-    ) -> None:
-        """Queue `value` added to the monotonic sum `name` over [start, end]; never raises."""
-        self._point(name, "sum", value, unit, start, end, attributes)
+    def add(self, name: str, value: int, *, unit: str, attributes: Mapping[str, Any]) -> None:
+        """Queue `value` added to the monotonic sum `name`; never raises."""
+        self._point(name, "sum", value, unit, attributes)
 
     def _point(
-        self,
-        name: str,
-        kind: str,
-        value: float,
-        unit: str,
-        start: datetime,
-        end: datetime,
-        attributes: Mapping[str, Any],
+        self, name: str, kind: str, value: float, unit: str, attributes: Mapping[str, Any]
     ) -> None:
         try:
             if isinstance(value, bool) or not isinstance(value, int | float):
                 raise TypeError("a point's value is a number")
             if not math.isfinite(value) or (kind == "sum" and value < 0):
                 raise ValueError("a point's value is finite, and a sum's not negative")
+            if kind == "sum" and isinstance(value, int) and value > INT64_MAX:
+                raise ValueError("a sum's whole value is an int64")
             kept = [kv for k, v in attributes.items() if (kv := attribute(k, v)) is not None]
-            point: dict[str, Any] = {
-                "attributes": kept,
-                "startTimeUnixNano": _nanos(start),
-                "timeUnixNano": _nanos(max(start, end)),
-            }
+            point: dict[str, Any] = {"attributes": kept}
             if kind == "histogram":
                 point.update(count="1", sum=float(value), bucketCounts=["1"])
             elif isinstance(value, int):
                 point["asInt"] = str(value)
             else:
                 point["asDouble"] = float(value)
-            self._queue({"name": name, "kind": kind, "unit": unit, "point": point})
+            stream = (name, json.dumps(kept, sort_keys=True))
+            with self._lock:  # the window and the queue together: the outbox keeps their order
+                start = self._ends.get(stream, self._started)
+                end = max(time.time_ns(), start + 1)
+                self._ends[stream] = end
+                point.update(startTimeUnixNano=_wire_time(start), timeUnixNano=_wire_time(end))
+                self._queue_locked({"name": name, "kind": kind, "unit": unit, "point": point})
         except Exception as failure:  # a point is never worth the kernel's step
             log.warning("metric %s not queued: %s", name, type(failure).__name__)
 

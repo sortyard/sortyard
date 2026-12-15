@@ -51,6 +51,19 @@ def seconds(raw: dict[str, Any]) -> float:
     return (int(raw["endTimeUnixNano"]) - int(raw["startTimeUnixNano"])) / 1e9
 
 
+def assert_windows_follow(points: list[Point]) -> None:
+    """Each stream's (a name and its attributes) delta windows, in the order received, follow
+    one another without overlap and are never empty: what a collector's delta-to-cumulative
+    step takes whole."""
+    last: dict[tuple[str, str], int] = {}
+    for point in points:
+        stream = (point.name, json.dumps(point.attributes, sort_keys=True))
+        start, end = int(point.raw["startTimeUnixNano"]), int(point.raw["timeUnixNano"])
+        assert start < end, point
+        assert start >= last.get(stream, 0), point
+        last[stream] = end
+
+
 async def merged_item(w: World) -> None:
     """Admit ITEM and drive it to merged through the kernel service, which then stops (its
     last export pass and flush run as it does)."""
@@ -98,6 +111,7 @@ def test_an_item_through_the_kernel_is_counted_once_on_the_collector(
                 assert otlp.violations == []
                 points = list(otlp.points)
                 assert {p.resource["service.name"] for p in points} == {"sortyard-kernel"}
+                assert_windows_follow(points)
 
                 # CASE 1: each stay left, once, its seconds those of its span.
                 stays = named(points, "sortyard.stay.duration")
@@ -218,6 +232,43 @@ def test_only_the_metrics_endpoint_sends_points_and_no_span(tmp_path: pathlib.Pa
 
 
 @requires_postgres
+def test_counting_a_part_does_not_mark_its_span_sent(tmp_path: pathlib.Path) -> None:
+    """The meter's marks are its own: an item counted while it runs with only the metrics
+    endpoint set still has every finished stay and its build Job sent as spans once a tracer
+    is configured, and the meter counts none of them again."""
+
+    async def scenario() -> None:
+        with collecting() as otlp:
+            async with world(tmp_path, adopted=None) as w:
+                providers(w)
+                w.env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"] = otlp.url + "/v1/metrics"
+                assert w.admit(ITEM).status == 201
+                service = Service(w)
+                try:
+                    await drive(w, service, lambda: w.states()[ITEM] == "reviewing", "review")
+                finally:
+                    await service.kill()  # its last pass counts what has ended
+                left = HAPPY[: HAPPY.index("reviewing")]
+                counted = list(otlp.points)
+                stays = named(counted, "sortyard.stay.duration")
+                assert sorted(p.attributes["state"] for p in stays) == sorted(left)
+                assert otlp.spans == []
+
+                tracer = telemetry.Tracer("sortyard-kernel", otlp.url + "/v1/traces", interval=3600)
+                meter = telemetry.Meter("sortyard-kernel", otlp.url + "/v1/metrics", interval=3600)
+                traces.TraceExporter(tracer, w.connect, meter).run_pass()
+                tracer.flush()
+                meter.flush()
+                assert otlp.violations == []
+                assert {f"stay {state}" for state in left} | {"job build"} <= {
+                    span.name for span in otlp.spans
+                }
+                assert len(otlp.points) == len(counted)  # nothing counted twice
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_with_neither_endpoint_nothing_is_built(tmp_path: pathlib.Path) -> None:
     """CASE 7: with neither endpoint set, no tracer, no meter and no export loop is built."""
 
@@ -240,6 +291,11 @@ def test_the_endpoints_the_environment_names() -> None:
     base = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318/"}
     assert telemetry.metrics_endpoint_of(base) == "http://collector:4318/v1/metrics"
     assert telemetry.endpoint_of(base) == "http://collector:4318/v1/traces"
+    query = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318/tenant/?access=example"}
+    assert telemetry.metrics_endpoint_of(query) == (
+        "http://collector:4318/tenant/v1/metrics?access=example"
+    )
+    assert telemetry.endpoint_of(query) == "http://collector:4318/tenant/v1/traces?access=example"
     full = {"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "https://c/m", **base}
     assert telemetry.metrics_endpoint_of(full) == "https://c/m"
     only_traces = {"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://c/v1/traces"}
@@ -254,8 +310,6 @@ def record(meter: telemetry.Meter, n: int = 0, **attributes: Any) -> None:
         "sortyard.stay.duration",
         1.5 + n,
         unit="s",
-        start=NOW,
-        end=NOW + timedelta(seconds=1.5 + n),
         attributes={"state": "building", "n": n, **attributes},
     )
 
@@ -276,8 +330,8 @@ def test_a_request_is_a_valid_export_metrics_service_request() -> None:
     with collecting() as otlp:
         meter = telemetry.Meter("sortyard-kernel", otlp.url + "/v1/metrics", interval=3600)
         record(meter)
-        meter.add("sortyard.job.count", 1, unit="{job}", start=NOW, end=NOW, attributes={})
-        meter.add("sortyard.job.count", 1, unit="{job}", start=NOW, end=NOW, attributes={})
+        meter.add("sortyard.job.count", 1, unit="{job}", attributes={})
+        meter.add("sortyard.job.count", 1, unit="{job}", attributes={})
         meter.flush()
         assert otlp.violations == [] and otlp.paths == ["/v1/metrics"]
         assert meter.exported == 3
@@ -296,6 +350,89 @@ def test_a_request_is_a_valid_export_metrics_service_request() -> None:
         assert len(by_name["sortyard.job.count"]["sum"]["dataPoints"]) == 2
         (histogram,) = named(otlp.points, "sortyard.stay.duration")
         assert histogram.value == 1.5 and histogram.raw["bucketCounts"] == ["1"]
+
+
+def test_a_base_endpoint_with_a_query_reaches_the_metrics_receiver() -> None:
+    """A base endpoint's query stays a query: the request still goes to /v1/metrics."""
+    with collecting() as otlp:
+        env = {"OTEL_EXPORTER_OTLP_ENDPOINT": otlp.url + "?access=example"}
+        meter = telemetry.Meter.from_env("sortyard-kernel", env)
+        assert meter is not None
+        record(meter)
+        meter.flush()
+        assert meter.exported == 1 and otlp.violations == []
+        assert otlp.paths == ["/v1/metrics?access=example"]
+
+
+def test_a_configured_content_type_does_not_relabel_the_json_body() -> None:
+    """A header the environment names that describes the body (its type, length or encoding)
+    is not sent: the body is JSON and labelled so, for metrics and spans alike; other headers
+    go as configured."""
+    env = {
+        "OTEL_EXPORTER_OTLP_HEADERS": (
+            "content-type=application/x-protobuf,Content-Encoding=gzip,"
+            "Content-Length=1,x-tenant=acme"
+        )
+    }
+    with collecting() as otlp:
+        env["OTEL_EXPORTER_OTLP_ENDPOINT"] = otlp.url
+        meter = telemetry.Meter.from_env("sortyard-kernel", env)
+        tracer = telemetry.Tracer.from_env("sortyard-kernel", env)
+        assert meter is not None and tracer is not None
+        record(meter)
+        request = meter.request([{"name": "n", "kind": "sum", "unit": "1", "point": {}}])
+        headers = {k.lower(): v for k, v in request.header_items()}
+        assert headers["content-type"] == "application/json"
+        assert "content-encoding" not in headers and headers["x-tenant"] == "acme"
+        meter.flush()
+        tracer.span(
+            "stay building",
+            trace="0" * 32,
+            span="1" * 16,
+            start=NOW,
+            end=NOW + timedelta(seconds=1),
+            attributes={},
+        )
+        tracer.flush()
+        assert otlp.violations == []
+        assert (meter.exported, tracer.exported) == (1, 1)
+
+
+def test_a_number_outside_its_wire_field_is_not_sent(caplog: pytest.LogCaptureFixture) -> None:
+    """A sum's whole value is an int64 on the wire, and so is an attribute's: one past its range
+    is not queued (the point) or left out (the attribute), so it cannot have a batch refused."""
+    caplog.set_level(logging.WARNING, "sortyard.telemetry")
+    with collecting() as otlp:
+        meter = telemetry.Meter("sortyard-kernel", otlp.url + "/v1/metrics", interval=3600)
+        meter.add("sortyard.agent.tokens", 2**63, unit="{token}", attributes={})
+        meter.add("sortyard.agent.tokens", 2**63 - 1, unit="{token}", attributes={"big": 2**63})
+        record(meter, low=-(2**63) - 1, least=-(2**63))
+        meter.flush()
+        assert otlp.violations == [] and meter.exported == 2
+        tokens, stay = otlp.points
+        assert tokens.raw["asInt"] == str(2**63 - 1) and tokens.attributes == {}
+        assert stay.attributes == {"state": "building", "n": 0, "least": -(2**63)}
+        assert "metric sortyard.agent.tokens not queued" in caplog.text
+        assert telemetry.attribute("big", 2**63) is None
+
+
+def test_concurrent_parts_counted_out_of_order_get_windows_that_follow() -> None:
+    """A stream's delta windows are the meter's, not the times of what it counts: two Jobs
+    that ran at the same time with the same attributes, counted in either order, give points
+    whose windows follow one another; another stream keeps its own."""
+    with collecting() as otlp:
+        meter = telemetry.Meter("sortyard-kernel", otlp.url + "/v1/metrics", interval=3600)
+        job = {"mode": "build", "outcome": "built", "provider": "claude", "model": "opus"}
+        meter.add("sortyard.job.count", 1, unit="{job}", attributes=job)
+        meter.add("sortyard.job.count", 1, unit="{job}", attributes={**job, "mode": "review"})
+        meter.add("sortyard.job.count", 1, unit="{job}", attributes=job)
+        record(meter)
+        record(meter)
+        meter.flush()
+        assert otlp.violations == [] and meter.exported == 5
+        assert_windows_follow(otlp.points)
+        build = [p for p in named(otlp.points, "sortyard.job.count") if p.attributes == job]
+        assert build[0].raw["timeUnixNano"] == build[1].raw["startTimeUnixNano"]
 
 
 class Redirecting:

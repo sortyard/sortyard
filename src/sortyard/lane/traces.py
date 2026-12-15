@@ -12,11 +12,14 @@ What a trace is built from is recorded as the kernel works, and sent by a loop o
   (a typed `timed-out` for an agent the worker stopped at its limit, and for a Job Kubernetes
   ended at its deadline), the findings a review raised (a verify round's new ones only) and a
   fix answered, and the numbers of the result's `stats`;
-- metric points (SY-DEC-036 item 13), when the kernel service has a meter, are recorded where
-  each part is queued, so each stay, Job attempt and item is counted once:
+- metric points (SY-DEC-036 item 13), when the kernel service has a meter, are recorded for
+  the same parts once each has ended, so each stay, Job attempt and item is counted once:
   `sortyard.stay.duration` (a stay's seconds), `sortyard.job.count` and `sortyard.agent.tokens`
-  (a Job attempt and its stats' tokens by kind), `sortyard.item.ended` (merged or not). With a
-  meter and no tracer, the parts are marked and counted all the same, and no span is built;
+  (a Job attempt and its stats' tokens by kind), `sortyard.item.ended` (merged or not). The
+  meter marks what it counted in a table of its own (`sortyard.metric_part_counted`, migration
+  0041: the part's name, or `item`), so counting a part never marks its span sent: with a meter
+  and no tracer no span is built, and a tracer configured later still sends every span. The
+  meter gives each point its own window (`sortyard.telemetry.Meter`), not the part's times;
 - `TraceExporter`, a loop of the kernel service beside the observer (and a last pass as the
   service stops), sends each span once it has ended, while its item still runs (lead decision
   2026-12-08, I123: SigNoz shows every finished stay and Job, with its counts, before the item
@@ -52,7 +55,13 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel import trace_ids as ids
 from sortyard.kernel.item import ITEM_WORKFLOW
 from sortyard.kernel.states import shipped
-from sortyard.kernel.store import Connect, parts_ready, pins_ready, traces_ready
+from sortyard.kernel.store import (
+    Connect,
+    counted_ready,
+    parts_ready,
+    pins_ready,
+    traces_ready,
+)
 from sortyard.lane.jobs import FAILED, JobStatus
 
 log = logging.getLogger("sortyard.lane.traces")
@@ -87,33 +96,22 @@ class Metrics(Protocol):
     beside the tracer (SY-DEC-036 item 13), for the same reason."""
 
     def histogram(
-        self,
-        name: str,
-        value: float,
-        *,
-        unit: str,
-        start: datetime,
-        end: datetime,
-        attributes: Mapping[str, Any],
+        self, name: str, value: float, *, unit: str, attributes: Mapping[str, Any]
     ) -> None: ...
 
-    def add(
-        self,
-        name: str,
-        value: int,
-        *,
-        unit: str,
-        start: datetime,
-        end: datetime,
-        attributes: Mapping[str, Any],
-    ) -> None: ...
+    def add(self, name: str, value: int, *, unit: str, attributes: Mapping[str, Any]) -> None: ...
 
 
 class _NoSpans:
-    """No tracer: the parts are still marked and counted for the meter, and no span is built."""
+    """No tracer: no trace part is marked, and no span is built."""
 
     def span(self, name: str, **_: Any) -> None:
         return None
+
+
+# Where each half marks the parts it sent: a span sent is not a part counted, and the other
+# way round (`sortyard.metric_part_counted`, its item counted as the part `item`).
+SPANS_SENT, PARTS_COUNTED = "sortyard.trace_part_sent", "sortyard.metric_part_counted"
 
 
 # The token counts of a Job's stats, by the kind `sortyard.agent.tokens` names.
@@ -195,25 +193,32 @@ class JobTraces:
             log.warning("a Job of %s not kept for its trace: %s", args[1], type(error).__name__)
 
 
-_ENDED = (
-    "SELECT i.workspace_id, i.id FROM sortyard.item AS i"
+_ENDED = (  # items that ended with their trace not sent, the longest waiting first
+    "SELECT i.workspace_id, i.id, i.entered_at FROM sortyard.item AS i"
     " WHERE i.state_kind = 'terminal' AND i.entered_at > now() - %s::interval"
     " AND NOT EXISTS (SELECT 1 FROM sortyard.trace_sent AS t"
     "   WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
     " ORDER BY i.entered_at LIMIT %s"
 )
-_RUNNING = (  # items still running with a finished span not sent, the longest waiting first
-    "SELECT i.workspace_id, i.id FROM sortyard.item AS i"
+_ENDED_UNCOUNTED = (  # items that ended and the meter has not counted
+    "SELECT i.workspace_id, i.id, i.entered_at FROM sortyard.item AS i"
+    " WHERE i.state_kind = 'terminal' AND i.entered_at > now() - %s::interval"
+    " AND NOT EXISTS (SELECT 1 FROM sortyard.metric_part_counted AS p"
+    "   WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id, 'item'))"
+    " ORDER BY i.entered_at LIMIT %s"
+)
+_RUNNING = (  # items still running with a finished part not marked in the table {marks}
+    "SELECT i.workspace_id, i.id, i.entered_at FROM sortyard.item AS i"
     " WHERE i.state_kind <> 'terminal' AND (EXISTS (SELECT 1 FROM sortyard.item_run AS r"
     "     WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
     "     AND r.sequence < (SELECT max(l.sequence) FROM sortyard.item_run AS l"
     "       WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id))"
-    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "     AND NOT EXISTS (SELECT 1 FROM {marks} AS p"
     "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
     "         'stay:' || r.sequence)))"
     "   OR EXISTS (SELECT 1 FROM sortyard.trace_job AS j"
     "     WHERE (j.workspace_id, j.item_id) = (i.workspace_id, i.id) AND j.ended_at IS NOT NULL"
-    "     AND NOT EXISTS (SELECT 1 FROM sortyard.trace_part_sent AS p"
+    "     AND NOT EXISTS (SELECT 1 FROM {marks} AS p"
     "       WHERE (p.workspace_id, p.item_id, p.part) = (i.workspace_id, i.id,"
     "         'job:' || j.dispatch || ':' || j.attempt))))"
     " ORDER BY i.entered_at LIMIT %s"
@@ -233,36 +238,46 @@ _JOBS = (
 
 class TraceExporter:
     """Sends the trace of each item that has ended, once, to `tracer`, and the metric points
-    of each stay, Job attempt and item as its part is sent, once, to `meter` (either may be
-    None: that half is not built)."""
+    of each stay, Job attempt and item that has ended, once, to `meter` (either may be None:
+    that half is not built). Each half marks what it sent under its own names, so one never
+    takes a part from the other: a span is marked sent only when it is queued for a tracer,
+    a part counted only when its points are queued for a meter."""
 
     def __init__(
         self, tracer: Spans | None, connect: Connect, meter: Metrics | None = None
     ) -> None:
+        self._traced = tracer is not None
         self._tracer: Spans = _NoSpans() if tracer is None else tracer
         self._connect, self._meter = connect, meter
 
     def run_pass(self) -> int:
-        """One pass; how many items' traces were sent whole (their root span with them). The
-        finished spans of items still running are sent in the same pass."""
+        """One pass; how many items' traces were sent whole (their root span with them), or
+        counted as ended by the meter. The finished parts of items still running are sent in
+        the same pass."""
         sent = 0
         try:
             with self._connect() as conn:
                 if not traces_ready(conn):
                     return 0
-                ended = conn.execute(_ENDED, (RECENT, PASS_ITEMS)).fetchall()
-                running = (
-                    conn.execute(_RUNNING, (PASS_ITEMS,)).fetchall() if parts_ready(conn) else []
-                )
+                ended, running, marks = [], [], []
+                if self._traced:
+                    ended += conn.execute(_ENDED, (RECENT, PASS_ITEMS)).fetchall()
+                    marks += [SPANS_SENT] if parts_ready(conn) else []
+                if self._meter is not None and counted_ready(conn):
+                    ended += conn.execute(_ENDED_UNCOUNTED, (RECENT, PASS_ITEMS)).fetchall()
+                    marks.append(PARTS_COUNTED)
+                for table in marks:
+                    query = _RUNNING.format(marks=table)
+                    running += conn.execute(query, (PASS_ITEMS,)).fetchall()
         except Exception as error:
             log.warning("trace pass failed: %s", type(error).__name__)
             return 0
-        for tenant, item in ended:
+        for tenant, item in _each(ended):
             try:
                 sent += self.send(str(tenant), str(item))
             except Exception as error:
                 log.warning("the trace of %s not sent: %s", item, type(error).__name__)
-        for tenant, item in running:
+        for tenant, item in _each(running):
             try:
                 self.send_finished(str(tenant), str(item))
             except Exception as error:
@@ -277,17 +292,19 @@ class TraceExporter:
             await sleep(interval)
 
     def send(self, tenant: str, item: str) -> int:
-        """Build the item's spans, mark the trace sent, then queue the root and every span not
-        sent before (each at most once)."""
+        """Build the item's spans, mark the trace sent (and the item counted), then queue the
+        root and every span not sent before, and the points of every part not counted before
+        (each at most once)."""
         return self._send(tenant, item, ended=True)
 
     def send_finished(self, tenant: str, item: str) -> int:
         """Queue the stays and Job attempts of a running item that have ended and were not sent
-        (each at most once); how many."""
+        or counted (each at most once); how many."""
         return self._send(tenant, item, ended=False)
 
     def _send(self, tenant: str, item: str, ended: bool) -> int:
         with self._connect() as conn:
+            parted, counting = parts_ready(conn), counted_ready(conn)
             pinned = "s.definitions" if pins_ready(conn) else "NULL::jsonb"
             version = "p.table_record -> 'version'" if pins_ready(conn) else "NULL::jsonb"
             pin = (
@@ -309,28 +326,42 @@ class TraceExporter:
                 return 0
             if not ended and runs[-1][2] == "terminal":
                 return 0  # it ended since it was picked: its last spans go with its root
-            if ended:
-                marked = conn.execute(
-                    "INSERT INTO sortyard.trace_sent (workspace_id, item_id) VALUES (%s, %s)"
-                    " ON CONFLICT DO NOTHING",
-                    (tenant, item),
-                ).rowcount
-                if not marked:
+            rooted = counted_item = False
+            if ended:  # each root marked once: the trace's, and the meter's count of the item
+                rooted = self._traced and bool(
+                    conn.execute(
+                        "INSERT INTO sortyard.trace_sent (workspace_id, item_id)"
+                        " VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        (tenant, item),
+                    ).rowcount
+                )
+                if self._meter is not None and counting:
+                    counted_item = bool(_mark(conn, PARTS_COUNTED, tenant, item, ["item"]))
+                if not (rooted or counted_item):
                     return 0
             parts = self._parts(runs, jobs, ended)
-            if parts_ready(conn):  # each part marked before it is queued: sent at most once
-                parts = {
-                    str(row[0])
-                    for row in conn.execute(
-                        "INSERT INTO sortyard.trace_part_sent (workspace_id, item_id, part)"
-                        " SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING RETURNING part",
-                        (tenant, item, sorted(parts)),
-                    ).fetchall()
-                }
-            elif not ended:
-                return 0
-        self._spans(tenant, item, facts, runs, jobs, ended, parts)
-        return 1 if ended else len(parts)
+            spans: set[str] = set()
+            if self._traced and (rooted or not ended):
+                if parted:  # each part marked before it is queued: sent at most once
+                    spans = _mark(conn, SPANS_SENT, tenant, item, sorted(parts))
+                elif ended:  # before 0031: the trace goes whole, once, with its root
+                    spans = parts
+            counted: set[str] = set()
+            if self._meter is not None and counting and (counted_item or not ended):
+                counted = _mark(conn, PARTS_COUNTED, tenant, item, sorted(parts))
+        self._spans(
+            tenant,
+            item,
+            facts,
+            runs,
+            jobs,
+            ended,
+            spans,
+            counted,
+            rooted=rooted,
+            counted_item=counted_item,
+        )
+        return int(rooted or counted_item) if ended else len(spans | counted)
 
     @staticmethod
     def _parts(runs: list[Any], jobs: list[Any], ended: bool) -> set[str]:
@@ -354,7 +385,17 @@ class TraceExporter:
         jobs: list[Any],
         ended: bool,
         parts: set[str],
+        counted: set[str] | None = None,
+        *,
+        rooted: bool | None = None,
+        counted_item: bool | None = None,
     ) -> None:
+        """Queue the span of each part in `parts`, and the points of each in `counted` (by
+        default the same parts); the root with `rooted` and the item's count with
+        `counted_item` (by default, once the item has ended)."""
+        counted = parts if counted is None else counted
+        rooted = ended if rooted is None else rooted
+        counted_item = ended if counted_item is None else counted_item
         trace, root = ids.trace_id(tenant, item), ids.span_id(tenant, item, "workflow")
         merged = runs[-1][8] == "merged"
         table = (facts[3] or {}).get("state-table") if isinstance(facts[3], dict) else None
@@ -379,18 +420,16 @@ class TraceExporter:
                 table.get("version") if isinstance(table, dict) else None
             ),
         }
-        if ended:
+        if rooted:
             self._root(trace, root, runs, klass, merged)
-            if self._meter is not None:  # the item is counted once, with its trace
-                self._meter.add(
-                    "sortyard.item.ended",
-                    1,
-                    unit="{item}",
-                    start=runs[0][5],
-                    end=runs[-1][5],
-                    attributes={"merged": merged, "lane": facts[1]},
-                )
-        self._rest(tenant, item, trace, root, runs, jobs, ended, parts, common, klass, merged)
+        if counted_item and self._meter is not None:  # the item is counted once
+            self._meter.add(
+                "sortyard.item.ended",
+                1,
+                unit="{item}",
+                attributes={"merged": merged, "lane": facts[1]},
+            )
+        self._rest(tenant, item, trace, root, runs, jobs, parts, counted, common, klass, merged)
 
     def _root(
         self, trace: str, root: str, runs: list[Any], klass: dict[str, Any], merged: bool
@@ -417,8 +456,8 @@ class TraceExporter:
         root: str,
         runs: list[Any],
         jobs: list[Any],
-        ended: bool,
         parts: set[str],
+        counted: set[str],
         common: dict[str, Any],
         klass: dict[str, Any],
         merged: bool,
@@ -432,35 +471,32 @@ class TraceExporter:
             cause, outcome = after[6], after[7] if after[6] == "outcome" else None
             if dispatch is not None:
                 left[dispatch] = (after[5], cause)
-            if f"stay:{sequence}" not in parts:
-                continue
-            self._tracer.span(
-                f"stay {state}",
-                trace=trace,
-                span=stays[sequence],
-                parent=root,
-                start=entered,
-                end=after[5],
-                attributes={
-                    **common,
-                    "sortyard.stay.state": state,
-                    "sortyard.stay.kind": kind,
-                    "sortyard.stay.owner": owner,
-                    "sortyard.stay.sequence": sequence,
-                    "sortyard.stay.dispatch": dispatch,
-                    "sortyard.stay.cause": cause,
-                    "sortyard.stay.outcome": outcome,
-                    "sortyard.stay.next": after[1],
-                },
-                error=cause in ("limit", "owner-failed"),
-            )
-            if self._meter is not None:
+            if f"stay:{sequence}" in parts:
+                self._tracer.span(
+                    f"stay {state}",
+                    trace=trace,
+                    span=stays[sequence],
+                    parent=root,
+                    start=entered,
+                    end=after[5],
+                    attributes={
+                        **common,
+                        "sortyard.stay.state": state,
+                        "sortyard.stay.kind": kind,
+                        "sortyard.stay.owner": owner,
+                        "sortyard.stay.sequence": sequence,
+                        "sortyard.stay.dispatch": dispatch,
+                        "sortyard.stay.cause": cause,
+                        "sortyard.stay.outcome": outcome,
+                        "sortyard.stay.next": after[1],
+                    },
+                    error=cause in ("limit", "owner-failed"),
+                )
+            if f"stay:{sequence}" in counted and self._meter is not None:
                 self._meter.histogram(
                     "sortyard.stay.duration",
                     max(0.0, (after[5] - entered).total_seconds()),
                     unit="s",
-                    start=entered,
-                    end=after[5],
                     attributes={
                         "state": state,
                         "outcome": outcome,
@@ -470,7 +506,8 @@ class TraceExporter:
                     },
                 )
         for dispatch, attempt, started, job, finished, outcome, result in jobs:
-            if f"job:{dispatch}:{attempt}" not in parts:
+            part = f"job:{dispatch}:{attempt}"
+            if part not in parts and part not in counted:
                 continue
             stop, cause = left.get(dispatch, (runs[-1][5], ""))
             if outcome is None:  # never seen to end: ended where its stay was left
@@ -491,6 +528,10 @@ class TraceExporter:
                 place = "harness" if key in _HARNESS_STATS else "agent"
                 attributes[f"sortyard.{place}.{key}"] = value
             end = finished or stop
+            if part in counted and self._meter is not None:
+                self._job_points(job, outcome, result)
+            if part not in parts:
+                continue
             self._tracer.span(
                 f"job {job.get('mode') or 'work'}",
                 trace=trace,
@@ -501,16 +542,12 @@ class TraceExporter:
                 attributes=attributes,
                 error=outcome in _FAILED,
             )
-            if self._meter is not None:
-                self._job_points(job, outcome, result, started, max(started, end))
 
     def _job_points(
         self,
         job: Mapping[str, Any],
         outcome: str,
         result: Mapping[str, Any],
-        start: datetime,
-        end: datetime,
     ) -> None:
         """A Job attempt's points: one to `sortyard.job.count`, and its stats' token counts to
         `sortyard.agent.tokens` by kind (none without stats)."""
@@ -520,8 +557,6 @@ class TraceExporter:
             "sortyard.job.count",
             1,
             unit="{job}",
-            start=start,
-            end=end,
             attributes={"mode": mode, "outcome": outcome, "provider": provider, "model": model},
         )
         stats = ids.clean_stats(result.get("stats"))
@@ -531,10 +566,29 @@ class TraceExporter:
                     "sortyard.agent.tokens",
                     stats[key],
                     unit="{token}",
-                    start=start,
-                    end=end,
                     attributes={"kind": kind, "provider": provider, "model": model, "mode": mode},
                 )
+
+
+def _mark(conn: Any, table: str, tenant: str, item: str, parts: list[str]) -> set[str]:
+    """Mark `parts` of the item in `table` (spans sent, or parts counted); those that were not
+    marked before."""
+    return {
+        str(row[0])
+        for row in conn.execute(
+            f"INSERT INTO {table} (workspace_id, item_id, part)"
+            " SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING RETURNING part",
+            (tenant, item, parts),
+        ).fetchall()
+    }
+
+
+def _each(rows: list[Any]) -> list[tuple[Any, Any]]:
+    """The items of `rows` (workspace, item, entered), each once, the longest waiting first."""
+    seen: dict[tuple[Any, Any], Any] = {}
+    for tenant, item, entered in rows:
+        seen.setdefault((tenant, item), entered)
+    return sorted(seen, key=lambda key: seen[key])
 
 
 _SHIPPED = shipped().version
