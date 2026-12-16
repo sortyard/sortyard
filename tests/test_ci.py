@@ -120,7 +120,10 @@ def test_the_required_check_runs_lint_typecheck_tests_spec_chart_and_image() -> 
 
 def test_chart_and_database_tests_are_required_in_ci_not_skipped() -> None:
     job = gate()
-    assert job["services"]["postgres"]["image"].startswith("postgres:")
+    # The official image, from Docker Hub or Google's Docker Hub mirror (hosted runners hit
+    # Docker Hub's anonymous pull limit).
+    image = job["services"]["postgres"]["image"].removeprefix("mirror.gcr.io/library/")
+    assert image.startswith("postgres:")
     assert job["env"]["SORTYARD_REQUIRE_HELM"] == "1"
     assert job["env"]["SORTYARD_REQUIRE_POSTGRES"] == "1"
     assert job["env"]["PGHOST"]
