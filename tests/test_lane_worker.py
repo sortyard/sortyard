@@ -3177,3 +3177,72 @@ def test_a_lane_literal_never_reaches_the_bootstrap_command_or_a_probe() -> None
     probe = probe_manifest("probe-x", lane, ENDPOINT_CONFIG, {})
     names = {e["name"] for c in probe["spec"]["template"]["spec"]["containers"] for e in c["env"]}
     assert not names & {"ANTHROPIC_BASE_URL", "ANTHROPIC_TRACE_LEVEL"}
+
+
+def test_a_fixer_answers_each_finding_in_a_flat_list_and_the_old_map_is_still_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-fix-answers-as-list: fixers closed the nested answers map after its first finding, so
+    every later finding went unanswered and the item stopped for a person. The fix brief asks
+    for a flat list, one object per finding (CASE 1); a fixer returning it for five findings has
+    five answers recorded (CASE 2); one returning the nested map of the release before is read
+    as before (CASE 3); a finding absent from the list stays unresolved (CASE 4)."""
+    bare = make_remote(tmp_path)
+    work = tmp_path / "author"
+    worker_git("clone", "--quiet", bare.as_uri(), str(work), cwd=tmp_path)
+    worker_git("checkout", "--quiet", "-b", branch("ITEM-1"), cwd=work)
+    (work / "built.txt").write_text("built\n")
+    worker_git("add", ".", cwd=work)
+    worker_git("commit", "--quiet", "-m", "build", cwd=work)
+    worker_git("push", "--quiet", "origin", branch("ITEM-1"), cwd=work)
+    keys = [f"k{n}" for n in range(5)]
+    findings = [{"key": k, "text": f"finding {k}"} for k in keys]
+    findings[4]["kind"] = "security"
+    takes = ["fixed", "no-change", "replied", "stuck", "unresolved"]
+    flat = {
+        "answers": [
+            {"key": "k0", "answer": "fixed", "reason": "the check runs first"},
+            {"key": "k1", "answer": "already-fixed", "reason": "`if not x: return`"},
+            {"key": "k2", "answer": "stale", "reason": "the file is gone"},
+            {"key": "k3", "answer": "disagree", "reason": "the value is never read"},
+            {"key": "k4", "answer": "fixed", "reason": "escaped"},
+        ]
+    }
+    nested = {"answers": {s.pop("key"): s for s in json.loads(json.dumps(flat))["answers"]}}
+    absent = {"answers": [a for a in flat["answers"] if a["key"] != "k4"]}
+
+    def fix(n: int, said: Mapping[str, Any]) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
+        line = json.dumps(said, separators=(",", ":"))
+        agents = {**AGENTS, "fix": agent_command(tmp_path, f"commit-say:fix{n}:{line}", "fix")}
+        config = WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
+        detail = {"head": HEAD, "finding": "k0", "findings": findings, "outcomes": takes}
+        with world(config) as w:
+            w.launcher().launch(call("ITEM-1", "fixing", n, detail=detail))
+            name = job_name(TENANT, "ITEM-1", n)
+            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+            token = w.cluster.secret_value(name, TOKEN_KEY)
+            status, text = run_worker(tmp_path / name, brief, token)
+        assert status == 0, text
+        return brief, outcome_of("fixing", text, 0.0)
+
+    # CASE 1: the instructions and their example show the flat list, and no nested map.
+    brief, listed = fix(1, flat)
+    asked = brief["text"][brief["text"].index("Answer every finding") :]
+    asked = asked[: asked.index("The findings:")]
+    assert '{"answers":[{"key":"<finding key>","answer":' in asked
+    assert '{"answers":[{"key":"k1","answer":"fixed"' in asked
+    assert '{"answers":{' not in asked and '"answers": {' not in asked
+    # CASE 2: five entries, five answers recorded.
+    assert listed is not None and listed["outcome"] == "fixed", listed
+    assert listed["detail"]["answers"]["codes"] == "f,a,s,d,f"
+    assert sorted(listed["detail"]["answers"]["reasons"]) == ["0", "1", "2", "3", "4"]
+    assert "unresolved" not in listed["detail"]
+    # CASE 3: the nested map of the release before is read as before.
+    _, mapped = fix(2, nested)
+    assert mapped is not None and mapped["outcome"] == "fixed", mapped
+    assert mapped["detail"]["answers"]["codes"] == "f,a,s,d,f"
+    # CASE 4: a finding absent from the list stays unresolved.
+    _, missing = fix(3, absent)
+    assert missing is not None and missing["outcome"] == "unresolved", missing
+    assert missing["detail"]["answers"]["codes"] == "f,a,s,d,-"
+    assert missing["detail"]["unresolved"] == [4]
