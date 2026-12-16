@@ -299,14 +299,27 @@ def _size(result: Mapping[str, Any]) -> int:
 def _packed(result: Mapping[str, Any], stats: Mapping[str, int]) -> dict[str, int] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    none. Measured on the result without its stats and the branch the worker adds after."""
-    from sortyard.services.worker import RESULT_BUDGET
+    none. Measured at the size the worker says it packed them against (`PACKED_AT`, which it
+    sets when it did not keep them all), since `_fit` may have shortened the result after; else
+    on the result without its stats and the branch the worker adds after, which is then the
+    result as packed."""
+    from sortyard.services.worker import PACKED_AT, RESULT_BUDGET
 
-    base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
+    at = result.get(PACKED_AT)
+    if isinstance(at, int) and not isinstance(at, bool):
+        # `{...}` packed with `,"stats":{...}` before its closing brace.
+        def fits(kept: Mapping[str, int]) -> bool:
+            return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
+    else:
+        base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
+
+        def fits(kept: Mapping[str, int]) -> bool:
+            return _size({**base, "stats": kept}) <= RESULT_BUDGET
+
     for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
         if not kept:
             return None
-        if _size({**base, "stats": kept}) <= RESULT_BUDGET:
+        if fits(kept):
             return kept
     return None
 

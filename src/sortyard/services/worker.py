@@ -126,7 +126,10 @@ agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
 what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
 alone, and seals them with the exit status and the answer; `push` puts them on the result as
-`stats`, a failed result's too, when they fit its budget. Nothing else of the file is kept. The
+`stats`, a failed result's too, when they fit its budget. When some or all do not fit, the
+result says the size it was packed at (`PACKED_AT`: its bytes before the stats), which `_fit`
+may shorten afterwards, so a judge of the packing need not rebuild it. Nothing else of the file
+is kept. The
 brief's `trace` (the item's trace id and this Job's span id) is printed by `clone` as the Job's
 first log line and given to the agent as `TRACEPARENT`.
 
@@ -217,6 +220,10 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
+#: The result's key for the size, in bytes, `_with_stats` packed the agent's stats against (the
+#: result without them), set when it did not keep them all: `_fit` may shorten the result after,
+#: so the final message does not say what the packing saw (sortyard.harness.conformance).
+PACKED_AT = "stats_packed_at"
 # The work this worker does, by the brief's mode: the spec stage's (SY-DEC-045) and the design
 # workflow's two (SY-DEC-046) read and answer, like a review.
 WORKS = ("build", "fix", "review", "spec", "design", "design-review")
@@ -457,14 +464,20 @@ def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dic
 def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
     """`result` with the agent's `stats`, when there are some and they fit its budget. When
     they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
-    before they were added; when that does not fit either, no stats."""
-    if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
-        stats = {key: value for key, value in stats.items() if not key.startswith("cmd_")}
-    if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
-        return result
+    before they were added; when that does not fit either, no stats. A result that does not
+    keep them all says the size it packed them against (`PACKED_AT`)."""
+    given = dict(stats or {})
+    if given and _size({**result, "stats": given}) > RESULT_BUDGET:
+        stats = {key: value for key, value in given.items() if not key.startswith("cmd_")}
+    kept = dict(stats or {})
+    if kept and _size({**result, "stats": kept}) > RESULT_BUDGET:
+        kept = {}
+    packed = {**result, **({"stats": kept} if kept else {})}
+    if kept != given:
+        packed[PACKED_AT] = _size(result)
     if isinstance(result, Whole):  # the whole result stays beside it, for `main` to print
-        return Whole({**result, "stats": dict(stats)}, result.whole)
-    return {**result, "stats": dict(stats)}
+        return Whole(packed, result.whole)
+    return packed
 
 
 def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
@@ -2519,7 +2532,9 @@ def _fit(result: dict[str, Any]) -> str:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
     # The evidence of what the worker did (its push, and that its agent ran) is kept.
-    kept = {key: result[key] for key in ("pushed", "branch", "ran", "used") if key in result}
+    kept = {
+        key: result[key] for key in ("pushed", "branch", "ran", "used", PACKED_AT) if key in result
+    }
     return json.dumps(
         {
             "outcome": FAILED,

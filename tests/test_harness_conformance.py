@@ -461,3 +461,67 @@ def test_a_relative_root_is_taken_from_the_working_directory(
     monkeypatch.chdir(tmp_path)
     report = conformance.run(fake("--commit", "made.txt"), "done", "relative/run")
     assert report["breaches"] == []
+
+
+# --- sy-harness-adapters-finding-bce65e8e39a46c0c: packing judged at the size it was packed at
+
+
+def _stats_evidence(accepted: dict[str, int], own: dict[str, int]) -> dict[str, Any]:
+    evidence: dict[str, Any] = {"status": harness.FAILED, "last_line": "", "stats": "read"}
+    evidence.update(accepted=accepted, own=own)
+    return evidence
+
+
+def test_stats_dropped_then_the_result_shortened_by_fit_are_no_breach() -> None:
+    """CASE 1: a failed result over the budget with its stats, which the worker dropped, then
+    shortened by `_fit`: the judge reports no breach."""
+    from sortyard.services import worker
+
+    accepted, own = {"turns": 2}, {"duration_ms": 5}
+    failed = {"outcome": "failed", "reason": "x" * 2950}
+    assert len(json.dumps({**failed, "stats": {**accepted, **own}}).encode()) > worker.RESULT_BUDGET
+    packed = worker._with_stats(failed, {**accepted, **own})
+    assert "stats" not in packed
+    message = json.loads(worker._fit(packed))
+    assert len(json.dumps(message, separators=(",", ":"))) < 2000  # shortened after packing
+    breaches: list[str] = []
+    conformance._judge(
+        "stats", _stats_evidence(accepted, own), message, _seen(push_exit=1), breaches
+    )
+    assert not [b for b in breaches if b.startswith("stats field")], breaches
+
+
+def test_stats_kept_whole_but_missing_a_field_in_the_message_are_a_breach() -> None:
+    """CASE 2: stats that fit and the worker kept them all, with `turns` missing from the
+    message: the judge reports a breach."""
+    from sortyard.services import worker
+
+    accepted, own = {"turns": 2}, {"duration_ms": 5}
+    packed = worker._with_stats({"outcome": "failed", "reason": "short"}, {**accepted, **own})
+    assert packed["stats"] == {**accepted, **own}
+    message = json.loads(worker._fit(packed))
+    del message["stats"]["turns"]
+    breaches: list[str] = []
+    conformance._judge(
+        "stats", _stats_evidence(accepted, own), message, _seen(push_exit=1), breaches
+    )
+    assert any(b.startswith("stats field turns ") for b in breaches), breaches
+
+
+def test_every_packing_through_fit_is_no_breach() -> None:
+    """CASE 3: all stats, without `cmd_*`, and none, each through `_fit`: no breach."""
+    from sortyard.services import worker
+
+    cmd = sorted(name for name in harness.STATS if name.startswith("cmd_"))
+    accepted = {"turns": 2, **{name: harness.STAT_MAX for name in cmd}}
+    own = {"duration_ms": 5}
+    shapes = set()
+    for reason in ("short", "x" * 2400, "x" * 2890, "x" * 4000):
+        packed = worker._with_stats({"outcome": "failed", "reason": reason}, {**accepted, **own})
+        shapes.add(len(packed.get("stats", {})))
+        message = json.loads(worker._fit(packed))
+        breaches: list[str] = []
+        evidence = _stats_evidence(accepted, own)
+        conformance._judge("stats", evidence, message, _seen(push_exit=1), breaches)
+        assert not [b for b in breaches if b.startswith("stats field")], (reason[:9], breaches)
+    assert len(shapes) == 3, shapes
