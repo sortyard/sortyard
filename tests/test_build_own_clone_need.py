@@ -15,6 +15,8 @@ Job's pod runs them) with a scripted builder (tests/worker_harness.py).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import pathlib
 from typing import Any
@@ -201,56 +203,73 @@ def _gone(path: pathlib.Path) -> Any:
     return drop
 
 
-def _as_older_image(path: pathlib.Path) -> Any:
-    """The private link gone, and the sentinel sealed as an agent image from before the
-    classification seals it: status, answer and stats, under the same key."""
+def _as_older_image(path: pathlib.Path | None = None) -> Any:
+    """The sentinel sealed as an agent image from before the classification was sealed with it
+    (status, answer and stats, under the same key), produced here by that image's seal rather
+    than the worker's; and the agent's private link, if any, gone as in push's container."""
 
     def reseal(root: pathlib.Path) -> None:
-        from sortyard.services import worker as entry
-
-        path.unlink()
+        if path is not None:
+            path.unlink()
         sentinel = root / "work" / "agent-done"
         sealed = json.loads(sentinel.read_text())
         assert "need" in sealed  # what this image seals, taken out
         sealed.pop("need")
         key = (root / "verify" / "agent-key").read_text()
         stats = sealed.get("stats")
-        sealed["digest"] = entry._digest(key, sealed["status"], sealed["answer"], stats)
+        parts = [sealed["status"], sealed["answer"], *([stats] if stats else [])]
+        body = json.dumps(parts, sort_keys=True).encode()
+        sealed["digest"] = hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
         sentinel.write_text(json.dumps(sealed))
 
     return reseal
 
 
-def test_a_need_through_an_agent_private_link_is_own_as_the_agent_container_saw_it(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1. The agent names data:<its /tmp link>, a link to the missing acceptance test in
-    its clone; push's container has no such link. The sealed result says own, and push pushes
-    the build's commits and reports "need is inside the clone" instead of waiting."""
-    bare = make_remote(tmp_path)
-    agent = agent_command(tmp_path, f"missing-own-via:private:{TEST}", "build")
-    job = tmp_path / "job"
-    between = _gone(tmp_path / "agent-private")
-    status, text = run_worker(job, _brief(bare, agent), between=between)
+def _own_failed(bare: pathlib.Path, status: int, text: str) -> None:
+    """The result of a build whose need is its own: failed, told to write the file, and its
+    checked commits pushed."""
     result = json.loads(text)
     assert status == 1, text
     assert result["outcome"] == "failed", result
     assert f"need is inside the clone: write {TEST}" in result["reason"]
     assert result["pushed"] == remote_head(bare, BRANCH)
     assert "first.txt" in _shown(bare, result["pushed"])
-    sealed = _sentinel(job)["need"]
-    assert sealed == {"need": f"data:{tmp_path / 'agent-private'}", "own": TEST}
+
+
+@pytest.mark.parametrize("how", ["private", "private-padded"])
+def test_a_need_through_an_agent_private_link_is_own_as_the_agent_container_saw_it(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """CASE 1. The agent names data:<its /tmp link>, a link to the missing acceptance test in
+    its clone (and the same followed by more whitespace than any path is long); push's container
+    has no such link. The sealed result says own, and push pushes the build's commits and
+    reports "need is inside the clone" instead of waiting."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, f"missing-own-via:{how}:{TEST}", "build")
+    job = tmp_path / "job"
+    between = _gone(tmp_path / "agent-private")
+    status, text = run_worker(job, _brief(bare, agent), between=between)
+    _own_failed(bare, status, text)
+    assert _sentinel(job)["need"]["own"] == TEST
 
 
 def test_a_clone_link_to_a_system_directory_is_classified_outside_and_waits(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 2. vendor -> a system directory, need data:<clone>/vendor/lib.so: the agent
-    container classifies it outside, and the item waits, as today."""
+    container classifies it outside, and the item waits, as today. In push's container the link
+    reads otherwise (into the clone): push keeps the sealed classification, it does not resolve
+    the need again."""
     bare = make_remote(tmp_path)
     agent = agent_command(tmp_path, "missing-own-via:outlink:lib.so", "build")
     job = tmp_path / "job"
-    status, text = run_worker(job, _brief(bare, agent))
+
+    def relink(root: pathlib.Path) -> None:
+        vendor = root / "work" / "clone" / "vendor"
+        vendor.unlink()
+        vendor.symlink_to(root / "work" / "clone")
+
+    status, text = run_worker(job, _brief(bare, agent), between=relink)
     result = json.loads(text)
     assert status == 0, text
     assert result["outcome"] == "missing-dependency", result
@@ -263,14 +282,51 @@ def test_a_sealed_result_without_a_classification_falls_back_to_resolving_in_pus
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 3. A sealed result with no classification (an older agent image): push resolves the
-    need itself, as before. The agent-private link is gone in push's container, so the need is
-    outside there, and the item waits."""
+    need itself, as before. A need in the clone is the build's own: failed, its work pushed."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, f"missing-own:{TEST}", "build")
+    status, text = run_worker(tmp_path / "job", _brief(bare, agent), between=_as_older_image())
+    _own_failed(bare, status, text)
+
+
+def test_without_a_classification_push_resolves_in_its_own_container(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3. The same older seal for a need through the agent-private link, gone in push's
+    container: push resolves it there, outside, and the item waits, as before."""
     bare = make_remote(tmp_path)
     agent = agent_command(tmp_path, f"missing-own-via:private:{TEST}", "build")
-    job = tmp_path / "job"
     between = _as_older_image(tmp_path / "agent-private")
-    status, text = run_worker(job, _brief(bare, agent), between=between)
+    status, text = run_worker(tmp_path / "job", _brief(bare, agent), between=between)
     result = json.loads(text)
     assert status == 0, text
     assert result["outcome"] == "missing-dependency", result
     assert remote_head(bare, BRANCH) is None
+
+
+def test_an_answer_nested_too_deep_never_keeps_the_result_from_being_sealed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R5. A build whose brief does not ask for missing dependencies ends on a line nested past
+    what JSON is read to: its result is sealed and its checked commits pushed."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, "commit-nested:first.txt", "build")
+    job = tmp_path / "job"
+    status, text = run_worker(job, _brief(bare, agent, missing=False))
+    assert status == 0, text
+    assert "need" not in _sentinel(job)
+    pushed = remote_head(bare, BRANCH)
+    assert pushed is not None and "first.txt" in _shown(bare, pushed)
+
+
+def test_a_need_before_a_line_nested_too_deep_is_still_classified(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R5 and CASE 1. The need, then a line nested too deep: the line is passed over, the need
+    is classified own in the agent container, and push pushes the build's commits."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, f"missing-own-via:nested:{TEST}", "build")
+    job = tmp_path / "job"
+    status, text = run_worker(job, _brief(bare, agent))
+    _own_failed(bare, status, text)
+    assert _sentinel(job)["need"]["own"] == TEST

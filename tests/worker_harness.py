@@ -141,7 +141,9 @@ elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
     # missing-own-via:<how>:<file>: the need is reached another way.
     # outlink: under a link in the clone to a directory outside it. inlink: through a link
     # outside the clone to the clone. private: a link outside the clone (the agent's /tmp) to
-    # the missing file in the clone.
+    # the missing file in the clone. private-padded: that link, the need followed by more
+    # whitespace than any path is long. nested: the need, then a line nested past what JSON is
+    # read to.
     how, name = ("", action.split(":", 1)[1])
     if action.startswith("missing-own-via:"):
         _, how, name = action.split(":", 2)
@@ -155,11 +157,11 @@ elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
         if not os.path.islink("vendor"):
             os.symlink(str(outside), "vendor")
         need = "data:" + os.path.join(os.getcwd(), "vendor", name)
-    elif how == "private":  # a link in the agent's own scratch, which push's container lacks
+    elif how in ("private", "private-padded"):  # a link in the agent's own scratch only
         private = seen.with_name("agent-private")
         if not private.is_symlink():
             private.symlink_to(os.path.join(os.getcwd(), name))
-        need = "data:" + str(private)
+        need = "data:" + str(private) + (" " * 10000 if how == "private-padded" else "")
     elif how == "inlink":
         alias = seen.with_name("alias-of-clone")
         if not alias.is_symlink():
@@ -167,6 +169,11 @@ elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
         need = "data:" + os.path.join(str(alias), name)
     commit("first.txt")
     print(json.dumps({"missing-dependency": {"need": need, "output": "ls: no such file"}}))
+    if how == "nested":
+        print("[" * 100000 + "]" * 100000)
+elif action.startswith("commit-nested:"):  # commit the file, end on a line nested too deep
+    commit(action.split(":", 1)[1])
+    print("[" * 100000 + "]" * 100000)
 elif action.startswith("plant:"):  # leave files the proof must not see, then commit one
     handoff = pathlib.Path(os.environ["SORTYARD_HANDOFF"])
     stash = handoff / "stash"

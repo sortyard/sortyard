@@ -504,7 +504,7 @@ def _verdict(
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         verdict = None
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
@@ -632,7 +632,7 @@ def _last_json(answer: str) -> Any:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         return json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -789,7 +789,7 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         said = None
     capacity = said.get("capacity") if isinstance(said, Mapping) else None
     if not isinstance(capacity, Mapping):
@@ -809,7 +809,7 @@ def _refused(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         said = None
     refused = said.get("refused") if isinstance(said, Mapping) and len(said) == 1 else None
     reason = refused.get("reason") if isinstance(refused, Mapping) else None
@@ -1826,7 +1826,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             # Whether a missing-dependency need is in the build's own clone is decided here,
             # where the agent's paths and links exist, and sealed with the answer: push, in its
             # own container, could not resolve them (sy-build-own-clone-need).
-            need = _classified(answer, work / CLONE_DIR)
+            need = _classified(brief, status, answer, work / CLONE_DIR)
             sealed = {
                 "status": status,
                 "answer": answer,
@@ -1848,43 +1848,69 @@ def _in_clone(need: str, clone: pathlib.Path) -> str | None:
     Symbolic links are followed as far as the path exists (the file itself is absent), so a
     link in the clone to a system directory is outside it, and a path that reaches the clone
     through a link is inside it."""
-    if not need.startswith("data:"):
+    path = _need_path(need)
+    if path is None:
         return None
-    path = need[len("data:") :].strip()
-    if not path or "\0" in path:
-        return None
-    root = os.path.realpath(clone)
     try:
+        root = os.path.realpath(clone)
         full = os.path.realpath(os.path.join(root, path))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if full == root or os.path.commonpath([root, full]) != root:
         return None
     return os.path.relpath(full, root)
 
 
-NEED_LIMIT = 8192  # characters of a need the agent container classifies: past any path (PATH_MAX)
+NEED_LIMIT = 8192  # characters of a need's path the agent container classifies (> PATH_MAX)
 
 
-def _classified(answer: str, clone: pathlib.Path) -> dict[str, Any] | None:
-    """For an answer that names a missing-dependency need: the need, and the path relative to
-    the clone it resolves to when that is inside the clone (`_in_clone`, run where the agent's
-    paths exist), else `own` None. None when the answer names no need, or one longer than any
-    path (the sentinel stays within what push reads of it; push resolves such a need itself)."""
-    found = _said(answer, "missing-dependency")
-    if not isinstance(found, Mapping) or not isinstance(found.get("need"), str):
+def _need_path(need: str) -> str | None:
+    """The path a `data:` need names, as `_in_clone` reads it (surrounding whitespace taken
+    away); None for any other need or an empty or unreadable path."""
+    if not need.startswith("data:"):
         return None
-    need = found["need"]
-    if not need or len(need) > NEED_LIMIT:
+    path = need[len("data:") :].strip()
+    return path if path and "\0" not in path else None
+
+
+def _need_id(need: str) -> str:
+    """What the sealed classification names its need by: a hash, so the sentinel's size never
+    depends on how long the need's text is."""
+    return hashlib.sha256(need.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _classified(
+    brief: Mapping[str, Any], status: str, answer: str, clone: pathlib.Path
+) -> dict[str, Any] | None:
+    """For a result push would read a missing-dependency need from (`_report`: a build or fix
+    whose brief allows it, ended 0) and whose answer names one: the need (`_need_id`), and the
+    path relative to the clone it resolves to when that is inside the clone (`_in_clone`, run
+    where the agent's paths exist), else `own` None. None for any other result, a need whose
+    path is longer than any path, or when it cannot be classified at all: the result is sealed
+    whatever happens here (R5), and push then resolves the need itself."""
+    if not (brief.get("missing") and brief.get("mode") in ("build", "fix") and status == "0"):
         return None
-    return {"need": need, "own": _in_clone(need, clone)}
+    try:
+        found = _said(answer, "missing-dependency")
+        if not isinstance(found, Mapping) or not isinstance(found.get("need"), str):
+            return None
+        need = found["need"]
+        path = _need_path(need)
+        if path is not None and len(path) > NEED_LIMIT:
+            return None
+        own = _in_clone(need, clone)
+        if own is not None and len(own) > NEED_LIMIT:
+            return None
+        return {"need": _need_id(need), "own": own}
+    except Exception:  # never in the way of sealing the result (R5)
+        return None
 
 
 def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> str | None:
     """Where in the clone `need` is, as the agent container classified it and sealed it with
     the answer; for a sealed result without a classification of this need (an older agent
     image), as `_in_clone` resolves it here."""
-    if isinstance(sealed, Mapping) and sealed.get("need") == need:
+    if isinstance(sealed, Mapping) and sealed.get("need") == _need_id(need):
         own = sealed.get("own")
         return own if isinstance(own, str) and own else None
     return _in_clone(need, clone)
@@ -1927,7 +1953,7 @@ def _stuck(answer: str) -> str:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return ""
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
@@ -1961,7 +1987,7 @@ def _said(answer: str, key: str, stray_braces: bool = False) -> Any:
     for line in lines:
         try:
             said = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested past what is read
             continue
         if isinstance(said, Mapping) and key in said:
             return said[key]
@@ -1984,7 +2010,7 @@ def _object_then_braces(line: str) -> Any:
         return None
     try:
         said, end = json.JSONDecoder().raw_decode(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     rest = text[end:]
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
