@@ -2480,6 +2480,18 @@ def _handed_on(w: World, stay: dict[str, Any], name: str) -> None:
     raise AssertionError("never handed on")
 
 
+def _told_rounds(text: str) -> list[dict[str, Any]] | None:
+    """The rounds the agent is told in its brief's text, in the order told: the JSON right
+    after the line naming them the item's earlier rounds; None when it is told none."""
+    label = "The item's earlier build and fix rounds, oldest first"
+    if label not in text:
+        return None
+    told = text[text.index(label) :].split("\n", 1)[1]
+    rounds: list[dict[str, Any]] = json.JSONDecoder().raw_decode(told)[0]
+    assert told.startswith(json.dumps(rounds, indent=1, sort_keys=True, ensure_ascii=False))
+    return rounds
+
+
 @requires_postgres
 @pytest.mark.parametrize("state", ["fixing", "building"])
 def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_written(
@@ -2508,6 +2520,7 @@ def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_writte
         for name in (first, f"{first}-f1", f"{first}-f2"):
             brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
             assert brief["history"] == history, name
+            assert _told_rounds(brief["text"]) == history, name
             assert "history" not in _kept(w.cluster.get("job", name))
         assert w.cluster.violations == []
 
@@ -2529,6 +2542,7 @@ def test_a_failover_of_a_job_with_no_rounds_kept_anywhere_is_briefed_as_before(
         brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
         assert "history" not in brief
         assert "earlier build and fix rounds" not in brief["text"]
+        assert _told_rounds(brief["text"]) is None
         assert w.cluster.violations == []
 
 
