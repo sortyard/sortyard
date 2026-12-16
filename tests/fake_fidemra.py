@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import pathlib
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -88,6 +89,7 @@ class Answer:
     body: Any = None
     drop: bool = False
     invalid: bool = False  # sent although the contract refuses it (the test means it)
+    headers: dict[str, str] = field(default_factory=dict)  # sent besides Content-Type
 
 
 @dataclass
@@ -102,6 +104,7 @@ class FakeFidemra:
     violations: list[str] = field(default_factory=list)
     contract: Contract = field(default_factory=Contract)
     url: str = ""
+    delay: float = 0.0  # seconds before each reply (a slow Fidemra)
 
     def serve(
         self, team: str, project: str, *pages: Sequence[Mapping[str, Any]], truncated: bool = False
@@ -111,13 +114,10 @@ class FakeFidemra:
         served = []
         for n, entries in enumerate(pages):
             last = n == len(pages) - 1
-            served.append(
-                {
-                    "entries": [dict(e) for e in entries],
-                    "nextCursor": None if last else f"cursor-{n + 1}",
-                    "truncated": truncated if last else False,
-                }
-            )
+            page: dict[str, Any] = {"entries": [dict(e) for e in entries]}
+            if not last:  # a terminal page leaves nextCursor out
+                page["nextCursor"] = f"cursor-{n + 1}"
+            served.append({**page, "truncated": truncated if last else False})
         self.pages[(team, project)] = served
 
     def verify(self) -> None:
@@ -141,7 +141,7 @@ class FakeFidemra:
         given = dict(query)
         pages = self.pages.get((team, given.get("project", "")))
         if pages is None:
-            return Answer(200, {"entries": [], "nextCursor": None, "truncated": False})
+            return Answer(200, {"entries": [], "truncated": False})
         cursor = given.get("cursor")
         index = 0 if cursor is None else int(cursor.removeprefix("cursor-"))
         return Answer(200, pages[index])
@@ -164,6 +164,7 @@ class FakeFidemra:
             do_POST = do_PUT = do_PATCH = do_DELETE = _refuse
 
             def _send(self, reply: Answer) -> None:
+                time.sleep(fake.delay)
                 if reply.drop:
                     self.close_connection = True
                     self.wfile.flush()
@@ -175,6 +176,8 @@ class FakeFidemra:
                 self.send_response(reply.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for name, value in reply.headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -203,5 +206,7 @@ def entry(n: int, published: str, **overrides: Any) -> dict[str, Any]:
         "project": "sortyard",
         "publishedAt": published,
         "sourceUpdatedAt": published,
+        "sourceId": f"source-{n}",
+        "sourceRefs": [],
         **overrides,
     }

@@ -6,11 +6,12 @@ from __future__ import annotations
 import ast
 import json
 import pathlib
+import time
 from typing import Any
 
 import pytest
 
-from sortyard.memory.fidemra import PAGE_CAP, Fidemra, Lesson, MemoryUnavailable
+from sortyard.memory.fidemra import LOOKUP_SECONDS, PAGE_CAP, Fidemra, Lesson, MemoryUnavailable
 from tests.fake_fidemra import FRAGMENT, Answer, FakeFidemra, entry
 
 TEAM, PROJECT = "noncelogic", "sortyard"
@@ -68,16 +69,33 @@ def test_case_1_both_pages_are_read_with_the_bearer_team_and_project() -> None:
         {"entries": [entry(1, "2026-12-01T10:00:00Z", kind="rumour")], "nextCursor": None,
          "truncated": False},
         {"entries": [entry(1, "yesterday")], "nextCursor": None, "truncated": False},
-        {"entries": [entry(1, "2026-12-01T10:00:00Z")], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z")], "nextCursor": "c" * 1025,
+         "truncated": False},
         {"entries": "none", "nextCursor": None, "truncated": False},
         {"entries": [], "nextCursor": None, "truncated": "no"},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind=["pitfall"])], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind={"a": 1})], "truncated": False},
+        {"entries": [{k: v for k, v in entry(1, "2026-12-01T10:00:00Z").items()
+                      if k != "sourceRefs"}], "truncated": False},
+        {"entries": [{k: v for k, v in entry(1, "2026-12-01T10:00:00Z").items()
+                      if k != "sourceId"}], "truncated": False},
+        {"entries": [entry(n, "2026-12-01T10:00:00Z") for n in range(51)], "truncated": False},
+        {"entries": [entry(1, "2026-12-01 10:00:00Z")], "truncated": False},
     ],
-    ids=["no-lesson", "kind-enum", "timestamp", "no-cursor-field", "entries", "truncated"],
+    ids=["no-lesson", "kind-enum", "timestamp", "cursor-too-long", "entries", "truncated",
+         "kind-array", "kind-object", "no-sourceRefs", "no-sourceId", "over-a-page",
+         "not-rfc3339"],
 )  # fmt: skip
 def test_case_2_a_page_the_fragment_does_not_allow_is_refused(broken: dict[str, Any]) -> None:
     fake = FakeFidemra()
     fake.answers.append(Answer(200, broken, invalid=True))
-    assert fake.contract.response_errors(200, broken) or "yesterday" in json.dumps(broken)
+    assert (
+        fake.contract.response_errors(200, broken)
+        or "yesterday" in json.dumps(broken)
+        or (
+            "2026-12-01 10:00:00Z" in json.dumps(broken)  # FormatChecker without rfc3339-validator
+        )
+    )
     with fake.running(), pytest.raises(MemoryUnavailable):
         port(fake).list_approved(TEAM, PROJECT)
     fake.verify()
@@ -155,3 +173,61 @@ def test_the_port_is_outside_the_counted_kernel() -> None:
                 else []
             )
             assert not any(n.startswith("sortyard.memory") for n in names), path
+
+
+def test_a_terminal_page_with_no_cursor_and_a_null_applicability_is_read() -> None:
+    """The published page leaves nextCursor out on its last page, and applicability may be
+    null; the lessons keep every fractional digit of their publication time."""
+    fake = FakeFidemra()
+    fake.serve(TEAM, PROJECT, [entry(1, "2026-12-01T10:00:00.123456789Z", applicability=None)])
+    with fake.running():
+        (found,) = port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+    assert "nextCursor" not in fake.pages[(TEAM, PROJECT)][0]
+    assert found.applicability is None
+    assert found.published_at == "2026-12-01T10:00:00.123456789Z"
+    assert dict(fake.requests[0]["query"])["limit"] == "50"  # the contract's most
+
+
+def test_text_utf8_cannot_hold_is_unavailable() -> None:
+    """A JSON escape of a lone surrogate parses to text no brief can be written in."""
+    fake = FakeFidemra()
+    fake.serve(TEAM, PROJECT, [entry(1, "2026-12-01T10:00:00Z", lesson="half \ud800 of it")])
+    with fake.running(), pytest.raises(MemoryUnavailable):
+        port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+
+
+def test_a_redirect_is_refused_and_the_bearer_goes_nowhere_else() -> None:
+    elsewhere = FakeFidemra()
+    fake = FakeFidemra()
+    with elsewhere.running(), fake.running():
+        target = f"{elsewhere.url}/api/v1/teams/{TEAM}/memory?project={PROJECT}"
+        for status in (301, 302, 303, 307, 308):
+            fake.answers.append(Answer(status, {}, invalid=True, headers={"Location": target}))
+            with pytest.raises(MemoryUnavailable):
+                port(fake).list_approved(TEAM, PROJECT)
+    assert elsewhere.requests == []
+
+
+def test_the_whole_lookup_is_bounded_not_each_request() -> None:
+    """Each page answers within the per-request timeout, but the pages together take longer
+    than the lookup may: unavailable, in about its bound, so the launch still goes on."""
+    fake = FakeFidemra(delay=0.4)
+    fake.serve(TEAM, PROJECT, *[[entry(n, "2026-12-01T10:00:00Z")] for n in range(6)])
+    with fake.running():
+        started = time.monotonic()
+        with pytest.raises(MemoryUnavailable):
+            Fidemra(fake.url, lambda: fake.token, timeout=5.0, within=1.0).list_approved(
+                TEAM, PROJECT
+            )
+        assert time.monotonic() - started < 1.5
+    slow = FakeFidemra(delay=3.0)  # one page slower than the bound
+    with slow.running():
+        started = time.monotonic()
+        with pytest.raises(MemoryUnavailable):
+            Fidemra(slow.url, lambda: slow.token, timeout=10.0, within=0.5).list_approved(
+                TEAM, PROJECT
+            )
+        assert time.monotonic() - started < 1.0
+    assert LOOKUP_SECONDS < 60  # under an owner attempt's activity timeout

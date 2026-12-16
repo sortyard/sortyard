@@ -26,13 +26,13 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
+            "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 50}
           },
           {
             "name": "cursor",
             "in": "query",
             "required": false,
-            "schema": {"type": "string", "minLength": 1, "maxLength": 512}
+            "schema": {"type": "string", "minLength": 1, "maxLength": 1024}
           }
         ],
         "responses": {
@@ -59,13 +59,14 @@
     "schemas": {
       "ApprovedTeamMemoryPage": {
         "type": "object",
-        "required": ["entries", "nextCursor", "truncated"],
+        "required": ["entries", "truncated"],
         "properties": {
           "entries": {
             "type": "array",
+            "maxItems": 50,
             "items": {"$ref": "#/components/schemas/ApprovedTeamMemoryEntry"}
           },
-          "nextCursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512},
+          "nextCursor": {"type": "string", "minLength": 1, "maxLength": 1024},
           "truncated": {"type": "boolean"}
         }
       },
@@ -78,17 +79,21 @@
           "lesson",
           "applicability",
           "publishedAt",
-          "sourceUpdatedAt"
+          "sourceUpdatedAt",
+          "sourceId",
+          "sourceRefs"
         ],
         "properties": {
           "memoryId": {"type": "string", "minLength": 1},
           "kind": {"type": "string", "enum": ["pitfall", "practice", "decision", "convention"]},
           "title": {"type": "string", "minLength": 1},
           "lesson": {"type": "string", "minLength": 1},
-          "applicability": {"type": "string"},
+          "applicability": {"type": ["string", "null"]},
           "project": {"type": ["string", "null"]},
           "publishedAt": {"type": "string", "format": "date-time"},
-          "sourceUpdatedAt": {"type": "string", "format": "date-time"}
+          "sourceUpdatedAt": {"type": "string", "format": "date-time"},
+          "sourceId": {"type": "string"},
+          "sourceRefs": {"type": "array"}
         }
       },
       "Error": {

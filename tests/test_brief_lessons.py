@@ -12,6 +12,7 @@ import pytest
 
 from sortyard.lane.jobs import BRIEF_KEY
 from sortyard.lane.worker import (
+    CHOSEN,
     CONFIGMAP,
     LESSONS_HEAD,
     LESSONS_UNAVAILABLE,
@@ -19,8 +20,10 @@ from sortyard.lane.worker import (
     Work,
     WorkerConfig,
     brief,
+    chosen_value,
     job_name,
     manifest,
+    probe_manifest,
     with_lessons,
 )
 from sortyard.memory.fidemra import Lesson, MemoryUnavailable
@@ -194,3 +197,67 @@ def test_a_brief_the_lessons_would_take_past_the_configmap_is_written_without_th
     assert with_lessons(made, "x" * (room - 10))["text"].endswith("x\n")
     assert with_lessons(made, "x" * room) == made
     assert with_lessons(made, "é" * (room // 2 + 1)) == made  # UTF-8 bytes, not characters
+
+
+def test_case_6_a_stored_credential_read_from_the_token_secret_is_never_copied_or_named() -> None:
+    """R1: the credential's source is checked, not the Job's own Secret it would be copied to:
+    a stored credential whose value object is the token's Secret is neither referred to nor
+    copied, for a build and for a probe; another stored credential still is."""
+    configured = config(Lookup(THREE), {"build": 600})
+    fetched: list[str] = []
+
+    def fetch(ref: str) -> dict[str, bytes]:
+        fetched.append(ref)
+        return {"token": FIDEMRA_TOKEN.encode()}
+
+    mounted = ("auth.json", "/home/worker/.config/auth.json")
+    for file, path in (("ANTHROPIC_API_KEY", None), mounted):
+        credential = {"ref": SECRET[0], "file": file, "slot": "anthropic/api-key", "seal": "s",
+                      "seal_key": "seal", **({"path": path} if path else {})}  # fmt: skip
+        chosen = {"credential": credential, "resolved": True, "secrets": [file]}
+        for made in (
+            manifest("job-1", LANE, configured, 3600, chosen=chosen),
+            probe_manifest("job-1-probe", LANE, configured, {}, chosen),
+        ):
+            pod = json.dumps(made["spec"]["template"])
+            assert "job-1-credential" not in pod and SECRET[0] not in pod and file not in pod
+        held = {"metadata": {"annotations": {CHOSEN: json.dumps(chosen)}}}
+        assert chosen_value(fetch, held, configured) is None
+    assert fetched == []
+    other = {"credential": {"ref": "value-7", "file": "ANTHROPIC_API_KEY", "slot": "a/b"}}
+    made = manifest("job-1", LANE, configured, 3600, chosen=other)
+    assert "job-1-credential" in json.dumps(made["spec"]["template"])
+    held = {"metadata": {"annotations": {CHOSEN: json.dumps(other)}}}
+    assert chosen_value(fetch, held, configured) == {"token": FIDEMRA_TOKEN.encode()}
+
+
+def test_case_3_order_keeps_every_fractional_digit_of_the_publication_time() -> None:
+    """Two lessons apart only past the sixth fractional digit: the newer one is taken."""
+    older = lesson("older", "2026-12-01T10:00:00.1234561Z", 250)
+    newer = lesson("newer", "2026-12-01T10:00:00.1234569Z", 250)
+    for given in ([newer, older], [older, newer]):
+        made = brief("build", WORK, CALL, config(Lookup(given), {"build": 400}))
+        assert "Title newer" in made["text"] and "Title older" not in made["text"]
+    offset = lesson("offset", "2026-12-01T11:00:00.5+01:00", 250)  # 10:00:00.5Z: the newest
+    made = brief("build", WORK, CALL, config(Lookup([newer, offset]), {"build": 400}))
+    assert "Title offset" in made["text"]
+
+
+def test_lesson_text_utf8_cannot_hold_leaves_the_ordinary_brief_and_the_brief_written() -> None:
+    sly = Lesson("m", "pitfall", "half \ud800 of it", "x", None, "2026-12-01T00:00:00Z")
+    failing = config(Lookup([sly, *THREE]), {"build": 4000})
+    ordinary = brief("build", WORK, CALL, WorkerConfig(agents=AGENTS))
+    assert brief("build", WORK, CALL, failing) == ordinary
+    assert with_lessons(ordinary, LESSONS_HEAD + "\n\ud800") == ordinary
+    with world(failing) as w:
+        w.launcher().launch(call("ITEM-1", "building", 2))
+        name = job_name(TENANT, "ITEM-1", 2)
+        written = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+    assert LESSONS_HEAD not in written["text"]
+
+
+def test_a_null_applicability_is_shown_as_null() -> None:
+    plain = Lesson("m", "pitfall", "Title", "Lesson", None, "2026-12-01T00:00:00Z")
+    made = brief("build", WORK, CALL, config(Lookup([plain]), {"build": 4000}))
+    _, line = block_of(made["text"]).split("\n")
+    assert json.loads(line)["applicability"] is None

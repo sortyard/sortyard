@@ -15,14 +15,19 @@ What is kept: the operation, its parameters (`teamSlug` in the path; `project`, 
 (`ApprovedTeamMemoryPage`, `ApprovedTeamMemoryEntry`, `Error`). Descriptions and examples are
 dropped.
 
-How it was cut: the source repository is private, and the build that vendored this file
-(2026-12-16) could not read it (the raw file answered 404 without a Fidemra-side credential).
-The fragment was therefore written from the contract as the item's spec of record states it
+How it was cut: the source repository is private, and neither build that vendored this file
+(2026-12-16) could read it (the raw file answered 404 without a Fidemra-side credential).
+The fragment was first written from the contract as the item's spec of record states it
 (operation, path, query, scope, `entries` / `nextCursor` / `truncated`, and the entry fields
-`memoryId`, `kind`, `title`, `lesson`, `applicability`, `publishedAt`, `sourceUpdatedAt`).
-The patterns of `teamSlug` and `project`, the bounds of `limit` and `cursor`, and the `kind`
-enum are this cut's, not yet compared with the source. To refresh: replace the operation and
-the three schemas with the published ones at the commit above (or a newer one, then update
-it), and run `pytest tests/test_fidemra_contract.py`: the fake and the adapter must agree with
-whatever the source says. A new call needs its operation added here first: the fake refuses
+`memoryId`, `kind`, `title`, `lesson`, `applicability`, `publishedAt`, `sourceUpdatedAt`),
+then brought to the pinned source where its review read that source: `limit` is 1..50 (a page
+holds at most 50 entries), a cursor is up to 1024 characters, a terminal page leaves
+`nextCursor` out, `applicability` may be null, and each entry also requires `sourceId` and
+`sourceRefs`; `publishedAt` may carry more than six fractional digits (the adapter and the
+brief keep them all). Still not compared with the source: the patterns of `teamSlug` and
+`project`, the item type of `sourceRefs`, and the `kind` enum. To refresh: replace the
+operation and the three schemas with the published ones at the commit above (or a newer one,
+then update it), and run `pytest tests/test_fidemra_contract.py`: the fake and the adapter
+must agree with whatever the source says (`KINDS`, `PAGE_MAX` and `CURSOR_MAX` in
+`sortyard.memory.fidemra`). A new call needs its operation added here first: the fake refuses
 any request the fragment does not document.
