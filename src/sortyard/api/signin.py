@@ -463,16 +463,19 @@ def _step_up(
 ) -> Reply:
     """Finish a step-up: the assertion must evidence a fresh factor and name the stepped-up
     session's own principal; then that session records it. Any refusal leaves it as it was."""
-    # Its age at completion too (`accept_step_up` at now): a factor aged past the step-up age
-    # while the sign-in was pending, or dated ahead of now, would land on the session unfresh.
-    try:
-        accept_step_up(assertion, Reauth(signin.step_up_max_age, requested_at), signin.clock())
-    except AuthRefused as refused:
-        log.info("step-up refused: %s", refused)
-        return _to_console(refused.code, unbind)
+    # Its age at completion too (`accept_step_up` at the database's clock, the clock the
+    # session's record and stepup.check are judged by): a factor aged past the step-up age
+    # while the sign-in was pending, or dated later than that clock by any amount, is refused.
     who = assertion.principal
     try:
         with connect() as conn:
+            clock = conn.execute("SELECT clock_timestamp()").fetchone()
+            assert clock is not None
+            try:
+                accept_step_up(assertion, Reauth(signin.step_up_max_age, requested_at), clock[0])
+            except AuthRefused as refused:
+                log.info("step-up refused: %s", refused)
+                return _to_console(refused.code, unbind)
             session = principals.session_by_id(conn, session_id)
             if session is None:
                 return _to_console("no_session", unbind)

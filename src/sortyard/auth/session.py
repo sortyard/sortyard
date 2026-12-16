@@ -21,7 +21,6 @@ import datetime as dt
 
 from sortyard.auth.evidence import EvidenceRule
 from sortyard.auth.ports import (
-    FACTOR_SKEW,
     Assertion,
     AuthConfigError,
     AuthProvider,
@@ -96,7 +95,7 @@ def accept_step_up(
 ) -> Assertion:
     """The assertion, if it evidences a second factor presented for this step-up (asserted,
     presented at or after `reauth.requested_at`, its time known from the factor itself, and
-    fresh at `now`: no older than `reauth.max_age` and no further ahead than `FACTOR_SKEW`);
+    fresh at `now`: no older than `reauth.max_age` and not later than `now` by any amount);
     else `AuthRefused` `step_up_refused`."""
     factor = assertion.second_factor
     if factor.asserted is not True:
@@ -113,7 +112,7 @@ def accept_step_up(
             "step_up_refused", "the second factor was presented before the step-up was asked"
         )
     moment = now or dt.datetime.now(dt.UTC)
-    if factor.at > moment + FACTOR_SKEW:
+    if factor.at > moment:
         raise AuthRefused("step_up_refused", "the second factor's time lies in the future")
     if moment - factor.at > reauth.max_age:
         raise AuthRefused("step_up_refused", "the second factor is older than the step-up age")

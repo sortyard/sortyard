@@ -60,7 +60,7 @@ import psycopg
 from sortyard.api import store
 from sortyard.api.store import ApiError, Conn
 from sortyard.auth import session as auth_session
-from sortyard.auth.ports import AT_SOURCES, FACTOR_SKEW, Assertion, AuthRefused
+from sortyard.auth.ports import AT_SOURCES, Assertion, AuthRefused
 
 OWNER, ADMIN, MEMBER, VIEWER = "owner", "admin", "member", "viewer"
 ROLES = (OWNER, ADMIN, MEMBER, VIEWER)
@@ -1180,8 +1180,8 @@ def start_session(
     # A waived session records no source: it never passes a step-up check.
     at = factor.at if asserted else None
     source = factor.at_source if asserted and factor.at_source in AT_SOURCES else None
-    # The issuer's factor time is kept as it is. One further ahead of the database's clock
-    # than FACTOR_SKEW is recorded without a source: future-dated evidence never makes a
+    # The issuer's factor time is kept as it is. One later than the database's clock (by any
+    # amount, no skew) is recorded without a source: future-dated evidence never makes a
     # session pass a step-up check (it would become fresh later and stay so past its window).
     stored = conn.execute(
         "INSERT INTO sortyard.principal_session"
@@ -1190,7 +1190,7 @@ def start_session(
         " second_factor_at_source)"
         " VALUES (%(id)s, %(workspace)s, %(principal)s, %(token)s, %(expires)s, %(asserted)s,"
         " %(waiver)s, %(at)s, CASE WHEN %(at)s::timestamptz IS NULL"
-        "  OR %(at)s::timestamptz <= clock_timestamp() + %(skew)s THEN %(source)s END)"
+        "  OR %(at)s::timestamptz <= clock_timestamp() THEN %(source)s END)"
         " RETURNING second_factor_at, second_factor_at_source",
         {
             "id": session_id,
@@ -1201,7 +1201,6 @@ def start_session(
             "asserted": asserted,
             "waiver": None if asserted else factor.waived,
             "at": at,
-            "skew": FACTOR_SKEW,
             "source": source,
         },
     ).fetchone()
@@ -1233,9 +1232,10 @@ def record_step_up(
     has accepted the assertion as step-up evidence (`sortyard.auth.session.accept_step_up`).
 
     The factor's age is checked again once the session's row lock is held, against the
-    database's clock at the write: a factor older than `max_age` by then, or further ahead
-    than `FACTOR_SKEW`, is not written (None). The issuer's time is written as it is, and the
-    newest factor evidence is kept: a callback landing after a later one leaves it in place."""
+    database's clock at the write: a factor older than `max_age` by then, or later than that
+    clock by any amount (no skew), is not written (None). The issuer's time is written as it
+    is, and the newest factor evidence is kept: a callback landing after a later one leaves
+    it in place."""
     factor = assertion.second_factor
     who = assertion.principal
     if factor.asserted is not True or factor.at_source != "factor" or factor.at is None:
@@ -1260,9 +1260,9 @@ def record_step_up(
         " second_factor_at_source = 'factor'"
         " WHERE s.id = %(id)s"
         " AND %(at)s::timestamptz >= clock_timestamp() - %(max_age)s"
-        " AND %(at)s::timestamptz <= clock_timestamp() + %(skew)s"
+        " AND %(at)s::timestamptz <= clock_timestamp()"
         " RETURNING s.id",
-        {"at": factor.at, "id": session_id, "max_age": max_age, "skew": FACTOR_SKEW},
+        {"at": factor.at, "id": session_id, "max_age": max_age},
     ).fetchone()
     if row is None:
         return None

@@ -886,9 +886,9 @@ def test_a_step_up_whose_factor_aged_past_the_step_up_age_is_refused(
 
 @requires_postgres
 def test_a_step_up_whose_factor_is_dated_ahead_is_refused(api: Api, fake: FakeProvider) -> None:
-    """future-factor-passes-freshness: an issuer's factor time further ahead of now than the
-    allowed skew is refused at the callback, and the session is left as it was (its time is
-    never replaced by ours)."""
+    """future-factor-passes-freshness: an issuer's factor time later than the database's clock,
+    by as little as a second (no skew), is refused at the callback, and the session is left as
+    it was (its time is never replaced by ours)."""
     member(api, "alice", "member")
     session = session_of(fake_sign_in(api, fake, "alice"))
     kept = session_row(api, session)
@@ -896,7 +896,7 @@ def test_a_step_up_whose_factor_is_dated_ahead_is_refused(api: Api, fake: FakePr
     state = urllib.parse.parse_qs(urllib.parse.urlsplit(started.location).query)["state"][0]
     bound = started.cookie(signin.BROWSER_COOKIE)
     assert bound is not None
-    fake.clock = lambda: time.time() + 3600  # the issuer's clock, an hour ahead
+    fake.clock = lambda: time.time() + 1  # the issuer's clock, a second ahead
     code = fake.issue("alice", factor="otp", nonce=nonce(api, state))
     fake.clock = time.time
     ahead = callback(api, {"state": state, "code": code}, bound[0])

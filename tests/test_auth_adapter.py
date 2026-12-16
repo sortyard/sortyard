@@ -1572,6 +1572,8 @@ def test_a_factor_before_the_request_in_the_same_second_is_no_step_up() -> None:
     requested = dt.datetime.now(dt.UTC).replace(microsecond=700000)
     reauth = Reauth(dt.timedelta(minutes=5), requested)
     base = an_assertion(True)
+    # Judged a second after the request: no factor here lies after that clock.
+    clock = requested + dt.timedelta(seconds=1)
 
     def at(moment: dt.datetime) -> Assertion:
         factor = dataclasses.replace(base.second_factor, at=moment, at_source="factor")
@@ -1579,14 +1581,14 @@ def test_a_factor_before_the_request_in_the_same_second_is_no_step_up() -> None:
 
     for before in (requested.replace(microsecond=0), requested - dt.timedelta(microseconds=1)):
         with pytest.raises(AuthRefused) as caught:
-            accept_step_up(at(before), reauth)
+            accept_step_up(at(before), reauth, clock)
         assert caught.value.code == "step_up_refused"
-    assert accept_step_up(at(requested), reauth).second_factor.at == requested
+    assert accept_step_up(at(requested), reauth, clock).second_factor.at == requested
     # The fake's factor time keeps the clock's precision.
     fake = FakeProvider(clock=lambda: requested.timestamp() + 0.1)
     stepped_up = stepped(fake, reauth)
     assert stepped_up.second_factor.at == requested + dt.timedelta(milliseconds=100)
-    accept_step_up(stepped_up, reauth)
+    accept_step_up(stepped_up, reauth, clock)
 
 
 def test_a_token_whose_claims_name_a_provider_without_step_up_is_no_factor() -> None:
