@@ -36,19 +36,25 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, STATS
+from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, LIMIT, STATS
 
 SCENARIOS = ("done", "no-change", "capacity", "stats")
 BRANCH = "sy/conformance"
 TOKEN = "ghs_conformance0dummy1token"  # never a real credential
 STEP_SECONDS = 600
-# The stats the worker sets itself, which take precedence over the command's.
-OWN_STATS = ("duration_ms", "agent_seconds", "max_turns", "max_tool_calls")
+
+
+def _environ() -> dict[str, str]:
+    """This process's environment without any Git override (`GIT_DIR`, `GIT_INDEX_FILE`,
+    `GIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY`, config parameters, ...): every `GIT_*` name goes, so
+    no git this run starts (its setup, the worker's steps and the harness under them, the
+    judge's reads of the remote) reaches a repository or index outside the disposable ones."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
 def _git(*args: str, cwd: pathlib.Path) -> str:
     env = {
-        **os.environ,
+        **_environ(),
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_SYSTEM": os.devnull,
         "GIT_AUTHOR_NAME": "conformance",
@@ -56,10 +62,8 @@ def _git(*args: str, cwd: pathlib.Path) -> str:
         "GIT_COMMITTER_NAME": "conformance",
         "GIT_COMMITTER_EMAIL": "conformance@example.invalid",
     }
-    done = subprocess.run(
-        ["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True
-    )
-    return done.stdout.strip()
+    done = subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+    return done.stdout.decode(errors="replace").strip()
 
 
 def _remote(root: pathlib.Path, hooks: Mapping[str, str] | None) -> pathlib.Path:
@@ -86,11 +90,11 @@ def remote_ref(bare: pathlib.Path, branch: str = BRANCH) -> str | None:
     done = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"],
         cwd=bare,
+        env={**_environ(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
         capture_output=True,
-        text=True,
         check=False,
     )
-    return done.stdout.strip() or None
+    return done.stdout.decode(errors="replace").strip() or None
 
 
 def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
@@ -100,7 +104,7 @@ def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str],
     (root / "brief.json").write_text(json.dumps(brief))
     (root / "token").write_text(TOKEN + "\n")
     shared = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("SORTYARD_")},
+        **{k: v for k, v in _environ().items() if not k.startswith("SORTYARD_")},
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_SYSTEM": os.devnull,
         "SORTYARD_BRIEF": str(root / "brief.json"),
@@ -119,13 +123,15 @@ def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str],
 
 def _step(
     step: str, env: Mapping[str, str], pass_fds: Sequence[int] = ()
-) -> subprocess.CompletedProcess[str]:
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a worker step; its output (the harness's raw bytes among it) is never decoded."""
     return subprocess.run(
         [sys.executable, "-m", "sortyard.services.worker", step],
         env=dict(env),
         pass_fds=tuple(pass_fds),
-        capture_output=True,
-        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         timeout=STEP_SECONDS,
         check=False,
     )
@@ -172,7 +178,7 @@ def run(
     push fail)."""
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario!r}: one of {', '.join(SCENARIOS)}")
-    root = pathlib.Path(root)
+    root = pathlib.Path(root).resolve()  # file:// URLs need it absolute
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ValueError(f"{root} is not empty")
@@ -249,6 +255,34 @@ def run(
     return report
 
 
+def _size(result: Mapping[str, Any]) -> int:
+    return len(json.dumps(result, separators=(",", ":")).encode())
+
+
+def _packed(result: Mapping[str, Any], stats: Mapping[str, int]) -> dict[str, int] | None:
+    """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
+    them when they fit its budget, else without the command-class numbers (`cmd_*`), else
+    none. Measured on the result without its stats and the branch the worker adds after."""
+    from sortyard.services.worker import RESULT_BUDGET
+
+    base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
+    for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
+        if not kept:
+            return None
+        if _size({**base, "stats": kept}) <= RESULT_BUDGET:
+            return kept
+    return None
+
+
+def _expected(status: str, line: str, start: str, harness_head: str) -> str:
+    """The outcome the observed exit, answer and commit give a build under the contract."""
+    if status == DONE:
+        return "built" if harness_head != start else "no-change"
+    if status == CAPACITY and _capacity_line(line) is not None:
+        return "capacity"
+    return "failed"
+
+
 def _judge(
     scenario: str,
     evidence: Mapping[str, Any],
@@ -256,71 +290,79 @@ def _judge(
     seen: Mapping[str, Any],
     breaches: list[str],
 ) -> None:
-    """Add to `breaches` each way the evidence, the result, push's exit and the remote ref
-    fail the scenario or disagree with each other."""
+    """Add to `breaches` each way the evidence fails the scenario, and each way the result,
+    push's exit and the remote ref disagree with the evidence or with each other."""
     status, line = str(evidence.get("status")), str(evidence.get("last_line") or "")
     outcome, head = result.get("outcome"), result.get("head")
     push_exit, start, harness_head = seen["push_exit"], seen["start"], seen["harness_head"]
     before, after = seen["remote_before"], seen["remote_after"]
-    expected = CAPACITY if scenario == "capacity" else DONE
-    if status != expected:
-        breaches.append(f"the command exited {status[:60]}; scenario {scenario} expects {expected}")
-    # Push's exit says failed exactly when the result does.
-    if (push_exit != 0) != (outcome == "failed"):
-        breaches.append(f"push exited {push_exit} with the result {outcome}")
-    if outcome == "failed":
-        breaches.append(f"the result is failed: {str(result.get('reason'))[:200]}")
-        if after != before:
-            breaches.append("the result is failed yet the remote work ref moved")
-    # Stats: every name the worker dropped is a breach, by name only; the kept ones are in the
-    # result unless the worker's own numbers take their place.
+    committed = harness_head != start
+
+    # What the scenario asks of the command.
+    wanted = CAPACITY if scenario == "capacity" else DONE
+    if status != wanted:
+        breaches.append(f"the command exited {status[:60]}; scenario {scenario} expects {wanted}")
+    if scenario == "done" and status == DONE and not committed:
+        breaches.append("scenario done: the command committed nothing, so the result is not built")
+    if scenario == "no-change" and committed:
+        breaches.append("scenario no-change: the command committed, so the result is not no-change")
+    if status == CAPACITY and _capacity_line(line) is None:
+        breaches.append(f"the command exited {CAPACITY} with no capacity line last")
     for name in evidence.get("rejected") or ():
         why = "is not a stats name" if name not in STATS else "is not a whole number in range"
-        breaches.append(f"stats field {str(name)[:80]} {why}")
-    accepted = evidence.get("accepted") or {}
-    stats = result.get("stats")
-    carried: Mapping[str, Any] = stats if isinstance(stats, Mapping) else {}
-    for name, value in accepted.items():
-        if name not in OWN_STATS and carried.get(name) != value:
-            breaches.append(f"stats field {name} is not carried in the result")
-    for name in evidence.get("rejected") or ():
-        if name not in STATS and name in carried:
-            breaches.append(f"stats field {str(name)[:80]} reached the result")
+        breaches.append(f"stats field {name} {why}")
     disposition = evidence.get("stats")
     if disposition == "unreadable":
         breaches.append("the stats file could not be read as a JSON object")
+    accepted = evidence.get("accepted")
+    accepted = accepted if isinstance(accepted, Mapping) else {}
     if scenario == "stats" and not accepted and disposition != "unreadable":
         breaches.append("scenario stats: the command reported no stats")
-    if scenario == "capacity":
-        capacity = _capacity_line(line)
-        if status == CAPACITY and capacity is None:
-            breaches.append(f"the command exited {CAPACITY} with no capacity line last")
-        elif (
-            capacity is not None
-            and outcome == "capacity"
-            and result.get("reset") != _utc(capacity.get("reset"))
-        ):
-            breaches.append("the capacity result's reset is not the line's, in UTC")
-        if outcome == "capacity" and head != start:
-            breaches.append("the capacity result is not at the clone's starting head")
-        if after != before:
-            breaches.append("the remote work ref moved on a capacity exit")
-        return
+
+    # The worker's outcome, push's exit and the remote ref, against the evidence.
+    expected = _expected(status, line, start, harness_head)
+    if outcome != expected:
+        why = f": {str(result.get('reason'))[:200]}" if outcome == "failed" else ""
+        breaches.append(f"the result is {outcome}{why}, where the evidence gives {expected}")
+    if (push_exit != 0) != (outcome == "failed"):
+        breaches.append(f"push exited {push_exit} with the result {outcome}")
     if outcome == "built":
-        if head != harness_head or after != head:
+        if not (head == harness_head == after == result.get("pushed")):
             breaches.append(
-                f"the built head {head}, the harness's commit {harness_head} and the remote "
-                f"tip {after} disagree"
+                f"the built head {head}, the harness's commit {harness_head}, the pushed head "
+                f"{result.get('pushed')} and the remote tip {after} disagree"
             )
-    elif outcome == "no-change":
-        if head != start:
-            breaches.append("the no-change result is not at the clone's starting head")
-        if after != before:
-            breaches.append("the remote work ref moved on a no-change result")
-    if scenario == "done" and outcome not in ("built", "failed"):
-        breaches.append(f"scenario done: the result is {outcome}, not built")
-    if scenario == "no-change" and outcome not in ("no-change", "failed"):
-        breaches.append(f"scenario no-change: the result is {outcome}, not no-change")
+    elif outcome in ("no-change", "capacity") and head != start:
+        breaches.append(f"the {outcome} result is not at the clone's starting head")
+    pushed = result.get("pushed") if outcome == "failed" else None
+    if outcome != "built" and after != (pushed or before):
+        breaches.append(
+            f"the remote work ref is {after}, where the {outcome} result leaves it "
+            f"at {pushed or before}"
+        )
+    if pushed is not None and (status != LIMIT or pushed != harness_head):
+        breaches.append(
+            f"the failed result names the pushed head {pushed}, which exit {status[:60]}"
+            " and the harness's commit do not give"
+        )
+    if outcome == "capacity":
+        capacity = _capacity_line(line)
+        if capacity is not None and result.get("reset") != _utc(capacity.get("reset")):
+            breaches.append("the capacity result's reset is not the line's, in UTC")
+
+    # Stats: the command's accepted numbers under the worker's own (which take precedence),
+    # packed as the worker packs a result.
+    own = evidence.get("own")
+    merged = {**accepted, **(own if isinstance(own, Mapping) else {})}
+    stats = result.get("stats")
+    carried = dict(stats) if isinstance(stats, Mapping) else None
+    packed = _packed(result, merged) if merged else None
+    if carried != packed:
+        for name in sorted({*(packed or {}), *(carried or {})}):
+            if (packed or {}).get(name) != (carried or {}).get(name):
+                breaches.append(
+                    f"stats field {name} is not carried in the result as the worker keeps it"
+                )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -336,7 +378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not command:
         parser.error("no harness command given after --")
     if args.root:
-        report = run(command, args.scenario, pathlib.Path(args.root))
+        report = run(command, args.scenario, pathlib.Path(args.root).resolve())
     else:
         with tempfile.TemporaryDirectory(prefix="sortyard-conformance-") as root:
             report = run(command, args.scenario, pathlib.Path(root) / "run")

@@ -394,9 +394,11 @@ def _stats(work: pathlib.Path) -> dict[str, int]:
 
 
 def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
-    """One read of the stats file, which is then removed: how it went (`absent`, `read`,
-    `unreadable`), the numbers kept (`clean_stats`), and the names of the fields it dropped
-    (never their values), for a conformance run's evidence."""
+    """One read of the stats file, which is then removed: how it went (`absent` when there is
+    no file, `read`, or `unreadable`: any other failure to open or read it as one JSON object),
+    the numbers kept (`clean_stats`), and the name of every field it dropped (never their
+    values; all of them, bounded by the read's `STATS_LIMIT`), for a conformance run's
+    evidence."""
     path = work / STATS_FILE
     found: dict[str, int] = {}
     rejected: list[str] = []
@@ -409,11 +411,11 @@ def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
                 found = telemetry.clean_stats(raw)
                 if isinstance(raw, Mapping):
                     disposition = "read"
-                    rejected = [str(name)[:80] for name in raw if name not in found][:50]
+                    rejected = [str(name) for name in raw if name not in found]
     except FileNotFoundError:
         found = {}
     except (OSError, ValueError, RecursionError):
-        found, rejected = {}, []
+        found, rejected, disposition = {}, [], "unreadable"
     with contextlib.suppress(OSError):
         path.unlink()
     return disposition, found, rejected
@@ -1801,15 +1803,17 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if ran:
             # Read once the command and all it left are gone; with what the worker knows.
             disposition, accepted, rejected = _stats_read(work)
-            stats = {**accepted, **_own_stats(brief, limit, time.monotonic() - began)}
+            own = _own_stats(brief, limit, time.monotonic() - began)
+            stats = {**accepted, **own}
             lines = [line for line in answer.splitlines() if line.strip()]
-            _send_evidence(
+            _send_evidence(  # the whole last line: the answer is bounded (ANSWER_LIMIT)
                 evidence_fd,
                 {
                     "status": status,
-                    "last_line": lines[-1][:4096] if lines else "",
+                    "last_line": lines[-1] if lines else "",
                     "stats": disposition,
                     "accepted": accepted,
+                    "own": own,
                     "rejected": rejected,
                 },
             )

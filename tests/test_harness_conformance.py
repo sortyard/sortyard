@@ -22,7 +22,9 @@ def fake(*args: str) -> list[str]:
     return [sys.executable, str(FAKE), *args]
 
 
-def cli(tmp_path: pathlib.Path, scenario: str, *args: str) -> tuple[int, dict[str, Any]]:
+def cli(
+    tmp_path: pathlib.Path, scenario: str, *args: str, root: str = "", cwd: str | None = None
+) -> tuple[int, dict[str, Any]]:
     done = subprocess.run(
         [
             sys.executable,
@@ -31,12 +33,13 @@ def cli(tmp_path: pathlib.Path, scenario: str, *args: str) -> tuple[int, dict[st
             "--scenario",
             scenario,
             "--root",
-            str(tmp_path / "cli"),
+            root or str(tmp_path / "cli"),
             "--",
             *fake(*args),
         ],
         capture_output=True,
         text=True,
+        cwd=cwd,
         timeout=600,
         check=False,
     )
@@ -165,3 +168,196 @@ def test_the_contract_terms() -> None:
     from sortyard.services import worker
 
     assert worker.CAPACITY_STATUS is harness.CAPACITY and worker.LIMIT_STATUS is harness.LIMIT
+
+
+def test_the_contract_states_the_credential_check_and_push_eligibility() -> None:
+    assert "credential check" in harness.STATUSES[harness.DONE]
+    assert "if Git" in harness.STATUSES[harness.DONE]
+    assert "eligible" in harness.STATUSES[harness.LIMIT]
+    assert "credential check" in (harness.__doc__ or "")
+
+
+# --- the run stays inside its disposable repositories -------------------------------------
+
+
+def _git(*args: str, cwd: pathlib.Path) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+@pytest.mark.parametrize(
+    "overrides", ["GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"]
+)
+def test_the_callers_git_overrides_never_reach_its_repository(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, overrides: str
+) -> None:
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    _git("init", "--quiet", ".", cwd=caller)
+    (caller / "staged.txt").write_text("the caller's staged work\n")
+    _git("add", "staged.txt", cwd=caller)
+    index = (caller / ".git" / "index").read_bytes()
+    objects = sorted(p.name for p in (caller / ".git" / "objects").rglob("*"))
+    values = {
+        "GIT_INDEX_FILE": str(caller / ".git" / "index"),
+        "GIT_DIR": str(caller / ".git"),
+        "GIT_WORK_TREE": str(caller),
+        "GIT_OBJECT_DIRECTORY": str(caller / ".git" / "objects"),
+    }
+    monkeypatch.setenv(overrides, values[overrides])
+    report = conformance.run(fake("--commit", "made.txt"), "done", tmp_path / "run")
+    assert report["breaches"] == []
+    assert (caller / ".git" / "index").read_bytes() == index
+    assert sorted(p.name for p in (caller / ".git" / "objects").rglob("*")) == objects
+    monkeypatch.delenv(overrides)
+    assert _git("diff", "--cached", "--name-only", cwd=caller).split() == ["staged.txt"]
+
+
+# --- the judge reconciles the outcome with the evidence -----------------------------------
+
+
+def _seen(**changes: Any) -> dict[str, Any]:
+    return {
+        "push_exit": 0,
+        "start": "a" * 40,
+        "harness_head": "a" * 40,
+        "remote_before": None,
+        "remote_after": None,
+        **changes,
+    }
+
+
+def test_a_capacity_exit_reported_no_change_is_a_breach() -> None:
+    line = json.dumps({"capacity": {"reset": "2026-12-16T09:30:00+02:00"}})
+    evidence = {"status": harness.CAPACITY, "last_line": line, "stats": "absent"}
+    breaches: list[str] = []
+    result = {"outcome": "no-change", "head": "a" * 40}
+    conformance._judge("capacity", evidence, result, _seen(), breaches)
+    assert any("where the evidence gives capacity" in breach for breach in breaches)
+
+
+def test_no_change_after_a_harness_commit_is_a_breach() -> None:
+    evidence = {"status": harness.DONE, "last_line": "", "stats": "absent"}
+    for scenario in ("done", "no-change"):
+        breaches: list[str] = []
+        result = {"outcome": "no-change", "head": "a" * 40}
+        conformance._judge(scenario, evidence, result, _seen(harness_head="b" * 40), breaches)
+        assert any("where the evidence gives built" in breach for breach in breaches)
+
+
+def test_a_built_result_at_the_starting_head_is_a_breach() -> None:
+    evidence = {"status": harness.DONE, "last_line": "", "stats": "absent"}
+    breaches: list[str] = []
+    result = {"outcome": "built", "head": "a" * 40, "pushed": "a" * 40}
+    conformance._judge("done", evidence, result, _seen(remote_after="a" * 40), breaches)
+    assert any("where the evidence gives no-change" in breach for breach in breaches)
+
+
+def test_a_failed_exit_reported_built_is_a_breach() -> None:
+    evidence = {"status": harness.FAILED, "last_line": "", "stats": "absent"}
+    breaches: list[str] = []
+    seen = _seen(harness_head="b" * 40, remote_after="b" * 40)
+    result = {"outcome": "built", "head": "b" * 40, "pushed": "b" * 40}
+    conformance._judge("done", evidence, result, seen, breaches)
+    assert any("where the evidence gives failed" in breach for breach in breaches)
+    assert any("push exited 0" in breach for breach in breaches) is False
+
+
+# --- the evidence carries the whole answer line and every dropped name --------------------
+
+
+def test_a_padded_capacity_line_is_judged_whole(tmp_path: pathlib.Path) -> None:
+    line = json.dumps({"capacity": {"reset": "2026-12-16T09:30:00+02:00"}})
+    report = conformance.run(
+        fake("--pad", "4100", "--say", line, "--exit", "75"), "capacity", tmp_path / "run"
+    )
+    assert report["breaches"] == []
+    assert report["result"]["outcome"] == "capacity"
+    assert report["result"]["reset"] == "2026-12-16T07:30:00+00:00"
+
+
+def test_every_unknown_stats_name_is_a_breach(tmp_path: pathlib.Path) -> None:
+    names = [f"unknown_field_{i:02d}" for i in range(51)]
+    stats = json.dumps({"turns": 1, **{name: 1 for name in names}})
+    assert len(stats) < 4096
+    report = conformance.run(fake("--stats", stats), "stats", tmp_path / "run")
+    breaches = " | ".join(report["breaches"])
+    for name in names:
+        assert f"stats field {name} is not a stats name" in breaches
+    assert report["evidence"]["rejected"] == names
+
+
+def test_a_stats_file_that_is_a_symbolic_link_is_unreadable(tmp_path: pathlib.Path) -> None:
+    stats = json.dumps({"turns": 3})
+    report = conformance.run(fake("--stats", stats, "--link"), "stats", tmp_path / "run")
+    assert report["evidence"]["stats"] == "unreadable"
+    assert "turns" not in (report["result"].get("stats") or {})
+    assert "the stats file could not be read as a JSON object" in report["breaches"]
+
+
+# --- stats under the worker's precedence and packing --------------------------------------
+
+
+def test_a_harness_stat_the_worker_does_not_set_is_carried(tmp_path: pathlib.Path) -> None:
+    stats = json.dumps({"turns": 2, "max_turns": 9, "max_tool_calls": 8, "duration_ms": 1})
+    report = conformance.run(fake("--stats", stats), "stats", tmp_path / "run")
+    assert report["breaches"] == []
+    carried = report["result"]["stats"]
+    assert (carried["max_turns"], carried["max_tool_calls"]) == (9, 8)
+    assert carried["duration_ms"] == report["evidence"]["own"]["duration_ms"]
+
+
+def test_a_dropped_harness_stat_is_a_breach() -> None:
+    evidence = {
+        "status": harness.DONE,
+        "last_line": "",
+        "stats": "read",
+        "accepted": {"turns": 2, "max_turns": 9},
+        "own": {"duration_ms": 5},
+    }
+    breaches: list[str] = []
+    result = {"outcome": "no-change", "head": "a" * 40, "stats": {"turns": 2, "duration_ms": 5}}
+    conformance._judge("stats", evidence, result, _seen(), breaches)
+    assert any("stats field max_turns " in breach for breach in breaches)
+
+
+def test_stats_the_worker_packs_out_of_a_full_result_are_no_breach() -> None:
+    from sortyard.services import worker
+
+    cmd = sorted(name for name in harness.STATS if name.startswith("cmd_"))
+    accepted = {"turns": 2, **{name: harness.STAT_MAX for name in cmd}}
+    own = {"duration_ms": 5}
+    evidence: dict[str, Any] = {"status": harness.FAILED, "last_line": "", "stats": "read"}
+    evidence.update(accepted=accepted, own=own)
+    for reason in ("short", "x" * 2400, "x" * 2890):
+        failed = {"outcome": "failed", "reason": reason}
+        result = worker._with_stats(failed, {**accepted, **own})
+        breaches: list[str] = []
+        conformance._judge("stats", evidence, result, _seen(push_exit=1), breaches)
+        assert not [b for b in breaches if b.startswith("stats field")], (reason[:9], breaches)
+    assert "stats" not in worker._with_stats({"outcome": "failed", "reason": "x" * 2890}, own)
+
+
+# --- the CLI ------------------------------------------------------------------------------
+
+
+def test_a_progress_line_that_is_not_utf8_still_gives_a_report(tmp_path: pathlib.Path) -> None:
+    code, report = cli(tmp_path, "done", "--raw", "--commit", "made.txt")
+    assert code == 0 and report["breaches"] == []
+    assert report["result"]["outcome"] == "built"
+
+
+def test_a_relative_root_is_taken_from_the_working_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, report = cli(tmp_path, "done", "--commit", "made.txt", root="rel", cwd=str(tmp_path))
+    assert code == 0 and report["breaches"] == []
+    assert (tmp_path / "rel" / "remote.git").is_dir()
+    monkeypatch.chdir(tmp_path)
+    report = conformance.run(fake("--commit", "made.txt"), "done", "relative/run")
+    assert report["breaches"] == []

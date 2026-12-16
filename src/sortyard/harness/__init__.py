@@ -10,8 +10,12 @@ process it left are gone. This module names those terms; the worker takes them f
 
 Exit statuses (text, as the sealed sentinel carries them):
 
-- `DONE` (0): the work is done. A build or fix has its commits beyond where it started pushed
-  (`built`/`fixed`), none is `no-change`; a review, spec or design answers on its last line.
+- `DONE` (0): the work is done. For a build or fix, 0 vouches that the command's own
+  credential check (estate-agent's guard) ran on the checkout's HEAD and passed before
+  anything is pushed: the worker runs no check of its own yet (R5, *Current*). Its commits
+  beyond where it started are then pushed (`built`/`fixed`) when Git accepts the update (else
+  the result is failed and the remote is unchanged); with none, the result is `no-change`. A
+  review, spec or design answers on its last line.
 - `FAILED` (1): the command failed; the result is failed and nothing is pushed.
 - `USAGE` (2): the command was called wrongly (estate-agent's usage error); failed, nothing
   pushed.
@@ -21,11 +25,12 @@ Exit statuses (text, as the sealed sentinel carries them):
   Without the capacity line the result is failed.
 - `LIMIT` (124, as timeout(1) gives): the command stopped at its limit by itself, or exited 124
   within the grace after SIGTERM. 124 vouches that its work is committed and its own credential
-  check passed: a build or fix ending at its limit has its committed work pushed, and still
-  reports a failed result naming the pushed head, so the next round starts from it (R5,
-  SY-DEC-037). A command killed after its grace (any other exit once told to stop, or SIGKILL)
-  is force-stopped: its work is not pushed and the result records it lost, and why (R5,
-  *Current*).
+  check passed: a build or fix ending at its limit is eligible to push its commits beyond where
+  it started. Its result is failed all the same; it names the pushed head only when there was
+  such a commit and Git accepted the update, so the next round starts from it (R5,
+  SY-DEC-037). With nothing committed, or a push Git refused, nothing is pushed. A command
+  killed after its grace (any other exit once told to stop, or SIGKILL) is force-stopped: its
+  work is not pushed and the result records it lost, and why (R5, *Current*).
 
 Answer lines (the last nonempty line of the attested answer, one JSON object):
 
@@ -52,11 +57,13 @@ CAPACITY = "75"
 LIMIT = "124"
 
 STATUSES = {
-    DONE: "done: commits beyond the start are pushed, none is no-change",
+    DONE: "done, its own credential check passed: commits beyond the start are pushed if Git"
+    " accepts them, none is no-change",
     FAILED: "failed: nothing is pushed",
     USAGE: "usage error: failed, nothing is pushed",
     CAPACITY: "out of capacity: the capacity line ends the answer; nothing is pushed",
-    LIMIT: "stopped at its limit with its work committed and checked: pushed, still failed",
+    LIMIT: "stopped at its limit with its work committed and checked: commits beyond the start"
+    " are eligible to push; failed, naming the head only when the push went through",
 }
 STATS_FILE_ENV = "SORTYARD_STATS_FILE"
 CAPACITY_KEY, VERDICT_KEY, STUCK_OUTCOME = "capacity", "verdict", "stuck"
