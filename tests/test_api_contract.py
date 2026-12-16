@@ -204,6 +204,7 @@ SESSIONS: dict[str, str] = {}
 #: The operations only a person's signed-in session reaches (sortyard.api.notify._person).
 PERSON_OPS = frozenset(
     {
+        "listNotifyChannels",
         "startAddressBinding",
         "redeemBindingLink",
         "acceptAddressBinding",

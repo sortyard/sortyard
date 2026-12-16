@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -583,6 +585,7 @@ def test_only_a_person_s_session_reaches_the_person_operations(api: Api) -> None
     for person, role in ((alice, "operator"), (admin, "admin")):
         token = break_glass(api, person, role)
         for method, rest, body in (
+            ("GET", "/channels", None),
             ("GET", "/bindings", None),
             ("POST", "/bindings", {"channel": "email", "address": email()}),
             ("POST", f"/links/{row['notification']['id']}/redeem", None),
@@ -768,3 +771,46 @@ def test_an_identity_granted_before_the_one_tap_right_keeps_its_role(api: Api) -
         acting = auth.act_as(conn, person, made.id)
     assert acting.role == "operator"
     assert p.ANSWER_ONE_TAP not in made.rights
+
+
+def test_a_confirmation_that_waits_past_its_deadline_records_no_proof(api: Api) -> None:
+    """The expiry is part of the proving write: a Telegram confirmation that waits on the
+    address's unique index for a concurrent confirmation, past its notification's deadline,
+    is refused as expired when the other rolls back, and records no proof."""
+    alice, bob = Person(api), Person(api)
+    bid = alice.start("telegram").body["id"]
+    other = bob.start("telegram").body["id"]
+    nid = one(api, "SELECT id FROM sortyard.notification WHERE binding_id = %s", bid)
+    vendor_id = str(uuid.uuid4().int % 10**12)
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.notification SET expires_at = clock_timestamp() + interval '1.5 s'"
+            " WHERE id = %s",
+            [nid],
+        )
+    held = snapshot(api)
+    answer = {
+        "notification_id": nid,
+        "answer": "confirm",
+        "address": {"channel": "telegram", "value": vendor_id},
+        "interaction": "tg-wait",
+    }
+    replies: list[Response] = []
+    with api.db() as rival:
+        # Bob's confirmation of the same account, uncommitted: Alice's write waits on it.
+        rival.autocommit = False
+        rival.execute(
+            "UPDATE sortyard.notify_binding SET address = %s WHERE id = %s", [vendor_id, other]
+        )
+        waiter = threading.Thread(
+            target=lambda: replies.append(notifier(api, "POST", "/answers", answer))
+        )
+        waiter.start()
+        time.sleep(3)
+        assert waiter.is_alive(), "the confirmation did not wait on the rival"
+        rival.rollback()
+        waiter.join(timeout=10)
+    (r,) = replies
+    assert r.status == 409 and r.body["reason_code"] == "expired", r.body
+    assert state(api, bid) == "pending"
+    assert snapshot(api) == held

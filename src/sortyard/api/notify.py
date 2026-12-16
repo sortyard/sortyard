@@ -245,6 +245,7 @@ def _session(req: Request) -> principals.Session | None:
 
 @handles("listNotifyChannels")
 def list_notify_channels(req: Request) -> Reply:
+    _person(req)
     enabled, draining = channels()
     body: Doc = {"enabled": enabled, "draining": draining}
     vapid = os.environ.get(VAPID_ENV, "").strip()
@@ -481,11 +482,19 @@ def redeem_binding_link(req: Request) -> Reply:
     assert row is not None
     if row["state"] != "pending":
         raise conflict(f"the binding is {row['state']}, not pending", "not_pending")
+    try:
+        with req.conn.transaction():
+            after = _prove(
+                req,
+                binding_id,
+                nid,
+                "state = 'live', proven_at = clock_timestamp(), accepted_at = clock_timestamp()",
+                [],
+            )
+    except _Expired:
+        raise conflict("this link has expired", "expired") from None
     req.conn.execute(
         "UPDATE sortyard.notification SET used_at = clock_timestamp() WHERE id = %s", [nid]
-    )
-    after = _set_binding(
-        req, binding_id, "state = 'live', proven_at = now(), accepted_at = now()", []
     )
     _record(
         req,
@@ -813,6 +822,37 @@ def record_delivery_outcome(req: Request) -> Reply:
     return Reply(200, {"id": delivery_id, "state": after_state, "delivery_ref": ref})
 
 
+class _Expired(Exception):
+    """Raised inside the proving savepoint so the proof is rolled back as expired."""
+
+
+def _prove(req: Request, binding_id: str, nid: str, sets: str, args: list[Any]) -> dict[str, Any]:
+    """Write `sets` on a pending binding its bind notification proves, with the notification's
+    expiry part of the write: the UPDATE matches only while the notification is unexpired by
+    the clock (clock_timestamp(), not the transaction's start), and the clock is read again
+    after the write, which may have waited on the address's unique index for a concurrent
+    confirmation. Either finding the notification expired raises _Expired inside the caller's
+    savepoint, rolling the write back."""
+    with req.conn.cursor(row_factory=dict_row) as cur:
+        row = cur.execute(
+            f"UPDATE sortyard.notify_binding SET {sets}"
+            " WHERE id = %s AND state = 'pending' AND EXISTS (SELECT 1 FROM"
+            " sortyard.notification n WHERE n.id = %s AND n.binding_id = %s"
+            " AND n.expires_at > clock_timestamp()) RETURNING *",
+            [*args, binding_id, nid, binding_id],
+        ).fetchone()
+        if row is None:
+            raise _Expired
+        still = cur.execute(
+            "SELECT expires_at > clock_timestamp() AS live FROM sortyard.notification"
+            " WHERE id = %s",
+            [nid],
+        ).fetchone()
+    if still is None or not still["live"]:
+        raise _Expired
+    return row
+
+
 @handles("submitNotificationAnswer")
 def submit_notification_answer(req: Request) -> Reply:
     """The verified Answer(notification_id, answer, address, interaction) of SY-DEC-042 (1).1,
@@ -899,15 +939,18 @@ def submit_notification_answer(req: Request) -> Reply:
         # A concurrent confirm of the same address by another binding loses here, on the
         # unique index, rather than at the lookup above.
         with req.conn.transaction():
-            after = _set_binding(
+            after = _prove(
                 req,
                 binding["id"],
+                nid,
                 "state = 'proven', proven_at = clock_timestamp(), address = %s,"
                 " vendor_name = coalesce(%s, vendor_name)",
                 [value, vendor],
             )
     except psycopg.errors.UniqueViolation:
         raise held_refusal from None
+    except _Expired:
+        raise conflict("this notification has expired", "expired") from None
     result: Doc = {
         "notification_id": nid,
         "interaction": interaction,
