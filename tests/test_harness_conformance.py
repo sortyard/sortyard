@@ -464,64 +464,141 @@ def test_a_relative_root_is_taken_from_the_working_directory(
 
 
 # --- sy-harness-adapters-finding-bce65e8e39a46c0c: packing judged at the size it was packed at
+#
+# A build's conformance run cannot make a result too large for its stats (its failure reason is
+# at most a 300-character git tail, the stats at most ~900 bytes), so the packings that drop
+# stats are driven through the worker's own entry point (`sortyard-worker push`, `main`) with
+# the agent's outcome given, and judged by the same reading of its result and log that
+# `conformance.run` does.
+
+CMD = sorted(name for name in harness.STATS if name.startswith("cmd_"))
 
 
-def _stats_evidence(accepted: dict[str, int], own: dict[str, int]) -> dict[str, Any]:
+def _pushed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    reason: str,
+    stats: dict[str, int],
+) -> tuple[int, dict[str, Any], int | None]:
+    """`sortyard-worker push` ending failed with `reason` and the agent's `stats`: its exit, the
+    result the lane reads from its termination message, and the packed size its log says."""
+    from sortyard.services import worker
+
+    brief, result = tmp_path / "brief.json", tmp_path / "result.json"
+    brief.write_text(json.dumps({"mode": "build", "agent": ["harness"], "branch": "sy/x"}))
+    for name in (worker.TOKEN_FILE_ENV, worker.TOKEN_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(worker.BRIEF_ENV, str(brief))
+    monkeypatch.setenv(worker.WORK_ENV, str(tmp_path))
+    monkeypatch.setenv(worker.STATE_ENV, str(tmp_path))
+    monkeypatch.setenv(worker.RESULT_ENV, str(result))
+
+    def push(*_: Any) -> dict[str, Any]:
+        raise worker.Reported(worker.WorkerError(reason), stats, False)
+
+    monkeypatch.setattr(worker, "push", push)
+    capsysbinary.readouterr()
+    code = worker.main(["push"])
+    log = capsysbinary.readouterr().out
+    return code, conformance._result(tmp_path), conformance._packed_at(log)
+
+
+def _stats_breaches(
+    result: dict[str, Any], packed_at: int | None, accepted: dict[str, int], own: dict[str, int]
+) -> list[str]:
     evidence: dict[str, Any] = {"status": harness.FAILED, "last_line": "", "stats": "read"}
     evidence.update(accepted=accepted, own=own)
-    return evidence
+    breaches: list[str] = []
+    seen = _seen(push_exit=1, packed_at=packed_at)
+    conformance._judge("stats", evidence, result, seen, breaches)
+    return [b for b in breaches if b.startswith("stats field")]
 
 
-def test_stats_dropped_then_the_result_shortened_by_fit_are_no_breach() -> None:
+def test_stats_dropped_then_the_result_shortened_by_fit_are_no_breach(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
     """CASE 1: a failed result over the budget with its stats, which the worker dropped, then
     shortened by `_fit`: the judge reports no breach."""
     from sortyard.services import worker
 
     accepted, own = {"turns": 2}, {"duration_ms": 5}
-    failed = {"outcome": "failed", "reason": "x" * 2950}
-    assert len(json.dumps({**failed, "stats": {**accepted, **own}}).encode()) > worker.RESULT_BUDGET
-    packed = worker._with_stats(failed, {**accepted, **own})
-    assert "stats" not in packed
-    message = json.loads(worker._fit(packed))
-    assert len(json.dumps(message, separators=(",", ":"))) < 2000  # shortened after packing
-    breaches: list[str] = []
-    conformance._judge(
-        "stats", _stats_evidence(accepted, own), message, _seen(push_exit=1), breaches
-    )
-    assert not [b for b in breaches if b.startswith("stats field")], breaches
+    code, result, at = _pushed(tmp_path, monkeypatch, capsysbinary, "é" * 600, accepted | own)
+    assert code == 1 and result["outcome"] == "failed" and "stats" not in result
+    assert at is not None and at > worker.RESULT_BUDGET  # packed against an over-budget result
+    assert conformance._size(result) < at  # and `_fit` shortened it after
+    assert _stats_breaches(result, at, accepted, own) == []
 
 
-def test_stats_kept_whole_but_missing_a_field_in_the_message_are_a_breach() -> None:
+def test_stats_kept_whole_but_missing_a_field_in_the_message_are_a_breach(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
     """CASE 2: stats that fit and the worker kept them all, with `turns` missing from the
     message: the judge reports a breach."""
-    from sortyard.services import worker
-
     accepted, own = {"turns": 2}, {"duration_ms": 5}
-    packed = worker._with_stats({"outcome": "failed", "reason": "short"}, {**accepted, **own})
-    assert packed["stats"] == {**accepted, **own}
-    message = json.loads(worker._fit(packed))
-    del message["stats"]["turns"]
-    breaches: list[str] = []
-    conformance._judge(
-        "stats", _stats_evidence(accepted, own), message, _seen(push_exit=1), breaches
-    )
+    _, result, at = _pushed(tmp_path, monkeypatch, capsysbinary, "short", accepted | own)
+    assert result["stats"] == accepted | own
+    del result["stats"]["turns"]
+    breaches = _stats_breaches(result, at, accepted, own)
     assert any(b.startswith("stats field turns ") for b in breaches), breaches
 
 
-def test_every_packing_through_fit_is_no_breach() -> None:
-    """CASE 3: all stats, without `cmd_*`, and none, each through `_fit`: no breach."""
+@pytest.mark.parametrize(
+    ("reason", "kept"),
+    [("short", "all"), ("é" * 400, "without cmd_*"), ("é" * 470, "none"), ("é" * 600, "none")],
+)
+def test_every_packing_through_the_worker_entry_point_is_no_breach(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    reason: str,
+    kept: str,
+) -> None:
+    """CASE 3: all stats, without `cmd_*`, and none, as `sortyard-worker push` packs them (and
+    `_fit` shortens what is still over): no breach."""
+    accepted = {"turns": 2, **{name: harness.STAT_MAX for name in CMD}}
+    own = {"duration_ms": 5}
+    _, result, at = _pushed(tmp_path, monkeypatch, capsysbinary, reason, accepted | own)
+    shapes = {
+        "all": accepted | own,
+        "without cmd_*": {"turns": 2, **own},
+        "none": None,
+    }
+    assert result.get("stats") == shapes[kept]
+    assert _stats_breaches(result, at, accepted, own) == []
+
+
+def test_a_conformance_run_reports_the_packed_size_and_no_breach(tmp_path: pathlib.Path) -> None:
+    """CASE 3 through the runner and its CLI: every stat kept, judged at the size the push
+    step's log says it packed them against."""
+    stats = {"turns": 3, **{name: harness.STAT_MAX for name in CMD}}
+    code, report = cli(tmp_path, "stats", "--stats", json.dumps(stats))
+    assert code == 0 and report["breaches"] == []
+    assert isinstance(report["packed_at"], int)
+    assert {k: report["result"]["stats"][k] for k in stats} == stats
+
+
+def test_packing_never_displaces_any_of_the_result(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
+    """A result that fits its budget without the stats is the message whole when they do not
+    fit: what says the packing goes to the log, never into the result (R9)."""
     from sortyard.services import worker
 
-    cmd = sorted(name for name in harness.STATS if name.startswith("cmd_"))
-    accepted = {"turns": 2, **{name: harness.STAT_MAX for name in cmd}}
-    own = {"duration_ms": 5}
-    shapes = set()
-    for reason in ("short", "x" * 2400, "x" * 2890, "x" * 4000):
-        packed = worker._with_stats({"outcome": "failed", "reason": reason}, {**accepted, **own})
-        shapes.add(len(packed.get("stats", {})))
-        message = json.loads(worker._fit(packed))
-        breaches: list[str] = []
-        evidence = _stats_evidence(accepted, own)
-        conformance._judge("stats", evidence, message, _seen(push_exit=1), breaches)
-        assert not [b for b in breaches if b.startswith("stats field")], (reason[:9], breaches)
-    assert len(shapes) == 3, shapes
+    findings = [{"key": f"k{n}", "severity": "minor", "line": n} for n in range(6)]
+    result: dict[str, Any] = {"outcome": "changes", "findings": findings, "ran": True}
+    pad = worker.RESULT_BUDGET - worker._size({**result, "pad": []})
+    result["pad"] = [0] * (pad // 2)
+    assert worker.RESULT_BUDGET - 3 <= worker._size(result) <= worker.RESULT_BUDGET
+    stats = {"turns": 2, "duration_ms": 5}
+    for packed in (result, worker.Whole(result, {**result, "whole": True})):
+        capsysbinary.readouterr()
+        message = json.loads(worker._fit(worker._with_stats(packed, stats)))
+        assert message == result
+        assert conformance._packed_at(capsysbinary.readouterr().out) == worker._size(result)

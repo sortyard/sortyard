@@ -125,16 +125,31 @@ def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str],
 
 
 def _step(step: str, env: Mapping[str, str]) -> subprocess.CompletedProcess[bytes]:
-    """Run a worker step; its output (the harness's raw bytes among it) is never decoded."""
+    """Run a worker step; its output (the harness's raw bytes among it) is never decoded. Its
+    standard output is kept for `_packed_at` alone."""
     return subprocess.run(
         [sys.executable, "-m", "sortyard.services.worker", step],
         env=dict(env),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=STEP_SECONDS,
         check=False,
     )
+
+
+def _packed_at(output: bytes | None) -> int | None:
+    """The size the push step says it packed the stats against: its last log line that starts
+    with the worker's `PACKED_MARKER` and holds a whole number after it, else None."""
+    from sortyard.services.worker import PACKED_MARKER
+
+    marker = PACKED_MARKER.encode()
+    said = None
+    for line in (output or b"").splitlines():
+        rest = line[len(marker) :].strip() if line.startswith(marker) else b""
+        if rest.isdigit() and rest.isascii():
+            said = int(rest)
+    return said
 
 
 def _drain(judge: socket.socket, heard: bytearray) -> None:
@@ -274,6 +289,7 @@ def run(
     report.update(
         result=result,
         push_exit=pushed.returncode,
+        packed_at=_packed_at(pushed.stdout),
         start=start,
         harness_head=harness_head,
         remote_before=remote_before,
@@ -296,25 +312,23 @@ def _size(result: Mapping[str, Any]) -> int:
     return len(json.dumps(result, separators=(",", ":")).encode())
 
 
-def _packed(result: Mapping[str, Any], stats: Mapping[str, int]) -> dict[str, int] | None:
+def _packed(
+    result: Mapping[str, Any], stats: Mapping[str, int], at: int | None = None
+) -> dict[str, int] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    none. Measured at the size the worker says it packed them against (`PACKED_AT`, which it
-    sets when it did not keep them all), since `_fit` may have shortened the result after; else
-    on the result without its stats and the branch the worker adds after, which is then the
-    result as packed."""
-    from sortyard.services.worker import PACKED_AT, RESULT_BUDGET
+    none. Measured at `at`, the size the worker's log says it packed them against
+    (`PACKED_MARKER`), since `_fit` may have shortened the result after; without it, on the
+    result without its stats and the branch the worker adds after."""
+    from sortyard.services.worker import RESULT_BUDGET
 
-    at = result.get(PACKED_AT)
-    if isinstance(at, int) and not isinstance(at, bool):
+    base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
+    if at is None:
+        at = _size(base)
+
+    def fits(kept: Mapping[str, int]) -> bool:
         # `{...}` packed with `,"stats":{...}` before its closing brace.
-        def fits(kept: Mapping[str, int]) -> bool:
-            return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
-    else:
-        base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
-
-        def fits(kept: Mapping[str, int]) -> bool:
-            return _size({**base, "stats": kept}) <= RESULT_BUDGET
+        return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
 
     for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
         if not kept:
@@ -409,7 +423,8 @@ def _judge(
     merged = {**accepted, **(own if isinstance(own, Mapping) else {})}
     stats = result.get("stats")
     carried = dict(stats) if isinstance(stats, Mapping) else None
-    packed = _packed(result, merged) if merged else None
+    at = seen.get("packed_at")
+    packed = _packed(result, merged, at if isinstance(at, int) else None) if merged else None
     if carried != packed:
         for name in sorted({*(packed or {}), *(carried or {})}):
             if (packed or {}).get(name) != (carried or {}).get(name):
