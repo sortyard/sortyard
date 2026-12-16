@@ -383,8 +383,11 @@ class Api:
             req.add_header("Content-Type", content_type)
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                raw = resp.read()
                 status, headers = resp.status, dict(resp.headers)
+                if resp.headers.get_content_type() == "text/event-stream":
+                    # A stream never ends by itself: what it sent in its first moment, as text.
+                    return Response(status, _stream_prefix(resp), headers)
+                raw = resp.read()
         except urllib.error.HTTPError as err:
             raw = err.read()
             status, headers = err.code, dict(err.headers)
@@ -416,6 +419,18 @@ class Api:
         return self.ws(
             "POST", f"/role-bindings/{rb}/tokens", "admin", {"agent_role": agent_role, **scope}
         )
+
+
+def _stream_prefix(resp: Any, seconds: float = 0.5) -> str:
+    """What an event stream sends within `seconds` of its headers; the stream is then left."""
+    getattr(resp.fp.raw, "_sock").settimeout(seconds)  # noqa: B009  (a private attribute)
+    chunks: list[bytes] = []
+    try:
+        while chunk := resp.read1(65536):
+            chunks.append(chunk)
+    except TimeoutError:
+        pass
+    return b"".join(chunks).decode()
 
 
 class _Kept(psycopg.Connection[Any]):

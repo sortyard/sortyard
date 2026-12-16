@@ -49,6 +49,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -63,7 +64,7 @@ import psycopg
 import psycopg.conninfo
 
 from sortyard import __version__, principals, secrets
-from sortyard.api import auth, bootstrap, handlers, notify_outbox, routing, signin
+from sortyard.api import auth, bootstrap, events, handlers, notify_outbox, routing, signin
 from sortyard.api.store import ApiError
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.auth import AuthConfigError
@@ -283,6 +284,8 @@ class Server(ThreadingHTTPServer):
         sign_in: signin.SignIn | None = None,
     ) -> None:
         self.config = config
+        # Set when the service closes: every open event stream ends.
+        self.closing = threading.Event()
         # Browser sign-in through the auth adapter (sortyard.api.signin); None: off.
         self.sign_in = sign_in
         # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
@@ -322,6 +325,7 @@ class Server(ThreadingHTTPServer):
             return self._credentials
 
     def server_close(self) -> None:
+        self.closing.set()
         super().server_close()
         if self._engine is not None:
             self._engine.close()
@@ -490,8 +494,54 @@ class Handler(BaseHTTPRequestHandler):
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        elif isinstance(answer.body, events.EventStream):
+            self._event_stream(answer.body)
         else:
             self._json(HTTPStatus(answer.status), answer.body, answer.content_type)
+
+    def _event_stream(self, stream: events.EventStream) -> None:
+        """streamEvents (sortyard.api.events): one SSE frame per Event, `id:` its seq and
+        `data:` the Event JSON, following the ledger as Events commit, with a keep-alive comment
+        when idle. Each read is its own autocommit statement on the stream's one connection;
+        the stream ends when the client goes, the database fails or the service closes."""
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", events.EVENT_STREAM)
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        follower = events.Follower(stream)
+        closing = self.server.closing
+        try:
+            conn = self.server.connect()
+        except psycopg.Error as exc:
+            log.warning("event stream: database unavailable: %s", exc)
+            return
+        try:
+            conn.autocommit = True
+            self.wfile.flush()
+            quiet_since = time.monotonic()
+            while not closing.is_set():
+                found, more = follower.read(conn)
+                if found:
+                    frames = "".join(
+                        f"id: {seq}\ndata: {json.dumps(doc, separators=(',', ':'))}\n\n"
+                        for seq, doc in found
+                    )
+                    self.wfile.write(frames.encode())
+                    self.wfile.flush()
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= events.KEEPALIVE_SECONDS:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    quiet_since = time.monotonic()
+                if not more:
+                    closing.wait(events.POLL_SECONDS)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass  # the client went
+        except psycopg.Error as exc:
+            log.warning("event stream ended: %s", exc)
+        finally:
+            conn.close()
 
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"

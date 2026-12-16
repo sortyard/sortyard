@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, unquote
 
 import psycopg
 
-from sortyard.api import auth, credentials, handlers, permissions, signin, store
+from sortyard.api import auth, credentials, events, handlers, permissions, signin, store
 from sortyard.api import budgets as _budgets  # noqa: F401  (registers its handlers)
 from sortyard.api import connections as _connections  # noqa: F401  (registers its handlers)
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
@@ -230,6 +230,7 @@ def _authorized(
             credentials=credential_store,
             connect=connect,
             step_up_provider=step_up_provider,
+            headers=headers,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
@@ -251,6 +252,9 @@ def _authorized(
                 then()
     except ApiError as error:
         return problem(error)
+    if isinstance(reply.body, events.EventStream):
+        # Written by the service once this request's transaction has ended (streamEvents).
+        return Answer(reply.status, reply.body, events.EVENT_STREAM)
     return Answer(reply.status, reply.body, JSON)
 
 

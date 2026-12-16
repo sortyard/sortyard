@@ -232,6 +232,10 @@ _OPERATIONS = [
         "notifier",
     ),
     _op("submitNotificationAnswer", "POST", "/notify/answers", "notifier"),
+    # The Event Ledger (SY-DEC-042 (5).2, sortyard.api.events): read and followed by the
+    # workspace's members, the conductor and the notification dispatcher (notifier).
+    _op("listEvents", "GET", "/events", "admin operator viewer conductor notifier"),
+    _op("streamEvents", "GET", "/events/stream", "admin operator viewer conductor notifier"),
     # The definition registry (SY-DEC-040): the item state table and the decision policy of
     # the workspace or a project. Read by viewers; checked and adopted by operators; the
     # image's default has no write.

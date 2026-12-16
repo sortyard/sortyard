@@ -124,6 +124,8 @@ class Request:
     #: rule (`sortyard.auth.stepup.available`) operations needing a fresh factor check
     #: against; None when browser sign-in is off.
     step_up_provider: Any = None
+    #: The request's headers, as sent (a handler reads one by name in any casing).
+    headers: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def actor(self) -> Doc:
