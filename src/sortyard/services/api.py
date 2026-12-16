@@ -465,6 +465,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.signal_item,
             self.server.kernel,
             self.server.credential_access,
+            self.server.sign_in.provider if self.server.sign_in is not None else None,
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

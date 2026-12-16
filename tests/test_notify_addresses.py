@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 
 from sortyard import principals as p
-from sortyard.api import notify, signin
+from sortyard.api import auth, notify, signin
+from sortyard.api.store import ApiError
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from tests.api_harness import WS, Api, Response, running_api
 from tests.pg import requires_postgres
@@ -138,7 +139,8 @@ def snapshot(api: Api) -> list[Any]:
 
 
 def slack_id() -> str:
-    return "U" + uuid.uuid4().hex[:10].upper()
+    """A Slack address: the vendor's team id and user id together (SY-DEC-042 (1).1)."""
+    return f"T{uuid.uuid4().hex[:8].upper()}/U{uuid.uuid4().hex[:10].upper()}"
 
 
 def email() -> str:
@@ -551,3 +553,218 @@ def test_case_14_only_bind_notifications_are_answered(api: Api) -> None:
     )
     assert r.status == 422, r.body
     assert snapshot(api) == held
+
+
+# --- the review's findings, as cases ------------------------------------------------------------
+
+
+def break_glass(api: Api, person: Person, role: str) -> str:
+    """An operator (break-glass) token whose actor names `person`'s principal."""
+    rbid = f"rb-{uuid.uuid4().hex[:8]}"
+    api.insert(
+        "role_binding",
+        {
+            "id": rbid,
+            "workspace_id": WS,
+            "principal": {"kind": "operator", "id": person.id},
+            "role": role,
+            "scope": {"kind": "workspace"},
+        },
+    )
+    with api.db() as conn:
+        return auth.issue_operator_token(conn, rbid, on_behalf_of="test-operator").token
+
+
+def test_only_a_person_s_session_reaches_the_person_operations(api: Api) -> None:
+    alice, admin = Person(api), Person(api, "admin")
+    bid = alice.start("email", email()).body["id"]
+    (row,) = claim(api, bid)
+    held = snapshot(api)
+    for person, role in ((alice, "operator"), (admin, "admin")):
+        token = break_glass(api, person, role)
+        for method, rest, body in (
+            ("GET", "/bindings", None),
+            ("POST", "/bindings", {"channel": "email", "address": email()}),
+            ("POST", f"/links/{row['notification']['id']}/redeem", None),
+            ("POST", f"/bindings/{bid}/accept", None),
+            ("DELETE", f"/bindings/{bid}", None),
+            ("GET", f"/preferences/{person.id}", None),
+            ("PUT", f"/preferences/{person.id}", {"decision": ["email"]}),
+        ):
+            r = api.call(method, f"/v1/workspaces/{WS}/notify{rest}", body=body, token=token)
+            assert r.status == 403, (role, method, rest, r.body)
+    assert snapshot(api) == held
+
+
+def test_the_notifier_cannot_prove_a_link_channel(api: Api) -> None:
+    alice = Person(api)
+    address = email()
+    bid = alice.start("email", address).body["id"]
+    (row,) = claim(api, bid)
+    held = snapshot(api)
+    r = notifier(
+        api,
+        "POST",
+        "/answers",
+        {
+            "notification_id": row["notification"]["id"],
+            "answer": "confirm",
+            "address": {"channel": "email", "value": address},
+            "interaction": "i-link",
+        },
+    )
+    assert r.status == 422 and r.body["reason_code"] == "link_only", r.body
+    assert snapshot(api) == held
+    # The link still proves it.
+    redeemed = alice.call("POST", f"/links/{row['notification']['id']}/redeem")
+    assert redeemed.status == 200 and redeemed.body["state"] == "live", redeemed.body
+
+
+def test_a_slack_address_holds_the_team_and_the_user(api: Api) -> None:
+    alice = Person(api)
+    held = snapshot(api)
+    for bare in ("U0123ABCD", "T0123/", "/U0123"):
+        assert alice.start("slack", bare).status == 422, bare
+    assert snapshot(api) == held
+    bid, address = proven_slack(api, alice)
+    assert one(api, "SELECT address FROM sortyard.notify_binding WHERE id = %s", bid) == address
+    user = address.split("/")[1]
+    # The same user id in another team is another address.
+    assert alice.start("slack", f"T{uuid.uuid4().hex[:6].upper()}/{user}").status == 201
+    assert Person(api).start("slack", address).status == 409
+
+
+def test_no_notification_id_reaches_the_audit_trail(api: Api) -> None:
+    alice = Person(api)
+    for channel, address in (("email", email()), ("slack", slack_id()), ("telegram", None)):
+        bid = alice.start(channel, address).body["id"]
+        nid = one(api, "SELECT id FROM sortyard.notification WHERE binding_id = %s", bid)
+        assert audits(api, notify.note_ref(nid)) == 1
+        for table in ("audit_log", "event"):
+            found = one(
+                api, f"SELECT count(*) FROM sortyard.{table} t WHERE t::text LIKE %s", f"%{nid}%"
+            )
+            assert found == 0, (channel, table)
+
+
+def test_a_replayed_interaction_must_repeat_its_answer(api: Api) -> None:
+    alice = Person(api)
+    address = slack_id()
+    bid = alice.start("slack", address).body["id"]
+    (row,) = claim(api, bid)
+    answer = {
+        "notification_id": row["notification"]["id"],
+        "answer": "confirm",
+        "address": {"channel": "slack", "value": address},
+        "interaction": "i-replay",
+    }
+    first = notifier(api, "POST", "/answers", answer)
+    assert first.status == 200, first.body
+    held = snapshot(api)
+    for bad in (
+        {**answer, "address": {"channel": "slack", "value": slack_id()}},
+        {**answer, "answer": "approve"},
+    ):
+        r = notifier(api, "POST", "/answers", bad)
+        assert r.status == 409 and r.body["reason_code"] == "interaction_reused", r.body
+        assert snapshot(api) == held
+    again = notifier(api, "POST", "/answers", answer)
+    assert again.status == 200 and again.body == first.body
+
+
+def test_a_claim_touches_bind_deliveries_on_enabled_channels_only(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nid = uuid.uuid4().hex
+    did = f"delivery-{uuid.uuid4().hex}"
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.notification (id, workspace_id, kind, expires_at)"
+            " VALUES (%s, %s, 'item', now() + interval '1 hour')",
+            [nid, WS],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.notify_delivery (id, workspace_id, notification_id, kind, state)"
+            " VALUES (%s, %s, %s, 'send', 'pending')",
+            [did, WS, nid],
+        )
+    alice = Person(api)
+    bid = alice.start("slack", slack_id()).body["id"]
+    monkeypatch.setenv(notify.DRAINING_ENV, "sms,slack")
+    assert claim(api, bid) == []
+    assert one(api, "SELECT state FROM sortyard.notify_delivery WHERE id = %s", did) == "pending"
+    assert (
+        one(
+            api,
+            "SELECT d.state FROM sortyard.notify_delivery d JOIN sortyard.notification n"
+            " ON n.id = d.notification_id WHERE n.binding_id = %s",
+            bid,
+        )
+        == "ineligible"
+    )
+
+
+def test_revocation_closes_the_open_attempt(api: Api) -> None:
+    alice, admin = Person(api), Person(api, "admin")
+    open_attempts = (
+        "SELECT a.outcome, a.finished_at IS NOT NULL FROM sortyard.notify_delivery_attempt a"
+        " JOIN sortyard.notify_delivery d ON d.id = a.delivery_id"
+        " JOIN sortyard.notification n ON n.id = d.notification_id WHERE n.binding_id = %s"
+    )
+    bid = alice.start("email", email()).body["id"]
+    (row,) = claim(api, bid)
+    assert alice.call("DELETE", f"/bindings/{bid}").status == 204
+    assert rows(api, open_attempts, bid) == [("lease_lapsed", True)]
+    assert (
+        one(api, "SELECT state FROM sortyard.notify_delivery WHERE id = %s", row["id"])
+        == "ineligible"
+    )
+    # remove_member of the principal too.
+    other = alice.start("email", email()).body["id"]
+    claim(api, other)
+    with api.db() as conn:
+        actor = p.member(conn, WS, admin.id)
+        assert actor is not None
+        p.remove_member(conn, actor, None, alice.id)
+    assert state(api, other) == "revoked"
+    assert rows(api, open_attempts, other) == [("lease_lapsed", True)]
+
+
+def test_acceptance_uses_the_configured_step_up_rule() -> None:
+    class Rule:
+        step_up = True
+
+    now = dt.datetime.now(dt.UTC)
+    member = p.Member("pr-1", WS, p.MEMBER, None)
+    stale = p.Session("session-1", member, now + dt.timedelta(hours=1))
+    with pytest.raises(ApiError) as refused:
+        notify.step_up_ok(stale, dt.timedelta(seconds=300), Rule())
+    assert refused.value.status == 401 and refused.value.reason_code == "step_up_required"
+    fresh = p.Session("session-1", member, now + dt.timedelta(hours=1), "", now, "factor")
+    notify.step_up_ok(fresh, dt.timedelta(seconds=300), Rule())
+    # No step-up rule configured: Case 6's refusal.
+    with pytest.raises(ApiError) as unavailable:
+        notify.step_up_ok(fresh, dt.timedelta(seconds=300), None)
+    assert (
+        unavailable.value.status == 403 and unavailable.value.reason_code == "step_up_unavailable"
+    )
+
+
+def test_an_identity_granted_before_the_one_tap_right_keeps_its_role(api: Api) -> None:
+    alice = Person(api)
+    with api.db() as conn:
+        member = p.member(conn, WS, alice.id)
+        assert member is not None
+        old = sorted(p.ROLE_RIGHTS[p.MEMBER] - {p.ANSWER_ONE_TAP})
+        made = p.create_identity(conn, member, "agent", f"old-{uuid.uuid4().hex[:6]}", old)
+        session = p.live_session(conn, alice.token)
+        assert session is not None
+        person = auth.Principal(
+            actor={"kind": "operator", "id": alice.id},
+            role="operator",
+            workspace_id=WS,
+            token_id=session.id,
+        )
+        acting = auth.act_as(conn, person, made.id)
+    assert acting.role == "operator"
+    assert p.ANSWER_ONE_TAP not in made.rights

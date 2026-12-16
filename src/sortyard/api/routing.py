@@ -99,6 +99,7 @@ def dispatch(
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
     credential_store: credentials.Credentials | None = None,
+    step_up_provider: Any = None,
 ) -> Answer | None:
     """The answer to one request, or None when no operation has this route."""
     path, _, query_string = target.partition("?")
@@ -149,6 +150,7 @@ def dispatch(
                 credential_store,
                 console,
                 connect,
+                step_up_provider,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -169,6 +171,7 @@ def _authorized(
     credential_store: credentials.Credentials | None = None,
     console: str | None = None,
     connect: Callable[[], Conn] | None = None,
+    step_up_provider: Any = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
@@ -224,6 +227,7 @@ def _authorized(
             kernel=kernel,
             credentials=credential_store,
             connect=connect,
+            step_up_provider=step_up_provider,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")

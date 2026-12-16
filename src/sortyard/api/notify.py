@@ -5,8 +5,8 @@ event kind; the `notifier` machine role delivers and confirms `bind` notificatio
 Tables (migration 0049): `notify_binding`, `notify_preference`, `notification`,
 `notify_delivery` and `notify_delivery_attempt`.
 
-A person's operations (their session; a break-glass operator token acts for the member it
-names): startAddressBinding, redeemBindingLink, acceptAddressBinding, listAddressBindings,
+A person's operations (their signed-in session only: no operator or break-glass token reaches
+them): startAddressBinding, redeemBindingLink, acceptAddressBinding, listAddressBindings,
 removeAddressBinding, getNotifyPreferences, setNotifyPreferences, listNotifyChannels. The
 notifier's: claimDeliveries, recordDeliveryOutcome, submitNotificationAnswer (its bind branch
 only).
@@ -15,9 +15,9 @@ only).
   SORTYARD_NOTIFY_BIND_TTL seconds, 900 by default) and one pending send delivery; telegram has
   no delivery, and its answer carries the deep link
   https://t.me/<SORTYARD_NOTIFY_TELEGRAM_BOT>?start=<notification id>.
-- The notifier's verified Answer(confirm) from the claimed address makes it `proven`; email
-  and webpush are proven and accepted at once when the starting principal's session redeems
-  the link it was sent.
+- The notifier's verified Answer(confirm) from the claimed address makes a slack or telegram
+  binding `proven` (never an email or webpush one); email and webpush are proven and
+  accepted at once when the starting principal's session redeems the link it was sent.
 - acceptAddressBinding (the starting principal) makes a proven binding `live`. For slack and
   telegram, a principal holding item.answer_one_tap or stage.start gets an acting identity of
   kind `channel` with those of the two rights it holds, behind step-up (`step_up_ok`); a
@@ -26,12 +26,19 @@ only).
 - Removing a binding (and `principals.remove_member`) revokes it and its acting identity in
   one transaction.
 
-Every write leaves an AuditLog entry and a ledger Event through `store.record`.
+Every write leaves an AuditLog entry and a ledger Event through `store.record`. A
+notification's id is a secret (the link an email or webpush binding is proven by, the
+telegram deep link's start parameter): the audit trail names it only by `note_ref`.
+
+Locks are taken in one order: a binding before its deliveries (and a notification before its
+binding). Expiry and leases are judged by the database's clock read after the locks are held
+(`clock_timestamp()`), never by the transaction's start time.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import ipaddress
 import os
 import re
@@ -41,6 +48,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -67,13 +75,16 @@ KNOWN_CHANNELS = ("email", "slack", "telegram", "webpush")
 IDENTITY_CHANNELS = frozenset({"slack", "telegram"})
 #: The channels proven by a link the starting principal's session redeems.
 LINK_CHANNELS = frozenset({"email", "webpush"})
+#: The channels the notifier's verified Answer(confirm) proves (never a link channel).
+ANSWER_CHANNELS = IDENTITY_CHANNELS
 EVENT_KINDS = ("escalation", "decision")
 OUTCOMES = ("sent", "retryable", "permanent")
 #: The rights a channel acting identity may carry, intersected with its principal's.
 CHANNEL_RIGHTS = frozenset({principals.ANSWER_ONE_TAP, principals.START_STAGE})
 
 EMAIL = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}")
-SLACK_ID = re.compile(r"[A-Z0-9]{2,32}")
+#: A Slack address is the vendor's team id and user id together: `T…/U…` (SY-DEC-042 (1).1).
+SLACK_ADDRESS = re.compile(r"T[A-Z0-9]{1,31}/[UW][A-Z0-9]{1,31}")
 TELEGRAM_ID = re.compile(r"-?[0-9]{1,20}")
 B64URL = re.compile(r"[A-Za-z0-9_-]{8,256}={0,2}")
 INTERACTION = re.compile(r"[A-Za-z0-9._:-]{1,200}")
@@ -124,6 +135,20 @@ def step_up_ok(
     if session is None and stepup.available(provider):
         raise ApiError(401, "Unauthorized", "step-up needs a signed-in session", "step_up_required")
     stepup.check(session, provider, age, dt.datetime.now(dt.UTC))
+
+
+def note_ref(notification_id: str) -> str:
+    """A notification as the audit trail names it: not its id, which redeems it."""
+    return "note-" + hashlib.sha256(notification_id.encode()).hexdigest()[:32]
+
+
+def _now(conn: Any) -> dt.datetime:
+    """The database's clock now (not the transaction's start): read after the locks a check
+    depends on are held."""
+    row = conn.execute("SELECT clock_timestamp()").fetchone()
+    assert row is not None
+    now: dt.datetime = row[0]
+    return now
 
 
 # --- shapes ----------------------------------------------------------------------------------
@@ -186,13 +211,23 @@ def _record(
 
 
 def _person(req: Request) -> principals.Member:
-    """The member behind a person's request: a session's principal, or the member a
-    break-glass operator token names. The notifier and other machine roles never reach here
-    (the matrix refuses them)."""
+    """The member behind a person's request: a live session's own principal. An operator or
+    break-glass token is refused (403 `session_required`), whatever member it names; the
+    notifier and other machine roles never reach here (the matrix refuses them)."""
     actor = req.principal.actor
-    if actor.get("kind") != "operator":
-        raise forbidden("only a person's session reaches its notification addresses", "person")
-    member = principals.member(req.conn, req.workspace_id, str(actor.get("id") or ""))
+    session = _session(req)
+    if (
+        actor.get("kind") != "operator"
+        or req.principal.break_glass
+        or session is None
+        or session.member.workspace_id != req.workspace_id
+        or session.member.principal_id != str(actor.get("id") or "")
+    ):
+        raise forbidden(
+            "only a person's signed-in session reaches its notification addresses",
+            "session_required",
+        )
+    member = principals.member(req.conn, req.workspace_id, session.member.principal_id)
     if member is None:
         raise forbidden("the caller is not a member of this workspace", "not_a_member")
     return member
@@ -281,8 +316,8 @@ def _start_input(body: Doc) -> tuple[str, str | None, Doc]:
         if not EMAIL.fullmatch(address):
             raise unprocessable("address must be an email address")
         address = address.lower()
-    elif channel == "slack" and not SLACK_ID.fullmatch(address):
-        raise unprocessable("address must be a Slack user id")
+    elif channel == "slack" and not SLACK_ADDRESS.fullmatch(address):
+        raise unprocessable("address must be a Slack team id and user id: <team_id>/<user_id>")
     if channel == "webpush":
         _webpush_endpoint(address)
         if set(material) != {"p256dh", "auth"} or not all(
@@ -335,7 +370,7 @@ def start_address_binding(req: Request) -> Reply:
         raise conflict(f"this {channel} address is already bound", "address_held")
     expires = req.conn.execute(
         "INSERT INTO sortyard.notification (id, workspace_id, kind, binding_id, expires_at)"
-        " VALUES (%s, %s, 'bind', %s, now() + %s) RETURNING expires_at",
+        " VALUES (%s, %s, 'bind', %s, clock_timestamp() + %s) RETURNING expires_at",
         [notification_id, req.workspace_id, binding_id, bind_ttl()],
     ).fetchone()
     assert expires is not None
@@ -344,7 +379,7 @@ def start_address_binding(req: Request) -> Reply:
     _record(
         req,
         "notification",
-        notification_id,
+        note_ref(notification_id),
         "create",
         "notification.created",
         None,
@@ -370,7 +405,7 @@ def start_address_binding(req: Request) -> Reply:
             "create",
             "delivery.created",
             None,
-            {"notification_id": notification_id, "kind": "send", "state": "pending"},
+            {"notification": note_ref(notification_id), "kind": "send", "state": "pending"},
         )
     return Reply(201, answer)
 
@@ -394,12 +429,14 @@ def accept_address_binding(req: Request) -> Reply:
         raise not_found("binding", binding_id)
     if row["principal_id"] != member.principal_id:
         raise forbidden("only the principal that started a binding accepts it", "not_yours")
+    if row["channel"] in LINK_CHANNELS:
+        raise conflict(f"a {row['channel']} binding is accepted by redeeming its link", "link_only")
     if row["state"] != "proven":
         raise conflict(f"the binding is {row['state']}, not proven", "not_proven")
     rights = CHANNEL_RIGHTS & member.rights if row["channel"] in IDENTITY_CHANNELS else set()
     identity_id = None
     if rights:
-        step_up_ok(_session(req), stepup.max_age_from_env())
+        step_up_ok(_session(req), stepup.max_age_from_env(), req.step_up_provider)
         made = principals.create_identity(
             req.conn, member, "channel", f"notify-{binding_id}", sorted(rights)
         )
@@ -427,7 +464,7 @@ def redeem_binding_link(req: Request) -> Reply:
     member = _person(req)
     nid = req.params["notification_id"]
     note = req.conn.execute(
-        "SELECT n.binding_id, n.expires_at > now(), n.used_at IS NULL, b.principal_id, b.channel"
+        "SELECT n.binding_id, n.expires_at, n.used_at IS NULL, b.principal_id, b.channel"
         " FROM sortyard.notification n JOIN sortyard.notify_binding b ON b.id = n.binding_id"
         " WHERE n.id = %s AND n.workspace_id = %s AND n.kind = 'bind' FOR UPDATE OF n, b",
         [nid, req.workspace_id],
@@ -435,7 +472,7 @@ def redeem_binding_link(req: Request) -> Reply:
     # Another principal's link is not found: it reveals nothing of the binding.
     if note is None or note[3] != member.principal_id or note[4] not in LINK_CHANNELS:
         raise not_found("link", nid)
-    binding_id, live, unused = note[0], note[1], note[2]
+    binding_id, live, unused = note[0], note[1] > _now(req.conn), note[2]
     if not unused:
         raise conflict("this link was already used", "used")
     if not live:
@@ -444,7 +481,9 @@ def redeem_binding_link(req: Request) -> Reply:
     assert row is not None
     if row["state"] != "pending":
         raise conflict(f"the binding is {row['state']}, not pending", "not_pending")
-    req.conn.execute("UPDATE sortyard.notification SET used_at = now() WHERE id = %s", [nid])
+    req.conn.execute(
+        "UPDATE sortyard.notification SET used_at = clock_timestamp() WHERE id = %s", [nid]
+    )
     after = _set_binding(
         req, binding_id, "state = 'live', proven_at = now(), accepted_at = now()", []
     )
@@ -460,6 +499,35 @@ def redeem_binding_link(req: Request) -> Reply:
     return Reply(200, _binding_doc(after))
 
 
+def retire_deliveries(conn: Any, binding_ids: list[str]) -> int:
+    """Make the open deliveries of revoked bindings `ineligible`, closing each claimed one's
+    open attempt (`lease_lapsed`, error `binding_revoked`) as its lease is retired. The caller
+    holds the bindings' locks (a binding is locked before its deliveries)."""
+    if not binding_ids:
+        return 0
+    rows = conn.execute(
+        "SELECT d.id, d.lease_id FROM sortyard.notify_delivery d"
+        " JOIN sortyard.notification n ON n.id = d.notification_id"
+        " WHERE n.binding_id = ANY(%s) AND d.state IN ('pending', 'claimed')"
+        " ORDER BY d.id FOR UPDATE OF d",
+        [binding_ids],
+    ).fetchall()
+    for delivery_id, lease_id in rows:
+        if lease_id is not None:
+            conn.execute(
+                "UPDATE sortyard.notify_delivery_attempt SET finished_at = clock_timestamp(),"
+                " outcome = 'lease_lapsed', error = 'binding_revoked'"
+                " WHERE delivery_id = %s AND lease_id = %s AND finished_at IS NULL",
+                [delivery_id, lease_id],
+            )
+        conn.execute(
+            "UPDATE sortyard.notify_delivery SET state = 'ineligible', lease_id = NULL,"
+            " lease_until = NULL WHERE id = %s",
+            [delivery_id],
+        )
+    return len(rows)
+
+
 def revoke(req: Request, row: dict[str, Any]) -> dict[str, Any]:
     """Revoke a binding and its acting identity, in the request's transaction."""
     after = _set_binding(req, row["id"], "state = 'revoked', revoked_at = now()", [])
@@ -469,13 +537,7 @@ def revoke(req: Request, row: dict[str, Any]) -> dict[str, Any]:
             " WHERE id = %s AND revoked_at IS NULL",
             [row["acting_identity_id"]],
         )
-    req.conn.execute(
-        "UPDATE sortyard.notify_delivery d SET state = 'ineligible', lease_id = NULL,"
-        " lease_until = NULL FROM sortyard.notification n"
-        " WHERE d.notification_id = n.id AND n.binding_id = %s"
-        " AND d.state IN ('pending', 'claimed')",
-        [row["id"]],
-    )
+    retire_deliveries(req.conn, [row["id"]])
     return after
 
 
@@ -564,7 +626,8 @@ def set_notify_preferences(req: Request) -> Reply:
 
 def _close_attempt(req: Request, delivery_id: str, lease_id: str, outcome: str, error: Any) -> None:
     req.conn.execute(
-        "UPDATE sortyard.notify_delivery_attempt SET finished_at = now(), outcome = %s,"
+        "UPDATE sortyard.notify_delivery_attempt SET finished_at = clock_timestamp(),"
+        " outcome = %s,"
         " error = %s WHERE delivery_id = %s AND lease_id = %s AND finished_at IS NULL",
         [outcome, error, delivery_id, lease_id],
     )
@@ -587,29 +650,34 @@ def claim_deliveries(req: Request) -> Reply:
     with req.conn.cursor(row_factory=dict_row) as cur:
         candidates = cur.execute(
             "SELECT d.id, d.state, d.lease_id, d.attempts, d.notification_id, d.kind,"
-            " n.kind AS notification_kind, n.expires_at, n.expires_at > now() AS unexpired,"
+            " n.kind AS notification_kind, n.expires_at,"
+            " n.expires_at > clock_timestamp() AS unexpired,"
             " n.used_at, b.id AS binding_id, b.state AS binding_state, b.channel, b.address,"
             " b.material FROM sortyard.notify_delivery d"
             " JOIN sortyard.notification n ON n.id = d.notification_id"
-            " LEFT JOIN sortyard.notify_binding b ON b.id = n.binding_id"
-            " WHERE d.workspace_id = %s AND (d.state = 'pending'"
-            " OR (d.state = 'claimed' AND d.lease_until <= now()))"
+            " JOIN sortyard.notify_binding b ON b.id = n.binding_id"
+            " WHERE d.workspace_id = %s AND n.kind = 'bind' AND (d.state = 'pending'"
+            " OR (d.state = 'claimed' AND d.lease_until <= clock_timestamp()))"
             " ORDER BY d.created_at, d.id FOR UPDATE OF d SKIP LOCKED",
             [req.workspace_id],
         ).fetchall()
+    enabled, _ = channels()
     claimed: list[Doc] = []
     for c in candidates:
         if len(claimed) >= limit:
             break
         if c["state"] == "claimed":
             _close_attempt(req, c["id"], c["lease_id"], "lease_lapsed", None)
-        # Eligibility, rechecked at claim: a bind notification still open for a pending binding.
+        # Eligibility, rechecked at claim: a bind notification still open for a pending binding
+        # on a channel still enabled (not disabled, not draining).
         why = None
-        if c["notification_kind"] != "bind":
-            why = "ineligible"
-        elif not c["unexpired"]:
+        if not c["unexpired"]:
             why = "expired"
-        elif c["used_at"] is not None or c["binding_state"] != "pending":
+        elif (
+            c["used_at"] is not None
+            or c["binding_state"] != "pending"
+            or c["channel"] not in enabled
+        ):
             why = "ineligible"
         if why is not None:
             req.conn.execute(
@@ -631,7 +699,7 @@ def claim_deliveries(req: Request) -> Reply:
         attempt = c["attempts"] + 1
         until = req.conn.execute(
             "UPDATE sortyard.notify_delivery SET state = 'claimed', attempts = %s, lease_id = %s,"
-            " lease_until = now() + %s WHERE id = %s RETURNING lease_until",
+            " lease_until = clock_timestamp() + %s WHERE id = %s RETURNING lease_until",
             [attempt, lease_id, dt.timedelta(seconds=lease), c["id"]],
         ).fetchone()
         assert until is not None
@@ -686,9 +754,18 @@ def record_delivery_outcome(req: Request) -> Reply:
     if outcome == "sent" and not ref:
         raise unprocessable("a sent outcome carries the delivery_ref")
     delivery_id = req.params["delivery_id"]
+    # A binding is locked before its deliveries (as revocation does), then the delivery.
+    target = req.conn.execute(
+        "SELECT n.binding_id FROM sortyard.notify_delivery d JOIN sortyard.notification n"
+        " ON n.id = d.notification_id WHERE d.workspace_id = %s AND d.id = %s",
+        [req.workspace_id, delivery_id],
+    ).fetchone()
+    if target is None:
+        raise not_found("delivery", delivery_id)
+    binding = _binding(req, target[0], lock=True) if target[0] else None
     with req.conn.cursor(row_factory=dict_row) as cur:
         row = cur.execute(
-            "SELECT d.*, d.lease_until > now() AS leased, n.binding_id"
+            "SELECT d.*, n.binding_id"
             " FROM sortyard.notify_delivery d JOIN sortyard.notification n"
             " ON n.id = d.notification_id WHERE d.workspace_id = %s AND d.id = %s"
             " FOR UPDATE OF d",
@@ -696,10 +773,11 @@ def record_delivery_outcome(req: Request) -> Reply:
         ).fetchone()
     if row is None:
         raise not_found("delivery", delivery_id)
-    if row["state"] != "claimed" or row["lease_id"] != lease_id or not row["leased"]:
+    leased = row["lease_until"] is not None and row["lease_until"] > _now(req.conn)
+    if row["state"] != "claimed" or row["lease_id"] != lease_id or not leased:
         raise conflict("this delivery is not held under that lease", "lease_not_held")
     if outcome == "sent":
-        sets = "state = 'sent', sent_at = now(), delivery_ref = %s, last_error = NULL"
+        sets = "state = 'sent', sent_at = clock_timestamp(), delivery_ref = %s, last_error = NULL"
         args: list[Any] = [ref]
     elif outcome == "retryable":
         sets, args = "state = 'pending', last_error = %s", [error]
@@ -721,19 +799,17 @@ def record_delivery_outcome(req: Request) -> Reply:
         {"state": "claimed", "attempts": row["attempts"]},
         {"state": after_state, "delivery_ref": ref, "error": error},
     )
-    if outcome == "permanent" and row["binding_id"]:
-        binding = _binding(req, row["binding_id"], lock=True)
-        if binding is not None and binding["state"] == "live":
-            after = _set_binding(req, binding["id"], "state = 'failing'", [])
-            _record(
-                req,
-                "notify_binding",
-                binding["id"],
-                "update",
-                "binding.failing",
-                _binding_doc(binding),
-                _binding_doc(after),
-            )
+    if outcome == "permanent" and binding is not None and binding["state"] == "live":
+        after = _set_binding(req, binding["id"], "state = 'failing'", [])
+        _record(
+            req,
+            "notify_binding",
+            binding["id"],
+            "update",
+            "binding.failing",
+            _binding_doc(binding),
+            _binding_doc(after),
+        )
     return Reply(200, {"id": delivery_id, "state": after_state, "delivery_ref": ref})
 
 
@@ -758,9 +834,20 @@ def submit_notification_answer(req: Request) -> Reply:
         or not all(isinstance(v, str) and v for v in address.values())
     ):
         raise unprocessable("address is {channel, value}")
+    answer = body["answer"]
+    if not isinstance(answer, str):
+        raise unprocessable("answer must be a string")
+    vendor = body.get("vendor_name")
+    if vendor is not None and (not isinstance(vendor, str) or len(vendor) > 200):
+        raise unprocessable("vendor_name must be a short string")
+    # What a replay of this interaction must repeat to be answered with the stored result.
+    asked = {
+        "answer": answer,
+        "address": {"channel": address["channel"], "value": address["value"]},
+    }
     with req.conn.cursor(row_factory=dict_row) as cur:
         note = cur.execute(
-            "SELECT id, kind, binding_id, expires_at > now() AS unexpired, used_at, results"
+            "SELECT id, kind, binding_id, expires_at, used_at, results"
             " FROM sortyard.notification WHERE workspace_id = %s AND id = %s FOR UPDATE",
             [req.workspace_id, nid],
         ).fetchone()
@@ -770,21 +857,32 @@ def submit_notification_answer(req: Request) -> Reply:
         raise unprocessable(
             "only bind notifications are answered in this slice", "not_a_bind_notification"
         )
-    if interaction in note["results"]:
-        return Reply(200, note["results"][interaction])
-    if body["answer"] != "confirm":
+    stored = note["results"].get(interaction)
+    if stored is not None:
+        if stored.get("asked") != asked:
+            raise conflict(
+                "this interaction was answered with another answer or address",
+                "interaction_reused",
+            )
+        return Reply(200, stored["result"])
+    if answer != "confirm":
         raise unprocessable("a bind notification's answer is confirm", "not_confirm")
-    if note["used_at"] is not None:
-        raise conflict("this notification was already answered", "used")
-    if not note["unexpired"]:
-        raise conflict("this notification has expired", "expired")
     binding = _binding(req, note["binding_id"], lock=True)
     assert binding is not None
+    if binding["channel"] not in ANSWER_CHANNELS:
+        raise unprocessable(
+            f"a {binding['channel']} binding is proven only by redeeming its link", "link_only"
+        )
+    if note["used_at"] is not None:
+        raise conflict("this notification was already answered", "used")
+    if note["expires_at"] <= _now(req.conn):
+        raise conflict("this notification has expired", "expired")
     if binding["state"] != "pending":
         raise conflict(f"the binding is {binding['state']}, not pending", "not_pending")
     if address["channel"] != binding["channel"]:
         raise forbidden("the answer came from another channel", "wrong_address")
     value = address["value"]
+    held_refusal = conflict(f"this {binding['channel']} account is already bound", "address_held")
     if binding["channel"] == "telegram":
         if not TELEGRAM_ID.fullmatch(value):
             raise unprocessable("a telegram address is the vendor's numeric id")
@@ -794,19 +892,22 @@ def submit_notification_answer(req: Request) -> Reply:
             [value, binding["id"]],
         ).fetchone()
         if held is not None:
-            raise conflict("this telegram account is already bound", "address_held")
+            raise held_refusal
     elif value != binding["address"]:
         raise forbidden("the answer came from another address", "wrong_address")
-    vendor = body.get("vendor_name")
-    if vendor is not None and (not isinstance(vendor, str) or len(vendor) > 200):
-        raise unprocessable("vendor_name must be a short string")
-    after = _set_binding(
-        req,
-        binding["id"],
-        "state = 'proven', proven_at = now(), address = %s,"
-        " vendor_name = coalesce(%s, vendor_name)",
-        [value, vendor],
-    )
+    try:
+        # A concurrent confirm of the same address by another binding loses here, on the
+        # unique index, rather than at the lookup above.
+        with req.conn.transaction():
+            after = _set_binding(
+                req,
+                binding["id"],
+                "state = 'proven', proven_at = clock_timestamp(), address = %s,"
+                " vendor_name = coalesce(%s, vendor_name)",
+                [value, vendor],
+            )
+    except psycopg.errors.UniqueViolation:
+        raise held_refusal from None
     result: Doc = {
         "notification_id": nid,
         "interaction": interaction,
@@ -814,8 +915,9 @@ def submit_notification_answer(req: Request) -> Reply:
         "state": "proven",
     }
     req.conn.execute(
-        "UPDATE sortyard.notification SET used_at = now(), results = results || %s WHERE id = %s",
-        [Jsonb({interaction: result}), nid],
+        "UPDATE sortyard.notification SET used_at = clock_timestamp(), results = results || %s"
+        " WHERE id = %s",
+        [Jsonb({interaction: {"asked": asked, "result": result}}), nid],
     )
     _record(
         req,

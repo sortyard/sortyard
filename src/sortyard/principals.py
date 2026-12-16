@@ -550,11 +550,19 @@ def remove_member(
     credentials = revoke_personal(conn, ws, target_id)
     # Its notification address bindings (sortyard.api.notify), whose acting identities the
     # update above revoked.
-    bindings = conn.execute(
-        "UPDATE sortyard.notify_binding SET state = 'revoked', revoked_at = now()"
-        " WHERE workspace_id = %s AND principal_id = %s AND state <> 'revoked'",
-        [ws, target_id],
-    ).rowcount
+    # Their open deliveries are retired with them, each claimed one's attempt closed.
+    from sortyard.api.notify import retire_deliveries
+
+    revoked_bindings = [
+        r[0]
+        for r in conn.execute(
+            "UPDATE sortyard.notify_binding SET state = 'revoked', revoked_at = now()"
+            " WHERE workspace_id = %s AND principal_id = %s AND state <> 'revoked' RETURNING id",
+            [ws, target_id],
+        ).fetchall()
+    ]
+    retire_deliveries(conn, revoked_bindings)
+    bindings = len(revoked_bindings)
     store.record(
         conn,
         ws,

@@ -25079,7 +25079,7 @@
                   },
                   "address": {
                     "x-sortyard-api-defined": true,
-                    "description": "The address on the channel (an email address, a Slack user id, a webpush endpoint); none for telegram.",
+                    "description": "The address on the channel (an email address, a Slack address: the team id and user id as <team_id>/<user_id>, a webpush endpoint); none for telegram.",
                     "type": "string",
                     "minLength": 1
                   },
