@@ -21,7 +21,9 @@ evidence that cannot be read, leaves the check red as before.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -43,7 +45,8 @@ from sortyard.lane.github import (
     Observation,
     Reruns,
 )
-from tests.fake_github import DROP, Fault
+from sortyard.services.check_output import CheckOutput
+from tests.fake_github import APP_ID, DROP, PEM, Fault
 from tests.pg import migrated_database, requires_postgres
 from tests.test_item_workflow import Fakes, kernel, until
 from tests.test_lane_github import TENANT, World, world
@@ -430,14 +433,20 @@ def infra_failed(
     event: str = "push",
     on_head: bool = True,
     reruns: Reruns | None = None,
+    path: str = CI_FILE,
+    connect: Callable[..., psycopg.Connection[Any]] | None = None,
 ) -> Iterator[tuple[World, CiAdapter, Saved, str, Callable[..., int]]]:
     """A pull request whose base requires `test`, whose latest run failed at the upload step
     only (`STEPS`). Its workflow run (`event`; on the pull request's head unless not `on_head`)
     read `CI_FILE`, which GitHub serves at the head as `workflow` (None: not there). The last of
     the five is how another failed attempt of the same run is reported (its new job's id). A push
     run reads the workflow file at the commit it ran on; a pull_request run reads it from a merge
-    with the base that GitHub's replies do not name."""
+    with the base that GitHub's replies do not name. GitHub names the run's file as `path` (which
+    may carry the ref after an `@`); the port keeps its reads in the database `connect` reaches."""
     with world() as w:
+        if connect is not None:
+            port = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            w = dataclasses.replace(w, port=port)
         w.fake.granted["walwarden"]["actions"] = "write"
         w.fake.protect(w.repo, "main", ["test"])
         pull = w.open()
@@ -447,6 +456,7 @@ def infra_failed(
         run = w.fake.workflow_run(
             w.repo, found, "failure", event=event, branch=pull.branch, head=ran_on
         )
+        next(each for each in w.repo.actions if each["id"] == run)["workflow"]["path"] = path
         if workflow is not None:
             w.repo.texts[(head, CI_FILE)] = workflow
 
@@ -660,3 +670,80 @@ def test_infra_case_3_an_infrastructure_step_with_no_failure_reported_is_red() -
     with infra_failed() as (w, ci, saved, _, fails):
         fails([(n, "failure" if n == "Tests" else c) for n, c in STEPS])
         red_as_today(w, ci, saved)
+
+
+# sy-hiccups-infra-steps finding 0 (run 22): the workflow that ran, read faithfully, in time.
+
+
+def test_finding_case_1_a_run_path_with_its_ref_reads_the_file_at_the_runs_head() -> None:
+    # GitHub names a run's file with the ref it was read at: the file asked for is the file at
+    # the run's head, never a literal `...@main` path, and the hiccup is proven from it.
+    with infra_failed(path=CI_FILE + "@main") as (w, ci, saved, head, _):
+        seen = look(ci, saved)
+        assert seen.outcome is None and seen.detail["waiting"] == INFRA_ASKED
+        (read,) = w.fake.seen("repos/get-content")
+        assert read.path == f"/repos/{w.repo.full_name}/contents/{CI_FILE}"
+        assert read.query == {"ref": head}
+
+
+# YAML 1.1 reads the job ids `on` and `yes` (and `no`, `off`) as booleans, both `True`: one job
+# of the two would hide the other. As GitHub reads it, each is the job it is written as.
+BOOLEAN_IDS = WORKFLOW.replace(
+    b"jobs:\n  test:\n    runs-on",
+    b"""jobs:
+  on:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+"""
+    + LENIENT_TESTS
+    + b"""  yes:
+    name: test
+    runs-on""",
+)
+
+
+def test_finding_case_2_job_ids_yes_and_on_are_kept_as_written_so_none_is_hidden() -> None:
+    assert BOOLEAN_IDS.count(b"name: test\n") == 2
+    with infra_failed(BOOLEAN_IDS) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+        assert w.fake.seen("repos/get-content")
+    # A file with a key twice does not parse as GitHub reads it: red as today.
+    twice = (
+        WORKFLOW
+        + b"""  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+"""
+    )
+    with infra_failed(twice) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+
+
+@requires_postgres
+def test_finding_case_3_a_stalled_kept_read_lookup_leaves_the_red_look_its_log() -> None:
+    # Another session holds the kept reads' table: every lookup of it waits. The evidence's
+    # lookup waits a few seconds (`KEPT`) within its deadline, and the red look after it still
+    # reports red, with the log, well within the owner step.
+    with database() as connect, connect() as holder:
+        holder.execute("BEGIN")
+        holder.execute("LOCK TABLE sortyard.check_run_read IN ACCESS EXCLUSIVE MODE")
+        # Released at last, past the owner step, so a look that waits on it ends (and fails).
+        release = threading.Timer(70, holder.rollback)
+        release.start()
+        try:
+            with infra_failed(event="pull_request", connect=connect) as (_, ci, saved, _, _):
+                began = time.monotonic()
+                seen = look(ci, saved)
+                spent = time.monotonic() - began
+        finally:
+            release.cancel()
+            holder.rollback()
+    assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
+    (said,) = seen.detail["output"]["checks"]
+    assert "12 passed" in said["log"]
+    # The evidence's lookup, the red look's and its write: each a few seconds, and the whole look
+    # well within the owner step's minute.
+    assert spent < 20, spent
