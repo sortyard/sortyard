@@ -107,6 +107,20 @@ def _fix_diff(detail: Any) -> dict[str, Any]:
     return {"fix_diff": {"earlier": earlier if type(earlier) is int else None, **places}}
 
 
+def _ended(transition: Mapping[str, Any]) -> dict[str, Any]:
+    """For a stay an owner's @ended reply ended, the reason it gave (`ended`), as a fact.
+
+    Only from a transition whose stay detail carries the same reason as its move: the item
+    workflow records both from this release on. A transition recorded before (its move has
+    `ended`, its detail none) gives the Event it gave then, so a record step that committed on
+    an earlier release and is retried on this one appends the same Event again, never one of
+    the same id with other facts, which the ledger refuses."""
+    reason, detail = transition.get("ended"), transition.get("detail")
+    if reason is None or not isinstance(detail, Mapping) or detail.get("ended") != reason:
+        return {}
+    return {"ended": reason}
+
+
 def event_for(
     transition: Mapping[str, Any], run: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -129,6 +143,7 @@ def event_for(
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
         **{key: transition[key] for key in ("left_open",) if key in transition},
+        **_ended(transition),
         # What a review of a fix's diff recorded of the findings sent to the fix (rule
         # fix-diff-review): the places of those answered and unanswered, numbers only.
         # Only on the transition out of the review that made it (a retry of the next stay
