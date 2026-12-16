@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import http.client
+import time
 import urllib.parse
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -857,3 +858,27 @@ def test_step_up_needs_an_adapter_with_a_step_up_rule(api: Api, fake: FakeProvid
     fake.step_up = False
     answer = begin_step_up(api, session)
     assert answer.error == "step_up_unavailable", answer.location
+
+
+@pytest.fixture
+def quick(fake: FakeProvider) -> Iterator[Api]:
+    config = SignInConfig(PUBLIC, WS, "Fake")
+    yield from running_api(sign_in=SignIn(config, fake, step_up_max_age=dt.timedelta(seconds=1)))
+
+
+@requires_postgres
+def test_a_step_up_whose_factor_aged_past_the_step_up_age_is_refused(
+    quick: Api, fake: FakeProvider
+) -> None:
+    member(quick, "alice", "member")
+    session = session_of(fake_sign_in(quick, fake, "alice"))
+    kept = session_row(quick, session)
+    started = begin_step_up(quick, session)
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(started.location).query)["state"][0]
+    bound = started.cookie(signin.BROWSER_COOKIE)
+    assert bound is not None
+    code = fake.issue("alice", factor="otp", nonce=nonce(quick, state))
+    time.sleep(1.5)  # the factor, presented after the request, ages past the step-up age
+    late = callback(quick, {"state": state, "code": code}, bound[0])
+    assert late.error == "step_up_refused", late.location
+    assert session_row(quick, session) == kept

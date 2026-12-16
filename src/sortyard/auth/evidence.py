@@ -334,6 +334,7 @@ class EvidenceRule:
         (its acr exactly, `auth_time` present, the factor evidence asserted)."""
         if (
             self.step_up_acr is not None
+            and step_up_offered(self.provider, claims)
             and factor.asserted is True
             and claims.get("acr") == self.step_up_acr
             and _number(claims.get("auth_time")) is not None
@@ -413,12 +414,55 @@ def _amr(claims: Mapping[str, Any]) -> list[str] | None:
     return list(amr)
 
 
+_HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
 def policy_reference(value: Any) -> bool:
-    """Whether `value` is an https reference naming a host (an issuer policy, a document)."""
-    if not isinstance(value, str) or not value.strip():
+    """Whether `value` is an https reference naming a host (an issuer policy, a document): a
+    DNS name of two labels or more, no user info, a readable port, no space anywhere.
+    `https://`, `https:///docs`, `https://x y/`, `https://host:port/` or `https://[x/` name
+    none, and are answered False (never a raw error)."""
+    if not isinstance(value, str) or not value or not value.isprintable():
         return False
-    parts = urllib.parse.urlsplit(value.strip())
-    return parts.scheme == "https" and bool(parts.hostname)
+    if any(c.isspace() for c in value):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port  # noqa: B018 -- raises on an unreadable port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or "@" in parts.netloc:
+        return False
+    host = (parts.hostname or "").removesuffix(".")
+    labels = host.split(".")
+    return len(labels) >= 2 and all(_HOST_LABEL.fullmatch(label) for label in labels)
+
+
+# A token's own claims naming a provider with no step-up row: an Entra tenant id, a Google
+# client id, a WorkOS identifier.
+_GUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+_GOOGLE_CLIENT_SUFFIX = ".apps.googleusercontent.com"
+
+
+def claims_provider(claims: Mapping[str, Any]) -> str | None:
+    """`entra`, `google` or `workos` when the token's own claims say whose it is."""
+    tid = claims.get("tid")
+    if isinstance(tid, str) and _GUID.fullmatch(tid.strip()):
+        return "entra"
+    for name in ("azp", "aud"):
+        value = claims.get(name)
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, str) and item.strip().lower().endswith(_GOOGLE_CLIENT_SUFFIX):
+                return "google"
+    if _workos_token(claims):
+        return "workos"
+    return None
+
+
+def step_up_offered(provider: str | None, claims: Mapping[str, Any]) -> bool:
+    """Whether a step-up rule may evidence a factor for this token: neither the configured
+    provider nor the one its own claims name is one whose row offers no step-up rule."""
+    return provider not in NO_STEP_UP and claims_provider(claims) not in NO_STEP_UP
 
 
 def _number(value: Any) -> float | None:

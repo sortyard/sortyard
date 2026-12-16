@@ -1180,12 +1180,17 @@ def start_session(
     # A waived session records no source: it never passes a step-up check.
     at = factor.at if asserted else None
     source = factor.at_source if asserted and factor.at_source in AT_SOURCES else None
-    conn.execute(
+    # A factor time ahead of the database's clock is recorded as now: the factor was presented
+    # by the time its token reached us, and a later time would stretch its freshness window.
+    # (LEAST ignores a null: no time stays none.)
+    stored = conn.execute(
         "INSERT INTO sortyard.principal_session"
         " (id, workspace_id, principal_id, token_sha256, expires_at,"
         " second_factor_asserted, second_factor_waiver, second_factor_at,"
         " second_factor_at_source)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " VALUES (%s, %s, %s, %s, %s, %s, %s,"
+        " CASE WHEN %s::timestamptz IS NULL THEN NULL ELSE LEAST(%s, clock_timestamp()) END, %s)"
+        " RETURNING second_factor_at",
         [
             session_id,
             workspace_id,
@@ -1195,31 +1200,59 @@ def start_session(
             asserted,
             None if asserted else factor.waived,
             at,
+            at,
             source,
         ],
-    )
-    return Session(session_id, found, expires, token, at, source)
+    ).fetchone()
+    assert stored is not None
+    return Session(session_id, found, expires, token, stored[0], source)
+
+
+# A session's factor evidence as read: none unless its second factor was asserted (a waived
+# session, I114, never carries any, whatever its row holds).
+_FACTOR_EVIDENCE = (
+    "CASE WHEN s.second_factor_asserted AND s.second_factor_waiver IS NULL"
+    " THEN s.second_factor_at END,"
+    " CASE WHEN s.second_factor_asserted AND s.second_factor_waiver IS NULL"
+    " THEN s.second_factor_at_source END"
+)
 
 
 def record_step_up(
     conn: Conn, session_id: str, principal_id: str, assertion: Assertion
 ) -> Session | None:
     """A step-up re-authentication lands on the live session it stepped up: its second
-    factor's time and source are replaced by the assertion's (its token unchanged), only when
-    the session is still live and the assertion names its principal. None, and nothing written,
-    otherwise. The caller has accepted the assertion as step-up evidence
-    (`sortyard.auth.session.accept_step_up`)."""
+    factor's time and source become the assertion's (its token unchanged), only when the
+    session is still live, holds an asserted second factor (never one under the I114 waiver)
+    and the assertion names its principal. None, and nothing written, otherwise. The caller
+    has accepted the assertion as step-up evidence (`sortyard.auth.session.accept_step_up`).
+
+    The write keeps the newest factor evidence, in the one statement that holds the row's lock:
+    a callback landing after a later one leaves the later factor in place. A factor time ahead
+    of the database's clock is recorded as now (it cannot stretch the freshness window)."""
     factor = assertion.second_factor
     who = assertion.principal
+    if factor.asserted is not True or factor.at_source != "factor" or factor.at is None:
+        return None
     row = conn.execute(
-        "UPDATE sortyard.principal_session s SET second_factor_at = %s,"
-        " second_factor_at_source = %s"
+        "UPDATE sortyard.principal_session s SET"
+        " second_factor_at = CASE WHEN s.second_factor_at_source = 'factor'"
+        "  AND s.second_factor_at >= LEAST(%(at)s, clock_timestamp())"
+        "  THEN s.second_factor_at ELSE LEAST(%(at)s, clock_timestamp()) END,"
+        " second_factor_at_source = 'factor'"
         " FROM sortyard.principal p"
-        " WHERE s.id = %s AND s.principal_id = %s AND p.id = s.principal_id"
-        " AND p.issuer = %s AND p.subject = %s"
+        " WHERE s.id = %(id)s AND s.principal_id = %(principal)s AND p.id = s.principal_id"
+        " AND p.issuer = %(issuer)s AND p.subject = %(subject)s"
+        " AND s.second_factor_asserted AND s.second_factor_waiver IS NULL"
         " AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
         " RETURNING s.id",
-        [factor.at, factor.at_source, session_id, principal_id, who.issuer, who.subject],
+        {
+            "at": factor.at,
+            "id": session_id,
+            "principal": principal_id,
+            "issuer": who.issuer,
+            "subject": who.subject,
+        },
     ).fetchone()
     if row is None:
         return None
@@ -1230,7 +1263,7 @@ def session_by_id(conn: Conn, session_id: str) -> Session | None:
     """A live session by its id (no token), with its member, or None."""
     row = conn.execute(
         "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id,"
-        " s.second_factor_at, s.second_factor_at_source"
+        f" {_FACTOR_EVIDENCE}"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.id = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
@@ -1263,7 +1296,7 @@ def live_session(conn: Conn, token: str) -> Session | None:
     before the deadline that waits past it finds the session expired."""
     row = conn.execute(
         "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id,"
-        " s.second_factor_at, s.second_factor_at_source"
+        f" {_FACTOR_EVIDENCE}"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"

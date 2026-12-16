@@ -86,7 +86,9 @@ class FakeProvider:
             "factor": factor,
             "email": email,
         }
-        auth_time: int | None = now
+        # The sign-in's own moment, at the clock's full precision: a whole second would put a
+        # factor presented after a step-up request before it.
+        auth_time: float | None = self.clock()
         acr: str | None = None
         if nonce is not None:
             claims["nonce"] = nonce
@@ -166,7 +168,7 @@ class FakeProvider:
         auth_time = claims.get("auth_time")
         at = issued
         source: AtSource = "issued_at"
-        if isinstance(auth_time, int):
+        if isinstance(auth_time, int | float) and not isinstance(auth_time, bool):
             at, source = dt.datetime.fromtimestamp(auth_time, dt.UTC), "auth_time"
             if self.step_up and claims.get("acr") == STEP_UP_ACR:
                 source = "factor"

@@ -1566,3 +1566,52 @@ def test_oidc_without_a_step_up_rule_cannot_begin_one(issuer: Issuer) -> None:
     with pytest.raises(AuthRefused) as caught:
         provider.begin(REDIRECT, STATE, Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC)))
     assert caught.value.code == "step_up_unavailable"
+
+
+def test_a_factor_before_the_request_in_the_same_second_is_no_step_up() -> None:
+    requested = dt.datetime.now(dt.UTC).replace(microsecond=700000)
+    reauth = Reauth(dt.timedelta(minutes=5), requested)
+    base = an_assertion(True)
+
+    def at(moment: dt.datetime) -> Assertion:
+        factor = dataclasses.replace(base.second_factor, at=moment, at_source="factor")
+        return dataclasses.replace(base, second_factor=factor)
+
+    for before in (requested.replace(microsecond=0), requested - dt.timedelta(microseconds=1)):
+        with pytest.raises(AuthRefused) as caught:
+            accept_step_up(at(before), reauth)
+        assert caught.value.code == "step_up_refused"
+    assert accept_step_up(at(requested), reauth).second_factor.at == requested
+    # The fake's factor time keeps the clock's precision.
+    fake = FakeProvider(clock=lambda: requested.timestamp() + 0.1)
+    stepped_up = stepped(fake, reauth)
+    assert stepped_up.second_factor.at == requested + dt.timedelta(milliseconds=100)
+    accept_step_up(stepped_up, reauth)
+
+
+def test_a_token_whose_claims_name_a_provider_without_step_up_is_no_factor() -> None:
+    rule = EvidenceRule.parse(MFA_STEP_UP)
+    fresh = int(time.time())
+    base = {"amr": ["pwd", "mfa"], "auth_time": fresh, "acr": STEP_UP_ACR}
+    assert rule.evaluate(base).at_source == "factor"
+    for named in (
+        {"tid": "72f988bf-86f1-41af-91ab-2d7cd011db47"},
+        {"azp": "123-abc.apps.googleusercontent.com"},
+        {"aud": ["x", "123-abc.apps.googleusercontent.com"]},
+    ):
+        factor = rule.evaluate({**base, **named})
+        assert factor.asserted is True
+        assert factor.at_source == "auth_time", named
+
+
+def test_a_malformed_step_up_policy_reference_is_a_named_configuration_error() -> None:
+    for bad in (
+        "https://x y.example/policy",
+        "https://issuer.example:port/policy",
+        "https://[issuer.example/policy",
+        "https:///policy",
+        "https://localhost/policy",
+        "https://user@issuer.example/policy",
+    ):
+        with pytest.raises(AuthConfigError, match="policy"):
+            EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": bad}})

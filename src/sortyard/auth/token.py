@@ -66,10 +66,11 @@ from http.client import HTTPMessage
 from typing import IO, Any
 
 from sortyard.auth import signature
-from sortyard.auth.evidence import policy_reference
+from sortyard.auth.evidence import policy_reference, step_up_offered
 from sortyard.auth.ports import (
     Assertion,
     AtSource,
+    AuthConfigError,
     AuthRefused,
     AuthRequest,
     Capabilities,
@@ -261,24 +262,10 @@ def _issuer_host(issuer: str) -> str:
     return (found or "").lower()
 
 
-_HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
-
-
 def _documentation_url(value: str) -> bool:
     """Whether `value` is an https URL naming a host (a DNS name of two labels or more, no
     user info, a readable port): `https://`, `https:///docs` or `https://x y/` name none."""
-    if not value.isprintable() or any(c.isspace() for c in value):
-        return False
-    try:
-        parts = urllib.parse.urlsplit(value)
-        parts.port  # noqa: B018 -- raises on an unreadable port
-    except ValueError:
-        return False
-    if parts.scheme != "https" or "@" in parts.netloc:
-        return False
-    host = (parts.hostname or "").removesuffix(".")
-    labels = host.split(".")
-    return len(labels) >= 2 and all(_HOST_LABEL.fullmatch(label) for label in labels)
+    return policy_reference(value)
 
 
 @dataclass(frozen=True)
@@ -309,8 +296,9 @@ _TIMING_BOUNDS = (
 )
 
 
-class ConfigError(ValueError):
-    """The adapter's configuration is incomplete or unsafe; it does not start."""
+class ConfigError(AuthConfigError, ValueError):
+    """The adapter's configuration is incomplete or unsafe; it does not start. An
+    `AuthConfigError` at the adapter boundary (and a `ValueError`, as it always was)."""
 
 
 @dataclass(frozen=True)
@@ -1514,7 +1502,13 @@ class TokenVerifyingProvider:
         source: AtSource | None = None
         if at is not None:
             source = "auth_time"
-            if config.step_up_acr is not None and claims.get(ACR_CLAIM) == config.step_up_acr:
+            # Never for a token whose provider (configured, or named by its own claims) has
+            # no step-up row: its ordinary sign-in stands, its time is the authentication's.
+            if (
+                config.step_up_acr is not None
+                and step_up_offered(provider, claims)
+                and claims.get(ACR_CLAIM) == config.step_up_acr
+            ):
                 source = "factor"
 
         display, email = claims.get("name"), claims.get("email")

@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from sortyard import principals
 from sortyard.api.store import ApiError
-from sortyard.auth import AuthRefused, NotInteractive, Reauth, signature, stepup
+from sortyard.auth import AuthConfigError, AuthRefused, NotInteractive, Reauth, signature, stepup
 from sortyard.auth.token import (
     EXPIRED,
     FIREBASE_JWKS_URL,
@@ -2324,3 +2324,45 @@ def test_case_7_the_token_adapter_s_step_up_rule(issuer: Issuer, clock: Clock) -
         403,
         "step_up_unavailable",
     )
+
+
+def test_a_token_whose_claims_name_entra_is_no_step_up_but_signs_in(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = step_up_adapter(issuer, clock)
+    for named in ({"tid": "72f988bf-86f1-41af-91ab-2d7cd011db47"},):
+        signed = provider.complete(
+            issuer.sign(
+                {
+                    **claims(auth_time=NOW - 10, acr=STEP_UP_ACR),
+                    "amr": ["pwd", "mfa"],
+                    **named,
+                }
+            )
+        )
+        assert signed.second_factor.asserted is True
+        assert signed.second_factor.at_source == "auth_time", named
+
+
+def test_step_up_configuration_errors_are_auth_config_errors() -> None:
+    settings: dict[str, Any] = {
+        "issuer": "https://auth.example.test",
+        "audience": "app",
+        "jwks_url": "https://auth.example.test/jwks",
+        "algorithms": ("RS256",),
+        "second_factor_claim": "factor",
+        "second_factor_values": ("otp",),
+    }
+    with pytest.raises(AuthConfigError, match="step_up_policy"):
+        TokenConfig(**settings, step_up_acr=STEP_UP_ACR)
+    with pytest.raises(AuthConfigError, match="second_factor_at_claim: iat"):
+        TokenConfig(**settings, second_factor_at_claim="iat")
+    for bad in (
+        "https://x y.example/policy",
+        "https://auth.example.test:port/policy",
+        "https://[auth.example.test/policy",
+        "https://auth.example.test /policy",
+        "https:///policy",
+    ):
+        with pytest.raises(AuthConfigError, match="step_up_policy"):
+            TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy=bad)

@@ -9,7 +9,8 @@ raises the API's problem:
   session holds: no re-authentication could satisfy it.
 - 401 `step_up_required` when the session's factor time is known only from the authentication
   time (`auth_time`), the token's issue time (`issued_at`), not at all (a session from before
-  migration 0047, or one under the I114 waiver), or is older than `max_age`. The person steps up
+  migration 0047, or one under the I114 waiver), or lies outside the `max_age` interval
+  ending at `now` (older than it, or after `now`). The person steps up
   through the browser (`POST /v1/auth/start` with `step_up=1`, `sortyard.api.signin`).
 
 `max_age` is SY-DEC-042's `notify.step_up_max_age`: `SORTYARD_NOTIFY_STEP_UP_MAX_AGE` seconds,
@@ -40,6 +41,12 @@ def max_age_from_env(env: Mapping[str, str] = os.environ) -> dt.timedelta:
     return dt.timedelta(seconds=int(raw))
 
 
+def fresh(at: dt.datetime, max_age: dt.timedelta, now: dt.datetime) -> bool:
+    """Whether a factor presented at `at` lies within the `max_age` interval ending at `now`
+    (a time after `now` does not: it would stay eligible past the window)."""
+    return now - max_age <= at <= now
+
+
 def available(provider: Any) -> bool:
     """Whether the configured adapter has a step-up rule."""
     return provider is not None and getattr(provider, "step_up", False) is True
@@ -66,7 +73,7 @@ def check(session: Any, provider: Any, max_age: dt.timedelta, now: dt.datetime) 
             "this session holds no second factor known to be fresh; sign in again with it",
             "step_up_required",
         )
-    if at > now + dt.timedelta(seconds=60) or now - at > max_age:
+    if not fresh(at, max_age, now):
         raise ApiError(
             401,
             "Unauthorized",
