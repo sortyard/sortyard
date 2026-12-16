@@ -97,6 +97,11 @@ INFRASTRUCTURE = {
     "eval_request",
     "notify_outbox",
     "connection",
+    "notify_binding",
+    "notify_preference",
+    "notification",
+    "notify_delivery",
+    "notify_delivery_attempt",
 }
 
 

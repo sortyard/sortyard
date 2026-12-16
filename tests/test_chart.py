@@ -2145,3 +2145,22 @@ def test_case_7_the_parser_refuses_a_budget_that_is_not_a_positive_whole_number(
     assert good.lessons is not None and good.lessons.budgets == {"build": 600}
     with pytest.raises(kernel.SettingsError, match="budgets names only"):
         kernel.worker_config(text.replace(f"build = {budget}", "spec = 600"))
+
+
+def test_the_api_takes_its_notify_channels_from_the_values() -> None:
+    """sy-notify-addresses-api-v2: the chart sets SORTYARD_NOTIFY_CHANNELS and
+    SORTYARD_NOTIFY_DRAINING_CHANNELS on the API from notify.channels and
+    notify.draining_channels (none by default)."""
+    api = containers(by_kind(render(), "Deployment")[0])["api"]
+    env = env_of(api)
+    assert "SORTYARD_NOTIFY_CHANNELS" not in env
+    assert "SORTYARD_NOTIFY_DRAINING_CHANNELS" not in env
+    docs = render(
+        "--set",
+        "notify.channels={email,slack,webpush}",
+        "--set",
+        "notify.draining_channels={telegram}",
+    )
+    env = env_of(containers(by_kind(docs, "Deployment")[0])["api"])
+    assert env["SORTYARD_NOTIFY_CHANNELS"]["value"] == "email,slack,webpush"
+    assert env["SORTYARD_NOTIFY_DRAINING_CHANNELS"]["value"] == "telegram"

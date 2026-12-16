@@ -8,7 +8,8 @@ anything is read; scope rules the role set cannot express (a build worker's own 
 sensor's own project) are enforced by the handlers.
 
 Roles: operator accounts carry their RoleBinding role (admin, operator, viewer, filer; §3.9);
-service-account tokens carry an agent role (conductor, build-worker, sensor, grooming-agent).
+service-account tokens carry an agent role (conductor, build-worker, sensor, grooming-agent,
+notifier).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import re
 from dataclasses import dataclass
 
 HUMAN_ROLES = ("admin", "operator", "viewer", "filer")
-AGENT_ROLES = ("conductor", "build-worker", "sensor", "grooming-agent")
+AGENT_ROLES = ("conductor", "build-worker", "sensor", "grooming-agent", "notifier")
 ROLES = HUMAN_ROLES + AGENT_ROLES
 
 #: The queue-poisoning pair (§7): no token may hold both.
@@ -187,6 +188,45 @@ _OPERATIONS = [
     _op("listConnections", "GET", "/connections", "admin operator viewer"),
     _op("putConnection", "PUT", "/connections/{connection_id}", "admin"),
     _op("deleteConnection", "DELETE", "/connections/{connection_id}", "admin"),
+    # Notification addresses (SY-DEC-042 Build entry 2, sortyard.api.notify): a person's own
+    # bindings and preferences through their session; the notifier machine role claims bind
+    # deliveries, records their outcomes and submits the verified answers to them.
+    _op("listNotifyChannels", "GET", "/notify/channels", "admin operator viewer"),
+    _op("listAddressBindings", "GET", "/notify/bindings", "admin operator viewer"),
+    _op("startAddressBinding", "POST", "/notify/bindings", "admin operator viewer"),
+    _op(
+        "acceptAddressBinding",
+        "POST",
+        "/notify/bindings/{binding_id}/accept",
+        "admin operator viewer",
+    ),
+    _op("removeAddressBinding", "DELETE", "/notify/bindings/{binding_id}", "admin operator viewer"),
+    _op(
+        "redeemBindingLink",
+        "POST",
+        "/notify/links/{notification_id}/redeem",
+        "admin operator viewer",
+    ),
+    _op(
+        "getNotifyPreferences",
+        "GET",
+        "/notify/preferences/{principal_id}",
+        "admin operator viewer",
+    ),
+    _op(
+        "setNotifyPreferences",
+        "PUT",
+        "/notify/preferences/{principal_id}",
+        "admin operator viewer",
+    ),
+    _op("claimDeliveries", "POST", "/notify/deliveries/claim", "notifier"),
+    _op(
+        "recordDeliveryOutcome",
+        "POST",
+        "/notify/deliveries/{delivery_id}/outcome",
+        "notifier",
+    ),
+    _op("submitNotificationAnswer", "POST", "/notify/answers", "notifier"),
     # The definition registry (SY-DEC-040): the item state table and the decision policy of
     # the workspace or a project. Read by viewers; checked and adopted by operators; the
     # image's default has no write.

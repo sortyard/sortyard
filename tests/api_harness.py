@@ -157,6 +157,7 @@ AGENT_BINDINGS = {
     "build-worker": role_binding("rb-builder", "agent", "sa-builder", "agent-service-account"),
     "sensor": role_binding("rb-sensor", "agent", "sa-sensor", "agent-service-account"),
     "grooming-agent": role_binding("rb-groomer", "agent", "sa-groomer", "agent-service-account"),
+    "notifier": role_binding("rb-notifier", "agent", "sa-notifier", "agent-service-account"),
 }
 # The scope each agent token is issued for.
 AGENT_SCOPE: dict[str, dict[str, str]] = {
@@ -164,6 +165,7 @@ AGENT_SCOPE: dict[str, dict[str, str]] = {
     "build-worker": {"stage_run_id": "sr-1"},
     "sensor": {"project_id": "proj-a"},
     "grooming-agent": {"project_id": "proj-a"},
+    "notifier": {},
 }
 
 

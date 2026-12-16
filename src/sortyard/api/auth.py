@@ -432,6 +432,8 @@ def issue_service_account_token(
         )
     if role == "conductor" and project_id is not None:
         raise store.unprocessable("the conductor token is workspace-wide; omit project_id")
+    if role == "notifier" and project_id is not None:
+        raise store.unprocessable("the notifier token is workspace-wide; omit project_id")
     if project_id is not None and not store.exists(conn, "project", workspace_id, project_id):
         raise store.not_found("project", project_id)
     if issuer_project_id is not None:
@@ -583,12 +585,15 @@ def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
     # The identity acts with the highest session role every right of which it holds: a role's
     # operations exercise all of that role's rights, so no operation it reaches needs a right
     # the identity lacks (an identity with only stage.start, missing view, reaches none).
+    # item.answer_one_tap is a channel identity's right, added after identities were stored:
+    # a role's HTTP reach does not need it, so an identity granted before it keeps its role
+    # (and gains no one-tap right: its rights are still only what it was granted).
     role = next(
         (
             kernel_role
             for kernel_role, member_role in IDENTITY_ROLES
             if _ranks(principal.role) >= _ranks(kernel_role)
-            and principals.ROLE_RIGHTS[member_role] <= rights
+            and principals.ROLE_RIGHTS[member_role] - {principals.ANSWER_ONE_TAP} <= rights
         ),
         None,
     )

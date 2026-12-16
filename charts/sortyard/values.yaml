@@ -388,6 +388,19 @@ feeder:
     limits:
       memory: 256Mi
 
+notify:
+  # Notification addresses (sortyard.api.notify, SY-DEC-042 Build entry 2), set on the API.
+  # `channels`: the channels a principal may bind and choose (email, slack, telegram, webpush;
+  # SORTYARD_NOTIFY_CHANNELS). `draining_channels`: channels being retired, which take no new
+  # binding (SORTYARD_NOTIFY_DRAINING_CHANNELS). `telegram_bot`: the bot's name for the bind deep
+  # link. `webpush_push_services`: the push services' hosts a webpush endpoint may name.
+  # `webpush_vapid_public_key`: the VAPID public key a browser subscribes with.
+  channels: []
+  draining_channels: []
+  telegram_bot: ""
+  webpush_push_services: []
+  webpush_vapid_public_key: ""
+
 drain:
   # The operator drain (startDrain; sy-operator-drain). Off: startDrain answers 409
   # drain_disabled. A stay the drain held records a history a kernel from before the drain cannot
