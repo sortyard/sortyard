@@ -435,3 +435,33 @@ def test_the_lifecycle_mapping_covers_every_move_of_the_shipped_table() -> None:
     cancelled = {"state_kind": "terminal", "from_kind": "decision", "lifecycle": None}
     assert lifecycle_kind(cancelled) is None
     assert verify_table().state("merged").lifecycle == "merged"
+
+
+@requires_postgres
+def test_an_ended_transition_recorded_before_the_reason_was_kept_is_recorded_again_alike(
+    connect: Any,
+) -> None:
+    """A record step for a stay an @ended reply ended, which committed on a release from before
+    its reason was kept (its move names `ended`, its detail none) and is retried on this one,
+    appends the same Event again: never one of the same id with other facts, which the ledger
+    refuses and the workflow could not get past. One this release records (the reason on both)
+    carries it in its Event."""
+    books = Ledger(connect)
+    books.create_item(tenant=WS, item="ITEM-1", project="proj-a", title="First")
+    books.record(transition(1, "admitted"))
+    why = "no pull request for branch ITEM-1"
+    moved = {"from_state": "admitted", "from_kind": "queue", "cause": "owner-failed"}
+    earlier = transition(2, "decision", **moved, ended=why, detail={})
+    # What the earlier release appended for it: its Event's facts never named `ended`.
+    then = event_for({k: v for k, v in earlier.items() if k != "ended"})
+    with connect() as conn:
+        conn.execute(
+            "SELECT sortyard.record_item_transition(%s, %s)", (Jsonb(earlier), Jsonb(then))
+        )
+    books.record(earlier)  # the retry on this release
+    assert event_for(earlier) == then
+    with connect() as conn:
+        (count,) = conn.execute("SELECT count(*) FROM sortyard.event").fetchone()
+    assert count == 2
+    now = transition(3, "decision", **moved, ended=why, detail={"ended": why})
+    assert event_for(now)["facts"]["ended"] == why
