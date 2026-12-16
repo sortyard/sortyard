@@ -18,6 +18,7 @@ function worker() {
   const shown: { title: string; options: ShownOptions }[] = [];
   const opened: string[] = [];
   const scope: WorkerScope = {
+    location: { origin: "https://sortyard.example" },
     registration: {
       showNotification: async (title, options) => {
         shown.push({ title, options });
@@ -62,7 +63,9 @@ test("a push shows the payload's text with one action per entry and makes no req
     { action: "0", title: "Retry" },
     { action: "1", title: "Stop" },
   ]);
-  expect(options.body).toBe("acme");
+  // Only the payload's text is shown: the workspace stays in the payload.
+  expect(options).not.toHaveProperty("body");
+  expect(JSON.stringify(w.shown)).not.toContain("acme");
   expect(JSON.stringify(w.shown)).not.toContain("Ship it");
   expect(JSON.stringify(w.shown)).not.toContain("Retry?");
   expect(fetch).toHaveBeenCalledTimes(0);
@@ -98,5 +101,30 @@ test("a click naming no action opens nothing, and a non-http link is never offer
 test("a push with no readable payload still shows only the content-free text", async () => {
   const w = worker();
   await w.dispatch("push", { data: null });
-  expect(w.shown).toEqual([{ title: MESSAGE.text, options: { body: "", data: { links: [] }, actions: [] } }]);
+  expect(w.shown).toEqual([{ title: MESSAGE.text, options: { data: { links: [] }, actions: [] } }]);
+});
+
+test("an origin-relative console link is resolved against the worker's origin and keeps its answer", async () => {
+  const w = worker();
+  await w.dispatch(
+    "push",
+    push({
+      ...MESSAGE,
+      actions: [
+        { label: "Retry", link: "/notify/n-1?answer=retry" },
+        { label: "Stop", link: "/notify/n-1?answer=stop" },
+      ],
+    }),
+  );
+  expect(w.shown[0].options.actions).toEqual([
+    { action: "0", title: "Retry" },
+    { action: "1", title: "Stop" },
+  ]);
+  const click = (action: string) => ({ action, notification: { data: w.shown[0].options.data, close: () => {} } });
+  await w.dispatch("notificationclick", click("0"));
+  await w.dispatch("notificationclick", click("1"));
+  expect(w.opened).toEqual([
+    "https://sortyard.example/notify/n-1?answer=retry",
+    "https://sortyard.example/notify/n-1?answer=stop",
+  ]);
 });

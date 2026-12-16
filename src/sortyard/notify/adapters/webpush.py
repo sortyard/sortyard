@@ -29,6 +29,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -66,12 +67,29 @@ DEFAULT_PUSH_SERVICES = (
 DEFAULT_TTL = 86400
 #: A VAPID JWT's lifetime: RFC 8292 allows up to 24 hours; the spec keeps it within 12.
 JWT_LIFETIME = 12 * 60 * 60
-#: The one record's size (RFC 8188 `rs`); a payload of more than one record is refused.
+#: The one record's size (RFC 8188 `rs`). RFC 8291 section 4 requires `rs` to be greater than
+#: the encrypted record (plaintext, delimiter, padding and tag): a payload that does not fit
+#: strictly within one record is refused.
 RECORD_SIZE = 4096
+#: What an encrypted record adds to its plaintext: the padding delimiter and the GCM tag.
+RECORD_OVERHEAD = 1 + 16
+#: The largest plaintext `encrypt` takes: its record stays strictly shorter than `rs`.
+MAX_PLAINTEXT = RECORD_SIZE - RECORD_OVERHEAD - 1
 #: Link-local metadata addresses refused even where `is_global` would not catch them.
 METADATA_ADDRESSES = frozenset(
     {ipaddress.ip_address("169.254.169.254"), ipaddress.ip_address("fd00:ec2::254")}
 )
+#: The only IPv6 addresses connected to: global unicast (RFC 4291 2000::/3), which leaves out
+#: multicast, site-local, unique-local, link-local, loopback and the IPv4-embedding ranges
+#: (IPv4-compatible, NAT64) outside it. Python 3.11's `is_global` admits some of these.
+IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+#: Inside 2000::/3 but carrying an IPv4 address a relay would reach: 6to4 and Teredo.
+IPV6_REFUSED = (ipaddress.ip_network("2002::/16"), ipaddress.ip_network("2001::/32"))
+#: A host name: dot-separated LDH labels, ASCII only (an IDN arrives as its A-label).
+HOST_NAME = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*")
+#: An RFC 3986 path and query: unreserved, sub-delims, ':', '@', '/', '?' and percent-encodings
+#: only, so the request line http.client writes is the endpoint's, byte for byte.
+REQUEST_TARGET = re.compile(r"/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*")
 TIMEOUT = 10.0
 
 
@@ -154,7 +172,7 @@ def encrypt(
     """`plaintext` as one RFC 8291 aes128gcm record for the subscription whose public key is
     `ua_public` (65-byte uncompressed P-256 point) and auth secret `auth_secret`. The sender's
     key pair and the salt are fresh unless given (the RFC's test vectors give them)."""
-    if len(plaintext) + 1 + 16 > RECORD_SIZE:
+    if len(plaintext) > MAX_PLAINTEXT:
         raise ValueError("the payload does not fit one record")
     user = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public)
     sender = as_private or ec.generate_private_key(ec.SECP256R1())
@@ -182,7 +200,8 @@ def decrypt(body: bytes, ua_private: ec.EllipticCurvePrivateKey, auth_secret: by
     rs, idlen = struct.unpack("!IB", body[16:21])
     as_public = body[21 : 21 + idlen]
     record = body[21 + idlen :]
-    if idlen != 65 or rs < 18 or not record or len(record) > rs:
+    # RFC 8291 section 4: one record, and `rs` greater than that record.
+    if idlen != 65 or rs < 18 or len(record) < 17 or len(record) >= rs:
         raise ValueError("not one aes128gcm record keyed by a P-256 point")
     sender = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_public)
     ua_public = ua_private.public_key().public_bytes(
@@ -227,14 +246,30 @@ def _host_allowed(host: str, services: Sequence[str]) -> bool:
 
 
 def is_public(address: str) -> bool:
-    """Whether a resolved address may be connected to: global, not a metadata address."""
+    """Whether a resolved address may be connected to: a global unicast address, not a
+    metadata address. An allow-list: `is_global` alone admits multicast and (IPv6) site-local
+    and IPv4-compatible addresses on Python 3.11, so every address must also be unicast,
+    unreserved and, for IPv6, inside 2000::/3 and outside 6to4 and Teredo."""
     try:
-        ip = ipaddress.ip_address(address.split("%", 1)[0])
+        ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_global and ip not in METADATA_ADDRESSES
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip not in IPV6_GLOBAL_UNICAST or any(ip in net for net in IPV6_REFUSED):
+            return False
+    return (
+        ip.is_global
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_unspecified
+        and not (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+        and ip not in METADATA_ADDRESSES
+    )
 
 
 def topic(notification_id: str) -> str:
@@ -336,8 +371,11 @@ class WebPush:
         if port not in (None, 443):
             raise refuse("not port 443")
         host = (parts.hostname or "").rstrip(".")
-        if not host or not _host_allowed(host, self.services):
+        if not HOST_NAME.fullmatch(host) or not _host_allowed(host, self.services):
             raise refuse(f"host {host!r} is not in PUSH_SERVICES")
+        path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+        if not REQUEST_TARGET.fullmatch(path):
+            raise refuse("its path is not a valid HTTP request target")
         try:
             addresses = list(self.resolver(host, 443))
         except OSError as error:
@@ -347,17 +385,20 @@ class WebPush:
         private = [a for a in addresses if not is_public(a)]
         if private:
             raise refuse(f"host {host!r} resolves to a non-public address {private[0]}")
-        path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
         return host, addresses[0], path
 
     def send(self, address: Address, notification: Notification) -> DeliveryRef:
         ua_public, auth_secret = self._material(address)
+        try:
+            message = json.dumps(payload(notification), separators=(",", ":")).encode()
+        except ValueError as error:
+            raise DeliveryFailed(f"the message cannot be built: {error}", False) from None
+        if len(message) > MAX_PLAINTEXT:
+            raise DeliveryFailed(
+                f"the message ({len(message)} bytes) does not fit one record", retryable=False
+            )
         host, ip, path = self._destination(address.value)
-        body = encrypt(
-            json.dumps(payload(notification), separators=(",", ":")).encode(),
-            ua_public,
-            auth_secret,
-        )
+        body = encrypt(message, ua_public, auth_secret)
         jwt = vapid_jwt(self.key, f"https://{host}", self.subject, int(self.clock()) + JWT_LIFETIME)
         headers = {
             "Authorization": f"vapid t={jwt}, k={self.public_key}",
@@ -376,6 +417,10 @@ class WebPush:
             response = connection.getresponse()
             status = response.status
             location = response.getheader("Location") or ""
+        except (ValueError, http.client.InvalidURL) as error:
+            # A request http.client will not write (the target is checked before, so this is
+            # a backstop): the endpoint is malformed and a retry would fail the same way.
+            raise DeliveryFailed(f"push request is malformed: {error}", retryable=False) from None
         except (OSError, http.client.HTTPException) as error:
             raise DeliveryFailed(f"push service unreachable: {error}", retryable=True) from None
         finally:

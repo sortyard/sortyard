@@ -397,7 +397,30 @@ def test_case7_endpoints_outside_the_rules_are_refused(world: World, endpoint: s
 
 @pytest.mark.parametrize(
     "resolved",
-    [["127.0.0.1"], ["10.0.0.5"], ["169.254.169.254"], [PUBLIC, "10.0.0.5"], ["::ffff:127.0.0.1"]],
+    [
+        ["127.0.0.1"],
+        ["10.0.0.5"],
+        ["169.254.169.254"],
+        [PUBLIC, "10.0.0.5"],
+        ["::ffff:127.0.0.1"],
+        # Admitted by Python 3.11's is_global: multicast, IPv6 site-local, IPv4-compatible.
+        ["224.0.0.1"],
+        ["239.255.255.250"],
+        ["ff0e::1"],
+        ["ff05::2"],
+        ["fec0::1"],
+        ["::10.0.0.5"],
+        # IPv4 behind a relay or translator: 6to4, Teredo, NAT64; and the others outside 2000::/3.
+        ["2002:a00:5::1"],
+        ["2001:0:a00:5::1"],
+        ["64:ff9b::a00:5"],
+        ["fd00:ec2::254"],
+        ["fc00::1"],
+        ["fe80::1"],
+        ["::1"],
+        ["100.64.0.1"],
+        ["not-an-address"],
+    ],
 )
 def test_case7_an_allowed_host_resolving_to_a_private_address_is_refused(
     world: World, resolved: list[str]
@@ -405,6 +428,59 @@ def test_case7_an_allowed_host_resolving_to_a_private_address_is_refused(
     world.resolver.addresses[HOST] = resolved
     with pytest.raises(DeliveryFailed) as failed:
         world.adapter.send(world.address(), notification())
+    assert failed.value.retryable is False
+    assert world.connector.connections == []
+    assert world.fake.received == []
+
+
+def test_case7_a_public_ipv6_address_is_connected_to(world: World) -> None:
+    world.resolver.addresses[HOST] = ["2a00:1450:4001:80b::200a"]
+    world.adapter.send(world.address(), notification())
+    assert world.connector.connections == [("2a00:1450:4001:80b::200a", HOST, 443)]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"https://{HOST}/fcm/send/a b",
+        f"https://{HOST}/fcm/send/\u00e9",
+        f'https://{HOST}/fcm/send/x?a="b"',
+        f"https://{HOST}/fcm/send/x%zz",
+        f"https://{HOST}/fcm/send/x\x00",
+        f"https://{HOST}/fcm/send/<x>",
+        "https://\u00e9.notify.windows.com/w/x",
+        "https://a_b.notify.windows.com/w/x",
+    ],
+)
+def test_case7_a_malformed_request_target_is_refused_permanently(
+    world: World, endpoint: str
+) -> None:
+    with pytest.raises(DeliveryFailed) as failed:
+        world.adapter.send(world.address(endpoint), notification())
+    assert failed.value.retryable is False
+    assert world.connector.connections == []
+    assert world.fake.received == []
+
+
+def test_case1_the_one_record_is_strictly_shorter_than_rs(world: World) -> None:
+    # RFC 8291 section 4: rs greater than plaintext + delimiter + tag.
+    ua = ec.generate_private_key(ec.SECP256R1())
+    auth = b"\x01" * 16
+    largest = b"x" * webpush.MAX_PLAINTEXT
+    body = encrypt(largest, point(ua), auth)
+    rs = int.from_bytes(body[16:20], "big")
+    assert len(body) - 86 < rs
+    assert decrypt(body, ua, auth) == largest
+    with pytest.raises(ValueError):
+        encrypt(largest + b"x", point(ua), auth)
+
+
+def test_case1_a_message_over_one_record_fails_permanently_without_a_request(
+    world: World,
+) -> None:
+    many = tuple(AnswerOption(f"a{i}", "L" * 200, "one_tap") for i in range(40))
+    with pytest.raises(DeliveryFailed) as failed:
+        world.adapter.send(world.address(), dataclasses.replace(notification(), answers=many))
     assert failed.value.retryable is False
     assert world.connector.connections == []
     assert world.fake.received == []
