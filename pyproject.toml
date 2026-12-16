@@ -75,6 +75,11 @@ kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 oidc = "sortyard.auth.oidc:from_environ"
 token = "sortyard.auth.token:from_settings"
 
+# Notification channel adapters (sortyard.notify, SY-DEC-042 (1)): SORTYARD_NOTIFY_CHANNELS
+# names the enabled ones (sortyard.notify.loader).
+[project.entry-points."sortyard.notify_channels"]
+webpush = "sortyard.notify.adapters.webpush:WebPush"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
