@@ -66,13 +66,16 @@ from http.client import HTTPMessage
 from typing import IO, Any
 
 from sortyard.auth import signature
+from sortyard.auth.evidence import policy_reference
 from sortyard.auth.ports import (
     Assertion,
+    AtSource,
     AuthRefused,
     AuthRequest,
     Capabilities,
     NotInteractive,
     Principal,
+    Reauth,
     SecondFactor,
 )
 
@@ -320,7 +323,8 @@ class TokenConfig:
     # evidence. Both required: nothing is evidence unless named here.
     second_factor_claim: str
     second_factor_values: tuple[str, ...]
-    # When the sign-in happened (epoch seconds), reported as the factor's `at`.
+    # When the sign-in happened (epoch seconds), reported as the factor's `at`. Never `iat`:
+    # a token reissued later carries a new `iat` over its old authentication.
     second_factor_at_claim: str | None = "auth_time"
     # Where the issuer documents the mapped value as a second factor (an https URL naming a
     # host): required when the claim is `acr`, whose values mean what the issuer says they do,
@@ -341,6 +345,11 @@ class TokenConfig:
     # than every `jwks_min_refetch_seconds`.
     jwks_max_age_seconds: int = 3600
     jwks_min_refetch_seconds: int = 30
+    # The step-up rule (SY-DEC-042 (4).5): the `acr` the issuer emits only when a second factor
+    # is presented in that authentication, and the issuer policy (an https reference) it relies
+    # on. Unset: the adapter offers no step-up.
+    step_up_acr: str | None = None
+    step_up_policy: str | None = None
 
     def __post_init__(self) -> None:
         # Each list is a list of names, each matched whole: a bare string would be matched by
@@ -387,6 +396,37 @@ class TokenConfig:
             raise ConfigError("trusted_tenants: set tenant_claim too")
         self._check_firebase()
         self._check_documentation()
+        self._check_step_up()
+
+    def _check_step_up(self) -> None:
+        if self.second_factor_at_claim == "iat":
+            raise ConfigError(
+                "second_factor_at_claim: iat is when the token was issued, not when the factor "
+                "was presented (a reissued token carries a new iat over its old sign-in)"
+            )
+        if self.step_up_acr is None and self.step_up_policy is None:
+            return
+        if not isinstance(self.step_up_acr, str) or not self.step_up_acr.strip():
+            raise ConfigError(
+                "step_up_acr: the value the issuer emits only when a second factor is "
+                "presented in that authentication"
+            )
+        if not policy_reference(self.step_up_policy):
+            raise ConfigError(
+                "step_up_policy: a step-up rule names the issuer policy it relies on (an https "
+                "reference)"
+            )
+        if self.second_factor_at_claim != "auth_time":
+            raise ConfigError("step_up_acr: a step-up rule reads the factor's time from auth_time")
+        if self.amr_provider is not None:
+            raise ConfigError(
+                f"step_up_acr: not offered for {self.amr_provider}: its table row offers no "
+                "step-up rule yet (SY-DEC-042 (4).5)"
+            )
+
+    @property
+    def step_up(self) -> bool:
+        return self.step_up_acr is not None
 
     def _check_timing(self) -> None:
         # Each a finite number of seconds within its bound: an infinite or NaN leeway would let
@@ -1255,7 +1295,12 @@ class TokenVerifyingProvider:
         self._clock = clock
         self._keys = KeySet(config, fetch, monotonic, clock)
 
-    def begin(self, redirect_uri: str, state: str) -> AuthRequest:
+    @property
+    def step_up(self) -> bool:
+        """Whether the configuration carries a step-up rule (SY-DEC-042 (4).5)."""
+        return self.config.step_up
+
+    def begin(self, redirect_uri: str, state: str, reauth: Reauth | None = None) -> AuthRequest:
         raise NotInteractive("the token-verifying adapter has no browser flow")
 
     def complete(self, presented: str) -> Assertion:
@@ -1464,6 +1509,13 @@ class TokenVerifyingProvider:
         )
         if at is not None and at > now + leeway:
             raise AuthRefused("not_yet_valid", f"{config.second_factor_at_claim} is in the future")
+        # How the factor's time is known: `factor` only under the step-up rule (its acr
+        # exactly, auth_time present); else the authentication time alone.
+        source: AtSource | None = None
+        if at is not None:
+            source = "auth_time"
+            if config.step_up_acr is not None and claims.get(ACR_CLAIM) == config.step_up_acr:
+                source = "factor"
 
         display, email = claims.get("name"), claims.get("email")
         verified = claims.get("email_verified")
@@ -1480,6 +1532,7 @@ class TokenVerifyingProvider:
                 method=method,
                 at=_at(at) if at is not None else None,
                 source="claim",
+                at_source=source,
             ),
             issued_at=_at(issued if issued is not None else now),
             expires_at=_at(expires),
@@ -1530,6 +1583,8 @@ def config_from_settings(environ: Mapping[str, str] = os.environ) -> TokenConfig
         tenant_claim=get("TENANT_CLAIM"),
         trusted_tenants=tenants,
         trusted_audiences=_list(get("TRUSTED_AUDIENCES")),
+        step_up_acr=get("STEP_UP_ACR"),
+        step_up_policy=get("STEP_UP_POLICY"),
     )
 
 

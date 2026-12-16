@@ -60,7 +60,7 @@ import psycopg
 from sortyard.api import store
 from sortyard.api.store import ApiError, Conn
 from sortyard.auth import session as auth_session
-from sortyard.auth.ports import Assertion, AuthRefused
+from sortyard.auth.ports import AT_SOURCES, Assertion, AuthRefused
 
 OWNER, ADMIN, MEMBER, VIEWER = "owner", "admin", "member", "viewer"
 ROLES = (OWNER, ADMIN, MEMBER, VIEWER)
@@ -1140,10 +1140,16 @@ def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdenti
 
 @dataclass(frozen=True)
 class Session:
+    """A session. `second_factor_at` and `second_factor_at_source` are when its second factor
+    was presented and how that was known (`sortyard.auth.stepup`; null for a session from
+    before migration 0047 or under the I114 waiver: never fresh)."""
+
     id: str
     member: Member
     expires_at: dt.datetime
     token: str = field(default="", repr=False)
+    second_factor_at: dt.datetime | None = None
+    second_factor_at_source: str | None = None
 
 
 @_atomic
@@ -1170,22 +1176,70 @@ def start_session(
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"{SESSION_ID_PREFIX}{uuid.uuid4().hex}"
     factor = assertion.second_factor
+    asserted = factor.asserted is True
+    # A waived session records no source: it never passes a step-up check.
+    at = factor.at if asserted else None
+    source = factor.at_source if asserted and factor.at_source in AT_SOURCES else None
     conn.execute(
         "INSERT INTO sortyard.principal_session"
         " (id, workspace_id, principal_id, token_sha256, expires_at,"
-        " second_factor_asserted, second_factor_waiver)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        " second_factor_asserted, second_factor_waiver, second_factor_at,"
+        " second_factor_at_source)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [
             session_id,
             workspace_id,
             principal_id,
             _sha256(token),
             expires,
-            factor.asserted is True,
-            None if factor.asserted is True else factor.waived,
+            asserted,
+            None if asserted else factor.waived,
+            at,
+            source,
         ],
     )
-    return Session(session_id, found, expires, token)
+    return Session(session_id, found, expires, token, at, source)
+
+
+def record_step_up(
+    conn: Conn, session_id: str, principal_id: str, assertion: Assertion
+) -> Session | None:
+    """A step-up re-authentication lands on the live session it stepped up: its second
+    factor's time and source are replaced by the assertion's (its token unchanged), only when
+    the session is still live and the assertion names its principal. None, and nothing written,
+    otherwise. The caller has accepted the assertion as step-up evidence
+    (`sortyard.auth.session.accept_step_up`)."""
+    factor = assertion.second_factor
+    who = assertion.principal
+    row = conn.execute(
+        "UPDATE sortyard.principal_session s SET second_factor_at = %s,"
+        " second_factor_at_source = %s"
+        " FROM sortyard.principal p"
+        " WHERE s.id = %s AND s.principal_id = %s AND p.id = s.principal_id"
+        " AND p.issuer = %s AND p.subject = %s"
+        " AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
+        " RETURNING s.id",
+        [factor.at, factor.at_source, session_id, principal_id, who.issuer, who.subject],
+    ).fetchone()
+    if row is None:
+        return None
+    return session_by_id(conn, session_id)
+
+
+def session_by_id(conn: Conn, session_id: str) -> Session | None:
+    """A live session by its id (no token), with its member, or None."""
+    row = conn.execute(
+        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id,"
+        " s.second_factor_at, s.second_factor_at_source"
+        " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
+        " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
+        " WHERE s.id = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
+        " AND (s.second_factor_asserted OR s.second_factor_waiver IS NOT NULL)",
+        [session_id],
+    ).fetchone()
+    if row is None:
+        return None
+    return Session(row[5], Member(row[0], row[1], row[2], row[3]), row[4], "", row[6], row[7])
 
 
 @_atomic
@@ -1208,7 +1262,8 @@ def live_session(conn: Conn, token: str) -> Session | None:
     transaction's start (now()) nor by a clock read before waiting on a lock: a check begun
     before the deadline that waits past it finds the session expired."""
     row = conn.execute(
-        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id"
+        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id,"
+        " s.second_factor_at, s.second_factor_at_source"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"
@@ -1222,7 +1277,7 @@ def live_session(conn: Conn, token: str) -> Session | None:
     assert live is not None
     if not live[0]:
         return None
-    return Session(row[5], Member(row[0], row[1], row[2], row[3]), row[4])
+    return Session(row[5], Member(row[0], row[1], row[2], row[3]), row[4], "", row[6], row[7])
 
 
 def revoke_session(conn: Conn, token: str) -> bool:

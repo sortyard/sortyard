@@ -24,6 +24,17 @@ none):
   token set as the ``sortyard_session`` cookie: HttpOnly, Secure, SameSite=Strict. The browser
   goes to ``/console/``; on any refusal, to ``/console/?sign_in_error=<reason>``, where the
   reason is a short fixed word (never a token, never the issuer's own text).
+- Step-up (SY-DEC-042 (4).5; `sortyard.auth.stepup`): ``POST /v1/auth/start`` with form field
+  ``step_up=1``, from a browser holding a live session, begins a re-authentication through the
+  adapter (`Reauth`: a fresh second factor, no older than ``SORTYARD_NOTIFY_STEP_UP_MAX_AGE``
+  seconds), the begun row recording the session it steps up and when it was asked
+  (migration 0047). Its callback accepts the assertion only as step-up evidence
+  (`sortyard.auth.session.accept_step_up`) and only for that session's own principal, and
+  then records the new factor time and source on that same session: its token, and the
+  browser's cookie, are unchanged and no new session is started. Refusals, each leaving the
+  session as it was: ``no_session`` (no live session to step up), ``step_up_unavailable``
+  (the adapter has no step-up rule), ``step_up_refused`` (the factor is not fresh, or not known
+  from the factor itself), ``other_principal`` (the sign-in names someone else).
 - ``POST /v1/auth/sign-out``: ends the session (cookie or ``sys_`` bearer) and clears the
   cookie.
 
@@ -62,8 +73,9 @@ import psycopg
 
 from sortyard import principals
 from sortyard.api.store import ApiError, Conn
-from sortyard.auth import discovery
+from sortyard.auth import discovery, stepup
 from sortyard.auth.ports import (
+    Assertion,
     AuthConfigError,
     AuthError,
     AuthNotConfigured,
@@ -71,8 +83,9 @@ from sortyard.auth.ports import (
     AuthRefused,
     AuthRequest,
     Callback,
+    Reauth,
 )
-from sortyard.auth.session import sign_in, waiver_of
+from sortyard.auth.session import accept_step_up, sign_in, waiver_of
 
 log = logging.getLogger("sortyard.api.signin")
 
@@ -141,6 +154,8 @@ class SignIn:
     config: SignInConfig
     provider: AuthProvider
     clock: Callable[[], dt.datetime] = field(default=lambda: dt.datetime.now(dt.UTC))
+    #: How fresh a step-up's second factor must be (`sortyard.auth.stepup`).
+    step_up_max_age: dt.timedelta = stepup.DEFAULT_MAX_AGE
 
 
 def open_sign_in(env: Mapping[str, str]) -> SignIn | None:
@@ -161,7 +176,11 @@ def open_sign_in(env: Mapping[str, str]) -> SignIn | None:
             f"auth provider {type(provider).__name__} has no browser flow; browser sign-in "
             "needs one (unset SORTYARD_AUTH_PUBLIC_URL to run without browser sign-in)"
         )
-    return SignIn(config, provider)
+    try:
+        max_age = stepup.max_age_from_env(env)
+    except ValueError as error:
+        raise AuthConfigError(str(error)) from None
+    return SignIn(config, provider, step_up_max_age=max_age)
 
 
 # --- the answers --------------------------------------------------------------------------
@@ -256,10 +275,36 @@ def start(
     claim = form.get("claim", "").strip() or None
     if claim is not None and not claim.startswith(principals.CLAIM_PREFIX):
         return _to_console("claim_invalid")
+    reauth: Reauth | None = None
+    stepped: str | None = None  # the id of the session a step-up updates
+    if form.get("step_up", "").strip() == "1":
+        if claim is not None:
+            return _to_console("claim_invalid")
+        token = session_token(headers)
+        if token is None:
+            return _to_console("no_session")
+        try:
+            with connect() as conn:
+                live = principals.live_session(conn, token)
+        except psycopg.Error as error:
+            log.warning("session could not be read: %s", type(error).__name__)
+            return _to_console("unavailable")
+        if live is None or live.member.workspace_id != signin.config.workspace_id:
+            return _to_console("no_session")
+        if not stepup.available(signin.provider):
+            return _to_console("step_up_unavailable")
+        stepped = live.id
+        reauth = Reauth(signin.step_up_max_age, signin.clock())
     state = secrets.token_urlsafe(32)
     browser = secrets.token_urlsafe(32)
     try:
-        request = signin.provider.begin(signin.config.redirect_uri, state)
+        if reauth is None:
+            request = signin.provider.begin(signin.config.redirect_uri, state)
+        else:
+            request = signin.provider.begin(signin.config.redirect_uri, state, reauth)
+    except AuthRefused as refused:
+        log.warning("sign-in could not begin: %s", refused)
+        return _to_console(refused.code)
     except AuthError as error:
         log.warning("sign-in could not begin: %s", error)
         return _to_console("issuer_unavailable")
@@ -270,7 +315,8 @@ def start(
             conn.execute(
                 "INSERT INTO sortyard.browser_sign_in (state_sha256, browser_sha256,"
                 " workspace_id, redirect_uri, nonce, code_verifier, claim_sha256, created_at,"
-                " expires_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " expires_at, step_up_session_id, step_up_requested_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 [
                     _sha256(state),
                     _sha256(browser),
@@ -281,6 +327,8 @@ def start(
                     _sha256(claim) if claim else None,
                     created,
                     created + REQUEST_TTL,
+                    stepped,
+                    reauth.requested_at if reauth is not None else None,
                 ],
             )
     except psycopg.Error as error:
@@ -328,7 +376,8 @@ def callback(
             row = conn.execute(
                 "DELETE FROM sortyard.browser_sign_in WHERE state_sha256 = %s RETURNING"
                 " browser_sha256, workspace_id, redirect_uri, nonce, code_verifier,"
-                " claim_sha256, created_at, expires_at > clock_timestamp()",
+                " claim_sha256, created_at, expires_at > clock_timestamp(),"
+                " step_up_session_id, step_up_requested_at",
                 [_sha256(state)],
             ).fetchone()
     except psycopg.Error as error:
@@ -336,7 +385,8 @@ def callback(
         return _to_console("unavailable")
     if row is None:
         return _to_console("unknown_sign_in")
-    kept, workspace_id, redirect_uri, nonce, verifier, claim_sha, created, live = row
+    kept, workspace_id, redirect_uri, nonce, verifier, claim_sha, created, live = row[:8]
+    stepped, requested_at = row[8], row[9]
     if not browser or not hmac.compare_digest(_sha256(browser), kept):
         return _to_console("other_browser")
     if not live:
@@ -366,6 +416,8 @@ def callback(
     except AuthError as error:
         log.warning("sign-in failed: %s", error)
         return _to_console("issuer_unavailable", unbind)
+    if stepped is not None:
+        return _step_up(signin, connect, assertion, stepped, requested_at, unbind)
     waiver = waiver_of(signin.provider)
     instead: str | None = None  # said in place of not_a_member (an unclaimed declaration)
     try:
@@ -398,6 +450,41 @@ def callback(
         SESSION_COOKIE, session.token, path="/", max_age=seconds, same_site="Strict", secure=secure
     )
     return _to_console(None, unbind, held)
+
+
+def _step_up(
+    signin: SignIn,
+    connect: Callable[[], Conn],
+    assertion: Assertion,
+    session_id: str,
+    requested_at: dt.datetime,
+    unbind: str,
+) -> Reply:
+    """Finish a step-up: the assertion must evidence a fresh factor and name the stepped-up
+    session's own principal; then that session records it. Any refusal leaves it as it was."""
+    try:
+        accept_step_up(assertion, Reauth(signin.step_up_max_age, requested_at))
+    except AuthRefused as refused:
+        log.info("step-up refused: %s", refused)
+        return _to_console(refused.code, unbind)
+    who = assertion.principal
+    try:
+        with connect() as conn:
+            session = principals.session_by_id(conn, session_id)
+            if session is None:
+                return _to_console("no_session", unbind)
+            row = conn.execute(
+                "SELECT id FROM sortyard.principal WHERE issuer = %s AND subject = %s",
+                [who.issuer, who.subject],
+            ).fetchone()
+            if row is None or row[0] != session.member.principal_id:
+                return _to_console("other_principal", unbind)
+            if principals.record_step_up(conn, session_id, row[0], assertion) is None:
+                return _to_console("no_session", unbind)
+    except psycopg.Error as error:
+        log.warning("step-up could not be recorded: %s", type(error).__name__)
+        return _to_console("unavailable", unbind)
+    return _to_console(None, unbind)
 
 
 def sign_out(

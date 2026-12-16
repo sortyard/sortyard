@@ -45,6 +45,16 @@ untrustworthy: the WorkOS refusal and Entra's Temporary Access Pass shape still 
 a malformed `amr`. Every other check (signature, issuer, audience, nonce, membership) is
 unchanged.
 
+A rule may also carry a step-up rule (`step_up`, SY-DEC-042 (4).5): an `acr` value the
+deployer has configured the issuer to emit only when a second factor is presented in that very
+authentication, with the issuer policy it relies on named (`policy`, an https reference).
+Without its policy it is refused at configuration, and so it is for the named providers
+`entra`, `google` and `workos` (their rows offer no step-up rule in this slice). The answered
+`SecondFactor.at_source` is `factor` only when a step-up rule is configured, the token's `acr`
+is exactly its value, `auth_time` is present and the rule's factor evidence is asserted;
+`auth_time` when only the authentication time was read; `issued_at` when `auth_time` was absent
+and the time fell back to `iat`. Only `factor` is step-up evidence.
+
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
 choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
 names another provider, whether its host shows it (`sortyard.auth.oidc.issuer_profile`) or
@@ -58,11 +68,12 @@ import datetime as dt
 import json
 import math
 import re
+import urllib.parse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from sortyard.auth.ports import AuthConfigError, AuthRefused, SecondFactor
+from sortyard.auth.ports import AtSource, AuthConfigError, AuthRefused, SecondFactor
 
 KINDS = ("amr_mfa", "amr_factor_kinds", "acr", "claim")
 PROVIDERS = ("entra", "google", "workos", "okta", "keycloak", "generic")
@@ -123,6 +134,9 @@ IDENTITY_CLAIMS = frozenset(
 _WORKOS_ID = re.compile(r"(?:user|session|org)_[0-9A-HJKMNP-TV-Z]{26}")
 _WORKOS_ID_CLAIMS = ("sub", "sid", "org_id")
 
+# Providers whose table row offers no step-up rule in this slice.
+NO_STEP_UP = frozenset({"entra", "google", "workos"})
+
 MISSING = "second_factor_missing"
 INSUFFICIENT = "second_factor_insufficient"
 
@@ -135,8 +149,13 @@ class EvidenceRule:
     values: tuple[str, ...] = ()
     claim: str | None = None
     without_second_factor: str | None = None
+    # The step-up rule: the `acr` the issuer emits only when a second factor is presented in
+    # that authentication, and the issuer policy (an https reference) it relies on.
+    step_up_acr: str | None = None
+    step_up_policy: str | None = None
 
     def __post_init__(self) -> None:
+        self._check_step_up()
         if self.without_second_factor is not None and not self.without_second_factor.strip():
             raise AuthConfigError(
                 "evidence rule accept_without_second_factor must state the reason the "
@@ -172,6 +191,31 @@ class EvidenceRule:
             # Entra: `acrs` and `acr` are never evidence by themselves, only beside `amr`.
             raise AuthConfigError("for entra, acr is not evidence on its own; use amr_mfa")
 
+    def _check_step_up(self) -> None:
+        if self.step_up_acr is None and self.step_up_policy is None:
+            return
+        if not isinstance(self.step_up_acr, str) or not self.step_up_acr.strip():
+            raise AuthConfigError(
+                "evidence rule step_up needs its acr: the value the issuer emits only when a "
+                "second factor is presented in that authentication"
+            )
+        if not policy_reference(self.step_up_policy):
+            raise AuthConfigError(
+                "evidence rule step_up must name the issuer policy it relies on (policy, an "
+                "https reference): without it nothing says the acr is emitted only when a "
+                "second factor is presented"
+            )
+        if self.provider in NO_STEP_UP:
+            raise AuthConfigError(
+                f"evidence rule step_up is not offered for provider {self.provider!r}: its "
+                "table row offers no step-up rule yet (SY-DEC-042 (4).5)"
+            )
+
+    @property
+    def step_up(self) -> bool:
+        """Whether a step-up rule is configured."""
+        return self.step_up_acr is not None
+
     @classmethod
     def parse(cls, text: str | Mapping[str, Any] | None) -> EvidenceRule:
         """A rule from its configuration (JSON text or a mapping); none configured refuses."""
@@ -193,6 +237,7 @@ class EvidenceRule:
             "values",
             "claim",
             "accept_without_second_factor",
+            "step_up",
         }
         if unknown:
             raise AuthConfigError(f"evidence rule has unknown keys: {', '.join(sorted(unknown))}")
@@ -204,7 +249,18 @@ class EvidenceRule:
             raise AuthConfigError(
                 "evidence rule accept_without_second_factor must be a string: the reason"
             )
+        step_up = raw.get("step_up")
+        if step_up is not None and (
+            not isinstance(step_up, dict)
+            or set(step_up) - {"acr", "policy"}
+            or not all(isinstance(v, str) for v in step_up.values())
+        ):
+            raise AuthConfigError(
+                "evidence rule step_up must be an object with acr and policy (strings)"
+            )
         return cls(
+            step_up_acr=step_up.get("acr", "") if step_up is not None else None,
+            step_up_policy=step_up.get("policy") if step_up is not None else None,
             without_second_factor=waiver,
             kind=str(raw.get("rule") or ""),
             provider=str(raw.get("provider") or "generic"),
@@ -260,13 +316,30 @@ class EvidenceRule:
         self._workos_refusal(claims)
         self._pass_refusal(_amr(claims))
         try:
-            return self._evaluate(claims)
+            factor = self._evaluate(claims)
         except AuthRefused as refused:
             if self.without_second_factor is None or refused.code not in (MISSING, INSUFFICIENT):
                 raise
             return SecondFactor(
-                False, None, _auth_time(claims), "claim", waived=self.without_second_factor
+                False,
+                None,
+                _auth_time(claims),
+                "claim",
+                waived=self.without_second_factor,
             )
+        return replace(factor, at_source=self.at_source(claims, factor))
+
+    def at_source(self, claims: Mapping[str, Any], factor: SecondFactor) -> AtSource | None:
+        """How the factor's time was known: `factor` only under the step-up rule's conditions
+        (its acr exactly, `auth_time` present, the factor evidence asserted)."""
+        if (
+            self.step_up_acr is not None
+            and factor.asserted is True
+            and claims.get("acr") == self.step_up_acr
+            and _number(claims.get("auth_time")) is not None
+        ):
+            return "factor"
+        return at_source(claims)
 
     def _evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
         self._workos_refusal(claims)
@@ -338,6 +411,30 @@ def _amr(claims: Mapping[str, Any]) -> list[str] | None:
     if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
         raise AuthRefused(INSUFFICIENT, "amr is not a list of method strings")
     return list(amr)
+
+
+def policy_reference(value: Any) -> bool:
+    """Whether `value` is an https reference naming a host (an issuer policy, a document)."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    parts = urllib.parse.urlsplit(value.strip())
+    return parts.scheme == "https" and bool(parts.hostname)
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def at_source(claims: Mapping[str, Any]) -> AtSource | None:
+    """`auth_time` when the authentication time was read, `issued_at` when `_auth_time` falls
+    back to `iat`, None when neither is there."""
+    if _number(claims.get("auth_time")) is not None:
+        return "auth_time"
+    if "auth_time" not in claims and _number(claims.get("iat")) is not None:
+        return "issued_at"
+    return None
 
 
 def _auth_time(claims: Mapping[str, Any]) -> dt.datetime | None:
