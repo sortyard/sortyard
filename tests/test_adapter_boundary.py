@@ -41,57 +41,30 @@ DENIED: dict[str, tuple[tuple[str, ...], str]] = {
     "sendgrid": (("sendgrid",), "e-mail delivery is one notification channel"),
 }
 
-# A namespace SDK's submodule -> the distribution that publishes it, where that is not the guess
-# (the namespace's `*` pattern with the submodule's name): versioned modules (`pubsub_v1`) and
-# names the distribution spells differently (`secretmanager` in `google-cloud-secret-manager`).
+# A namespace SDK's versioned submodule (`pubsub_v1`, `bigquery_storage_v1beta2`,
+# `bigquery_storage_v1alpha`, `firestore_v1p1beta1`) is published by the distribution of the
+# unversioned name: the version suffix is never part of a distribution name. It is stripped by
+# this one rule, so no version a namespace may add is left to a guessed `...-v1alpha`.
+_VERSION_SUFFIX = re.compile(r"_v\d+(?:p\d+)?(?:(?:alpha|beta)\d*)?$")
+
+# A namespace SDK's submodule (version suffix stripped) -> the distribution that publishes it,
+# where that is not the guess (the namespace's `*` pattern with the submodule's name, compared
+# as packaging normalizes it, so `bigquery_storage` is already `google-cloud-bigquery-storage`):
+# names the distribution spells differently (`secretmanager` in `google-cloud-secret-manager`)
+# and admin or helper modules shipped inside another distribution (`spanner_admin_database`).
 # A submodule missing here falls back to the guess (`storage` -> `google-cloud-storage`).
 NAMESPACE_DISTRIBUTIONS: dict[str, dict[str, str]] = {
     "google.cloud": {
-        "bigquery_storage": "google-cloud-bigquery-storage",
-        "bigquery_storage_v1": "google-cloud-bigquery-storage",
-        "bigquery_storage_v1beta2": "google-cloud-bigquery-storage",
-        "bigquery_datatransfer": "google-cloud-bigquery-datatransfer",
-        "bigquery_datatransfer_v1": "google-cloud-bigquery-datatransfer",
-        "pubsub_v1": "google-cloud-pubsub",
-        "pubsublite": "google-cloud-pubsublite",
-        "firestore_v1": "google-cloud-firestore",
-        "firestore_admin_v1": "google-cloud-firestore",
-        "datastore_v1": "google-cloud-datastore",
-        "spanner_v1": "google-cloud-spanner",
-        "spanner_admin_database_v1": "google-cloud-spanner",
-        "spanner_admin_instance_v1": "google-cloud-spanner",
-        "bigtable_admin_v2": "google-cloud-bigtable",
+        "firestore_admin": "google-cloud-firestore",
+        "firestore_bundle": "google-cloud-firestore",
+        "spanner_admin_database": "google-cloud-spanner",
+        "spanner_admin_instance": "google-cloud-spanner",
+        "bigtable_admin": "google-cloud-bigtable",
         "secretmanager": "google-cloud-secret-manager",
-        "secretmanager_v1": "google-cloud-secret-manager",
-        "kms_v1": "google-cloud-kms",
-        "tasks_v2": "google-cloud-tasks",
-        "logging_v2": "google-cloud-logging",
-        "monitoring_v3": "google-cloud-monitoring",
-        "error_reporting": "google-cloud-error-reporting",
         "resourcemanager": "google-cloud-resource-manager",
-        "resourcemanager_v3": "google-cloud-resource-manager",
         "artifactregistry": "google-cloud-artifact-registry",
-        "artifactregistry_v1": "google-cloud-artifact-registry",
         "iam_credentials": "google-cloud-iam",
-        "iam_credentials_v1": "google-cloud-iam",
-        "iam_admin_v1": "google-cloud-iam",
-        "scheduler_v1": "google-cloud-scheduler",
-        "run_v2": "google-cloud-run",
-        "functions_v1": "google-cloud-functions",
-        "functions_v2": "google-cloud-functions",
-        "compute_v1": "google-cloud-compute",
-        "container_v1": "google-cloud-container",
-        "dataproc_v1": "google-cloud-dataproc",
-        "dlp_v2": "google-cloud-dlp",
-        "language_v1": "google-cloud-language",
-        "language_v2": "google-cloud-language",
-        "vision_v1": "google-cloud-vision",
-        "speech_v1": "google-cloud-speech",
-        "speech_v2": "google-cloud-speech",
-        "translate_v2": "google-cloud-translate",
-        "translate_v3": "google-cloud-translate",
-        "workflows_v1": "google-cloud-workflows",
-        "aiplatform_v1": "google-cloud-aiplatform",
+        "iam_admin": "google-cloud-iam",
     },
 }
 
@@ -120,12 +93,13 @@ def _needs(sdk: str, name: str) -> tuple[str, ...]:
     """The distributions an import of `name` (the SDK `sdk` or a submodule) needs declared.
     A namespace SDK (a pattern ending in `*`, such as `google.cloud`) is split across
     distributions: its submodule `google.cloud.storage` needs `google-cloud-storage` itself,
-    not any `google-cloud-*`. The distribution is the one `NAMESPACE_DISTRIBUTIONS` names
-    for the submodule (`google.cloud.bigquery_storage_v1` is `google-cloud-bigquery-storage`),
-    and otherwise the guess from the submodule's name."""
+    not any `google-cloud-*`. The submodule's version suffix is dropped first
+    (`google.cloud.bigquery_storage_v1alpha` is `bigquery_storage`); the distribution is then
+    the one `NAMESPACE_DISTRIBUTIONS` names for it, and otherwise the guess from its name
+    (`google-cloud-bigquery-storage`)."""
     dists, _ = DENIED[sdk]
     if name != sdk and any(d.endswith("*") for d in dists):
-        part = name[len(sdk) + 1 :].split(".")[0]
+        part = _VERSION_SUFFIX.sub("", name[len(sdk) + 1 :].split(".")[0])
         known = NAMESPACE_DISTRIBUTIONS.get(sdk, {}).get(part)
         if known is not None:
             return (known,)
@@ -286,6 +260,30 @@ def test_a_namespace_submodule_needs_the_distribution_that_publishes_it() -> Non
         assert violations(sources, real) == {}, source
         # CASE 2: a name no distribution publishes for it.
         assert violations(sources, guessed) == {"store/adapters/bq.py": {"google.cloud"}}, source
+    # Every versioned BigQuery Storage module is that same distribution, and the guessed
+    # suffix-specific name is refused for each of them.
+    for version in ("v1alpha", "v1beta", "v1beta2", "v1"):
+        module = f"bigquery_storage_{version}"
+        sources = {"store/adapters/bq.py": f"from google.cloud import {module}"}
+        assert violations(sources, real) == {}, module
+        suffixed = {
+            "dependencies": [],
+            "optional-dependencies": {"bq": [f"google-cloud-bigquery-storage-{version}"]},
+        }
+        assert violations(sources, suffixed) == {"store/adapters/bq.py": {"google.cloud"}}, module
+    # The rule is not one table entry per version: any versioned submodule drops its suffix.
+    for module, dist in (
+        ("pubsub_v1", "google-cloud-pubsub"),
+        ("firestore_v1p1beta1", "google-cloud-firestore"),
+        ("spanner_admin_database_v1", "google-cloud-spanner"),
+        ("secretmanager_v1beta2", "google-cloud-secret-manager"),
+        ("kms_v1", "google-cloud-kms"),
+    ):
+        sources = {"store/adapters/m.py": f"import google.cloud.{module}"}
+        extra = {"dependencies": [], "optional-dependencies": {"gcp": [dist]}}
+        assert violations(sources, extra) == {}, module
+        wrong = {"dependencies": [], "optional-dependencies": {"gcp": [f"google-cloud-{module}"]}}
+        assert violations(sources, wrong) == {"store/adapters/m.py": {"google.cloud"}}, module
     # Another mapped submodule, spelled as packaging normalizes it.
     secrets = {"store/adapters/sm.py": "from google.cloud import secretmanager_v1"}
     sm = {"dependencies": [], "optional-dependencies": {"gcp": ["Google_Cloud.Secret-Manager"]}}
