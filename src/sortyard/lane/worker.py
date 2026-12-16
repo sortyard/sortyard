@@ -2813,8 +2813,11 @@ class Launcher:
             return reply
         tenant, item, head = str(stay["tenant"]), str(stay["item"]), detail.get("head")
 
-        def refused(outcome: str, reason: str) -> Payload:
-            return {"outcome": outcome, "detail": {"head": head, "reason": reason[:1000]}}
+        def refused(outcome: str, reason: str, whole: bool = False) -> Payload:
+            # The checks' reasons are kept whole, every one, so the person sees the full scope
+            # of the hold (each workflow path the spec widens to); only free text is cut.
+            said = reason if whole else reason[:1000]
+            return {"outcome": outcome, "detail": {"head": head, "reason": said}}
 
         if self._closed(tenant, item, int(stay["dispatch"])):
             return None  # a later stay (a person's change-spec, a withdraw) moved on: nothing
@@ -2849,7 +2852,11 @@ class Launcher:
         if reasons := admissions.spec_of_record_reasons(spec):
             infeasible = any(reason.startswith("infeasible-ref") for reason in reasons)
             said = "the spec the stage wrote fails admission's checks: " + "; ".join(reasons)
-            return refused(INFEASIBLE if infeasible else NEEDS_SPEC, said)
+            return refused(INFEASIBLE if infeasible else NEEDS_SPEC, said, whole=True)
+        # A written spec naming a `.github` path the ask does not name exactly goes to a person
+        # before any build; a person's spec is never compared (they wrote it).
+        if reasons := admissions.widening_reasons(spec, str(asked or "")):
+            return refused(NEEDS_SPEC, "; ".join(reasons), whole=True)
         if self._write_spec is None:
             return refused(NEEDS_SPEC, "no spec writer here: a person writes the spec of record")
         version = self._write_spec(tenant, item, spec)

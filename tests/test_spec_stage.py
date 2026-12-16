@@ -283,3 +283,173 @@ def test_asks_are_taken_only_where_the_grant_leads_to_the_spec_writer() -> None:
         }
     )
     assert not admission.takes_asks(around)  # type: ignore[arg-type]
+
+
+# The spec stage compares the spec it wrote with the ask (SY-DEC-045, spec.ask): a written spec
+# that reaches into workflow files the ask did not name goes to a person before any build.
+CI = ".github/workflows/ci.yml"
+WIDE = {**WRITTEN, "outcome": f"the widget counts to ten, and {CI} runs its test"}
+
+
+@requires_postgres
+def test_a_written_spec_naming_a_workflow_the_ask_does_not_goes_to_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 and CASE 6: the stage ends needs-spec with the widens-ask reason, no build Job is
+    made and the ask is still the latest input; a person's change-spec naming the same workflow
+    file is held to admission's three checks only, and is accepted."""
+
+    async def scenario() -> None:
+        ask = {"runner": "ask", "outcome": "The widget shows the count"}
+        actions = {"spec": said({"spec": WIDE})}
+        async with world(tmp_path, adopted=SPEC_TABLE, actions=actions) as w:
+            assert w.admit("WIDE-1", spec=ask).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("WIDE-1") == "escalated", "asked")
+                for _ in range(3):
+                    await service.run_pass()
+                    await w.turn()
+                assert [brief["mode"] for brief in w.ran] == ["spec"]
+                assert "building" not in w.path("WIDE-1")
+                assert latest_spec(w, "WIDE-1") == ask  # the ask is still the latest input
+                outcomes = [e["facts"].get("outcome") for e in w.timeline("WIDE-1")]
+                assert "needs-spec" in outcomes
+                question = w.api.ws("GET", "/items/WIDE-1", "viewer").body["question"]
+                assert question["cause"] == "needs-spec" and "change-spec" in question["answers"]
+                # CASE 6: a person's spec is not compared with the ask.
+                persons = {**WIDE, "runner": "platform"}
+                answer = {"answer": "change-spec", "reason": "the CI step is wanted"}
+                reply = w.api.ws(
+                    "POST", "/items/WIDE-1/requests", "operator", {**answer, "spec": persons}
+                )
+                assert reply.status in (200, 201, 202), reply.body
+                assert admission.spec_of_record_reasons(persons) == []
+                await drive(w, service, lambda: w.states().get("WIDE-1") == "merged", "merged")
+            finally:
+                await service.kill()
+            assert latest_spec(w, "WIDE-1")["outcome"] == WIDE["outcome"]
+            assert "build" in [brief["mode"] for brief in w.ran]
+            w.verify()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_written_spec_naming_the_workflow_the_ask_names_is_built(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: the ask names the workflow file exactly, so the written spec is the spec of record
+    (runner platform, the ask beside it), and the build runs on it."""
+
+    async def scenario() -> None:
+        asked = f"Add a lint step to {CI}"
+        ask = {"runner": "ask", "outcome": asked}
+        actions = {"spec": said({"spec": WIDE})}
+        async with world(tmp_path, adopted=SPEC_TABLE, actions=actions) as w:
+            assert w.admit("WIDE-2", spec=ask).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("WIDE-2") == "merged", "merged")
+            finally:
+                await service.kill()
+            assert [brief["mode"] for brief in w.ran][:2] == ["spec", "build"]
+            build_brief = w.ran[1]
+            # The build is briefed on the written spec of record: its outcome, runner platform
+            # and the ask beside it.
+            assert build_brief["spec"]["outcome"] == WIDE["outcome"]
+            assert build_brief["spec"]["runner"] == admission.PLATFORM_RUNNER
+            assert build_brief["spec"]["ask"] == asked
+            w.verify()
+
+    asyncio.run(scenario())
+
+
+def _written(ask: str, spec: dict[str, Any]) -> tuple[Any, list[dict[str, Any]]]:
+    launched = _Launched({"runner": "ask", "outcome": ask})
+    reply = {"outcome": "specified", "detail": {"head": "a" * 40, "spec": spec}}
+    return launched.launcher()._spec_of_record(_stay(), "job", reply), launched.written
+
+
+def test_the_stage_ends_needs_spec_naming_the_workflow_path_the_ask_does_not() -> None:
+    """CASE 1, as the launcher ends the stay: needs-spec with the widens-ask reason, and no spec
+    of record written."""
+    got, written = _written("The widget shows the count", WIDE)
+    assert got is not None and written == []
+    assert got["outcome"] == "needs-spec"
+    assert got["detail"]["reason"] == f"widens-ask: the spec names {CI}, which the ask does not"
+
+
+def test_an_ask_naming_the_path_exactly_authorizes_it_and_prose_does_not() -> None:
+    """CASE 2 and CASE 3 through the launcher: the exact path in the ask authorizes it, and the
+    spec of record is written; prose about workflow files authorizes nothing."""
+    got, written = _written(f"Add a lint step to {CI}", WIDE)
+    assert got is not None and got["outcome"] == "specified", got
+    assert len(written) == 1
+    got, written = _written("Fix the workflow files so CI caches pip", WIDE)
+    assert got is not None and got["outcome"] == "needs-spec" and written == []
+    assert got["detail"]["reason"] == f"widens-ask: the spec names {CI}, which the ask does not"
+
+
+def test_an_ask_and_written_spec_with_no_workflow_path_are_specified_as_today() -> None:
+    got, written = _written("The widget shows the count", WRITTEN)
+    assert got is not None and got["outcome"] == "specified", got
+    assert len(written) == 1
+
+
+def test_each_widening_path_is_one_reason_however_many_texts_name_it() -> None:
+    """CASE 4: one reason per path, each named once."""
+    action, release = ".github/actions/setup/action.yml", ".github/workflows/release.yml"
+    spec = {
+        **WRITTEN,
+        "cases": [
+            f"CASE 1. The widget counts; `{release}` ships it.",
+            f"CASE 2. `{release}` again, and `{action}`.",
+            "OUT OF SCOPE: `reset` is not changed.",
+        ],
+        "acceptance": [{"test": "tests/test_widget.py", "name": f"the step in {action}"}],
+    }
+    got, written = _written("The widget shows the count", spec)
+    assert got is not None and got["outcome"] == "needs-spec" and written == []
+    reason = got["detail"]["reason"]
+    for path in (action, release):
+        assert reason.count(f"widens-ask: the spec names {path}, which the ask does not") == 1
+    assert sorted(admission.widening_reasons(spec, "The widget shows the count")) == sorted(
+        f"widens-ask: the spec names {path}, which the ask does not" for path in (action, release)
+    )
+
+
+def test_every_widening_reason_is_kept_whole_however_many_paths() -> None:
+    """One complete reason per path in the stay's outcome, past any length cap on free text:
+    the person sees the full scope of the hold."""
+    paths = [f".github/workflows/step-{n:02}-of-the-widget-count.yml" for n in range(20)]
+    spec = {**WRITTEN, "outcome": "the widget counts, and " + " ".join(paths) + " run it"}
+    got, written = _written("The widget shows the count", spec)
+    assert got is not None and got["outcome"] == "needs-spec" and written == []
+    assert got["detail"]["reason"].split("; ") == [
+        f"widens-ask: the spec names {path}, which the ask does not" for path in paths
+    ]
+
+
+def test_the_review_examples_reach_a_person() -> None:
+    """CASE 7 through the launcher: emphasis, a lookalike directory, a nested path and another
+    case in the ask authorize nothing."""
+    for ask in (
+        f"Update /__{CI}__",
+        "Edit `.github/workflows_`",
+        f"Edit tests/fixtures/{CI}",
+        ".GitHub/Workflows/ci.yml",
+    ):
+        got, written = _written(ask, {**WRITTEN, "outcome": f"Update {CI}"})
+        assert got is not None and got["outcome"] == "needs-spec" and written == [], ask
+        assert got["detail"]["reason"] == f"widens-ask: the spec names {CI}, which the ask does not"
+
+
+def test_a_lookalike_workflow_directory_in_the_written_spec_is_specified() -> None:
+    """CASE 7: `.github/workflows_` is compared by whole components, so it is not a workflow
+    path, and the spec naming it is written as the spec of record for an unrelated ask."""
+    got, written = _written(
+        "The widget shows the count", {**WRITTEN, "outcome": "Edit `.github/workflows_`"}
+    )
+    assert got is not None and got["outcome"] == "specified", got
+    assert len(written) == 1 and written[0]["outcome"] == "Edit `.github/workflows_`"

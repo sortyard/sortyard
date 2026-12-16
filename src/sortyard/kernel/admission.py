@@ -534,6 +534,50 @@ def spec_of_record_reasons(spec: Mapping[str, Any], known: Known | None = None) 
     ]
 
 
+#: The directories under `.github` whose paths a written spec may not name unless the ask does:
+#: a token is such a path only when its first component (split on `/`) is exactly `.github` and
+#: its second exactly one of these (whole components, case kept). Nothing is searched for inside
+#: a token, so a lookalike (`.github/workflows_`) is not one.
+_GUARDED_DIRECTORIES = frozenset({"workflows", "actions"})
+#: Texts are split into tokens on whitespace and backticks only (no Markdown is read).
+_TOKEN_SPLIT = re.compile(r"[\s`]+")
+#: The texts of a written spec that widening_reasons reads (`ask` itself is not one).
+_WRITTEN_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
+
+
+def _tokens(text: str) -> list[str]:
+    return [token for token in _TOKEN_SPLIT.split(text) if token]
+
+
+def _guarded(components: tuple[str, ...]) -> bool:
+    return (
+        len(components) >= 2
+        and components[0] == ".github"
+        and components[1] in _GUARDED_DIRECTORIES
+    )
+
+
+def widening_reasons(spec: Mapping[str, Any], ask: str) -> list[str]:
+    """One reason for each distinct workflow or action path token (`.github/workflows...` or
+    `.github/actions...`, by whole components) in the texts of the spec the stage
+    wrote (as written, once each) that the ask does not authorize. The ask authorizes a token
+    only by containing a token whose path components (split on `/`) are exactly its components;
+    prose (`the workflow files`), a directory, another case or a token with anything around the
+    path authorizes nothing."""
+    allowed = {tuple(token.split("/")) for token in _tokens(ask)}
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for text in (s for key in _WRITTEN_KEYS for s in _strings(spec.get(key))):
+        for path in _tokens(text):
+            components = tuple(path.split("/"))
+            if path in seen or not _guarded(components):
+                continue
+            seen.add(path)
+            if components not in allowed:
+                reasons.append(f"widens-ask: the spec names {path}, which the ask does not")
+    return reasons
+
+
 def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     """Every reason a `runner: "platform"` spec is not bounded: it names no case (no `cases`
     entry beginning `CASE`: an open-ended spec, a guard with no finite list of cases), or it
