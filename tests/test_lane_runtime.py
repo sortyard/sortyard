@@ -1259,9 +1259,10 @@ def test_an_active_admission_whose_push_record_names_no_branch_stops_for_a_perso
 ) -> None:
     """An item in checking whose latest push record names no branch (as one written by a
     worker from before records named it): the checking look guesses no branch, so it takes no
-    earlier merged pull request on `sortyard/<item>` and opens none; the item stops, at once,
-    for a person, with the reason 'branch of this admission unknown after upgrade'. Nothing
-    is pushed or reset: its branch keeps its commits."""
+    earlier merged pull request on `sortyard/<item>` and opens none; the item stops with the
+    reason 'branch of this admission unknown after upgrade', and every stay of checking it is
+    given again (the decision's default resumes it once) stops the same way, until it is
+    escalated to a person. Nothing is pushed or reset: its branch keeps its commits."""
     from sortyard.api import store
     from sortyard.credential_precedence import WORKER
     from sortyard.kernel.ledger import Ledger
@@ -1296,15 +1297,17 @@ def test_an_active_admission_whose_push_record_names_no_branch_stops_for_a_perso
                         transition="push", before=None, after={"head": "b" * 40},
                         channel="system",
                     )  # fmt: skip
-                await drive(w, service, lambda: w.states()["U"] == "decision", "U stops")
+                await drive(w, service, lambda: w.states()["U"] == "escalated", "U escalates")
             finally:
                 await service.kill()
-            (said,) = [
-                t["ended"]
+            # Each stay of checking ends, by itself, with the reason; the decision's default
+            # resumes it once (the stays are recorded once each, by sequence) before a person.
+            said = {
+                t["sequence"]: t["ended"]
                 for t in recorded
-                if t.get("ended") and t.get("item") == "U" and t.get("from_state") == "checking"
-            ]
-            assert BRANCH_UNKNOWN in said
+                if t.get("item") == "U" and t.get("from_state") == "checking"
+            }
+            assert said and all(BRANCH_UNKNOWN in (why or "") for why in said.values()), said
             assert [p.branch for p in w.repo.pulls] == ["sortyard/U", mine]  # none more opened
             assert merged.merged and w.repo.refs[f"refs/heads/{mine}"] == kept
 
