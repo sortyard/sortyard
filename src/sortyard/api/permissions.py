@@ -188,6 +188,11 @@ _OPERATIONS = [
     _op("listConnections", "GET", "/connections", "admin operator viewer"),
     _op("putConnection", "PUT", "/connections/{connection_id}", "admin"),
     _op("deleteConnection", "DELETE", "/connections/{connection_id}", "admin"),
+    # Budgets (SY-DEC-029 (5)): read by every member role, written by admins (a
+    # project-confined admin its own project's only, SY-DEC-021).
+    _op("listBudgets", "GET", "/budgets", "admin operator viewer"),
+    _op("putBudget", "PUT", "/budgets/{budget_id}", "admin"),
+    _op("deleteBudget", "DELETE", "/budgets/{budget_id}", "admin"),
     # Notification addresses (SY-DEC-042 Build entry 2, sortyard.api.notify): a person's own
     # bindings and preferences through their session; the notifier machine role claims bind
     # deliveries, records their outcomes and submits the verified answers to them.

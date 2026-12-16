@@ -50,8 +50,10 @@ import struct
 import sys
 import threading
 import urllib.parse
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -81,6 +83,25 @@ log = logging.getLogger("sortyard.api")
 # a single byte, 'S' or 'N', before authentication, so readiness proves "a Postgres is there"
 # without credentials or a driver.
 SSL_REQUEST = struct.pack("!ii", 8, 80877103)
+
+
+def exact_json(body: object) -> str:
+    """`body` as JSON, a Decimal written as its own JSON number digit for digit (a budget's
+    money amounts), never rounded through a float."""
+    marks: dict[str, str] = {}
+    tag = uuid.uuid4().hex
+
+    def decimal(value: object) -> object:
+        if isinstance(value, Decimal) and value.is_finite():
+            mark = f"{tag}:{len(marks)}"
+            marks[json.dumps(mark)] = format(value, "f")
+            return mark
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+    text = json.dumps(body, default=decimal)
+    for mark, number in marks.items():
+        text = text.replace(mark, number)
+    return text
 
 
 @dataclass(frozen=True)
@@ -475,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"
     ) -> None:
-        payload = b"" if status == HTTPStatus.NO_CONTENT else json.dumps(body).encode()
+        payload = b"" if status == HTTPStatus.NO_CONTENT else exact_json(body).encode()
         self.send_response(status)
         if payload:
             self.send_header("Content-Type", content_type)

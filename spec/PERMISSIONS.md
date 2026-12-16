@@ -240,6 +240,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listConnections` | GET | `/v1/workspaces/{workspace_id}/connections` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `putConnection` | PUT | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `deleteConnection` | DELETE | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `listBudgets` | GET | `/v1/workspaces/{workspace_id}/budgets` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
+| `putBudget` | PUT | `/v1/workspaces/{workspace_id}/budgets/{budget_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `deleteBudget` | DELETE | `/v1/workspaces/{workspace_id}/budgets/{budget_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `listNotifyChannels` | GET | `/v1/workspaces/{workspace_id}/notify/channels` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listAddressBindings` | GET | `/v1/workspaces/{workspace_id}/notify/bindings` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `startAddressBinding` | POST | `/v1/workspaces/{workspace_id}/notify/bindings` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |

@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, unquote
 import psycopg
 
 from sortyard.api import auth, credentials, handlers, permissions, signin, store
+from sortyard.api import budgets as _budgets  # noqa: F401  (registers its handlers)
 from sortyard.api import connections as _connections  # noqa: F401  (registers its handlers)
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
 from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
@@ -222,6 +223,7 @@ def _authorized(
             query=dict(parse_qsl(query_string, keep_blank_values=op.operation_id in KEEPS_BLANK)),
             blank=frozenset(k for k, v in parse_qsl(query_string, keep_blank_values=True) if not v),
             body=body,
+            raw_body=raw_body,
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,
             kernel=kernel,
@@ -288,6 +290,7 @@ _BODY_REQUIRED = {
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
     "createEval", "proposeEvalVersion", "createEvalRun", "saveView", "putConnection",
+    "putBudget",
     "startAddressBinding", "setNotifyPreferences", "recordDeliveryOutcome",
     "submitNotificationAnswer",
 }  # fmt: skip

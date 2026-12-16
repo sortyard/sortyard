@@ -238,6 +238,12 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   only), whether it is enabled, and the stored revision the writer read, required to write over a
   stored connection (409 otherwise). Connections have no §3 schema: they are
   `sortyard.connection` rows (migration 0047).
+- `scope`, `scope_id`, `period`, `limit` (`putBudget`): a budget of SY-DEC-029 (5): its scope
+  (`workspace`, or `project` with the project in `scope_id`; `acting_identity` is refused 422 until
+  usage names acting identities), its period (`month`, the calendar month in UTC; the only one)
+  and its limit, money `{amount, currency}` (the list-price money equivalent) or tokens `{tokens}`
+  (input + output), not both. Budgets have no §3 schema: they are `sortyard.budget` rows
+  (migration 0050); listBudgets adds the current period's spent, computed on the call.
 - `channel`, `address`, `material`, `vendor_name` (`startAddressBinding`), `escalation`,
   `decision` (`setNotifyPreferences`), `limit`, `lease_seconds` (`claimDeliveries`),
   `lease_id`, `outcome`, `delivery_ref`, `error` (`recordDeliveryOutcome`), `notification_id`,

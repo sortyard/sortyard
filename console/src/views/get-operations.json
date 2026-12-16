@@ -34,6 +34,7 @@
  "getView": "/v1/workspaces/{workspace_id}/views/{view_id}",
  "listAddressBindings": "/v1/workspaces/{workspace_id}/notify/bindings",
  "listBacklog": "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog",
+ "listBudgets": "/v1/workspaces/{workspace_id}/budgets",
  "listConnections": "/v1/workspaces/{workspace_id}/connections",
  "listCredentials": "/v1/workspaces/{workspace_id}/credentials",
  "listDecisionLog": "/v1/workspaces/{workspace_id}/decision-log",

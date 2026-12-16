@@ -314,6 +314,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "eval_id": "eval-1",
         "eval_run_id": "er-1",
         "connection_id": "team-chat",
+        "budget_id": "monthly",
     }
     if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
         ids = {**ids, "version": "1"}
@@ -402,6 +403,12 @@ BODIES: dict[str, Any] = {
         "scope": "workspace",
         "settings": {"ROOM": "ops"},
         "secrets": ["bot"],
+    },
+    # A workspace budget of 100 USD a calendar month.
+    "putBudget": {
+        "scope": "workspace",
+        "period": "month",
+        "limit": {"amount": 100, "currency": "USD"},
     },
     "adoptDefinitionVersion": {
         "text": states.shipped_text().replace('limit = "10m"', 'limit = "30m"', 1),
@@ -563,6 +570,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("putConnection", "admin", 201),
     ("listConnections", "viewer", 200),
     ("deleteConnection", "admin", 204),
+    ("putBudget", "admin", 201),
+    ("listBudgets", "viewer", 200),
+    ("deleteBudget", "admin", 204),
     ("listNotifyChannels", "viewer", 200),
     ("startAddressBinding", "operator", 201),
     ("listAddressBindings", "operator", 200),
@@ -1295,6 +1305,23 @@ def test_the_connection_operations_are_in_the_spec_and_the_permission_table() ->
         "listConnections": ("GET", "/connections", {"admin", "operator", "viewer"}),
         "putConnection": ("PUT", "/connections/{connection_id}", {"admin"}),
         "deleteConnection": ("DELETE", "/connections/{connection_id}", {"admin"}),
+    }
+    for op_id, (method, suffix, roles) in want.items():
+        spec_method, path, op = SPEC_OPS[op_id]
+        assert spec_method == method and path == "/v1/workspaces/{workspace_id}" + suffix
+        assert set(op["x-sortyard-roles"]) == roles
+        assert "x-sortyard-status" not in op
+        table = permissions.OPERATIONS[op_id]
+        assert (table.method, table.path, set(table.roles)) == (method, path, roles)
+
+
+def test_the_budget_operations_are_in_the_spec_and_the_permission_table() -> None:
+    """CASE 7 (sy-budget-api-v2): listBudgets for admin, operator and viewer; putBudget and
+    deleteBudget for admins; in the spec and the permission table alike."""
+    want = {
+        "listBudgets": ("GET", "/budgets", {"admin", "operator", "viewer"}),
+        "putBudget": ("PUT", "/budgets/{budget_id}", {"admin"}),
+        "deleteBudget": ("DELETE", "/budgets/{budget_id}", {"admin"}),
     }
     for op_id, (method, suffix, roles) in want.items():
         spec_method, path, op = SPEC_OPS[op_id]

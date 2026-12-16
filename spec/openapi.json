@@ -24907,6 +24907,263 @@
         ]
       }
     },
+    "/v1/workspaces/{workspace_id}/budgets": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listBudgets",
+        "summary": "List the workspace's budgets",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The workspace's budgets, by id, each with what its scope has spent this calendar month (UTC): spent (a money budget is charged each stay's list_equivalent amount in its currency, a token budget input + output tokens), remaining (never below zero), spent_state (spent at or over the limit) and resets_at (the next month's start). A project-confined token lists its project's budgets only.",
+        "responses": {
+          "200": {
+            "description": "The budgets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "allOf": [
+                          {
+                            "$ref": "#/components/schemas/Budget"
+                          }
+                        ],
+                        "required": [
+                          "spent",
+                          "remaining",
+                          "spent_state",
+                          "resets_at"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/budgets/{budget_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "budget_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "putBudget",
+        "summary": "Write a budget",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Writes the budget of that id: scope workspace or project (scope_id the project), period month (the calendar month in UTC; the only period), and a limit either in money {amount, currency} (the list-price money equivalent) or in tokens {tokens} (input + output). A scope of acting_identity is refused 422 (usage does not yet name acting identities); a limit with both money and tokens, a non-positive limit or another period is 422. A new budget is limit_revision 1; a write that changes the limit increments it, one that changes nothing else keeps it. A workspace budget is written by a workspace-wide admin only; a project-confined admin writes its own project's budgets only (403 otherwise). Each write is one AuditLog entry and one ledger Event.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "scope",
+                  "limit"
+                ],
+                "properties": {
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "workspace",
+                      "project",
+                      "acting_identity"
+                    ],
+                    "description": "workspace or project; acting_identity is refused 422 until usage names acting identities.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "scope_id": {
+                    "type": "string",
+                    "description": "The project of a project budget; for a workspace budget absent or the workspace's id.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "period": {
+                    "type": "string",
+                    "enum": [
+                      "month"
+                    ],
+                    "x-sortyard-api-defined": true
+                  },
+                  "limit": {
+                    "description": "Money {amount, currency} or tokens {tokens}, exactly one; positive.",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "amount",
+                          "currency"
+                        ],
+                        "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
+                        "properties": {
+                          "amount": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "exclusiveMaximum": 1000000000000000000
+                          },
+                          "currency": {
+                            "type": "string",
+                            "pattern": "^[A-Z]{3}$"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "tokens"
+                        ],
+                        "description": "A token limit: input + output tokens, up to the bigint maximum.",
+                        "properties": {
+                          "tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9223372036854775807
+                          }
+                        }
+                      }
+                    ],
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored budget, written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The new budget, limit_revision 1",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "deleteBudget",
+        "summary": "Delete a budget",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Deletes the budget of that id; a project-confined admin deletes its own project's only. One AuditLog entry and one ledger Event.",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
+    },
     "/v1/workspaces/{workspace_id}/notify/channels": {
       "parameters": [
         {
@@ -27470,6 +27727,170 @@
           },
           "updated_at": {
             "$ref": "common.schema.json#/$defs/timestamp"
+          }
+        }
+      },
+      "Budget": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0050): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
+        "required": [
+          "id",
+          "scope",
+          "scope_id",
+          "period",
+          "limit",
+          "limit_revision",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "project"
+            ]
+          },
+          "scope_id": {
+            "type": "string",
+            "description": "The workspace's id for a workspace budget, the project's for a project budget."
+          },
+          "period": {
+            "type": "string",
+            "enum": [
+              "month"
+            ]
+          },
+          "limit": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "amount",
+                  "currency"
+                ],
+                "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
+                "properties": {
+                  "amount": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 1000000000000000000
+                  },
+                  "currency": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tokens"
+                ],
+                "description": "A token limit: input + output tokens, up to the bigint maximum.",
+                "properties": {
+                  "tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9223372036854775807
+                  }
+                }
+              }
+            ]
+          },
+          "limit_revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1 for the first write, one more for every write that changes the limit."
+          },
+          "updated_by": {
+            "$ref": "common.schema.json#/$defs/actor"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "spent": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "amount",
+                  "currency"
+                ],
+                "properties": {
+                  "amount": {
+                    "type": "number"
+                  },
+                  "currency": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tokens"
+                ],
+                "properties": {
+                  "tokens": {
+                    "type": "integer"
+                  }
+                }
+              }
+            ]
+          },
+          "remaining": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "amount",
+                  "currency"
+                ],
+                "properties": {
+                  "amount": {
+                    "type": "number"
+                  },
+                  "currency": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tokens"
+                ],
+                "properties": {
+                  "tokens": {
+                    "type": "integer"
+                  }
+                }
+              }
+            ]
+          },
+          "spent_state": {
+            "type": "boolean",
+            "description": "True when spent is at or over the limit."
+          },
+          "resets_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The next calendar month's start, UTC."
           }
         }
       },

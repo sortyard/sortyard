@@ -128,6 +128,7 @@
    "milestone",
    "state"
   ],
+  "listBudgets": [],
   "listChains": [
    "cursor",
    "limit",
@@ -4853,6 +4854,170 @@
       ],
       "type": "object"
      },
+     "Budget": {
+      "additionalProperties": false,
+      "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0050): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
+      "properties": {
+       "id": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+        "type": "string"
+       },
+       "limit": {
+        "oneOf": [
+         {
+          "additionalProperties": false,
+          "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
+          "properties": {
+           "amount": {
+            "exclusiveMaximum": 1000000000000000000,
+            "exclusiveMinimum": 0,
+            "type": "number"
+           },
+           "currency": {
+            "pattern": "^[A-Z]{3}$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "amount",
+           "currency"
+          ],
+          "type": "object"
+         },
+         {
+          "additionalProperties": false,
+          "description": "A token limit: input + output tokens, up to the bigint maximum.",
+          "properties": {
+           "tokens": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+           }
+          },
+          "required": [
+           "tokens"
+          ],
+          "type": "object"
+         }
+        ]
+       },
+       "limit_revision": {
+        "description": "1 for the first write, one more for every write that changes the limit.",
+        "minimum": 1,
+        "type": "integer"
+       },
+       "period": {
+        "enum": [
+         "month"
+        ],
+        "type": "string"
+       },
+       "remaining": {
+        "oneOf": [
+         {
+          "additionalProperties": false,
+          "properties": {
+           "amount": {
+            "type": "number"
+           },
+           "currency": {
+            "pattern": "^[A-Z]{3}$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "amount",
+           "currency"
+          ],
+          "type": "object"
+         },
+         {
+          "additionalProperties": false,
+          "properties": {
+           "tokens": {
+            "type": "integer"
+           }
+          },
+          "required": [
+           "tokens"
+          ],
+          "type": "object"
+         }
+        ]
+       },
+       "resets_at": {
+        "description": "The next calendar month's start, UTC.",
+        "format": "date-time",
+        "type": "string"
+       },
+       "scope": {
+        "enum": [
+         "workspace",
+         "project"
+        ],
+        "type": "string"
+       },
+       "scope_id": {
+        "description": "The workspace's id for a workspace budget, the project's for a project budget.",
+        "type": "string"
+       },
+       "spent": {
+        "oneOf": [
+         {
+          "additionalProperties": false,
+          "properties": {
+           "amount": {
+            "type": "number"
+           },
+           "currency": {
+            "pattern": "^[A-Z]{3}$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "amount",
+           "currency"
+          ],
+          "type": "object"
+         },
+         {
+          "additionalProperties": false,
+          "properties": {
+           "tokens": {
+            "type": "integer"
+           }
+          },
+          "required": [
+           "tokens"
+          ],
+          "type": "object"
+         }
+        ]
+       },
+       "spent_state": {
+        "description": "True when spent is at or over the limit.",
+        "type": "boolean"
+       },
+       "updated_at": {
+        "format": "date-time",
+        "type": "string"
+       },
+       "updated_by": {
+        "$ref": "common.schema.json#/$defs/actor"
+       }
+      },
+      "required": [
+       "id",
+       "scope",
+       "scope_id",
+       "period",
+       "limit",
+       "limit_revision",
+       "updated_by",
+       "updated_at"
+      ],
+      "type": "object"
+     },
      "Connection": {
       "additionalProperties": false,
       "description": "A connection of the connector registry (ROADMAP-2026-12-11 'Connectors'; sortyard.connection, migration 0047): an installed adapter, its direction, its owner and scope, its non-secret settings and the names of the secrets it reads. No credential value is ever part of one.",
@@ -6906,6 +7071,45 @@
          }
         },
         "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/budgets": {
+     "get": {
+      "operationId": "listBudgets",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "items": {
+             "items": {
+              "allOf": [
+               {
+                "$ref": "#/components/schemas/Budget"
+               }
+              ],
+              "required": [
+               "spent",
+               "remaining",
+               "spent_state",
+               "resets_at"
+              ]
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "The budgets"
        }
       }
      }
