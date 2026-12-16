@@ -2999,13 +2999,20 @@ def item_answers(table_record: Any) -> Mapping[str, Any]:
 
 def question_answers(table_record: Any, detail: Any) -> Doc | None:
     """The item's open question as getItem lists it: its cause and the answers it takes (D3);
-    None when its table lists none."""
+    None when its table lists none and offers it nothing (`policies.offered`: an
+    unanswered-after-fix question takes recheck by the routes of its decision, whether or not
+    the table lists answers)."""
     offered = item_answers(table_record)
-    if not offered:
-        return None
     cause = policies.cause_of(open_question(detail))
-    table = states.from_record(table_record)  # item_answers read it: a pinned table
-    return {"cause": cause, "answers": list(policies.offered(offered, cause, table))}
+    fits = policies.offered(offered, cause, pinned_table(table_record))
+    if not offered and not fits:
+        return None
+    return {"cause": cause, "answers": list(fits)}
+
+
+def pinned_table(table_record: Any) -> StateTable | None:
+    """The item's pinned table from its `table_record`; None with no pinned table."""
+    return states.from_record(table_record) if isinstance(table_record, dict) else None
 
 
 #: A fix's outcome when it says it cannot go on (table version 7 on): a decision.
@@ -3210,7 +3217,9 @@ def request_item_change(req: Request) -> Reply:
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
     grave_floor(req, item_id, row, answer)
-    if offered_by:  # D3: the item's table lists the answers its questions take
+    # D3: the item's table lists the answers its questions take; and a recheck of a held review
+    # is checked by where the decision it is put to sends it, whether the table lists any or not.
+    if offered_by or asks_recheck(row, answer):
         request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
     payload = {
@@ -3274,6 +3283,14 @@ def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str)
         )
 
 
+def asks_recheck(row: Mapping[str, Any], answer: str) -> bool:
+    """Whether a request is a recheck of an unanswered-after-fix question: one `answer_checked`
+    checks (`policies.offered` offers it only when the decision the request is put to sends it
+    to the checks and their green to a review) even on a table that lists no answers."""
+    cause = policies.cause_of(open_question(row["detail"]))
+    return answer == RECHECK and cause == policies.UNANSWERED_AFTER_FIX
+
+
 def answer_checked(
     req: Request,
     item_id: str,
@@ -3290,7 +3307,7 @@ def answer_checked(
     item a defer admitted, the input version a change wrote."""
     question = open_question(row["detail"])
     cause = policies.cause_of(question)
-    fits = policies.offered(offered_by, cause, states.from_record(row["table_record"]))
+    fits = policies.offered(offered_by, cause, pinned_table(row["table_record"]))
     if answer not in fits:
         raise ApiError(
             422,
