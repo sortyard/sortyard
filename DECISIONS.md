@@ -220,7 +220,11 @@ provenance; where they conflict, the amendment wins.
     another `sortyard` package, a second package beside `sortyard` (and `src/` may hold only
     `sortyard`), `import sortyard` alone, and an `import_module` or `__import__` whose
     argument is not a literal. The list of other packages the kernel may import
-    (`MAY_IMPORT`) is empty; an entry needs its reason here.
+    (`MAY_IMPORT`) needs each entry's reason here. It holds one: `sortyard.providers`
+    (sy-provider-kinds, 2026-12-16), the one map of which credential kinds each harness runs
+    on and which provider settings a lane may give. It is data, imports nothing, and is read
+    alike by the API, the credential precedence, the kernel's lane loading and the worker, so
+    it has one place outside the kernel rather than a copy in it.
   - **The limit of that check:** it follows what the kernel imports, not what imports the
     kernel. `src/sortyard/services/kernel.py` imports `engine`, `kernel` and `lane` to start
     them, so kernel logic written in `services` would be counted by nothing and seen by no
