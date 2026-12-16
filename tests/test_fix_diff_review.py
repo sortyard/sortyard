@@ -1180,3 +1180,123 @@ def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_wit
             assert CHECK in green["checks"], green
 
     asyncio.run(scenario())
+
+
+# --- the decision a request is put to, on a table restored from its jsonb record ----------------
+# (sy-hiccups-recheck-asks-v2, review finding 3: the API read the pinned table from its jsonb
+# `table_record`, whose states come back in jsonb key order, not the TOML order the workflow
+# puts a request to the first decision by)
+
+REQUEST_DECISION = "a-request-decision"
+
+
+def _two_decisions(*, request_rechecks: bool) -> str:
+    """The shipped table with a second decision state, `a-request-decision`, before `decision`
+    in TOML order: requests are put to it. Exactly one of the two routes recheck to the checks:
+    the request decision when `request_rechecks`, else `decision`; the other sends it to a wait
+    (no checks, no review after them). A wait's limit leads to the request decision, so it is
+    reached. jsonb orders keys shorter first: `decision` comes back first."""
+    text = shipped_text()
+    at = text.index("[states.decision]\n")
+    end = text.index("\n[states.decision.answers]")
+    route = 'recheck = "checking", '
+    block = text[at:end].replace("[states.decision]", f"[states.{REQUEST_DECISION}]", 1)
+    decision = text[at:end]
+    elsewhere = 'recheck = "waiting", '
+    if request_rechecks:
+        decision = decision.replace(route, elsewhere, 1)
+    else:
+        block = block.replace(route, elsewhere, 1)
+    assert elsewhere in (decision if request_rechecks else block)
+    text = text[:at] + block + "\n" + decision + text[end:]
+    waits = 'default = { to = "decision" }\nreason = "waiting-on-need"'
+    assert waits in text
+    return text.replace(waits, waits.replace('"decision"', f'"{REQUEST_DECISION}"'), 1)
+
+
+def _as_jsonb(value: Any) -> Any:
+    """`value` as Postgres jsonb gives it back: an object's keys shorter first, then bytewise."""
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda k: (len(k.encode()), k.encode()))
+        return {k: _as_jsonb(value[k]) for k in keys}
+    if isinstance(value, list):
+        return [_as_jsonb(v) for v in value]
+    return value
+
+
+@requires_postgres
+def test_recheck_is_not_offered_when_the_request_decision_does_not_route_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: `decision` routes recheck and `a-request-decision` (first in TOML order, the one
+    a request is put to) does not: getItem does not offer recheck and requestItemChange with
+    recheck is refused."""
+
+    async def scenario() -> None:
+        table = _two_decisions(request_rechecks=False)
+        async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
+            service = Service(w)
+            try:
+                admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+                assert admitted.status == 201, admitted.body
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+            finally:
+                await service.kill()
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+            assert "recheck" not in item["question"]["answers"], item["question"]
+            sent = {"answer": "recheck", "reason": "the lead pushed a fix for the held finding"}
+            reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+            assert reply.status == 422, reply.body
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_recheck_is_offered_and_run_when_the_request_decision_routes_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: the same table with the routes swapped: recheck is offered, accepted, and the
+    workflow runs the checks on the lead's new head."""
+
+    async def scenario() -> None:
+        table = _two_decisions(request_rechecks=True)
+        async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
+            service = Service(w)
+            try:
+                await _held_after_fix(w, service)  # recheck is offered
+                held = len(w.path("ITEM-1"))
+                branch = [b for b in w.ran if b["mode"] == "review"][-1]["branch"]
+                _lead_pushes(w, branch)
+                _recheck(w)  # accepted: 202
+                await drive(w, service, lambda: _state(w) in {"merged", "withdrawn"}, "merge")
+            finally:
+                await service.kill()
+            after = w.path("ITEM-1")[held:]
+            assert after[-1] == "merged", after
+            assert REQUEST_DECISION in after, after
+            assert after.index(REQUEST_DECISION) < after.index("checking"), after
+
+    asyncio.run(scenario())
+
+
+def test_a_table_restored_from_its_record_puts_requests_to_the_same_decision() -> None:
+    """CASE 3: a table restored through states.from_record, from its record as jsonb orders it,
+    picks the same request decision as the table it was made from, so the API offers recheck
+    exactly when the workflow's request decision routes it."""
+    from sortyard.kernel.states import from_record, to_record
+
+    cause = policies.UNANSWERED_AFTER_FIX
+    for text, offered in (
+        (shipped_text(), True),
+        (_two_decisions(request_rechecks=False), False),
+        (_two_decisions(request_rechecks=True), True),
+    ):
+        table = load(text)
+        restored = from_record(_as_jsonb(json.loads(json.dumps(to_record(table)))))
+        assert policies.rechecks(table) is offered
+        assert policies.rechecks(restored) is offered
+        assert ("recheck" in policies.offered({}, cause, restored)) is offered
+    # The jsonb order does put `decision` first: the record, not the order, says which.
+    restored = from_record(_as_jsonb(to_record(load(_two_decisions(request_rechecks=False)))))
+    assert next(n for n, s in restored.states.items() if s.decision) == "decision"

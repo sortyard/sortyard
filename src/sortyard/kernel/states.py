@@ -174,6 +174,9 @@ class StateTable:
     #: Rules level 9: `[history]`, the outcomes that end a round (`rounds`), how many rounds
     #: are kept (`keep`) and the characters kept of what a round said (`said`). None: none.
     history: Mapping[str, Any] | None = None
+    #: The decision a person's request is put to, as its record names it (`to_record`). None:
+    #: the table's first decision state, in its TOML order (`request_decision`).
+    request_decision: str | None = None
 
     def state(self, name: str) -> State:
         return self.states[name]
@@ -600,6 +603,20 @@ def _duration(value: float | None) -> timedelta | None:
     return None if value is None else timedelta(seconds=value)
 
 
+def request_decision(table: StateTable) -> State | None:
+    """The decision state the item workflow puts a person's request to (and every other way to
+    "the" decision: a recheck's no new head, say), and the one whose routes say what a request
+    may be answered (policy.rechecks). It is the decision the table's record names, else its
+    first decision state in the order the table was loaded in: its TOML order. A table restored
+    from a jsonb `table_record` has its states in jsonb key order, not the TOML order, so the
+    record names it (`to_record`) rather than leave it to order. None: the table has no
+    decision state."""
+    named = table.states.get(table.request_decision or "")
+    if named is not None and named.decision:
+        return named
+    return next((state for state in table.states.values() if state.decision), None)
+
+
 def to_record(table: StateTable) -> dict[str, Any]:
     """The checked table as plain JSON values, for handing to a workflow.
 
@@ -643,6 +660,9 @@ def to_record(table: StateTable) -> dict[str, Any]:
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
         record["history"] = dict(table.history) if table.history is not None else None
+        decider = request_decision(table)
+        if decider is not None:  # named, not left to the order of a jsonb object's keys
+            record["request_decision"] = decider.name
     return record
 
 
@@ -688,6 +708,7 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
         record["initial"],
         "",
         record.get("history"),
+        record.get("request_decision"),
     )
 
 
