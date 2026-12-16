@@ -79,6 +79,8 @@ Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# The control characters but a tab: removed before a log line's indentation is read.
+KEEP_INDENT = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
 FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
@@ -86,11 +88,16 @@ FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # information sign and `fail 2`, spec reporter), joined into one line. The last one in the
 # log is the one kept.
 # The count is matched within the rules, stripped first: no pattern backtracks on a long line.
-OUTCOME = r"\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun)"
+# pytest-subtests adds its own counts (`2 subtests passed`) to the same line.
+OUTCOME = (
+    r"\d+ (?:subtests? )?"
+    r"(?:failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun)"
+)
 PYTEST_TOTAL = re.compile(OUTCOME + r"(?:, " + OUTCOME + r")* in [\d.]+s(?: \([\d:]+\))?")
 # What ends pytest's short summary: a rule (its closing count), `-q`'s plain count (matched by
-# `PYTEST_TOTAL`), or an Actions marker (`##[error]`, `##[group]`). On CI pytest prints an
-# entry's whole message, so its continuation lines (blank, indented or not) stay inside it.
+# `PYTEST_TOTAL`), or an Actions marker (`##[error]`, `##[group]`), at the line's start. On CI
+# pytest prints an entry's whole message, so its continuation lines (blank, indented or not) stay
+# inside it: an indented line (`  === actual report ===`) is a continuation, never the end.
 SUMMARY_END = re.compile(r"^(?:={3}|##\[)")
 NODE_COUNT = re.compile("^(?:#|\u2139) (tests|suites|pass|fail|cancelled|skipped|todo) (\\d+)$")
 STEP_FAILED = ("failure", "timed_out")
@@ -264,14 +271,22 @@ class Summaries:
 
     def _line(self, raw: bytes) -> None:
         # Actions' log begins with a byte-order mark, before the first line's timestamp.
-        line = clean(STAMP.sub("", clean(raw.decode(errors="replace").lstrip("\ufeff"))))
+        # A line's indentation (spaces or tabs) is kept until it is classified: an indented line
+        # continues an entry's message, whatever it holds, so it never opens or ends the
+        # summary, names a failed test or gives the total.
+        text = KEEP_INDENT.sub("", ANSI.sub("", raw.decode(errors="replace").lstrip("\ufeff")))
+        bare = STAMP.sub("", text)
+        line = clean(bare)
+        flush = bare[:1] not in (" ", "\t")
         inner = line.strip("=").strip() if line.startswith("=") and line.endswith("=") else line
-        total = bool(inner) and bool(PYTEST_TOTAL.fullmatch(inner))
+        total = flush and bool(inner) and bool(PYTEST_TOTAL.fullmatch(inner))
         # The summary runs from its head to its end (`SUMMARY_END`, a count): an entry's
         # continuation lines, blank or not, are inside it, so the next entry is read too.
-        ended = total or bool(SUMMARY_END.match(line))
-        self._in = bool(SUMMARY_HEAD.match(line)) or (self._in and not ended)
-        if self._in and len(self.tests) < TESTS and (found := FAILED_TEST.match(line)):
+        ended = total or (flush and bool(SUMMARY_END.match(line)))
+        head = flush and bool(SUMMARY_HEAD.match(line))
+        self._in = head or (self._in and not ended)
+        found = FAILED_TEST.match(line) if flush else None
+        if self._in and len(self.tests) < TESTS and found:
             self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
         if total:
             self.total, self._node = inner[:LINE], {}
