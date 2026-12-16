@@ -36,6 +36,7 @@ let prefsAnswer: (() => Promise<Response>) | null;
 let views: unknown[];
 let role: string;
 let channels: { enabled: string[]; draining: string[] };
+let listGate: Promise<void> | null;
 
 const problem = (status: number, reason: string) =>
   Response.json({ type: "about:blank", title: reason, status, detail: reason, reason_code: reason }, {
@@ -54,6 +55,7 @@ function seed() {
   views = [];
   role = "member";
   channels = { enabled: ["email", "slack", "telegram", "webpush"], draining: ["slack-old"] };
+  listGate = null;
 }
 
 function add(b: Partial<Binding> & { channel: string; state: string }): Binding {
@@ -75,7 +77,10 @@ function fakeApi() {
     if (url === `${WS}/channels` && method === "GET") return Response.json({ ...channels, webpush_vapid_public_key: VAPID });
     if (url === `${WS}/bindings` && method === "GET") {
       calls.push({ op: "listAddressBindings" });
-      return Response.json({ items: Object.values(bindings) });
+      // The snapshot is taken when the request arrives, answered when the gate opens.
+      const items = Object.values(bindings).map((b) => ({ ...b, link: undefined }));
+      if (listGate) await listGate;
+      return Response.json({ items });
     }
     if (url === `${WS}/bindings` && method === "POST") {
       calls.push({ op: "startAddressBinding", body });
@@ -395,4 +400,58 @@ test("the bind link is redeemed once under StrictMode", async () => {
   );
   await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
   expect(ops()).toEqual(["redeemBindingLink"]);
+});
+
+test("a link redeemed in one sign-in is redeemed afresh after signing out and in again", async () => {
+  add({ id: "tg", channel: "telegram", state: "proven", address: "123" });
+  links["n-1"] = "tg";
+  history.replaceState(null, "", "/#/notify/n-1");
+  render(<App />);
+  await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
+  fireEvent.click(screen.getByText("Sign out"));
+  await screen.findByText("Sign in to Sortyard");
+  // The server has consumed the link: a later sign-in must hear that from it, not from the console.
+  delete links["n-1"];
+  history.replaceState(null, "", "/#/notify/n-1");
+  fireEvent.change(await screen.findByLabelText("API token"), { target: { value: "sy_other" } });
+  fireEvent.click(screen.getByText("Sign in"));
+  expect((await screen.findByRole("alert")).textContent).toContain("not found");
+  expect(screen.queryByTestId("state")).toBeNull();
+  expect(ops()).toEqual(["redeemBindingLink", "redeemBindingLink"]);
+});
+
+test("a re-read that was sent before a bind does not drop the new binding or its Telegram link", async () => {
+  await openNotifications();
+  let open!: () => void;
+  listGate = new Promise((r) => (open = r));
+  fireEvent.focus(window); // the re-read's snapshot holds no binding yet
+  await waitFor(() => expect(calls.filter((c) => c.op === "listAddressBindings")).toHaveLength(2));
+  listGate = null;
+  fireEvent.click(screen.getByRole("button", { name: "Bind Telegram" }));
+  const r = await row("b-1");
+  expect(within(r).getByRole("link").getAttribute("href")).toBe(`https://t.me/${BOT}?start=n-b-1`);
+  open();
+  await waitFor(() => expect(calls.filter((c) => c.op === "listAddressBindings")).toHaveLength(3));
+  await new Promise((r) => setTimeout(r, 20));
+  const after = await row("b-1");
+  expect(within(after).getByRole("link").getAttribute("href")).toBe(`https://t.me/${BOT}?start=n-b-1`);
+  expect(within(after).getByTestId("state").textContent).toBe("pending");
+});
+
+test("a re-read that was sent before a remove does not bring the binding back live", async () => {
+  add({ id: "e", channel: "email", state: "live", address: "me@example.com", acting_identity_id: "ai-1" });
+  await openNotifications();
+  const r = await row("e");
+  let open!: () => void;
+  listGate = new Promise((res) => (open = res));
+  fireEvent.focus(window);
+  await waitFor(() => expect(calls.filter((c) => c.op === "listAddressBindings")).toHaveLength(2));
+  listGate = null;
+  fireEvent.click(within(r).getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(ops()).toEqual(["removeAddressBinding"]));
+  open();
+  await waitFor(() => expect(calls.filter((c) => c.op === "listAddressBindings")).toHaveLength(3));
+  await new Promise((res) => setTimeout(res, 20));
+  expect(screen.queryByTestId("binding-e")).toBeNull();
+  expect(screen.getByTestId("revoked-e").textContent).toContain("revoked");
 });

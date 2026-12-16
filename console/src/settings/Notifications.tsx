@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
-import { ApiError, type Session } from "../shell/session";
+import { ApiError, getEpoch, type Session } from "../shell/session";
 import {
   EVENT_KINDS,
   acceptAddressBinding,
@@ -130,13 +130,32 @@ export function Notifications({ session }: { session: Session }) {
   // Only the signed-in principal's own bindings: an owner's or admin's answer also carries others'.
   const mine = useCallback((all: NotifyBinding[]) => all.filter((b) => b.principal_id === principal), [principal]);
 
+  // Every change to the list (a re-read starting, a bind, an accept, a remove) bumps this. A re-read
+  // applies its snapshot only when nothing changed the list since it was sent: a snapshot taken
+  // before a bind would drop the new binding and its Telegram link (only the start answer carries
+  // it), and one taken before an accept or remove would show the old state. A re-read overtaken by
+  // a local change reads again; one overtaken by a newer re-read leaves the answer to that one.
+  const listVersion = useRef(0);
+  const reads = useRef(0);
+  const changeBindings = useCallback((f: (all: NotifyBinding[]) => NotifyBinding[]) => {
+    listVersion.current++;
+    setBindings(f);
+  }, []);
+
   // A re-read keeps what only a start answer carries (the Telegram deep link).
   const refreshBindings = useCallback(async () => {
-    const b = mine(await listAddressBindings(ws));
-    setBindings((prev) => b.map((x) => {
-      const old = prev.find((p) => p.id === x.id);
-      return old?.link && !x.link ? { ...x, link: old.link } : x;
-    }));
+    const read = ++reads.current;
+    for (;;) {
+      const version = ++listVersion.current;
+      const b = mine(await listAddressBindings(ws));
+      if (read !== reads.current) return; // a newer re-read applies its own answer
+      if (version !== listVersion.current) continue; // changed locally meanwhile: read again
+      setBindings((prev) => b.map((x) => {
+        const old = prev.find((p) => p.id === x.id);
+        return old?.link && !x.link ? { ...x, link: old.link } : x;
+      }));
+      return;
+    }
   }, [ws, mine]);
 
   const load = useCallback(async () => {
@@ -181,7 +200,7 @@ export function Notifications({ session }: { session: Session }) {
     };
   }, [refreshBindings]);
 
-  const upsert = (b: NotifyBinding) => setBindings((all) => [...all.filter((x) => x.id !== b.id), b]);
+  const upsert = (b: NotifyBinding) => changeBindings((all) => [...all.filter((x) => x.id !== b.id), b]);
 
   async function bind(channel: string) {
     setError(null);
@@ -230,7 +249,7 @@ export function Notifications({ session }: { session: Session }) {
     setError(null);
     try {
       await removeAddressBinding(ws, b.id);
-      setBindings((all) => all.map((x) => (x.id === b.id ? { ...x, state: "revoked", link: undefined } : x)));
+      changeBindings((all) => all.map((x) => (x.id === b.id ? { ...x, state: "revoked", link: undefined } : x)));
     } catch (e) {
       setError(errorText(e));
     }
@@ -410,16 +429,25 @@ export function Notifications({ session }: { session: Session }) {
 
 // A link is single-use: one redemption request per link, shared across effect restarts (StrictMode
 // runs an effect twice) and remounts, so a discarded first answer never leaves the second "used".
+// Shared only within one sign-in: the cache is keyed by the signed-in principal and dropped
+// whenever the session epoch moves (every sign-in, sign-out and rejected session), so a later
+// sign-in never sees an earlier one's answer.
 const redemptions = new Map<string, Promise<NotifyBinding>>();
-function redeemOnce(workspaceId: string, notificationId: string): Promise<NotifyBinding> {
-  const key = `${workspaceId} ${notificationId}`;
+let redemptionsEpoch = getEpoch();
+function redeemOnce(session: Session, notificationId: string): Promise<NotifyBinding> {
+  const epoch = getEpoch();
+  if (epoch !== redemptionsEpoch) {
+    redemptions.clear();
+    redemptionsEpoch = epoch;
+  }
+  const key = JSON.stringify([session.workspace_id, session.actor?.kind ?? "", session.actor?.id ?? "", notificationId]);
   let p = redemptions.get(key);
   if (!p) {
-    p = redeemBindingLink(workspaceId, notificationId);
+    p = redeemBindingLink(session.workspace_id, notificationId);
     redemptions.set(key, p);
     // A failure that is not final (not 404) may be retried by opening the link again.
     p.catch((e) => {
-      if (!(e instanceof ApiError && e.status === 404)) redemptions.delete(key);
+      if (!(e instanceof ApiError && e.status === 404) && redemptions.get(key) === p) redemptions.delete(key);
     });
   }
   return p;
@@ -430,10 +458,11 @@ export function NotifyLink({ session, notificationId }: { session: Session; noti
   const [state, setState] = useState<{ binding?: NotifyBinding; notFound?: boolean; error?: string }>({});
   useEffect(() => {
     let live = true;
-    redeemOnce(session.workspace_id, notificationId).then(
-      (b) => live && setState({ binding: b }),
+    const epoch = getEpoch();
+    redeemOnce(session, notificationId).then(
+      (b) => live && getEpoch() === epoch && setState({ binding: b }),
       (e) => {
-        if (!live) return;
+        if (!live || getEpoch() !== epoch) return;
         if (e instanceof ApiError && e.status === 404) setState({ notFound: true });
         else setState({ error: errorText(e) });
       },
@@ -441,7 +470,7 @@ export function NotifyLink({ session, notificationId }: { session: Session; noti
     return () => {
       live = false;
     };
-  }, [session.workspace_id, notificationId]);
+  }, [session.workspace_id, session.actor?.kind, session.actor?.id, notificationId]);
   return (
     <div className="flex flex-col gap-2">
       <h1 className="text-xl font-semibold">Notification address</h1>
