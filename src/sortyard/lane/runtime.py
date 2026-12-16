@@ -119,6 +119,7 @@ from sortyard.lane import worker
 from sortyard.lane.github import (
     BASE_GREEN,
     BRANCH_UNKNOWN,
+    CHECKS_GREEN,
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
@@ -159,6 +160,7 @@ from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
 PUSHED = frozenset({"built", "fixed"})
+NO_CHANGE = "no-change"  # a build or fix that pushed nothing
 UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's docstring)
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
@@ -469,6 +471,8 @@ def build(
         stay ends by its failure route with a reason naming the missing pull request; an answer
         that may pass is raised, and the next look tries again."""
         reply = launcher.observe(stay)
+        if reply is not None and reply["outcome"] == NO_CHANGE:
+            return _green_or(stay, reply)
         if reply is None or reply["outcome"] not in PUSHED:
             return reply
         spec = items.spec(str(stay["tenant"]), str(stay["item"]))
@@ -491,6 +495,33 @@ def build(
             said = f"{missing['reason']} (the Job reported {reply['outcome']})"
             return {"outcome": ENDED, "detail": {**missing, "reason": said[:500]}}
         return reply
+
+    def _green_or(stay: Payload, reply: Payload) -> Payload:
+        """A fix's no-change on a head whose required checks have all passed since the fix was
+        sent (sy-no-change-green-to-review): the stay ends checks-green, and the table takes the
+        item on to its review with that head, no decision. Only a stay whose table takes the
+        outcome is answered so, and only a fix of a red check (no review findings handed to
+        it); a head still red, pending or moved, or checks that cannot be read, keep the
+        no-change, which goes to the decision as before."""
+        detail = stay.get("detail")
+        offered = detail.get("outcomes") if isinstance(detail, Mapping) else None
+        handed = detail.get("findings") if isinstance(detail, Mapping) else None
+        head = (reply.get("detail") or {}).get("head")
+        if (
+            not isinstance(offered, list)
+            or CHECKS_GREEN not in offered
+            or (isinstance(handed, list) and handed)
+            or not isinstance(head, str)
+        ):
+            return reply
+        try:
+            green = ci.head_green(str(stay["tenant"]), str(stay["item"]), head)
+        except (GitHubError, LookupError):
+            green = False  # unread: the no-change stands, and a person decides as before
+        if not green:
+            return reply
+        said = {"reason": f"no-change on head {head}, whose required checks have passed"}
+        return {"outcome": CHECKS_GREEN, "detail": {**reply["detail"], **said}}
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
         tenant, item = str(stay["tenant"]), str(stay["item"])

@@ -53,6 +53,15 @@
 #                       back to the checks, where a red head behind its base is first brought up
 #                       to date, and is checked again. No check is re-run (SY-DEC-040: rerun 0).
 #   fixing, fixing-checks
+#                       a fix of a red check (no review findings handed to it) that answers
+#                       no-change on a head whose required checks have all passed since it was
+#                       sent (a re-run went green, say) is checks-green: the item goes on to
+#                       reviewing with that head, no decision (sy-no-change-green-to-review).
+#                       The executor's look reads the head's checks through the CI adapter,
+#                       read only. A head still red, pending or moved keeps the no-change, which
+#                       goes to the decision as before; that decision offers recheck too, which
+#                       re-reads the head's checks (checking) and goes to reviewing when green.
+#   fixing, fixing-checks
 #                       a fixer may answer a failing check unrelated-failure (with why): nothing
 #                       is pushed, and one decision, which the table never answers itself, carries
 #                       both outputs, the failed checks' and the fixer's (sy-red-on-base).
@@ -364,7 +373,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", checks-green = "reviewing", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -372,7 +381,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking", no-change = "decision", checks-green = "reviewing", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"
@@ -445,7 +454,7 @@ next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = 
 [states.decision.answers]
 unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unresolved = ["continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec", "re-scope", "restart", "withdraw", "wait"]
-no-change = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+no-change = ["recheck", "continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 stuck = ["continue", "choose", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unrelated-failure = ["recheck", "continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
