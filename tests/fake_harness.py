@@ -42,7 +42,7 @@ def main() -> int:
     print("fake harness ran", flush=True)
     if args.say is not None:
         print(args.say, flush=True)
-    return args.exit
+    return int(args.exit)
 
 
 if __name__ == "__main__":

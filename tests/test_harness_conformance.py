@@ -8,6 +8,7 @@ import json
 import pathlib
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -21,7 +22,7 @@ def fake(*args: str) -> list[str]:
     return [sys.executable, str(FAKE), *args]
 
 
-def cli(tmp_path: pathlib.Path, scenario: str, *args: str) -> tuple[int, dict]:
+def cli(tmp_path: pathlib.Path, scenario: str, *args: str) -> tuple[int, dict[str, Any]]:
     done = subprocess.run(
         [
             sys.executable,

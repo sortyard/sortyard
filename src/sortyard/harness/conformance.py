@@ -278,7 +278,8 @@ def _judge(
         why = "is not a stats name" if name not in STATS else "is not a whole number in range"
         breaches.append(f"stats field {str(name)[:80]} {why}")
     accepted = evidence.get("accepted") or {}
-    carried = result.get("stats") if isinstance(result.get("stats"), Mapping) else {}
+    stats = result.get("stats")
+    carried: Mapping[str, Any] = stats if isinstance(stats, Mapping) else {}
     for name, value in accepted.items():
         if name not in OWN_STATS and carried.get(name) != value:
             breaches.append(f"stats field {name} is not carried in the result")
@@ -294,9 +295,12 @@ def _judge(
         capacity = _capacity_line(line)
         if status == CAPACITY and capacity is None:
             breaches.append(f"the command exited {CAPACITY} with no capacity line last")
-        elif capacity is not None and outcome == "capacity":
-            if result.get("reset") != _utc(capacity.get("reset")):
-                breaches.append("the capacity result's reset is not the line's, in UTC")
+        elif (
+            capacity is not None
+            and outcome == "capacity"
+            and result.get("reset") != _utc(capacity.get("reset"))
+        ):
+            breaches.append("the capacity result's reset is not the line's, in UTC")
         if outcome == "capacity" and head != start:
             breaches.append("the capacity result is not at the clone's starting head")
         if after != before:
