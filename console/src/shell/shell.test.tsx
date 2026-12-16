@@ -1,6 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+// Static imports: a dynamic import() inside a test is a module load at test time, which the vitest
+// mocker can fail ("chunk failed to load") on a loaded CI runner.
+import { routeFromHash } from "./Shell";
+import { apiGet, clearSession, getToken, setToken } from "./session";
 
 const SESSION = { workspace_id: "ws-1", role: "operator", project_id: null, expires_at: "x" };
 
@@ -94,7 +98,6 @@ test("a remembered project missing from the list is dropped", async () => {
 });
 
 test("a late 401 from a previous session does not sign out a new one with the same token", async () => {
-  const { apiGet, setToken, clearSession, getToken } = await import("./session");
   setToken("sy_secret");
   let release: (r: Response) => void = () => {};
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (release = r))));
@@ -140,7 +143,6 @@ test("a 401 for the current token signs out", async () => {
 });
 
 test("a stale 401 does not sign out", async () => {
-  const { apiGet, setToken, getToken } = await import("./session");
   setToken("old");
   let release: (r: Response) => void = () => {};
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (release = r))));
@@ -156,7 +158,6 @@ test("a stale 401 on startup leaves the newer session", async () => {
   let release: (r: Response) => void = () => {};
   vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (release = r))));
   render(<App />);
-  const { setToken } = await import("./session");
   setToken("newer");
   release(new Response("{}", { status: 401 }));
   await new Promise((r) => setTimeout(r, 20));
@@ -285,7 +286,9 @@ test("following an internal link opens its view, and an unknown route is reporte
   await screen.findByText("operator");
   window.location.hash = "#/p/x1";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  expect((await screen.findByRole("status")).textContent).toContain("/p/x1");
+  // The shell shows a "Loading…" status until the view list settles: wait for the route's own
+  // no-view status, not the first status on screen.
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("/p/x1"));
   window.location.hash = "#/overview";
   fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
@@ -332,7 +335,6 @@ test("a malformed fragment behind a recognised view prefix still shows the no-vi
 });
 
 test("row-link segment boundaries survive: an escaped slash is not a separator", async () => {
-  const { routeFromHash } = await import("./Shell");
   window.location.hash = "#/overview/a%2Fb/c";
   const one = routeFromHash();
   window.location.hash = "#/overview/a/b%2Fc";
