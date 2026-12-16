@@ -960,3 +960,223 @@ def test_recheck_is_offered_only_when_the_decision_a_request_is_put_to_routes_it
     assert "recheck" not in policies.offered(answers, cause, with_states(no_route, later))
     assert "recheck" in policies.offered(answers, cause, with_states(later, no_route))
     assert "recheck" in policies.offered(answers, cause, table)
+
+
+# sy-no-change-green-to-review (rove-1755): a fix of a red check answered no-change after the
+# head's required checks went green (a re-run passed), and each continue only sent the fix again.
+
+
+_LOG = (
+    b"===================== short test summary info =====================\n"
+    b"FAILED tests/test_widget.py::test_counts_to_ten - AssertionError: 9 != 10\n"
+    b"=============== 1 failed, 12 passed in 1.00s ===============\n"
+)
+
+
+async def _red_head(w: World, service: Service) -> str:
+    """The build's head fails its required check, with a log a fix can read."""
+    from tests.runtime_harness import CHECK
+
+    await drive(w, service, lambda: _state(w) == "checking" and bool(w.repo.pulls), "checking")
+    (pull,) = [p for p in w.repo.pulls if p.open]
+    said = {"title": "1 failed", "summary": "test_counts_to_ten"}
+    w.fake.check(w.repo, pull.head, CHECK, "failure", output=said, log=_LOG)
+    w.ci_held = False
+    return pull.head
+
+
+def _rerun_green(w: World) -> None:
+    """The head's required check is run again and passes (as a re-run on GitHub would)."""
+    from tests.runtime_harness import CHECK
+
+    (pull,) = [p for p in w.repo.pulls if p.open]
+    w.fake.check(w.repo, pull.head, CHECK, "success", again=True)
+
+
+def _reviewed_heads(w: World) -> list[str]:
+    return [str(b.get("head") or b.get("sha") or "") for b in w.ran if b["mode"] == "review"]
+
+
+@requires_postgres
+def test_a_no_change_on_a_head_gone_green_goes_to_reviewing_without_a_decision(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1. The head is red, the fix is sent; before it ends the head's required check is
+    re-run and passes, and the fixer answers no-change. The CI adapter reads the head's checks:
+    green, so the item goes to reviewing with that head, and no decision is made."""
+
+    async def scenario() -> None:
+        # The fake reviewer approves a change that adds fix.txt.
+        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.ci_held, w.held = True, {"ITEM-1:fix"}
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await _red_head(w, service)
+                await drive(w, service, lambda: _state(w) == "fixing-checks", "fix sent")
+                (pull,) = [p for p in w.repo.pulls if p.open]
+                head = pull.head
+                _rerun_green(w)
+                w.held = set()
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert "decision" not in path and "escalated" not in path, path
+            at = path.index("fixing-checks")
+            assert path[at + 1] == "reviewing", path
+            (moved,) = [
+                e
+                for e in w.timeline("ITEM-1")[5:]
+                if e["transition"]["from"] == "fixing-checks"
+                and e["transition"]["to"] == "reviewing"
+            ]
+            assert moved["facts"]["outcome"] == "checks-green", moved["facts"]
+            # The review read the very head the fix left as it was: nothing was pushed.
+            assert remote_head_of(w) == head
+            assert not [b for b in w.ran if b["mode"] == "fix" and b.get("pushed")]
+
+    asyncio.run(scenario())
+
+
+def remote_head_of(w: World) -> str | None:
+    from tests.worker_harness import remote_head
+
+    return remote_head(w.bare, w.branch("ITEM-1"))
+
+
+@requires_postgres
+def test_a_no_change_on_a_red_head_goes_to_the_decision_and_its_recheck_reviews_once_green(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2. The head is still red when the fixer answers no-change: the decision, as today
+    (no-change is not the table's to answer: a person is asked). CASE 3. That decision offers
+    recheck; the head's check is re-run and passes, the operator answers recheck, the head's
+    checks are read again and the item goes to reviewing, then merges."""
+
+    async def scenario() -> None:
+        # The fake reviewer approves a change that adds fix.txt.
+        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.ci_held = True
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await _red_head(w, service)
+                await drive(w, service, lambda: _state(w) == "escalated", "a person is asked")
+                path = w.path("ITEM-1")
+                at = path.index("fixing-checks")
+                assert path[at + 1] == "decision" and "reviewing" not in path, path
+                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+                assert item["stop"]["fired"]["outcome"] == "no-change", item["stop"]
+                assert item["question"]["cause"] == "no-change", item["question"]
+                assert "recheck" in item["question"]["answers"], item["question"]  # offered
+                # Not green yet: a recheck now would only read red again. The check is re-run.
+                _rerun_green(w)
+                body = {"answer": "recheck", "reason": "the check passed on a re-run"}
+                sent = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
+                assert sent.status == 202, sent.body
+                await drive(w, service, lambda: _state(w) != "escalated", "the recheck taken")
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            after = path[path.index("escalated") + 1 :]
+            assert "fixing-checks" not in after, path
+            assert after.index("checking") < after.index("reviewing"), path
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_no_change_of_a_fix_sent_for_a_merge_conflict_goes_to_the_decision_though_green(
+    tmp_path: pathlib.Path,
+) -> None:
+    """green-merge-conflict-fix-loop: a merge conflict sends the item to fixing with its checks
+    green throughout. The fixer's no-change is not a red check's: it goes to the decision, not
+    checks-green, and no further fixer is launched."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.held = {"ITEM-1:review"}
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) == "reviewing", "reviewing")
+                (pull,) = [p for p in w.repo.pulls if p.open]
+                pull.conflict = True  # the base moved under it; its checks stay green
+                w.held = set()
+                await drive(w, service, lambda: _state(w) in ENDED, "a person is asked")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "escalated", path
+            at = path.index("fixing")
+            assert path[at - 1] == "merging" and path[at + 1] == "decision", path
+            outcomes = [e["facts"].get("outcome") for e in w.timeline("ITEM-1")]
+            assert "checks-green" not in outcomes, outcomes
+            assert len([b for b in w.ran if b["mode"] == "fix"]) == 1
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_with_its_record(
+    tmp_path: pathlib.Path,
+) -> None:
+    """fixing-checks-green-skips-review, checks-green-missing-merge-evidence: the head was
+    approved, then a required check failed while merging (fixing, after the review). The check
+    is re-run and passes and the fixer answers no-change: the item goes to reviewing with that
+    head (not through the checks after the fix to the merge), and the outcome carries the green
+    record a person-owned merge is matched against (pull request, head, passed checks), which
+    the item's last green check reads."""
+    from sortyard.kernel.store import Items
+    from tests.runtime_harness import CHECK
+
+    async def scenario() -> None:
+        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.held = {"ITEM-1:review", "ITEM-1:fix"}
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) == "reviewing", "reviewing")
+                (pull,) = [p for p in w.repo.pulls if p.open]
+                head = pull.head
+                said = {"title": "1 failed", "summary": "test_counts_to_ten"}
+                w.fake.check(
+                    w.repo, head, CHECK, "failure", output=said, log=_LOG, again=True
+                )  # a required check fails on the approved head before it merges
+                w.held = {"ITEM-1:fix"}
+                await drive(w, service, lambda: _state(w) == "fixing", "fix sent")
+                _rerun_green(w)
+                w.held = set()
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert "decision" not in path and "escalated" not in path, path
+            at = path.index("fixing")
+            assert path[at - 1] == "merging" and path[at + 1] == "reviewing", path
+            assert "checking-after-fix" not in path, path
+            (moved,) = [
+                e
+                for e in w.timeline("ITEM-1")
+                if e["transition"]["from"] == "fixing" and e["transition"]["to"] == "reviewing"
+            ]
+            assert moved["facts"]["outcome"] == "checks-green", moved["facts"]
+            green = Items(w.connect).last_green_check(WS, "ITEM-1")
+            assert green is not None, green
+            assert green["head"] == head and green["pull"] == pull.number, green
+            assert CHECK in green["checks"], green
+
+    asyncio.run(scenario())
