@@ -1299,10 +1299,11 @@ class CiAdapter(_Adapter):
 
     At a checking limit (the call's cause is `limit`) it reads the CI provider's status first.
     Down: the observation is dependency-unavailable. Not read: nothing is observed, so the limit
-    does what it does without this read. Operational: the head is read as usual, and a head with
-    no check run at all is red (output-unavailable on a stay that takes it: there is no output
-    for a fix). A red head first seen unread at the limit is read once more there, the limit
-    being the stay's last look.
+    does what it does without this read, except a branch with no pull request, which is
+    reported (`NO_PULL`) for `PushAdapter.look` to open one or end the stay. Operational: the
+    head is read as usual, and a head with no check run at all is red (output-unavailable on a
+    stay that takes it: there is no output for a fix). A red head first seen unread at the limit
+    is read once more there, the limit being the stay's last look.
 
     A head whose failed checks' latest runs were all cancelled is not red: no fix is sent. Each
     cancelled run is re-run once (`rerun_job`, on a token with actions: write), a head (all its
@@ -1356,6 +1357,14 @@ class CiAdapter(_Adapter):
             return super().observe(call)
         down = self._outage()
         if down is None:
+            # Unread, the limit does what it does without the status; but a pushed head with no
+            # pull request is still found, so `PushAdapter.look` opens one or ends the stay
+            # naming it, never a wait on a status page (sy-branch-reuse-after-merge).
+            target = self._target_of(call["tenant"], call["item"])
+            token = self._port.token(target.repository, HEAD_READS)
+            branch = target.branch_of(call["item"])
+            if self._port.find_pull(token, target.repository, branch) is None:
+                return self._stuck(f"no pull request for branch {branch}", **{NO_PULL: branch})
             return _waiting("the CI provider's status was not read")
         if down:
             return Observation("dependency-unavailable", {"need": DEPENDENCY})

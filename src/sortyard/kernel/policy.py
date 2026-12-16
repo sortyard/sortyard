@@ -24,7 +24,13 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-from sortyard.kernel.states import ADD_TO_SET_REQUEST, UNAGREED, UNKNOWN_NEED
+from sortyard.kernel.states import (
+    ADD_TO_SET_REQUEST,
+    UNAGREED,
+    UNKNOWN_NEED,
+    StateTable,
+    request_decision,
+)
 
 MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
 #: What a request checked by requestItemChange against the item's question carries as `via`
@@ -126,24 +132,28 @@ def cause_of(question: Mapping[str, Any] | None) -> str:
 def offered(answers: Mapping[str, Any], cause: str, table: Any = None) -> tuple[str, ...]:
     """The answers a table's decision state lists for `cause`; a cause it does not name (an
     outcome such as unrunnable) is a limit's. With the item's pinned `table`, an
-    unanswered-after-fix question takes recheck too when that table sends a recheck to the
-    checks and their green to a review (`rechecks`): a new head is then reviewed whole."""
+    unanswered-after-fix question takes recheck exactly when that table sends a recheck to the
+    checks and their green to a review (`rechecks`): a new head is then reviewed whole. Listed
+    or not, it is never offered there when the decision a request is put to sends it elsewhere
+    (a wait, say), nor without a pinned table to say where it goes."""
     found = tuple(answers.get(cause, answers.get("limit", ())))
-    if cause == UNANSWERED_AFTER_FIX and RECHECK not in found and rechecks(table):
-        found += (RECHECK,)
+    if cause == UNANSWERED_AFTER_FIX:
+        found = tuple(answer for answer in found if answer != RECHECK)
+        if rechecks(table):
+            found += (RECHECK,)
     return found
 
 
 def rechecks(table: Any) -> bool:
     """Whether a pinned state table sends a recheck to the checks whose green leads to a review,
-    from the decision that handles a person's request (the table's first decision state, as the
-    item workflow puts every request to it): its `recheck` names a state whose `green` names a
-    review state (a reviewer owns it, or the table marks it a review). Nothing in the table is
-    changed for it."""
+    from the decision that handles a person's request (`states.request_decision`, the rule the
+    item workflow puts every request by, whatever order a restored table's states are in): its
+    `recheck` names a state whose `green` names a review state (a reviewer owns it, or the
+    table marks it a review). Nothing in the table is changed for it."""
     states = getattr(table, "states", None)
-    if not isinstance(states, Mapping):
+    if not isinstance(table, StateTable) or not isinstance(states, Mapping):
         return False
-    decider = next((s for s in states.values() if getattr(s, "decision", False)), None)
+    decider = request_decision(table)
     if decider is None:
         return False
     checks = states.get(decider.next.get(RECHECK, ""))
