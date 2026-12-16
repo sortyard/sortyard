@@ -3793,7 +3793,11 @@ def probes(
         return ProbeResult(status < 500, f"GET {url} answered {status}")
 
     def worker_image(need: Need, lane: Lane) -> ProbeResult:
-        pod = manifest("probe", lane, config, config.deadline)["spec"]["template"]["spec"]
+        # The image a Job runs does not rest on the lane's literal settings: the probe leaves
+        # them out, so that a command naming one is judged where a work Job is assembled
+        # (`manifest`, R10), on the credential that Job runs on, and not here on none.
+        bare = replace(lane, env={})
+        pod = manifest("probe", bare, config, config.deadline)["spec"]["template"]["spec"]
         runs = {c["image"] for c in [*pod["initContainers"], *pod["containers"]]}
         if runs != {lane.worker_image.reference} or not _DIGEST.fullmatch(min(runs)):
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
