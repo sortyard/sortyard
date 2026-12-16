@@ -73,6 +73,9 @@ REMOVE = "member.remove"
 SHARED_CREDENTIAL_WRITE = "credential.shared.write"
 PERSONAL_CREDENTIAL_WRITE = "credential.personal.write"
 START_STAGE = "stage.start"
+#: Answer an item from a notification in one tap (SY-DEC-042 (4).1): a channel acting
+#: identity's right.
+ANSWER_ONE_TAP = "item.answer_one_tap"
 VIEW = "view"
 ACTIONS = (
     INVITE,
@@ -81,10 +84,11 @@ ACTIONS = (
     SHARED_CREDENTIAL_WRITE,
     PERSONAL_CREDENTIAL_WRITE,
     START_STAGE,
+    ANSWER_ONE_TAP,
     VIEW,
 )
 
-_MEMBER_RIGHTS = frozenset({PERSONAL_CREDENTIAL_WRITE, START_STAGE, VIEW})
+_MEMBER_RIGHTS = frozenset({PERSONAL_CREDENTIAL_WRITE, START_STAGE, ANSWER_ONE_TAP, VIEW})
 _MANAGER_RIGHTS = _MEMBER_RIGHTS | {INVITE, CHANGE_ROLE, REMOVE, SHARED_CREDENTIAL_WRITE}
 ROLE_RIGHTS: dict[str, frozenset[str]] = {
     OWNER: _MANAGER_RIGHTS,
@@ -544,6 +548,13 @@ def remove_member(
     from sortyard.credential_precedence import revoke_personal
 
     credentials = revoke_personal(conn, ws, target_id)
+    # Its notification address bindings (sortyard.api.notify), whose acting identities the
+    # update above revoked.
+    bindings = conn.execute(
+        "UPDATE sortyard.notify_binding SET state = 'revoked', revoked_at = now()"
+        " WHERE workspace_id = %s AND principal_id = %s AND state <> 'revoked'",
+        [ws, target_id],
+    ).rowcount
     store.record(
         conn,
         ws,
@@ -558,6 +569,7 @@ def remove_member(
             "sessions_revoked": sessions,
             "identities_revoked": identities,
             "credentials_revoked": credentials,
+            "bindings_revoked": bindings,
         },
     )
     return Removal(target_id, sessions, identities)

@@ -432,6 +432,8 @@ def issue_service_account_token(
         )
     if role == "conductor" and project_id is not None:
         raise store.unprocessable("the conductor token is workspace-wide; omit project_id")
+    if role == "notifier" and project_id is not None:
+        raise store.unprocessable("the notifier token is workspace-wide; omit project_id")
     if project_id is not None and not store.exists(conn, "project", workspace_id, project_id):
         raise store.not_found("project", project_id)
     if issuer_project_id is not None:
