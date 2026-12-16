@@ -171,6 +171,12 @@ DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Act
 # (sy-red-on-base, plan C3): the wait polls the base head and ends (operational) once those
 # checks have passed there. Its detail names the repository, the base and the checks.
 BASE_GREEN = "base-green"
+# What reading a pull request's head and its checks asks for: read only.
+HEAD_READS: Mapping[str, str] = {"contents": "read", "pull_requests": "read", "checks": "read"}
+# A fix's no-change on a head whose required checks have passed since it was sent
+# (sy-no-change-green-to-review): the item goes on to its review with that head, no decision.
+# Only a stay whose table takes the outcome (its detail's `outcomes`) is answered so.
+CHECKS_GREEN = "checks-green"
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # What GitHub answers a revocation of a token that is expired or revoked already: done.
@@ -1325,6 +1331,25 @@ class CiAdapter(_Adapter):
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
         self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
+
+    def head_green(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
+        """The green record of `head` when it is the item's pull request's head and its required
+        checks (the lane's named checks, else the base's required ones) have all passed on it:
+        the pull request's number, the head and the passed checks' names, as a green check's
+        outcome carries them (what a person-owned merge is matched against). Read only, no
+        write and no re-run (sy-no-change-green-to-review). Anything else (red, pending,
+        cancelled, a pull request moved, merged or closed, no check named) is None."""
+        target = self._target_of(tenant, item)
+        token = self._port.token(target.repository, HEAD_READS)
+        pull = self._port.find_pull(token, target.repository, target.branch_of(item))
+        if pull is None or not pull.open or pull.merged or pull.head != head:
+            return None
+        if pull.base != target.base:
+            return None
+        state, names, named = self._checks(token, target, pull, cancelled=True)
+        if state != "green" or not names:
+            return None
+        return {"pull": pull.number, "head": pull.head, **named, "checks": names}
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:
