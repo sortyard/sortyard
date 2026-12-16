@@ -10,12 +10,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from sortyard import credential_precedence as cp
 from sortyard import providers
+from sortyard.kernel.capabilities import KINDS
+from sortyard.kernel.preflight import Preflight, ProbeResult, TaskNeeds
 from sortyard.lane import worker
 from sortyard.services.kernel import SettingsError, worker_config
+from tests.gap_registry import InMemoryGapRegistry
 
 AGENTS = '[agents]\nbuild = ["a"]\nfix = ["a"]\nreview = ["a"]\n'
 CODEX_PATH = 'credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }\n'
@@ -78,3 +83,87 @@ def test_a_worker_command_naming_a_lane_setting_loads() -> None:
     # lane literal Kubernetes substitutes into it (sortyard.lane.worker.manifest).
     text = 'command = ["sh", "-c", "w $(OPENAI_BASE_URL)"]\n' + AGENTS
     assert list(worker_config(text).command) == ["sh", "-c", "w $(OPENAI_BASE_URL)"]
+
+
+# --- Review finding 1 of sy-provider-kinds (run 14): the worker-image probe and lane literals --
+#
+# - CASE 1. A byos/claude lane whose command names $(OPENAI_BASE_URL) and which sets
+#   OPENAI_BASE_URL as a lane literal: the worker-image probe passes, and no capability gap is
+#   opened.
+# - CASE 2. The same lane assembling a byok work Job where the literal is emitted: manifest
+#   still raises 'the worker command names the lane variable'.
+# - CASE 3. An escaped $$(OPENAI_BASE_URL) passes both.
+
+NAMING = ("sh", "-c", "worker $(OPENAI_BASE_URL)")
+ESCAPED = ("sh", "-c", "worker $$(OPENAI_BASE_URL)")
+GATEWAY = "https://gateway.example/v1"
+WORK_AGENTS = {"build": ["a"], "fix": ["a"], "review": ["a"]}
+
+
+def _literal_lane() -> Any:
+    from sortyard.kernel import capabilities
+
+    return capabilities.load(
+        capabilities.example_text() + f'\n[env]\nOPENAI_BASE_URL = "{GATEWAY}"\n'
+    )
+
+
+def _on(slot: str, file: str) -> dict[str, Any]:
+    """A choice as the pool or a resolved run gives it: the stored credential's slot."""
+    return {"credential": {"slot": slot, "ref": "7", "file": file}}
+
+
+def _preflight(command: tuple[str, ...]) -> tuple[Any, InMemoryGapRegistry]:
+    """The capability-checker on the lane's worker-image need, with the worker's own probe."""
+    config = worker.WorkerConfig(agents=WORK_AGENTS, command=command)
+    made = worker.probes(None, config)  # type: ignore[arg-type]
+    every = {
+        **dict.fromkeys(KINDS, lambda need, lane: ProbeResult(True, "ok")),
+        "worker-image": made["worker-image"],
+    }
+    lane = _literal_lane()
+    gaps = InMemoryGapRegistry()
+    checker = Preflight(
+        lookup=lambda tenant, item: TaskNeeds(lane, ("worker-image",)), probes=every, gaps=gaps
+    )
+    call = {
+        "item": "ITEM-1",
+        "tenant": "acme",
+        "state": "preflight",
+        "owner": "executor",
+        "dispatch": 2,
+        "attempt": 1,
+        "cause": "outcome",
+        "action": None,
+        "detail": {},
+    }
+    return checker.check(call), gaps
+
+
+def _work_job(command: tuple[str, ...], chosen: dict[str, Any]) -> Any:
+    config = worker.WorkerConfig(agents=WORK_AGENTS, command=command)
+    lane = _literal_lane()
+    return worker.manifest("sy-x-1", lane, config, 600, chosen=chosen, clean=lambda s, k: True)
+
+
+def test_case_1_the_worker_image_probe_passes_a_lane_whose_command_names_its_literal() -> None:
+    checked, gaps = _preflight(NAMING)
+    assert checked["outcome"] == "ready", checked
+    assert gaps.all() == ()
+    # The byos/claude work Job leaves the endpoint literal off, so it assembles.
+    assert _work_job(NAMING, _on("byos/claude/team", "CLAUDE_CODE_OAUTH_TOKEN"))
+
+
+def test_case_2_a_byok_work_job_that_emits_the_literal_is_still_refused() -> None:
+    with pytest.raises(ValueError, match=r"the worker command names the lane variable"):
+        _work_job(NAMING, _on("byok/openai/team", "OPENAI_API_KEY"))
+
+
+def test_case_3_an_escaped_name_passes_the_probe_and_the_work_job() -> None:
+    checked, gaps = _preflight(ESCAPED)
+    assert checked["outcome"] == "ready", checked
+    assert gaps.all() == ()
+    job = _work_job(ESCAPED, _on("byok/openai/team", "OPENAI_API_KEY"))
+    pod = job["spec"]["template"]["spec"]
+    (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+    assert {"name": "OPENAI_BASE_URL", "value": GATEWAY} in agent["env"]
