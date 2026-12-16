@@ -2651,3 +2651,40 @@ def test_load_more_case_4_builtin_views_keep_the_field_check_lists_declare_next_
             assert "string" in json.dumps(cursor), (f.name, b["operation"], cursor)
     # The runs view's listRuns bindings, and the requests view's lists, read on this way.
     assert {"listRuns", "listItems"} <= paged
+
+
+def _write_shadow_spec(with_write: bool) -> dict[str, Any]:
+    """board_spec with a colour column; with_write also binds saveView at the Table's rows."""
+    doc = board_spec("title", "colour")
+    if with_write:
+        doc["bindings"].append({"path": "/items/items", "operation": "saveView"})
+    return doc
+
+
+@requires_postgres
+def test_write_binding_case_1_shadows_no_read_both_are_named(save_api: Api) -> None:
+    """listItems at /items, saveView at /items/items and a Table of /items/items with a colour
+    column: the 422 names the saveView binding and the colour column (sy-user-views finding 2)."""
+    doc = _write_shadow_spec(with_write=True)
+    r = save_api.ws("PUT", "/views/write-shadow", "operator", {"title": "W", "spec": doc})
+    assert r.status == 422, r.body
+    reasons = r.body["reasons"]
+    assert any("bindings/1/operation" in x and "saveView" in x for x in reasons), reasons
+    colour = [x for x in reasons if "items/columns/1/key" in x and "colour" in x]
+    assert colour and all("listItems" in x for x in colour), reasons
+    assert not any("rows" in x and "saveView" in x for x in reasons), reasons
+    assert stored_versions(save_api, "write-shadow") == []
+
+
+@requires_postgres
+def test_write_binding_case_2_without_it_only_the_colour_column(save_api: Api) -> None:
+    doc = _write_shadow_spec(with_write=False)
+    r = save_api.ws("PUT", "/views/write-shadow-2", "operator", {"title": "W", "spec": doc})
+    assert r.status == 422, r.body
+    reasons = r.body["reasons"]
+    assert reasons == [
+        f"value not a field of its bound read: {p}" for p in view_fields.unbound_values(doc)
+    ]
+    assert len(reasons) == 1 and "items/columns/1/key" in reasons[0] and "colour" in reasons[0]
+    assert "listItems" in reasons[0]
+    assert not any("saveView" in x for x in reasons)
