@@ -37,7 +37,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -122,9 +123,10 @@ EVIDENCE, WORKFLOW_BYTES = 20.0, 1_000_000
 # its caller's deadline leaves: a stalled database (a lock, a host that does not answer) costs a
 # look at most this much each time, and the look goes on as if nothing were kept.
 KEPT = 3.0
-# A run's `path` names its workflow file, and may carry the ref it was read at after an `@`
-# (`.github/workflows/build.yml@main`): the file is the part before it, read at the run's head.
-WORKFLOW_PATH = re.compile(r"(\.github/workflows/[^@]+\.ya?ml)(?:@.*)?", re.DOTALL)
+# A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
+# hold an `@`). A run's `path` names its workflow file, and may carry the ref it was read at after
+# an `@` (`.github/workflows/build.yml@main`): `workflow_file` reads it.
+WORKFLOW_FILE = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
 FAILED = (
     RecursionError,
     OSError,
@@ -166,12 +168,62 @@ for _first in "tTfF":
     )
 
 
-def workflow_document(raw: bytes) -> object:
-    """A workflow file's document (`_Workflow`), or none when it does not parse."""
+class _Late(Exception):
+    """A workflow's parse that ran past its deadline."""
+
+
+def workflow_document(raw: bytes, deadline: float = float("inf")) -> object:
+    """A workflow file's document (`_Workflow`), or none when it does not parse. The parse checks
+    the clock at each event it reads and raises `_Late` once `deadline` is past."""
+
+    class Timed(_Workflow):
+        def check_event(self, *choices: Any) -> bool:
+            if time.monotonic() >= deadline:
+                raise _Late
+            return bool(super().check_event(*choices))
+
     try:
-        return yaml.load(raw.decode(), Loader=_Workflow)
+        return yaml.load(raw.decode(), Loader=Timed)
     except (UnicodeDecodeError, yaml.YAMLError):
         return None
+
+
+def workflow_file(path: str) -> str | None:
+    """The workflow file a run's `path` names, or none when it names none or could name more than
+    one: the path itself, or the part before an `@` (the ref the file was read at), whichever is a
+    workflow file's path (`WORKFLOW_FILE`). `ci.yml@release.yml` could be the file of that name or
+    `ci.yml` at the ref `release.yml`: it names none this can tell."""
+    found = {path[:at] for at, char in enumerate(path) if char == "@"} | {path}
+    files = [each for each in found if WORKFLOW_FILE.fullmatch(each)]
+    return files[0] if len(files) == 1 else None
+
+
+class _Bounded:
+    """A connection's waits, each ended with TimeoutError once `ends` is past: psycopg sends its
+    wait generator a no-ready event at least every `_WAIT_INTERVAL` (0.1 s) while the socket is
+    silent, and the clock is checked at each, so a server that stops answering on an established
+    connection (a statement, its commit or rollback) holds the caller no longer than `ends`."""
+
+    def __init__(self, wait: Callable[..., Any], ends: float) -> None:
+        self._wait, self._ends = wait, ends
+
+    def __call__(self, gen: Any, *args: Any, **kw: Any) -> Any:
+        return self._wait(self._timed(gen), *args, **kw)
+
+    def _timed(self, gen: Any) -> Any:
+        try:
+            if time.monotonic() >= self._ends:
+                raise TimeoutError("no time left")
+            state = next(gen)
+            while True:
+                ready = yield state
+                if time.monotonic() >= self._ends:
+                    raise TimeoutError("no time left")
+                state = gen.send(ready)
+        except StopIteration as done:
+            return done.value
+        finally:
+            gen.close()
 
 
 class _Clocked(io.RawIOBase):
@@ -444,9 +496,8 @@ class CheckOutput(HttpGitHub):
             run_id = int(said["run_id"])
             run = self._json(f"/repos/{repository}/actions/runs/{run_id}", token, deadline)
             run_head = str(run["head_sha"])
-            if (named := WORKFLOW_PATH.fullmatch(str(run["path"]))) is None:
-                return None  # not a workflow file this can read
-            file = named.group(1)
+            if (file := workflow_file(str(run["path"]))) is None:
+                return None  # no one workflow file this can read
             query = urllib.parse.urlencode({"ref": run_head})
             path = f"/repos/{repository}/contents/{file}"
             reply = json.loads(self._get(path, token, deadline, WORKFLOW_BYTES * 2, query)[0])
@@ -455,7 +506,7 @@ class CheckOutput(HttpGitHub):
             raw = base64.b64decode(str(reply["content"]))
             if len(raw) > WORKFLOW_BYTES or time.monotonic() >= deadline:
                 return None
-            document = workflow_document(raw)
+            document = workflow_document(raw, deadline)
             found = Attempt(
                 job=int(said["id"]),
                 name=str(said["name"]),
@@ -469,7 +520,9 @@ class CheckOutput(HttpGitHub):
                 path=file,
                 workflow=document,
             )
-        except (*FAILED, binascii.Error, AttributeError):
+        except (*FAILED, binascii.Error, AttributeError, _Late):
+            return None
+        if time.monotonic() >= deadline:  # evidence had late stands for none of it
             return None
         if found.status == "completed":
             self._attempts[key] = found
@@ -585,29 +638,34 @@ class CheckOutput(HttpGitHub):
         except (psycopg.Error, TimeoutError):
             pass
 
-    def _database(self, deadline: float) -> psycopg.Connection[Any]:
-        """A connection for one statement, bounded by `KEPT` seconds and `deadline`: none is made
-        without two whole seconds left (libpq's least connect timeout, which it rounds down to),
-        the connection is asked for within them, and its statement and locks get what is left
-        then. Raises TimeoutError without a database or the time."""
+    @contextmanager
+    def _database(self, deadline: float) -> Iterator[psycopg.Connection[Any]]:
+        """A connection for one statement, bounded by one client-side deadline (`ends`: `KEPT`
+        seconds, at most `deadline`): none is made without two whole seconds left (libpq's least
+        connect timeout, which it rounds down to), the connection is asked for within them and
+        given up when it came late, and every wait on it after (its settings, the statement, the
+        commit or rollback that ends it) ends at `ends` (`_Bounded`), whether or not the server
+        answers; the server is asked to end its statement and locks by then too. Raises
+        TimeoutError without a database or the time."""
         ends = min(deadline, time.monotonic() + KEPT)
         if self._connect is None or ends - time.monotonic() < 2:
             raise TimeoutError("no database, or no time left for it")
         conn = self._connect(connect_timeout=int(ends - time.monotonic()))
         try:
+            conn.wait = _Bounded(conn.wait, ends)  # type: ignore[method-assign]
             left = int((ends - time.monotonic()) * 1000)
             if left <= 0:
                 raise TimeoutError("no time left")
-            for setting in (
-                "statement_timeout",
-                "lock_timeout",
-                "idle_in_transaction_session_timeout",
-            ):
-                conn.execute(f"SET {setting} = {left}")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
+            conn.execute(
+                "SELECT set_config('statement_timeout', %(left)s, false),"
+                " set_config('lock_timeout', %(left)s, false),"
+                " set_config('idle_in_transaction_session_timeout', %(left)s, false)",
+                {"left": str(left)},
+            )
+            with conn:  # commits, or rolls back on an error, within `ends`
+                yield conn
+        finally:
+            conn.close()  # whether or not the commit or rollback came in time
 
     def _left(self, deadline: float) -> float:
         """The socket timeout of one request: the time left, at most the client's (none: error)."""
