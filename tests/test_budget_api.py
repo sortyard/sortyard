@@ -382,3 +382,22 @@ def test_case_2_remaining_keeps_the_supported_precision(api: Api) -> None:
         assert status == 422, (refused, doc)
     assert stored(api, "c2-refused") == 0 and events(api, "c2-refused") == 0
     assert api.ws("DELETE", "/budgets/c2-widest", "admin").status == 204
+
+
+@requires_postgres
+def test_case_2_remaining_is_the_exact_difference(api: Api) -> None:
+    """Remaining is the limit less spent exactly, at the precision both need: a recorded spend
+    finer than a limit's places is not rounded away."""
+    stay(api, "c2-tiny", "bud-2", usage(9e-19, currency="XTS"))
+    body = '{"scope": "project", "scope_id": "bud-2", "limit": {"amount": %s, "currency": "XTS"}}'
+    status, doc = raw_put(api, "c2-tiny", body % "1e-18")
+    assert status == 201, doc
+    got = raw_list(api)["c2-tiny"]
+    assert got["spent"]["amount"] == Decimal("9e-19")
+    assert got["remaining"]["amount"] == Decimal("1e-19")
+    assert got["spent_state"] is False
+    stay(api, "c2-tiny-2", "bud-2", usage(1e-19, currency="XTS"))
+    got = raw_list(api)["c2-tiny"]
+    assert got["spent"]["amount"] == Decimal("1e-18")
+    assert got["remaining"]["amount"] == 0 and got["spent_state"] is True
+    assert api.ws("DELETE", "/budgets/c2-tiny", "admin").status == 204

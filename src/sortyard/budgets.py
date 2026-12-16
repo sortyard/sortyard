@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_EVEN, Context, Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact
 from typing import Any
 
 #: The one period there is (SY-DEC-029 (5).1).
@@ -64,13 +64,6 @@ MAX_TOKENS = 2**63 - 1
 MAX_INTEGER_DIGITS = 18
 MAX_SCALE = 18
 
-#: The one context budget money is computed in: 40 digits hold any supported limit (18 + 18
-#: digits) and the 19-digit token bound exactly, so a limit less its spent is never rounded
-#: by Python's default 28-digit context.
-CONTEXT = Context(prec=40, rounding=ROUND_HALF_EVEN)
-#: The places a money amount is answered with.
-QUANTUM = Decimal(1).scaleb(-MAX_SCALE)
-
 
 def digits(number: Decimal) -> tuple[int, int]:
     """`number`'s integer and fractional digit counts, read exactly from its digits (trailing
@@ -86,6 +79,21 @@ def digits(number: Decimal) -> tuple[int, int]:
     if figures == [0]:
         return 0, 0
     return max(len(figures) + exponent, 0), max(-exponent, 0)
+
+
+def exact_context(*operands: Decimal) -> Context:
+    """A context in which a sum or difference of `operands` is exact: its precision is the
+    widest span of digits the operands cover together (from the highest integer digit to the
+    lowest fractional one), plus 2 for a carry and a sign. Nothing is rounded in it; an inexact
+    result is trapped, never answered."""
+    finite = [o for o in operands if o.is_finite() and o != 0]
+    if not finite:
+        span = 1
+    else:
+        high = max(o.adjusted() for o in finite)
+        low = min(int(o.as_tuple().exponent) for o in finite)
+        span = high - low + 1
+    return Context(prec=max(span, 1) + 2, rounding=ROUND_HALF_EVEN, traps=[Inexact])
 
 
 def supported_amount(number: Decimal) -> bool:
@@ -123,13 +131,12 @@ def spend(limit: Limit, total: Any, resets_at: datetime) -> Spend:
     """A budget's Spend from its period's `total` (what `TOTAL` answers)."""
     spent_total = Decimal(total) if total is not None else Decimal(0)
     value = limit.value
-    # Comparison is exact in any context; the subtraction is done in `CONTEXT`, where every
-    # supported limit and its remaining fit, and a money remaining is quantized to 18 places.
-    remaining = CONTEXT.subtract(value, spent_total)
+    # Comparison is exact in any context; the subtraction is done in a context as wide as both
+    # operands need, so remaining is the exact difference, never rounded or quantized (a
+    # recorded spend's precision is not bounded by the limit's).
+    remaining = exact_context(value, spent_total).subtract(value, spent_total)
     if remaining <= 0:
         remaining = Decimal(0)
-    elif limit.tokens is None:
-        remaining = remaining.quantize(QUANTUM, context=CONTEXT).normalize(CONTEXT)
     return Spend(
         spent=spent_total,
         remaining=remaining,

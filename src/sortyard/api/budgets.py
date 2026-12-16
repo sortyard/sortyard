@@ -56,7 +56,7 @@ def _limit(row: dict[str, Any]) -> budgets.Limit:
 def _number(value: Decimal) -> int | Decimal:
     """An amount as it is answered and audited: exactly, never through a float (the service
     writes a Decimal as its JSON number, digit for digit)."""
-    return int(value) if value == value.to_integral_value(context=budgets.CONTEXT) else value
+    return int(value) if value == value.to_integral_value() else value
 
 
 def _limit_doc(limit: budgets.Limit) -> Doc:
