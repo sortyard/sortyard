@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
+import { Alert, AlertDescription } from "../components/ui/alert";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
+import { Input } from "../components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { ApiError, type Session } from "../shell/session";
 import {
   EVENT_KINDS,
@@ -34,9 +40,9 @@ const errorText = (e: unknown) =>
 function SignInAgain() {
   return (
     <form method="post" action="/v1/auth/start" className="inline">
-      <button type="submit" className="rounded border px-2 py-1 text-sm">
+      <Button type="submit" variant="outline" size="sm">
         Sign in again
-      </button>
+      </Button>
     </form>
   );
 }
@@ -62,10 +68,10 @@ function BindingRow({
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{label(b.channel)}</span>
         {where && <span className="break-all">{where}</span>}
-        <span data-testid="state" className="rounded bg-slate-100 px-1.5 text-xs dark:bg-slate-700">
+        <Badge data-testid="state" variant={b.state === "failing" ? "destructive" : "default"}>
           {b.state}
-        </span>
-        {deliveryOnly && <span className="text-xs text-slate-600 dark:text-slate-300">delivery-only</span>}
+        </Badge>
+        {deliveryOnly && <Badge variant="outline">delivery-only</Badge>}
       </div>
       {b.state === "pending" && b.link && (
         <p className="text-sm">
@@ -76,30 +82,36 @@ function BindingRow({
         <p className="text-sm">A confirmation was sent to {b.address}.</p>
       )}
       {stepUp === "unavailable" ? (
-        <p role="alert" className="text-sm">{NO_STEP_UP}</p>
+        <Alert>
+          <AlertDescription>{NO_STEP_UP}</AlertDescription>
+        </Alert>
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           {stepUp === "required" && (
             <>
-              <span role="alert" className="text-sm">{STEP_UP}</span>
+              <Alert className="w-auto py-1">
+                <AlertDescription>{STEP_UP}</AlertDescription>
+              </Alert>
               <SignInAgain />
             </>
           )}
           {b.state === "proven" && stepUp === undefined && (
-            <button onClick={onAccept} className="rounded border px-2 py-1 text-sm">
+            <Button onClick={onAccept} size="sm">
               Accept
-            </button>
+            </Button>
           )}
           {b.state !== "revoked" && stepUp === undefined && (
-            <button onClick={onRemove} className="rounded border px-2 py-1 text-sm">
+            <Button onClick={onRemove} variant="outline" size="sm">
               Remove
-            </button>
+            </Button>
           )}
         </div>
       )}
     </li>
   );
 }
+
+type PrefsState = "loading" | "ready" | "failed";
 
 export function Notifications({ session }: { session: Session }) {
   const ws = session.workspace_id;
@@ -110,26 +122,64 @@ export function Notifications({ session }: { session: Session }) {
   const [addresses, setAddresses] = useState<Record<string, string>>({});
   const [stepUp, setStepUp] = useState<Record<string, "unavailable" | "required">>({});
   const [prefs, setPrefs] = useState<Record<EventKind, string[]>>({ escalation: [], decision: [] });
+  // The matrix is writable only once the stored preferences have loaded: a save is a full replace,
+  // so saving over defaults would erase opt-ins the person never saw.
+  const [prefsState, setPrefsState] = useState<PrefsState>("loading");
   const [saved, setSaved] = useState(false);
+
+  // Only the signed-in principal's own bindings: an owner's or admin's answer also carries others'.
+  const mine = useCallback((all: NotifyBinding[]) => all.filter((b) => b.principal_id === principal), [principal]);
+
+  // A re-read keeps what only a start answer carries (the Telegram deep link).
+  const refreshBindings = useCallback(async () => {
+    const b = mine(await listAddressBindings(ws));
+    setBindings((prev) => b.map((x) => {
+      const old = prev.find((p) => p.id === x.id);
+      return old?.link && !x.link ? { ...x, link: old.link } : x;
+    }));
+  }, [ws, mine]);
 
   const load = useCallback(async () => {
     try {
-      const [c, b] = await Promise.all([listNotifyChannels(ws), listAddressBindings(ws)]);
+      const [c] = await Promise.all([listNotifyChannels(ws), refreshBindings()]);
       setChannels(c);
-      setBindings(b);
     } catch (e) {
       setError(errorText(e));
     }
-  }, [ws]);
+  }, [ws, refreshBindings]);
+
+  const loadPrefs = useCallback(() => {
+    if (!principal) {
+      setPrefsState("failed");
+      return;
+    }
+    setPrefsState("loading");
+    getNotifyPreferences(ws, principal).then(
+      (p) => {
+        setPrefs({ escalation: p.escalation ?? [], decision: p.decision ?? [] });
+        setPrefsState("ready");
+      },
+      () => setPrefsState("failed"),
+    );
+  }, [ws, principal]);
 
   useEffect(() => {
     void load();
-    if (principal)
-      getNotifyPreferences(ws, principal).then(
-        (p) => setPrefs({ escalation: p.escalation ?? [], decision: p.decision ?? [] }),
-        () => undefined,
-      );
-  }, [load, ws, principal]);
+    loadPrefs();
+  }, [load, loadPrefs]);
+
+  // Confirming happens elsewhere (Telegram, Slack, a mail): coming back to the page re-reads the bindings.
+  useEffect(() => {
+    const onReturn = () => {
+      if (document.visibilityState === "visible") refreshBindings().catch(() => undefined);
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [refreshBindings]);
 
   const upsert = (b: NotifyBinding) => setBindings((all) => [...all.filter((x) => x.id !== b.id), b]);
 
@@ -154,6 +204,15 @@ export function Notifications({ session }: { session: Session }) {
     }
   }
 
+  async function check() {
+    setError(null);
+    try {
+      await refreshBindings();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
   async function accept(b: NotifyBinding) {
     setError(null);
     try {
@@ -171,17 +230,22 @@ export function Notifications({ session }: { session: Session }) {
     setError(null);
     try {
       await removeAddressBinding(ws, b.id);
-      setBindings((all) => all.filter((x) => x.id !== b.id));
+      setBindings((all) => all.map((x) => (x.id === b.id ? { ...x, state: "revoked", link: undefined } : x)));
     } catch (e) {
       setError(errorText(e));
     }
   }
 
+  const enabled = channels ? channels.enabled.filter((c) => !channels.draining.includes(c)) : [];
+
   async function save() {
+    if (prefsState !== "ready") return;
     setSaved(false);
     setError(null);
+    // Only the choices the matrix shows: an opt-in kept for a channel since drained is refused.
+    const only = (l: string[]) => l.filter((c) => enabled.includes(c));
     try {
-      const p = await setNotifyPreferences(ws, principal, { escalation: prefs.escalation, decision: prefs.decision });
+      const p = await setNotifyPreferences(ws, principal, { escalation: only(prefs.escalation), decision: only(prefs.decision) });
       setPrefs({ escalation: p.escalation, decision: p.decision });
       setSaved(true);
     } catch (e) {
@@ -195,91 +259,170 @@ export function Notifications({ session }: { session: Session }) {
   };
 
   if (!channels)
-    return error ? <p role="alert">{error}</p> : <p role="status">Loading…</p>;
-  const enabled = channels.enabled.filter((c) => !channels.draining.includes(c));
+    return error ? (
+      <Alert variant="destructive">
+        <AlertDescription>{error}</AlertDescription>
+      </Alert>
+    ) : (
+      <p role="status">Loading…</p>
+    );
   const shown = bindings.filter((b) => b.state !== "revoked");
+  const revoked = bindings.filter((b) => b.state === "revoked");
+  const writable = prefsState === "ready";
 
   return (
     <div className="flex flex-col gap-4">
       <h2 className="text-lg font-semibold">Notifications</h2>
-      {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
-      <section aria-label="Channels" className="flex flex-col gap-2">
-        <h3 className="font-medium">Channels</h3>
-        <ul className="flex flex-col gap-2">
-          {enabled.map((c) => (
-            <li key={c} data-testid={`channel-${c}`} className="flex flex-wrap items-center gap-2">
-              <span className="w-24">{label(c)}</span>
-              {ADDRESS_HINT[c] && (
-                <input
-                  aria-label={ADDRESS_HINT[c]}
-                  value={addresses[c] ?? ""}
-                  onChange={(e) => setAddresses((a) => ({ ...a, [c]: e.target.value }))}
-                  className="rounded border border-slate-300 px-2 py-1 text-sm dark:border-slate-600 dark:bg-slate-800"
-                />
-              )}
-              <button onClick={() => void bind(c)} className="rounded border px-2 py-1 text-sm">
-                Bind {label(c)}
-              </button>
-            </li>
-          ))}
-          {channels.draining.map((c) => (
-            <li key={c} data-testid={`channel-${c}`} className="flex items-center gap-2 text-slate-500">
-              <span className="w-24">{label(c)}</span>
-              <span>Out of service</span>
-            </li>
-          ))}
-        </ul>
-      </section>
-      <section aria-label="Bindings" className="flex flex-col gap-2">
-        <h3 className="font-medium">Your addresses</h3>
-        {shown.length === 0 ? (
-          <p className="text-sm">No addresses yet.</p>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {shown.map((b) => (
-              <BindingRow key={b.id} b={b} stepUp={stepUp[b.id]} onAccept={() => void accept(b)} onRemove={() => void remove(b)} />
-            ))}
-          </ul>
-        )}
-      </section>
-      <section aria-label="Preferences" className="flex flex-col gap-2">
-        <h3 className="font-medium">What reaches you where</h3>
-        <table className="text-sm">
-          <thead>
-            <tr>
-              <th className="text-left">Event</th>
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      <Card>
+        <section aria-label="Channels">
+          <CardHeader>
+            <CardTitle>Channels</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ul className="flex flex-col gap-2">
               {enabled.map((c) => (
-                <th key={c}>{label(c)}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {EVENT_KINDS.map((k) => (
-              <tr key={k}>
-                <td>{k}</td>
-                {enabled.map((c) => (
-                  <td key={c} className="text-center">
-                    <input
-                      type="checkbox"
-                      aria-label={`${label(c)} for ${k}`}
-                      checked={prefs[k].includes(c)}
-                      onChange={(e) => toggle(k, c, e.target.checked)}
+                <li key={c} data-testid={`channel-${c}`} className="flex flex-wrap items-center gap-2">
+                  <span className="w-24">{label(c)}</span>
+                  {ADDRESS_HINT[c] && (
+                    <Input
+                      aria-label={ADDRESS_HINT[c]}
+                      value={addresses[c] ?? ""}
+                      onChange={(e) => setAddresses((a) => ({ ...a, [c]: e.target.value }))}
+                      className="w-auto"
                     />
-                  </td>
+                  )}
+                  <Button variant="outline" size="sm" onClick={() => void bind(c)}>
+                    Bind {label(c)}
+                  </Button>
+                </li>
+              ))}
+              {channels.draining.map((c) => (
+                <li key={c} data-testid={`channel-${c}`} className="flex items-center gap-2 text-slate-500">
+                  <span className="w-24">{label(c)}</span>
+                  <Badge variant="outline">Out of service</Badge>
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </section>
+      </Card>
+      <Card>
+        <section aria-label="Bindings">
+          <CardHeader>
+            <CardTitle>Your addresses</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {shown.length === 0 ? (
+              <p className="text-sm">No addresses yet.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {shown.map((b) => (
+                  <BindingRow key={b.id} b={b} stepUp={stepUp[b.id]} onAccept={() => void accept(b)} onRemove={() => void remove(b)} />
                 ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <div className="flex items-center gap-2">
-          <button onClick={() => void save()} className="rounded border px-2 py-1 text-sm">
-            Save preferences
-          </button>
-          {saved && <span role="status">Saved.</span>}
-        </div>
-      </section>
+              </ul>
+            )}
+            {shown.some((b) => b.state === "pending") && (
+              <div>
+                <Button variant="outline" size="sm" onClick={() => void check()}>
+                  Check confirmation
+                </Button>
+              </div>
+            )}
+            {revoked.length > 0 && (
+              <>
+                <h4 className="text-sm font-medium">Removed</h4>
+                <ul className="flex flex-col gap-1">
+                  {revoked.map((b) => (
+                    <li key={b.id} data-testid={`revoked-${b.id}`} className="flex flex-wrap items-center gap-2 text-sm text-slate-500">
+                      <span>{label(b.channel)}</span>
+                      {b.address && <span className="break-all">{b.address}</span>}
+                      <Badge variant="outline">revoked</Badge>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </CardContent>
+        </section>
+      </Card>
+      <Card>
+        <section aria-label="Preferences">
+          <CardHeader>
+            <CardTitle>What reaches you where</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {prefsState === "loading" && <p role="status">Loading your choices…</p>}
+            {prefsState === "failed" && (
+              <Alert variant="destructive">
+                <AlertDescription className="flex items-center gap-2">
+                  Your choices could not be read, so they cannot be changed now.
+                  <Button variant="outline" size="sm" onClick={loadPrefs}>
+                    Try again
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Event</TableHead>
+                  {enabled.map((c) => (
+                    <TableHead key={c}>{label(c)}</TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {EVENT_KINDS.map((k) => (
+                  <TableRow key={k}>
+                    <TableCell>{k}</TableCell>
+                    {enabled.map((c) => (
+                      <TableCell key={c} className="text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${label(c)} for ${k}`}
+                          disabled={!writable}
+                          checked={prefs[k].includes(c)}
+                          onChange={(e) => toggle(k, c, e.target.checked)}
+                        />
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            <div className="flex items-center gap-2">
+              <Button size="sm" disabled={!writable} onClick={() => void save()}>
+                Save preferences
+              </Button>
+              {saved && <span role="status">Saved.</span>}
+            </div>
+          </CardContent>
+        </section>
+      </Card>
     </div>
   );
+}
+
+// A link is single-use: one redemption request per link, shared across effect restarts (StrictMode
+// runs an effect twice) and remounts, so a discarded first answer never leaves the second "used".
+const redemptions = new Map<string, Promise<NotifyBinding>>();
+function redeemOnce(workspaceId: string, notificationId: string): Promise<NotifyBinding> {
+  const key = `${workspaceId} ${notificationId}`;
+  let p = redemptions.get(key);
+  if (!p) {
+    p = redeemBindingLink(workspaceId, notificationId);
+    redemptions.set(key, p);
+    // A failure that is not final (not 404) may be retried by opening the link again.
+    p.catch((e) => {
+      if (!(e instanceof ApiError && e.status === 404)) redemptions.delete(key);
+    });
+  }
+  return p;
 }
 
 /** The console route notify/<notification id>: a bind link opened from a notification. */
@@ -287,7 +430,7 @@ export function NotifyLink({ session, notificationId }: { session: Session; noti
   const [state, setState] = useState<{ binding?: NotifyBinding; notFound?: boolean; error?: string }>({});
   useEffect(() => {
     let live = true;
-    redeemBindingLink(session.workspace_id, notificationId).then(
+    redeemOnce(session.workspace_id, notificationId).then(
       (b) => live && setState({ binding: b }),
       (e) => {
         if (!live) return;
@@ -305,15 +448,24 @@ export function NotifyLink({ session, notificationId }: { session: Session; noti
       {state.binding ? (
         <p role="status">
           Your {label(state.binding.channel)} address{state.binding.address ? ` ${state.binding.address}` : ""} is{" "}
-          <span data-testid="state">{state.binding.state}</span>.
+          <Badge data-testid="state">{state.binding.state}</Badge>.
         </p>
       ) : state.notFound ? (
-        <p role="alert">That link was not found. It may have expired or been used already.</p>
+        <Alert>
+          <AlertDescription>That link was not found. It may have expired or been used already.</AlertDescription>
+        </Alert>
       ) : state.error ? (
-        <p role="alert">{state.error}</p>
+        <Alert variant="destructive">
+          <AlertDescription>{state.error}</AlertDescription>
+        </Alert>
       ) : (
         <p role="status">Loading…</p>
       )}
     </div>
   );
+}
+
+/** For tests: forget the redemptions made so far. */
+export function resetRedemptions() {
+  redemptions.clear();
 }

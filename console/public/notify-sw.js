@@ -9,7 +9,8 @@ self.addEventListener("push", (event) => {
   }
   const title = typeof data.title === "string" ? data.title : "Sortyard";
   const body = typeof data.body === "string" ? data.body : "";
-  const url = typeof data.url === "string" ? data.url : "./";
+  // SY-DEC-042: the push's destination is `link` (a bind push carries its notify/<id> redemption route).
+  const url = typeof data.link === "string" ? data.link : typeof data.url === "string" ? data.url : "./";
   event.waitUntil(self.registration.showNotification(title, { body, data: { url } }));
 });
 self.addEventListener("notificationclick", (event) => {

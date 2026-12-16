@@ -78,12 +78,39 @@ export const setNotifyPreferences = (
 
 /** Web Push: register the console's service worker, subscribe with the server's VAPID public key,
  * and return the endpoint with its p256dh and auth. */
+/** Where the console is served (vite.config.ts `base`), and so where public/notify-sw.js is. */
+const CONSOLE_BASE = "/console/";
+
 export async function subscribeWebPush(vapidKey: string): Promise<{ endpoint: string; p256dh: string; auth: string }> {
-  const reg = await navigator.serviceWorker.register("notify-sw.js");
+  // From the console's base (`/console/`), never relative to the page (`/console/settings/` would
+  // ask for a path the server answers with the page), scoped to the whole console.
+  const base = CONSOLE_BASE;
+  const registered = await navigator.serviceWorker.register(`${base}notify-sw.js`, { scope: base });
+  // subscribe() needs an active worker; the first registration resolves before it activates.
+  const reg = await activeRegistration(registered);
   const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey });
   const json = sub.toJSON();
   const p256dh = json.keys?.p256dh;
   const auth = json.keys?.auth;
   if (!json.endpoint || !p256dh || !auth) throw new Error("the browser's subscription has no keys");
   return { endpoint: json.endpoint, p256dh, auth };
+}
+
+function activeRegistration(reg: ServiceWorkerRegistration): Promise<ServiceWorkerRegistration> {
+  if (reg.active) return Promise.resolve(reg);
+  const worker = reg.installing ?? reg.waiting;
+  if (!worker) return navigator.serviceWorker.ready;
+  return new Promise((resolve, reject) => {
+    const onChange = () => {
+      if (worker.state === "activated") {
+        worker.removeEventListener("statechange", onChange);
+        resolve(reg);
+      } else if (worker.state === "redundant") {
+        worker.removeEventListener("statechange", onChange);
+        reject(new Error("the notification service worker did not activate"));
+      }
+    };
+    worker.addEventListener("statechange", onChange);
+    onChange();
+  });
 }

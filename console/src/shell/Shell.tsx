@@ -171,8 +171,10 @@ export function Shell({
   const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
   // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
   const canonical = route.segments[0] === "v" && route.segments.length >= 2 && route.segments[1] !== "";
-  const pending = !chosen && !route.bad && !viewsSettled && !canonical;
-  const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
+  // `notify/<id>` (a bind link from a notification) is built in: no saved view's route takes it.
+  const notifyRoute = !chosen && !route.bad && route.notify !== undefined;
+  const pending = !chosen && !route.bad && !viewsSettled && !canonical && !notifyRoute;
+  const target = route.bad || chosen || pending || notifyRoute ? null : viewTarget(route.segments, views);
   const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
   const noView = !pending && route.path !== "" && !fixed && !target;
   // A view's navigation entry carries the route parameters the shell knows (project_id: the
@@ -185,7 +187,7 @@ export function Shell({
   };
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
   const itemId = noView || target || chosen ? undefined : route.item;
-  const notifyId = noView || target || chosen ? undefined : route.notify;
+  const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">

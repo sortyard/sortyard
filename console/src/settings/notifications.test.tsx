@@ -1,6 +1,8 @@
+import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { resetRedemptions } from "./Notifications";
 import { resetProviders } from "./provider-store";
 
 // A contract-level fake of the Notify operations Settings › Notifications makes, as
@@ -30,6 +32,10 @@ let calls: { op: string; body?: unknown; id?: string }[];
 let acceptAnswer: { status: number; reason?: string } | null;
 let links: Record<string, string>;
 let next: number;
+let prefsAnswer: (() => Promise<Response>) | null;
+let views: unknown[];
+let role: string;
+let channels: { enabled: string[]; draining: string[] };
 
 const problem = (status: number, reason: string) =>
   Response.json({ type: "about:blank", title: reason, status, detail: reason, reason_code: reason }, {
@@ -44,6 +50,10 @@ function seed() {
   acceptAnswer = null;
   links = {};
   next = 1;
+  prefsAnswer = null;
+  views = [];
+  role = "member";
+  channels = { enabled: ["email", "slack", "telegram", "webpush"], draining: ["slack-old"] };
 }
 
 function add(b: Partial<Binding> & { channel: string; state: string }): Binding {
@@ -58,12 +68,11 @@ function fakeApi() {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (url === "/v1/session")
-      return Response.json({ workspace_id: "ws-1", role: "member", actor: { kind: "person", id: ME }, project_id: null, expires_at: "x" });
+      return Response.json({ workspace_id: "ws-1", role, actor: { kind: "person", id: ME }, project_id: null, expires_at: "x" });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
-    if (url.endsWith("/views")) return Response.json({ items: [] });
-    if (url === `${WS}/channels` && method === "GET")
-      return Response.json({ enabled: ["email", "slack", "telegram", "webpush"], draining: ["slack-old"], webpush_vapid_public_key: VAPID });
+    if (url.endsWith("/views")) return Response.json({ items: views });
+    if (url === `${WS}/channels` && method === "GET") return Response.json({ ...channels, webpush_vapid_public_key: VAPID });
     if (url === `${WS}/bindings` && method === "GET") {
       calls.push({ op: "listAddressBindings" });
       return Response.json({ items: Object.values(bindings) });
@@ -97,9 +106,12 @@ function fakeApi() {
       Object.assign(bindings[id], { state: "live" });
       return Response.json(bindings[id]);
     }
-    if (url === `${WS}/preferences/${ME}` && method === "GET") return Response.json({ principal_id: ME, ...prefs });
+    if (url === `${WS}/preferences/${ME}` && method === "GET")
+      return prefsAnswer ? prefsAnswer() : Response.json({ principal_id: ME, ...prefs });
     if (url === `${WS}/preferences/${ME}` && method === "PUT") {
       calls.push({ op: "setNotifyPreferences", body });
+      const on = new Set(channels.enabled.filter((c) => !channels.draining.includes(c)));
+      if ([...body.escalation, ...body.decision].some((c: string) => !on.has(c))) return problem(422, "channel_not_enabled");
       prefs = { escalation: body.escalation ?? [], decision: body.decision ?? [] };
       return Response.json({ principal_id: ME, ...prefs });
     }
@@ -115,6 +127,7 @@ beforeEach(() => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   history.replaceState(null, "", "/");
   resetProviders();
+  resetRedemptions();
   seed();
   fakeApi();
 });
@@ -249,13 +262,27 @@ test("CASE 9: Web Push registers notify-sw.js, subscribes with the server key an
   const subscribe = vi.fn(async () => ({
     toJSON: () => ({ endpoint: "https://push.example.com/send/abc", keys: { p256dh: "P256", auth: "AUTH" } }),
   }));
-  const register = vi.fn(async () => ({ pushManager: { subscribe } }));
+  // The first registration resolves before its worker is active; subscribing must wait for it.
+  const worker = Object.assign(new EventTarget(), { state: "installing" });
+  const reg = { active: null as unknown, installing: worker, waiting: null, pushManager: { subscribe } };
+  subscribe.mockImplementation(async () => {
+    if (!reg.active) throw new Error("no active worker");
+    return { toJSON: () => ({ endpoint: "https://push.example.com/send/abc", keys: { p256dh: "P256", auth: "AUTH" } }) };
+  });
+  const register = vi.fn(async () => {
+    setTimeout(() => {
+      worker.state = "activated";
+      reg.active = worker;
+      worker.dispatchEvent(new Event("statechange"));
+    }, 0);
+    return reg;
+  });
   Object.defineProperty(navigator, "serviceWorker", { value: { register }, configurable: true });
   try {
     await openNotifications();
     fireEvent.click(screen.getByRole("button", { name: "Bind Web Push" }));
     await row("b-1");
-    expect(register).toHaveBeenCalledWith("notify-sw.js");
+    expect(register).toHaveBeenCalledWith("/console/notify-sw.js", { scope: "/console/" });
     expect(subscribe).toHaveBeenCalledWith({ userVisibleOnly: true, applicationServerKey: VAPID });
     expect(calls.find((c) => c.op === "startAddressBinding")?.body).toEqual({
       channel: "webpush",
@@ -273,5 +300,99 @@ test("CASE 10: Remove revokes the binding and it leaves the live list", async ()
   const r = await row("em");
   fireEvent.click(within(r).getByRole("button", { name: "Remove" }));
   await waitFor(() => expect(screen.queryByTestId("binding-em")).toBeNull());
+  // Shown as revoked, without actions, outside the live list.
+  const gone = screen.getByTestId("revoked-em");
+  expect(gone.textContent).toContain("revoked");
+  expect(within(gone).queryAllByRole("button")).toHaveLength(0);
   expect(calls.filter((c) => c.op === "removeAddressBinding")).toEqual([{ op: "removeAddressBinding", id: "em" }]);
+});
+
+test("the matrix is not writable until the stored choices load, and stays so when they cannot be read", async () => {
+  let release!: () => void;
+  prefs = { escalation: ["email"], decision: ["telegram"] };
+  prefsAnswer = () => new Promise((r) => (release = () => r(Response.json({ principal_id: ME, ...prefs }))));
+  await openNotifications();
+  const matrix = screen.getByRole("region", { name: "Preferences" });
+  const save = within(matrix).getByRole("button", { name: "Save preferences" }) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  expect((within(matrix).getAllByRole("checkbox") as HTMLInputElement[]).every((b) => b.disabled)).toBe(true);
+  release();
+  await waitFor(() => expect(save.disabled).toBe(false));
+  expect((within(matrix).getByLabelText("Email for escalation") as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(within(matrix).getByLabelText("Slack for escalation"));
+  fireEvent.click(save);
+  await within(matrix).findByText("Saved.");
+  expect(calls.filter((c) => c.op === "setNotifyPreferences")).toEqual([
+    { op: "setNotifyPreferences", body: { escalation: ["email", "slack"], decision: ["telegram"] } },
+  ]);
+});
+
+test("a failed read of the stored choices leaves the matrix read-only", async () => {
+  prefsAnswer = async () => problem(503, "unavailable");
+  await openNotifications();
+  const matrix = screen.getByRole("region", { name: "Preferences" });
+  expect((await within(matrix).findByRole("alert")).textContent).toContain("could not be read");
+  expect((within(matrix).getByRole("button", { name: "Save preferences" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(calls.filter((c) => c.op === "setNotifyPreferences")).toEqual([]);
+});
+
+test("a stored opt-in for a drained channel is left out of the save", async () => {
+  channels = { enabled: ["email", "slack", "telegram", "webpush"], draining: ["telegram"] };
+  prefs = { escalation: ["telegram"], decision: [] };
+  await openNotifications();
+  const matrix = screen.getByRole("region", { name: "Preferences" });
+  const save = within(matrix).getByRole("button", { name: "Save preferences" }) as HTMLButtonElement;
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.click(within(matrix).getByLabelText("Slack for decision"));
+  fireEvent.click(save);
+  await within(matrix).findByText("Saved.");
+  expect(calls.filter((c) => c.op === "setNotifyPreferences")).toEqual([
+    { op: "setNotifyPreferences", body: { escalation: [], decision: ["slack"] } },
+  ]);
+});
+
+test("only the signed-in person's bindings are listed, for an owner too", async () => {
+  role = "owner";
+  add({ id: "mine", channel: "email", state: "live", address: "me@example.com", acting_identity_id: "ai-1" });
+  add({ id: "theirs", channel: "email", state: "live", address: "them@example.com", principal_id: "person-2" });
+  await openNotifications();
+  await row("mine");
+  expect(screen.queryByTestId("binding-theirs")).toBeNull();
+  expect(screen.queryByText("them@example.com")).toBeNull();
+});
+
+test("a binding confirmed elsewhere shows Accept when the person checks or returns", async () => {
+  await openNotifications();
+  fireEvent.click(screen.getByRole("button", { name: "Bind Telegram" }));
+  const r = await row("b-1");
+  Object.assign(bindings["b-1"], { state: "proven", address: "123", vendor_name: "Ada L" });
+  fireEvent.click(screen.getByRole("button", { name: "Check confirmation" }));
+  await waitFor(() => expect(within(r).getByTestId("state").textContent).toBe("proven"));
+  expect(within(r).getByRole("button", { name: "Accept" })).toBeTruthy();
+  Object.assign(bindings["b-1"], { state: "live", acting_identity_id: "ai-1" });
+  fireEvent.focus(window);
+  await waitFor(() => expect(within(r).getByTestId("state").textContent).toBe("live"));
+});
+
+test("a saved view routed at /notify/{id} does not take the bind link", async () => {
+  views = [{ id: "v-1", name: "Notify", spec: { route: "/notify/{notification_id}" } }];
+  add({ id: "tg", channel: "telegram", state: "proven", address: "123" });
+  links["n-1"] = "tg";
+  history.replaceState(null, "", "/#/notify/n-1");
+  render(<App />);
+  await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
+  expect(ops()).toEqual(["redeemBindingLink"]);
+});
+
+test("the bind link is redeemed once under StrictMode", async () => {
+  add({ id: "tg", channel: "telegram", state: "proven", address: "123" });
+  links["n-1"] = "tg";
+  history.replaceState(null, "", "/#/notify/n-1");
+  render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+  await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
+  expect(ops()).toEqual(["redeemBindingLink"]);
 });
