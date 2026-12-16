@@ -1449,6 +1449,7 @@ def exercised_port() -> set[tuple[str, str, str]]:
         jobs.secret_minted("sy-one-1")
         jobs.refresh_secret("sy-one-1", TOKEN, "2")
         jobs.launch(job("sy-one-2", 2), brief="{}", token=lambda: TOKEN, stamp="1")
+        jobs.history("sy-one-2")  # no Secret: the brief ConfigMap is read
         collect_delete_earlier(jobs, "one", 2)
         cluster.finish("sy-one-2", "{}")
         jobs.status("sy-one-2")
@@ -1544,6 +1545,19 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
             if other is not deploy:
                 pod = other["spec"]["template"]["spec"]
                 assert pod.get("serviceAccountName") != "sy-sortyard-kernel"
+
+
+def test_the_readme_tells_a_remote_worker_cluster_the_role_the_chart_grants_its_own(
+    tmp_path: pathlib.Path,
+) -> None:
+    """must_catch: a remote worker cluster's operator, who keeps the Role there by hand, told a
+    list that lacks a verb the port calls (`get` on configmaps: a failover's read of the brief)."""
+    text = (ROOT / "README.md").read_text()
+    block = text.split("<!-- remote-worker-role -->\n```yaml\n", 1)[1].split("```", 1)[0]
+    documented = granted(yaml.safe_load(block))
+    role = named(render(*kernel_values(tmp_path)), "Role", "sy-sortyard-kernel")
+    assert documented == granted(role) == exercised_port()
+    assert ("", "configmaps", "get") in documented
 
 
 def test_worker_jobs_on_another_cluster_are_reached_through_a_secret_reference(

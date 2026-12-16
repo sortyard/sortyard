@@ -141,6 +141,9 @@ class FakeCluster:
     credential_value_reads: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
+    # Scripted refusals of one object, once: (method, resource, name) -> HTTP status, answered
+    # instead of acting the first time; the next request acts (a create's name is its body's).
+    refuse_once: dict[tuple[str, str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
@@ -294,6 +297,10 @@ class FakeCluster:
         if (method, resource) in self.refuse:
             return self._status(self.refuse[(method, resource)], "Forbidden", "refused by script")
         name = where.get("name", "")
+        body = request if isinstance(request, dict) else {}
+        named = name or (body.get("metadata") or {}).get("name", "")
+        if once := self.refuse_once.pop((method, resource, named), 0):
+            return self._status(once, "ServiceUnavailable", "refused once by script")
         if resource == "podlog":
             # The API server answers the log to `*/*` (or a JSON type) and refuses
             # `text/plain` with 406, though the document says it produces it (README).
