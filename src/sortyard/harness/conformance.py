@@ -360,8 +360,10 @@ def _judge(
     if carried != packed:
         for name in sorted({*(packed or {}), *(carried or {})}):
             if (packed or {}).get(name) != (carried or {}).get(name):
+                kept, held = (packed or {}).get(name), (carried or {}).get(name)
                 breaches.append(
-                    f"stats field {name} is not carried in the result as the worker keeps it"
+                    f"stats field {name} is not carried in the result as the worker keeps it "
+                    f"(the result holds {held}, the worker keeps {kept})"
                 )
 
 
