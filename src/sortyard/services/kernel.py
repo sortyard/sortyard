@@ -103,6 +103,7 @@ import psycopg
 import psycopg.conninfo
 
 from sortyard import credential_precedence, definitions, layers, redaction, telemetry
+from sortyard import providers as harnesses
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -260,6 +261,12 @@ def worker_config(text: str) -> WorkerConfig:
                         f"providers.{name}: credential kind {kind} is the file {file}: "
                         "credential-paths must say where it is mounted"
                     )
+            # A template of a harness's name runs only on that harness's kinds (providers.KINDS).
+            if wrong := harnesses.unsupported(name, template.credentials):
+                raise ValueError(
+                    f"providers.{name}: credential kind {wrong[0]} is not one the {name} harness "
+                    f"runs on ({', '.join(harnesses.store_kinds(name))})"
+                )
         return WorkerConfig(
             providers=providers,
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},

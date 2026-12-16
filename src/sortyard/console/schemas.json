@@ -10580,6 +10580,30 @@
                  "null"
                 ]
                },
+               "kinds": {
+                "description": "The provider kinds the entry's provider (harness) runs on, most preferred first, each with the credential store kind that holds it (sortyard.providers): claude runs on subscription (byos/claude) and api-key (byok/anthropic), codex on subscription (byos/codex) and api-key (byok/openai). Given whether the entry is applied or not; empty for view, which runs on no model credential.",
+                "items": {
+                 "additionalProperties": false,
+                 "properties": {
+                  "provider_kind": {
+                   "enum": [
+                    "subscription",
+                    "api-key"
+                   ],
+                   "type": "string"
+                  },
+                  "store_kind": {
+                   "type": "string"
+                  }
+                 },
+                 "required": [
+                  "provider_kind",
+                  "store_kind"
+                 ],
+                 "type": "object"
+                },
+                "type": "array"
+               },
                "model": {
                 "type": "string"
                },
@@ -10637,7 +10661,8 @@
                "applied",
                "reason",
                "updated_by",
-               "updated_at"
+               "updated_at",
+               "kinds"
               ],
               "type": "object"
              },

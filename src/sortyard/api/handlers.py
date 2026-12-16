@@ -27,7 +27,7 @@ from psycopg import IsolationLevel, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import definitions, models, principals, redaction
+from sortyard import definitions, models, principals, providers, redaction
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
@@ -2684,7 +2684,7 @@ def renew_session(req: Request) -> Reply:
 # No view Job runs yet, so a view entry is never applied.
 
 PROVIDER_STAGES = ("build", "fix", "review", "view")
-PROVIDERS = ("claude", "codex")
+PROVIDERS = providers.HARNESSES
 EFFORTS = ("low", "medium", "high")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 #: What a stage runs on when nothing is stored: (provider, model, effort).
@@ -2745,7 +2745,16 @@ def _provider_value(entry: Doc) -> Doc:
 def get_provider_config(req: Request) -> Reply:
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = {r["stage"]: r for r in cursor.execute(_PROVIDER_ROW, (req.workspace_id,))}
-    return Reply(200, {"items": [_provider_entry(s, rows.get(s)) for s in PROVIDER_STAGES]})
+    return Reply(
+        200, {"items": [_with_kinds(_provider_entry(s, rows.get(s))) for s in PROVIDER_STAGES]}
+    )
+
+
+def _with_kinds(entry: Doc) -> Doc:
+    """The entry with the provider kinds its provider runs on (`sortyard.providers.KINDS`),
+    whether applied or not; none for view, which runs on no model credential."""
+    harness = None if entry["stage"] == "view" else entry["provider"]
+    return {**entry, "kinds": providers.kinds_of(harness)}
 
 
 @handles("updateProviderConfig")

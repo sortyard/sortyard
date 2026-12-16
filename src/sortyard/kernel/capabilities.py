@@ -28,11 +28,12 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from importlib import resources
 from typing import Any
 
+from sortyard import providers
 from sortyard.kernel.states import parse_duration
 
 WORKER_IMAGE = "worker-image"
@@ -94,7 +95,7 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit"}
+    | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit", "env"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
     "repositories": frozenset({"name", "workflow-files", "checks", "proof", "local-checks"}),
@@ -282,6 +283,9 @@ class Lane:
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
     #: The only base branches its items may name (SY-LANE-BASE-ALLOWLIST); none named, any.
     bases: tuple[str, ...] = ()
+    #: Provider settings given to its agents as literal values ([env]; sortyard.providers
+    #: .LANE_ENV names the only ones a lane may give).
+    env: Mapping[str, str] = field(default_factory=dict)
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -420,6 +424,18 @@ def load(text: str) -> Lane:
     names = [b if isinstance(b, str) else "" for b in bases] if isinstance(bases, list) else []
     if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
         raise _fail("malformed-file", lane, f"bases must be distinct branch names: {bases!r}")
+    env = raw.get("env", {})
+    if not isinstance(env, Mapping):
+        raise _fail("malformed-file", lane, "env must be a table of strings")
+    # Only provider settings (R10): the agent container starts the trusted worker with this
+    # environment before anything can filter it, so nothing that changes how it starts. Each
+    # name is checked before its value, so a forbidden one is named whatever it is given.
+    for name, value in env.items():
+        if name not in providers.LANE_ENV:
+            allowed = ", ".join(sorted(providers.LANE_ENV))
+            raise _fail("lane-env", lane, f"env.{name} is not a provider setting ({allowed})")
+        if not isinstance(value, str):
+            raise _fail("malformed-file", lane, f"env must be a table of strings: env.{name}")
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -441,6 +457,7 @@ def load(text: str) -> Lane:
         slots=slots,
         projects=tuple(projects),
         bases=tuple(bases),
+        env=dict(env),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):

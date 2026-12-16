@@ -39,9 +39,9 @@ BUDGET = 5000
 # The packages of src/sortyard whose Python is the hand-written kernel.
 COUNTED = ("engine", "kernel", "lane")
 # The packages of src/sortyard that are not kernel and that the kernel may import all the
-# same. None today. A package added here is read by the kernel without being counted, so each
-# entry needs its reason in SY-DEC-010.
-MAY_IMPORT: tuple[str, ...] = ()
+# same. A package added here is read by the kernel without being counted, so each entry needs
+# its reason in SY-DEC-010: `providers`, the provider kinds' one map (data, importing nothing).
+MAY_IMPORT: tuple[str, ...] = ("providers",)
 # What a counted package holds besides Python: the tables and policy it ships as data.
 DATA_SUFFIXES = frozenset({".toml"})
 RECORD = "SY-DEC-010"

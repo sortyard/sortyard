@@ -1178,3 +1178,39 @@ def test_the_budget_operations_are_in_the_spec_and_the_permission_table() -> Non
         assert "x-sortyard-status" not in op
         table = permissions.OPERATIONS[op_id]
         assert (table.method, table.path, set(table.roles)) == (method, path, roles)
+
+
+def test_the_provider_config_entry_requires_its_kinds() -> None:
+    """CASE 3 (sy-provider-kinds): getProviderConfig's entry requires `kinds`, a list of
+    {provider_kind, store_kind} strings; the packaged console bundle carries the same schema,
+    and updateProviderConfig's answer is unchanged (no kinds)."""
+    _, _, op = SPEC_OPS["getProviderConfig"]
+    body = op["responses"]["200"]["content"]["application/json"]["schema"]
+    entry = body["properties"]["items"]["items"]
+    assert "kinds" in entry["required"]
+    kinds = entry["properties"]["kinds"]
+    assert kinds["type"] == "array"
+    pair = kinds["items"]
+    assert pair["additionalProperties"] is False
+    assert set(pair["required"]) == {"provider_kind", "store_kind"}
+    assert pair["properties"]["provider_kind"]["type"] == "string"
+    assert pair["properties"]["store_kind"]["type"] == "string"
+    validator = jsonschema.Draft202012Validator(entry)
+    good: dict[str, Any] = {
+        "stage": "view",
+        "provider": "claude",
+        "model": "opus",
+        "effort": None,
+        "source": "default",
+        "applied": False,
+        "reason": "no view Jobs yet",
+        "updated_by": None,
+        "updated_at": None,
+        "kinds": [],
+    }
+    assert validator.is_valid(good)
+    assert not validator.is_valid({k: v for k, v in good.items() if k != "kinds"})
+    assert not validator.is_valid({**good, "kinds": [{"provider_kind": "subscription"}]})
+    assert "provider_kind" in views.BUNDLE.read_text()
+    _, _, update = SPEC_OPS["updateProviderConfig"]
+    assert "kinds" not in json.dumps(update["responses"]["200"])

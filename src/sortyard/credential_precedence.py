@@ -93,6 +93,7 @@ import psycopg.pq
 from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
+from sortyard import providers
 from sortyard.api import store
 from sortyard.api.store import Conn
 from sortyard.principals import ActingIdentity, Member, Resource, can
@@ -115,13 +116,13 @@ CREDENTIAL_KINDS = (SUBSCRIPTION, KEY, PREFER_SUBSCRIPTION)
 STAGES = ("build", "fix", "review", "view")
 #: The stages that run on a model credential; view uses none.
 MODEL_STAGES = ("build", "fix", "review")
-PROVIDERS = ("claude", "codex")
+PROVIDERS = providers.HARNESSES
 #: (provider, kind) -> the credential store kind that holds it.
+#: Read from the one map (`sortyard.providers.KINDS`), under this module's kind names.
 STORE_KIND: Mapping[tuple[str, str], str] = {
-    ("claude", SUBSCRIPTION): "byos/claude",
-    ("claude", KEY): "byok/anthropic",
-    ("codex", SUBSCRIPTION): "byos/codex",
-    ("codex", KEY): "byok/openai",
+    (harness, {providers.SUBSCRIPTION: SUBSCRIPTION, providers.API_KEY: KEY}[kind]): store
+    for harness, pairs in providers.KINDS.items()
+    for kind, store in pairs
 }
 #: The actions that bind a run; an automatic transition inherits instead.
 BINDING_ACTIONS = ("start", "fix", "retry", "review_start")
