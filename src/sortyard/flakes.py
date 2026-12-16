@@ -39,7 +39,8 @@ def match(record: Mapping[str, Any], test: str, output: str) -> Mapping[str, Any
             continue
         for alternative in alternatives:
             if alternative.search("") is None and alternative.search(output) is not None:
-                return signature
+                matched: Mapping[str, Any] = signature
+                return matched
     return None
 
 
