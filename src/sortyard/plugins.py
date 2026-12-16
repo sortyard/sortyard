@@ -55,6 +55,11 @@ def _points(group: str) -> dict[str, metadata.EntryPoint]:
     return points
 
 
+def names(group: str) -> list[str]:
+    """The names of the group's installed entry points, sorted."""
+    return sorted(_points(group))
+
+
 def load(group: str, name: str, *, builtin: object | None = None) -> object:
     """The object the entry point `name` of `group` names, not called.
 
