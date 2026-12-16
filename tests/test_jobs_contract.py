@@ -85,6 +85,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.refresh_secret("sy-one-1", f"{TOKEN}-new", "200")
         jobs.refresh_secret("sy-none", f"{TOKEN}-new", "200")
         assert jobs.launch(job("sy-one-2"), brief="{}", token=mint, stamp="100") is True
+        # No history Secret: the rounds are read from the Job's brief ConfigMap (none here).
+        assert jobs.history("sy-one-2") is None
         collect_delete_earlier(jobs, "one", 2)
         assert jobs.status("sy-one-1") is None
         # Its containers' logs: only those that printed (started), each line stamped.

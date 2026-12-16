@@ -377,6 +377,36 @@ release namespace). To run them in another cluster, set `kernel.workers.sameClus
 Role is rendered and the pod holds no token of its own cluster. One replica runs; a pod that
 is deleted loses nothing, since the engine and Postgres hold every item's state.
 
+In that other cluster the token's Role is yours to keep, and a Helm upgrade does not change
+it. It must grant, in the worker namespace, exactly what the chart's own worker Role grants
+(`tests/test_chart.py` holds this list to it):
+
+<!-- remote-worker-role -->
+```yaml
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "patch", "delete"]
+```
+
+Before upgrading to a release that reads a Job's rounds back from its brief, add `get` on
+`configmaps` to that Role (earlier releases needed only `create` and `delete`). At a failover
+the kernel reads the Job's brief ConfigMap when the Job has no `<job>-history` Secret, as every
+Job made before rounds were kept has none. Without `get` that read is refused (403) and no
+replacement is launched for the item until the Role grants it.
+
 ### Red-main observer
 
 `sortyard-red-main` answers a red default branch of a lane repository with one triage item

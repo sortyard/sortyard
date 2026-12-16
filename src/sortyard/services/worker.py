@@ -504,7 +504,7 @@ def _verdict(
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         verdict = None
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
@@ -632,7 +632,7 @@ def _last_json(answer: str) -> Any:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         return json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -789,7 +789,7 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         said = None
     capacity = said.get("capacity") if isinstance(said, Mapping) else None
     if not isinstance(capacity, Mapping):
@@ -809,7 +809,7 @@ def _refused(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         said = None
     refused = said.get("refused") if isinstance(said, Mapping) and len(said) == 1 else None
     reason = refused.get("reason") if isinstance(refused, Mapping) else None
@@ -1128,8 +1128,14 @@ def _write_durably(path: pathlib.Path, text: str) -> None:
             os.close(dir_fd)
 
 
-def _digest(key: str, status: str, answer: str, stats: Any = None) -> str:
-    sealed = json.dumps([status, answer, *([stats] if stats else [])], sort_keys=True).encode()
+def _digest(key: str, status: str, answer: str, stats: Any = None, need: Any = None) -> str:
+    """The seal over what the agent container hands push. A need's classification
+    (`_classified`), when there is one, is sealed with a slot for the stats, so the shapes with
+    and without it never read alike; a result without it seals as before."""
+    parts = [status, answer, *([stats] if stats else [])]
+    if need is not None:
+        parts = [status, answer, stats or None, {"need": need}]
+    sealed = json.dumps(parts, sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -1817,11 +1823,16 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                     "rejected": rejected,
                 },
             )
+            # Whether a missing-dependency need is in the build's own clone is decided here,
+            # where the agent's paths and links exist, and sealed with the answer: push, in its
+            # own container, could not resolve them (sy-build-own-clone-need).
+            need = _classified(brief, status, answer, work / CLONE_DIR)
             sealed = {
                 "status": status,
                 "answer": answer,
                 **({"stats": stats} if stats else {}),
-                "digest": _digest(key, status, answer, stats),
+                **({"need": need} if need is not None else {}),
+                "digest": _digest(key, status, answer, stats, need),
             }
             _put(work / SENTINEL, json.dumps(sealed))
         else:
@@ -1837,24 +1848,77 @@ def _in_clone(need: str, clone: pathlib.Path) -> str | None:
     Symbolic links are followed as far as the path exists (the file itself is absent), so a
     link in the clone to a system directory is outside it, and a path that reaches the clone
     through a link is inside it."""
-    if not need.startswith("data:"):
+    path = _need_path(need)
+    if path is None:
         return None
-    path = need[len("data:") :].strip()
-    if not path or "\0" in path:
-        return None
-    root = os.path.realpath(clone)
     try:
+        root = os.path.realpath(clone)
         full = os.path.realpath(os.path.join(root, path))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if full == root or os.path.commonpath([root, full]) != root:
         return None
     return os.path.relpath(full, root)
 
 
+NEED_LIMIT = 8192  # characters of a need's path the agent container classifies (> PATH_MAX)
+
+
+def _need_path(need: str) -> str | None:
+    """The path a `data:` need names, as `_in_clone` reads it (surrounding whitespace taken
+    away); None for any other need or an empty or unreadable path."""
+    if not need.startswith("data:"):
+        return None
+    path = need[len("data:") :].strip()
+    return path if path and "\0" not in path else None
+
+
+def _need_id(need: str) -> str:
+    """What the sealed classification names its need by: a hash, so the sentinel's size never
+    depends on how long the need's text is."""
+    return hashlib.sha256(need.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _classified(
+    brief: Mapping[str, Any], status: str, answer: str, clone: pathlib.Path
+) -> dict[str, Any] | None:
+    """For a result push would read a missing-dependency need from (`_report`: a build or fix
+    whose brief allows it, ended 0) and whose answer names one: the need (`_need_id`), and the
+    path relative to the clone it resolves to when that is inside the clone (`_in_clone`, run
+    where the agent's paths exist), else `own` None. None for any other result, a need whose
+    path is longer than any path, or when it cannot be classified at all: the result is sealed
+    whatever happens here (R5), and push then resolves the need itself."""
+    if not (brief.get("missing") and brief.get("mode") in ("build", "fix") and status == "0"):
+        return None
+    try:
+        found = _said(answer, "missing-dependency")
+        if not isinstance(found, Mapping) or not isinstance(found.get("need"), str):
+            return None
+        need = found["need"]
+        path = _need_path(need)
+        if path is not None and len(path) > NEED_LIMIT:
+            return None
+        own = _in_clone(need, clone)
+        if own is not None and len(own) > NEED_LIMIT:
+            return None
+        return {"need": _need_id(need), "own": own}
+    except Exception:  # never in the way of sealing the result (R5)
+        return None
+
+
+def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> str | None:
+    """Where in the clone `need` is, as the agent container classified it and sealed it with
+    the answer; for a sealed result without a classification of this need (an older agent
+    image), as `_in_clone` resolves it here."""
+    if isinstance(sealed, Mapping) and sealed.get("need") == _need_id(need):
+        own = sealed.get("own")
+        return own if isinstance(own, str) and own else None
+    return _in_clone(need, clone)
+
+
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int]]:
+) -> tuple[str, str, dict[str, int], dict[str, Any] | None]:
     """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
     entry point of the agent container sealed them. Anything else at that path is
     `WorkerError`."""
@@ -1868,16 +1932,19 @@ def _sealed(
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        stats = sealed.get("stats")
+        stats, need = sealed.get("stats"), sealed.get("need")
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, stats).encode()):
+        if need is not None and not isinstance(need, dict):
+            raise ValueError("not a classification")
+        sealed_with = _digest(key, status, answer, stats, need)
+        if not hmac.compare_digest(digest.encode(), sealed_with.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats)
+    return status, answer, telemetry.clean_stats(stats), need
 
 
 def _stuck(answer: str) -> str:
@@ -1886,7 +1953,7 @@ def _stuck(answer: str) -> str:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return ""
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
@@ -1920,7 +1987,7 @@ def _said(answer: str, key: str, stray_braces: bool = False) -> Any:
     for line in lines:
         try:
             said = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested past what is read
             continue
         if isinstance(said, Mapping) and key in said:
             return said[key]
@@ -1943,7 +2010,7 @@ def _object_then_braces(line: str) -> Any:
         return None
     try:
         said, end = json.JSONDecoder().raw_decode(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     rest = text[end:]
     return said if "}" in rest and all(c == "}" or c in _JSON_SPACE for c in rest) else None
@@ -2076,9 +2143,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats = _sealed(brief, work, key)
+    status, answer, stats, need = _sealed(brief, work, key)
     try:
-        result = _report(brief, work, state, record, status, answer)
+        result = _report(brief, work, state, record, status, answer, need)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
@@ -2095,8 +2162,10 @@ def _report(
     record: Mapping[str, Any],
     status: str,
     answer: str,
+    need: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Push the agent's commits, or read its review."""
+    """Push the agent's commits, or read its review. `need` is the agent container's sealed
+    classification of a missing-dependency need (`_classified`), when it made one."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
@@ -2119,7 +2188,7 @@ def _report(
     if brief.get("missing") and mode in ("build", "fix") and status == "0":
         found = _said(answer, "missing-dependency")  # G3: nothing is pushed, the item waits
         if isinstance(found, Mapping) and isinstance(found.get("need"), str) and found["need"]:
-            if (own := _in_clone(found["need"], work / CLONE_DIR)) is not None:
+            if (own := _own(found["need"], need, work / CLONE_DIR)) is not None:
                 # A file in its own clone is never waited on (sy-build-own-clone-not-dependency):
                 # it is the build's to write (above all an acceptance test the spec names). An
                 # ordinary failed build, so the rebuild path applies, and told what to write.
