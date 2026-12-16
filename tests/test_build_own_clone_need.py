@@ -181,3 +181,96 @@ def test_where_the_need_resolves_decides_not_its_text(
         assert f"need is inside the clone: write {TEST}" in result["reason"]
         assert result["pushed"] == remote_head(bare, BRANCH)
     assert len(_runs(tmp_path)) == 1
+
+
+# sy-build-own-clone-need: whether the need is in the clone is decided in the agent container,
+# where the agent's paths and links exist, and sealed with its answer; push uses that.
+
+
+def _sentinel(job: pathlib.Path) -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads((job / "work" / "agent-done").read_text())
+    return loaded
+
+
+def _gone(path: pathlib.Path) -> Any:
+    """What push's container lacks: the agent's private link, gone before push starts."""
+
+    def drop(_root: pathlib.Path) -> None:
+        path.unlink()
+
+    return drop
+
+
+def _as_older_image(path: pathlib.Path) -> Any:
+    """The private link gone, and the sentinel sealed as an agent image from before the
+    classification seals it: status, answer and stats, under the same key."""
+
+    def reseal(root: pathlib.Path) -> None:
+        from sortyard.services import worker as entry
+
+        path.unlink()
+        sentinel = root / "work" / "agent-done"
+        sealed = json.loads(sentinel.read_text())
+        assert "need" in sealed  # what this image seals, taken out
+        sealed.pop("need")
+        key = (root / "verify" / "agent-key").read_text()
+        stats = sealed.get("stats")
+        sealed["digest"] = entry._digest(key, sealed["status"], sealed["answer"], stats)
+        sentinel.write_text(json.dumps(sealed))
+
+    return reseal
+
+
+def test_a_need_through_an_agent_private_link_is_own_as_the_agent_container_saw_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1. The agent names data:<its /tmp link>, a link to the missing acceptance test in
+    its clone; push's container has no such link. The sealed result says own, and push pushes
+    the build's commits and reports "need is inside the clone" instead of waiting."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, f"missing-own-via:private:{TEST}", "build")
+    job = tmp_path / "job"
+    between = _gone(tmp_path / "agent-private")
+    status, text = run_worker(job, _brief(bare, agent), between=between)
+    result = json.loads(text)
+    assert status == 1, text
+    assert result["outcome"] == "failed", result
+    assert f"need is inside the clone: write {TEST}" in result["reason"]
+    assert result["pushed"] == remote_head(bare, BRANCH)
+    assert "first.txt" in _shown(bare, result["pushed"])
+    sealed = _sentinel(job)["need"]
+    assert sealed == {"need": f"data:{tmp_path / 'agent-private'}", "own": TEST}
+
+
+def test_a_clone_link_to_a_system_directory_is_classified_outside_and_waits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2. vendor -> a system directory, need data:<clone>/vendor/lib.so: the agent
+    container classifies it outside, and the item waits, as today."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, "missing-own-via:outlink:lib.so", "build")
+    job = tmp_path / "job"
+    status, text = run_worker(job, _brief(bare, agent))
+    result = json.loads(text)
+    assert status == 0, text
+    assert result["outcome"] == "missing-dependency", result
+    assert result["need"].endswith("/vendor/lib.so")
+    assert remote_head(bare, BRANCH) is None
+    assert _sentinel(job)["need"]["own"] is None
+
+
+def test_a_sealed_result_without_a_classification_falls_back_to_resolving_in_push(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3. A sealed result with no classification (an older agent image): push resolves the
+    need itself, as before. The agent-private link is gone in push's container, so the need is
+    outside there, and the item waits."""
+    bare = make_remote(tmp_path)
+    agent = agent_command(tmp_path, f"missing-own-via:private:{TEST}", "build")
+    job = tmp_path / "job"
+    between = _as_older_image(tmp_path / "agent-private")
+    status, text = run_worker(job, _brief(bare, agent), between=between)
+    result = json.loads(text)
+    assert status == 0, text
+    assert result["outcome"] == "missing-dependency", result
+    assert remote_head(bare, BRANCH) is None

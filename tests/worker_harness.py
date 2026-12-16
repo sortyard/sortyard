@@ -140,7 +140,8 @@ elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
     # for a missing dependency. Each run is counted (and what it was told kept).
     # missing-own-via:<how>:<file>: the need is reached another way.
     # outlink: under a link in the clone to a directory outside it. inlink: through a link
-    # outside the clone to the clone.
+    # outside the clone to the clone. private: a link outside the clone (the agent's /tmp) to
+    # the missing file in the clone.
     how, name = ("", action.split(":", 1)[1])
     if action.startswith("missing-own-via:"):
         _, how, name = action.split(":", 2)
@@ -154,6 +155,11 @@ elif action.startswith("missing-own:") or action.startswith("missing-own-via:"):
         if not os.path.islink("vendor"):
             os.symlink(str(outside), "vendor")
         need = "data:" + os.path.join(os.getcwd(), "vendor", name)
+    elif how == "private":  # a link in the agent's own scratch, which push's container lacks
+        private = seen.with_name("agent-private")
+        if not private.is_symlink():
+            private.symlink_to(os.path.join(os.getcwd(), name))
+        need = "data:" + str(private)
     elif how == "inlink":
         alias = seen.with_name("alias-of-clone")
         if not alias.is_symlink():
@@ -484,6 +490,7 @@ def run_worker(
     stats: bool = False,
     start_key: str | None = None,
     legacy_key: bool = False,
+    between: Callable[[pathlib.Path], None] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -502,6 +509,9 @@ def run_worker(
     carries: SY-DEC-028 (4).1) are set aside unless `stats`, so a test of what else the result
     says compares it whole; the trace tests and the runtime harness, which hand the result on as
     the termination message, keep them.
+
+    Given `between`, it is called with `root` once `agent` has ended and before `push` starts:
+    what only the agent container had (its own `/tmp`) is gone by then in a real pod.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     if start_key:  # the Job attempt's start key, which the pod gives clone and push only
@@ -548,6 +558,8 @@ def run_worker(
             assert done.returncode == 0, "the agent container always exits 0"
             if not beside:  # the agent container's own termination message, kept beside it
                 (root / "agent-result.json").write_text((root / "result.json").read_text())
+            if between is not None:
+                between(root)
             continue
         status, text = done.returncode, (root / "result.json").read_text()
         if status != 0:
