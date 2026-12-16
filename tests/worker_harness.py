@@ -99,7 +99,7 @@ def answer_the_brief():
     # its last line: an answer per finding handed in.
     asked, said = brief(), {}
     if asked.get("answers"):
-        said["answers"] = {f["key"]: {"answer": "fixed"} for f in asked["answers"]}
+        said["answers"] = [{"key": f["key"], "answer": "fixed"} for f in asked["answers"]]
     if said:
         print(json.dumps(said))
 
