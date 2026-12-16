@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { CATALOG_ID } from "../catalog/registry";
 // Static imports: a dynamic import() inside a test is a module load at test time, which the vitest
 // mocker can fail ("chunk failed to load") on a loaded CI runner.
 import { routeFromHash } from "./Shell";
@@ -280,15 +281,35 @@ test("Retry after a stall waits its own 10 s", async () => {
 });
 
 test("following an internal link opens its view, and an unknown route is reported", async () => {
-  mockApi();
+  // A view whose route takes /p/x1: the link must render it, not only leave the shell's status.
+  const create = { version: "1.0", createSurface: { surfaceId: "page", catalogId: CATALOG_ID } };
+  const components = {
+    version: "1.0",
+    updateComponents: { surfaceId: "page", components: [{ id: "root", component: "Heading", text: "Page view body", level: 1 }] },
+  };
+  const view = { id: "page", title: "Page", spec: { route: "/p/{page_id}", a2ui: [create, components], bindings: [] } };
+  const f = mockApi();
+  const inner = f.getMockImplementation()!;
+  f.mockImplementation(async (url: string, init?: RequestInit) => {
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views") return Response.json({ items: [view] });
+    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/page") return Response.json(view);
+    return inner(url, init);
+  });
   render(<App />);
   await signIn();
   await screen.findByText("operator");
   window.location.hash = "#/p/x1";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  // The shell shows a "Loading…" status until the view list settles: wait for the route's own
-  // no-view status, not the first status on screen.
-  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("/p/x1"));
+  // The shell shows "Loading…", then the page "Loading view…", before the view itself: wait for
+  // the view's own content, so the test fails if the view for /p/x1 is never rendered.
+  expect((await screen.findByRole("heading", { name: "Page view body" })).textContent).toBe("Page view body");
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("region", { name: "Page" }).id).toBe("view-page");
+  window.location.hash = "#/q/x1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("No view at /q/x1"));
+  expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
   window.location.hash = "#/overview";
   fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
