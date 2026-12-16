@@ -5,7 +5,9 @@ and exit status (Cases 1, 2, 5 and 6)."""
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import socket
 import subprocess
 import sys
 from typing import Any
@@ -181,13 +183,37 @@ def test_the_contract_states_the_credential_check_and_push_eligibility() -> None
 
 
 def _git(*args: str, cwd: pathlib.Path) -> str:
+    """Git in `cwd` alone: no `GIT_*` override this process inherits (an index, a repository, a
+    work tree, objects) reaches it, so the fixture never writes the caller's repository."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=True,
     ).stdout
+
+
+def test_the_fixtures_git_never_reaches_the_callers_index_or_repository(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "index").write_bytes(b"the caller's index")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(outside / "index"))
+    monkeypatch.setenv("GIT_DIR", str(outside / "gitdir"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(outside))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(outside / "objects"))
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+    _git("init", "--quiet", ".", cwd=repo)
+    (repo / "staged.txt").write_text("fixture\n")
+    _git("add", "staged.txt", cwd=repo)
+    assert (outside / "index").read_bytes() == b"the caller's index"
+    assert sorted(p.name for p in outside.iterdir()) == ["index"]
+    assert _git("diff", "--cached", "--name-only", cwd=repo).split() == ["staged.txt"]
 
 
 @pytest.mark.parametrize(
@@ -266,6 +292,80 @@ def test_a_failed_exit_reported_built_is_a_breach() -> None:
     conformance._judge("done", evidence, result, seen, breaches)
     assert any("where the evidence gives failed" in breach for breach in breaches)
     assert any("push exited 0" in breach for breach in breaches) is False
+
+
+def test_the_pushed_claim_is_the_remote_ref_and_push_exit_0_the_only_success() -> None:
+    a, b = "a" * 40, "b" * 40
+    done = {"status": harness.DONE, "last_line": "", "stats": "absent"}
+    line = json.dumps({"capacity": {"reset": "2026-12-16T09:30:00+02:00"}})
+    capacity = {"status": harness.CAPACITY, "last_line": line, "stats": "absent"}
+    reset = "2026-12-16T07:30:00+00:00"
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], str]] = [
+        # no-change and capacity: the remote moved though the result pushed nothing
+        ("no-change", done, {"outcome": "no-change", "head": a}, _seen(remote_after=b), "pushed"),
+        (
+            "capacity",
+            capacity,
+            {"outcome": "capacity", "head": a, "reset": reset},
+            _seen(remote_after=b),
+            "pushed nothing",
+        ),
+        # no-change claiming a push the remote shows
+        (
+            "no-change",
+            done,
+            {"outcome": "no-change", "head": a, "pushed": b},
+            _seen(remote_after=b),
+            "pushes nothing",
+        ),
+        # built claiming a head the remote is not at
+        (
+            "done",
+            done,
+            {"outcome": "built", "head": b, "pushed": b},
+            _seen(harness_head=b, remote_after=a),
+            "remote work ref",
+        ),
+        # a success with push exiting other than 0
+        (
+            "capacity",
+            capacity,
+            {"outcome": "capacity", "head": a, "reset": reset},
+            _seen(push_exit=2),
+            "push exited 2",
+        ),
+    ]
+    for scenario, evidence, result, seen, said in cases:
+        breaches: list[str] = []
+        conformance._judge(scenario, evidence, result, seen, breaches)
+        assert any(said in breach for breach in breaches), (result, breaches)
+    for outcome, result, seen in (
+        ("no-change", {"outcome": "no-change", "head": a}, _seen()),
+        ("capacity", {"outcome": "capacity", "head": a, "reset": reset}, _seen()),
+    ):
+        breaches = []
+        evidence = capacity if outcome == "capacity" else done
+        conformance._judge(outcome, evidence, result, seen, breaches)
+        assert breaches == []
+
+
+def test_the_evidence_is_drained_while_the_agent_step_runs() -> None:
+    # More than a socket buffer holds: a judge reading only after the step ended would leave
+    # the step blocked on its send until the step's time limit.
+    sent = 600_000
+    send = (
+        "import os, sys; fd = int(os.environ['FD']); data = b'x' * int(sys.argv[1])\n"
+        "while data: data = data[os.write(fd, data):]"
+    )
+    judge, worker = socket.socketpair()
+    try:
+        env = {**os.environ, "FD": str(worker.fileno())}
+        status, heard = conformance._heard_while(
+            [sys.executable, "-c", send, str(sent)], env, judge, worker
+        )
+    finally:
+        judge.close()
+    assert status == 0 and len(heard) == sent
 
 
 # --- the evidence carries the whole answer line and every dropped name --------------------

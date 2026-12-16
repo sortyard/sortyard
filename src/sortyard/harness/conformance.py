@@ -32,6 +32,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +43,8 @@ SCENARIOS = ("done", "no-change", "capacity", "stats")
 BRANCH = "sy/conformance"
 TOKEN = "ghs_conformance0dummy1token"  # never a real credential
 STEP_SECONDS = 600
+# The most evidence the judge keeps; what the agent step sends past it is drained and dropped.
+EVIDENCE_LIMIT = 1 << 20
 
 
 def _environ() -> dict[str, str]:
@@ -121,20 +124,61 @@ def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str],
     return trusted, shared
 
 
-def _step(
-    step: str, env: Mapping[str, str], pass_fds: Sequence[int] = ()
-) -> subprocess.CompletedProcess[bytes]:
+def _step(step: str, env: Mapping[str, str]) -> subprocess.CompletedProcess[bytes]:
     """Run a worker step; its output (the harness's raw bytes among it) is never decoded."""
     return subprocess.run(
         [sys.executable, "-m", "sortyard.services.worker", step],
         env=dict(env),
-        pass_fds=tuple(pass_fds),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=STEP_SECONDS,
         check=False,
     )
+
+
+def _drain(judge: socket.socket, heard: bytearray) -> None:
+    """Read the judge's end of the evidence socket to its end, keeping at most EVIDENCE_LIMIT
+    bytes: run in a thread while the agent step runs, so the step never blocks on a full
+    socket buffer."""
+    try:
+        while chunk := judge.recv(65536):
+            if len(heard) <= EVIDENCE_LIMIT:
+                heard += chunk
+    except OSError:
+        pass
+
+
+def _heard_while(
+    argv: Sequence[str], env: Mapping[str, str], judge: socket.socket, worker: socket.socket
+) -> tuple[int, bytes]:
+    """Run `argv` with `worker`'s descriptor passed to it, draining `judge` meanwhile; its exit
+    status and what it sent (nothing when it sent more than EVIDENCE_LIMIT)."""
+    heard = bytearray()
+    reader = threading.Thread(target=_drain, args=(judge, heard), daemon=True)
+    reader.start()
+    try:
+        process = subprocess.Popen(
+            list(argv),
+            env=dict(env),
+            pass_fds=(worker.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    finally:
+        worker.close()  # the step's copy is the only one left: its exit ends the stream
+    try:
+        status = process.wait(timeout=STEP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        status = process.wait()
+    reader.join(timeout=10)
+    if reader.is_alive():  # something else holds the step's end: what was heard is not whole
+        judge.shutdown(socket.SHUT_RDWR)
+        reader.join()
+        return status, b""
+    return status, bytes(heard) if len(heard) <= EVIDENCE_LIMIT else b""
 
 
 def _result(root: pathlib.Path) -> Any:
@@ -213,15 +257,8 @@ def run(
     judge, worker = socket.socketpair()
     try:
         env = {**untrusted, "SORTYARD_CONFORMANCE_FD": str(worker.fileno())}
-        ended = _step("agent", env, pass_fds=(worker.fileno(),))
-        worker.close()
-        judge.settimeout(10)
-        heard = b""
-        try:
-            while chunk := judge.recv(65536):
-                heard += chunk
-        except OSError:
-            pass
+        agent = [sys.executable, "-m", "sortyard.services.worker", "agent"]
+        ended, heard = _heard_while(agent, env, judge, worker)
     finally:
         worker.close()
         judge.close()
@@ -243,8 +280,8 @@ def run(
         remote_after=remote_after,
         evidence=evidence,
     )
-    if ended.returncode != 0:
-        breaches.append(f"the agent step exited {ended.returncode}")
+    if ended != 0:
+        breaches.append(f"the agent step exited {ended}")
     if not isinstance(evidence, Mapping):
         breaches.append("the agent step reported no evidence: the command did not run")
         return report
@@ -324,27 +361,30 @@ def _judge(
     if outcome != expected:
         why = f": {str(result.get('reason'))[:200]}" if outcome == "failed" else ""
         breaches.append(f"the result is {outcome}{why}, where the evidence gives {expected}")
+    # One rule for every outcome: push's exit 0 is the only success, and the head the result
+    # says was pushed (`pushed`; none, the work ref untouched) is the remote ref read here.
     if (push_exit != 0) != (outcome == "failed"):
         breaches.append(f"push exited {push_exit} with the result {outcome}")
+    claim = result.get("pushed")
+    if after != (claim if claim is not None else before):
+        said = f"pushed {claim}" if claim is not None else f"pushed nothing (it was {before})"
+        breaches.append(f"the remote work ref is {after}, where the {outcome} result {said}")
     if outcome == "built":
-        if not (head == harness_head == after == result.get("pushed")):
+        if not (head == harness_head == claim):
             breaches.append(
-                f"the built head {head}, the harness's commit {harness_head}, the pushed head "
-                f"{result.get('pushed')} and the remote tip {after} disagree"
+                f"the built head {head}, the harness's commit {harness_head} and the pushed "
+                f"head {claim} disagree"
             )
     elif outcome in ("no-change", "capacity") and head != start:
         breaches.append(f"the {outcome} result is not at the clone's starting head")
-    pushed = result.get("pushed") if outcome == "failed" else None
-    if outcome != "built" and after != (pushed or before):
-        breaches.append(
-            f"the remote work ref is {after}, where the {outcome} result leaves it "
-            f"at {pushed or before}"
-        )
-    if pushed is not None and (status != LIMIT or pushed != harness_head):
-        breaches.append(
-            f"the failed result names the pushed head {pushed}, which exit {status[:60]}"
-            " and the harness's commit do not give"
-        )
+    if outcome == "failed" and claim is not None:
+        if status != LIMIT or claim != harness_head:
+            breaches.append(
+                f"the failed result names the pushed head {claim}, which exit {status[:60]}"
+                " and the harness's commit do not give"
+            )
+    elif outcome != "built" and claim is not None:
+        breaches.append(f"the {outcome} result names a pushed head {claim}: it pushes nothing")
     if outcome == "capacity":
         capacity = _capacity_line(line)
         if capacity is not None and result.get("reset") != _utc(capacity.get("reset")):
