@@ -41,6 +41,60 @@ DENIED: dict[str, tuple[tuple[str, ...], str]] = {
     "sendgrid": (("sendgrid",), "e-mail delivery is one notification channel"),
 }
 
+# A namespace SDK's submodule -> the distribution that publishes it, where that is not the guess
+# (the namespace's `*` pattern with the submodule's name): versioned modules (`pubsub_v1`) and
+# names the distribution spells differently (`secretmanager` in `google-cloud-secret-manager`).
+# A submodule missing here falls back to the guess (`storage` -> `google-cloud-storage`).
+NAMESPACE_DISTRIBUTIONS: dict[str, dict[str, str]] = {
+    "google.cloud": {
+        "bigquery_storage": "google-cloud-bigquery-storage",
+        "bigquery_storage_v1": "google-cloud-bigquery-storage",
+        "bigquery_storage_v1beta2": "google-cloud-bigquery-storage",
+        "bigquery_datatransfer": "google-cloud-bigquery-datatransfer",
+        "bigquery_datatransfer_v1": "google-cloud-bigquery-datatransfer",
+        "pubsub_v1": "google-cloud-pubsub",
+        "pubsublite": "google-cloud-pubsublite",
+        "firestore_v1": "google-cloud-firestore",
+        "firestore_admin_v1": "google-cloud-firestore",
+        "datastore_v1": "google-cloud-datastore",
+        "spanner_v1": "google-cloud-spanner",
+        "spanner_admin_database_v1": "google-cloud-spanner",
+        "spanner_admin_instance_v1": "google-cloud-spanner",
+        "bigtable_admin_v2": "google-cloud-bigtable",
+        "secretmanager": "google-cloud-secret-manager",
+        "secretmanager_v1": "google-cloud-secret-manager",
+        "kms_v1": "google-cloud-kms",
+        "tasks_v2": "google-cloud-tasks",
+        "logging_v2": "google-cloud-logging",
+        "monitoring_v3": "google-cloud-monitoring",
+        "error_reporting": "google-cloud-error-reporting",
+        "resourcemanager": "google-cloud-resource-manager",
+        "resourcemanager_v3": "google-cloud-resource-manager",
+        "artifactregistry": "google-cloud-artifact-registry",
+        "artifactregistry_v1": "google-cloud-artifact-registry",
+        "iam_credentials": "google-cloud-iam",
+        "iam_credentials_v1": "google-cloud-iam",
+        "iam_admin_v1": "google-cloud-iam",
+        "scheduler_v1": "google-cloud-scheduler",
+        "run_v2": "google-cloud-run",
+        "functions_v1": "google-cloud-functions",
+        "functions_v2": "google-cloud-functions",
+        "compute_v1": "google-cloud-compute",
+        "container_v1": "google-cloud-container",
+        "dataproc_v1": "google-cloud-dataproc",
+        "dlp_v2": "google-cloud-dlp",
+        "language_v1": "google-cloud-language",
+        "language_v2": "google-cloud-language",
+        "vision_v1": "google-cloud-vision",
+        "speech_v1": "google-cloud-speech",
+        "speech_v2": "google-cloud-speech",
+        "translate_v2": "google-cloud-translate",
+        "translate_v3": "google-cloud-translate",
+        "workflows_v1": "google-cloud-workflows",
+        "aiplatform_v1": "google-cloud-aiplatform",
+    },
+}
+
 
 def _normalized(distribution: str) -> str:
     """A distribution name as Python packaging compares it (PEP 503): runs of `-`, `_` and
@@ -66,10 +120,15 @@ def _needs(sdk: str, name: str) -> tuple[str, ...]:
     """The distributions an import of `name` (the SDK `sdk` or a submodule) needs declared.
     A namespace SDK (a pattern ending in `*`, such as `google.cloud`) is split across
     distributions: its submodule `google.cloud.storage` needs `google-cloud-storage` itself,
-    not any `google-cloud-*`."""
+    not any `google-cloud-*`. The distribution is the one `NAMESPACE_DISTRIBUTIONS` names
+    for the submodule (`google.cloud.bigquery_storage_v1` is `google-cloud-bigquery-storage`),
+    and otherwise the guess from the submodule's name."""
     dists, _ = DENIED[sdk]
     if name != sdk and any(d.endswith("*") for d in dists):
         part = name[len(sdk) + 1 :].split(".")[0]
+        known = NAMESPACE_DISTRIBUTIONS.get(sdk, {}).get(part)
+        if known is not None:
+            return (known,)
         return tuple(d[:-1] + part for d in dists if d.endswith("*"))
     return dists
 
@@ -203,6 +262,41 @@ def test_a_namespace_sdk_needs_the_extra_of_the_part_it_imports() -> None:
     assert violations({"store/adapters/bq.py": "from google.cloud import bigquery"}, bigquery) == {}
     runtime = {"dependencies": ["google_cloud.bigquery"], "optional-dependencies": {}}
     assert violations({}, runtime) == {"pyproject.toml": {"google.cloud"}}
+
+
+def test_a_namespace_submodule_needs_the_distribution_that_publishes_it() -> None:
+    """CASE 1-3: `google.cloud.bigquery_storage_v1` is published by
+    `google-cloud-bigquery-storage`, not by the guessed `google-cloud-bigquery-storage-v1`."""
+    real = {
+        "dependencies": [],
+        "optional-dependencies": {"bq": ["google-cloud-bigquery-storage>=2"]},
+    }
+    guessed = {
+        "dependencies": [],
+        "optional-dependencies": {"bq": ["google-cloud-bigquery-storage-v1"]},
+    }
+    for source in (
+        "from google.cloud import bigquery_storage_v1",
+        "import google.cloud.bigquery_storage_v1",
+        "from google.cloud.bigquery_storage_v1 import BigQueryReadClient",
+        "import importlib\nimportlib.import_module('google.cloud.bigquery_storage_v1')",
+    ):
+        sources = {"store/adapters/bq.py": source}
+        # CASE 1: the distribution that publishes it, declared as an extra.
+        assert violations(sources, real) == {}, source
+        # CASE 2: a name no distribution publishes for it.
+        assert violations(sources, guessed) == {"store/adapters/bq.py": {"google.cloud"}}, source
+    # Another mapped submodule, spelled as packaging normalizes it.
+    secrets = {"store/adapters/sm.py": "from google.cloud import secretmanager_v1"}
+    sm = {"dependencies": [], "optional-dependencies": {"gcp": ["Google_Cloud.Secret-Manager"]}}
+    assert violations(secrets, sm) == {}
+    # CASE 3: an unmapped submodule still needs its own distribution.
+    gcs = {"store/adapters/gcs.py": "from google.cloud import storage"}
+    storage = {"dependencies": [], "optional-dependencies": {"gcp": ["google-cloud-storage"]}}
+    assert violations(gcs, storage) == {}
+    bigquery = {"dependencies": [], "optional-dependencies": {"gcp": ["google-cloud-bigquery"]}}
+    assert violations(gcs, bigquery) == {"store/adapters/gcs.py": {"google.cloud"}}
+    assert violations(gcs, real) == {"store/adapters/gcs.py": {"google.cloud"}}
 
 
 def test_the_repository_holds_every_vendor_sdk_out_of_core() -> None:
