@@ -33,7 +33,9 @@ jobs:
     # required here, never skipped.
     services:
       postgres:
-        image: postgres:16-alpine
+        # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
+        # official image comes from Google's Docker Hub mirror without that limit.
+        image: mirror.gcr.io/library/postgres:16-alpine
         env:
           POSTGRES_PASSWORD: postgres
         ports:
