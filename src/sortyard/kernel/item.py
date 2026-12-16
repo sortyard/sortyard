@@ -453,6 +453,9 @@ REQUESTED = "@request"
 # an observer that knows the work has ended sends it; a history without one
 # replays unchanged.
 ENDED = "@ended"
+# The key the reason an @ended reply gave is kept under: on the move out of the stay it ended,
+# and on the detail of the stay entered next (its run, a decision's question).
+ENDED_REASON = "ended"
 # Set on an outcome input read from a Job that has ended: one the state does not take
 # then ends the stay as ENDED (route failure) instead of being passed over until the limit.
 JOB_ENDED = "job_ended"
@@ -547,6 +550,11 @@ def rules_of(table: StateTable) -> Rules:
         never_outcomes={s.name: frozenset(s.not_by_table.get("outcomes", ())) for s in deciding},
         always_person={s.name: frozenset(s.always_person) for s in deciding},
     )
+
+
+def _without_ended(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """`detail` without an @ended reply's reason (ENDED_REASON)."""
+    return {k: v for k, v in detail.items() if k != ENDED_REASON}
 
 
 def _extended(state: State, began: datetime, deadline: datetime, now: datetime) -> datetime | None:
@@ -893,6 +901,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     origin = state
                 state = deciders[0]
                 continue
+        # The reason an owner's @ended reply gave (ENDED_REASON) is on the detail of the stay
+        # it ended into, and so on its run and on a decision's question, and on no other: one
+        # place every entry passes, so no stay entered any other way (a limit, a timed need's
+        # outcome, a decision's answer, a request) carries an earlier stay's reason.
+        if ENDED_REASON in move:
+            detail = {**detail, ENDED_REASON: move[ENDED_REASON]}
+        elif ENDED_REASON in detail:
+            detail = _without_ended(detail)
         entered = ctx.now()
         sequence += 1
         resumed = resume is not None and resume[0] == state.name
@@ -1004,7 +1020,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             answer: str = chosen["answer"]
             reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
-            asked = [question["state"], question["cause"], question["outcome"], detail]
+            # The question as a repetition compares it: an @ended reply's reason is for the
+            # person to read, not a different question (two failures with other messages are
+            # the same question asked again).
+            asked = [question["state"], question["cause"], question["outcome"]]
+            asked.append(_without_ended(detail))
             bounded = rules.bounded  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
             again = again or question["cause"] in rules.never_causes[state.name]
@@ -1306,7 +1326,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "outcome": unknown,
                 "default": default.text,
                 "action": default.action,
-                **({"ended": ended} if ended is not None else {}),
+                **({ENDED_REASON: ended} if ended is not None else {}),
             }
             state = table.state(_apply_default(state, default, retries_used))
         else:

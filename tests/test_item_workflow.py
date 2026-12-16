@@ -12,8 +12,8 @@ import asyncio
 import functools
 import operator
 import pathlib
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -37,6 +37,7 @@ from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
 from tests.old_tables import old_table
+from tests.pg import requires_postgres
 from tests.verify_table import verify_table, verify_table_text
 
 DEADLINE = 60.0
@@ -872,6 +873,193 @@ def test_a_terminated_job_ends_the_stay_at_once_by_the_tables_default() -> None:
     # A failure on the first dispatch goes to the decision at once: no second build.
     fakes = asyncio.run(run(failed, None))
     assert len(fakes.calls_for("building")) == 1
+
+
+@dataclass
+class Booked(Fakes):
+    """Fakes whose recorder is also the kernel's own Ledger on a real, migrated Postgres: what
+    the item's record keeps is read back from its item_run rows and ledger Events."""
+
+    books: Any = None
+
+    def record(self, event: Mapping[str, Any]) -> None:
+        super().record(event)
+        self.books.record(event)
+
+
+@contextmanager
+def booked(fakes: Booked) -> Iterator[Callable[[], list[dict[str, Any]]]]:
+    """A fresh migrated database holding tenant acme and its ITEM-1, the fakes' recorder
+    writing to it; yields how to read back ITEM-1's runs, each with its Event's facts."""
+    import psycopg
+    import psycopg.conninfo
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+
+    from sortyard.kernel.ledger import Ledger
+    from tests.api_harness import INSTALLATION
+    from tests.pg import migrated_database
+
+    for database in migrated_database():
+        info = psycopg.conninfo.make_conninfo(dbname=database.name)
+        opener = functools.partial(psycopg.connect, info)
+        with opener(autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)]
+            )
+            doc = {"id": "acme", "installation_id": INSTALLATION["id"], "name": "acme"}
+            conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(doc)])
+        fakes.books = Ledger(opener)
+        fakes.books.create_item(tenant="acme", item="ITEM-1", project="p", title="t")
+
+        def runs(opener: Callable[[], Any] = opener) -> list[dict[str, Any]]:
+            with opener() as conn, conn.cursor(row_factory=dict_row) as cursor:
+                rows: list[dict[str, Any]] = cursor.execute(
+                    "SELECT r.state, r.from_state, r.cause, r.detail, e.doc -> 'facts' AS facts"
+                    " FROM sortyard.item_run AS r JOIN sortyard.event AS e ON e.id = r.event_id"
+                    " WHERE r.workspace_id = 'acme' AND r.item_id = 'ITEM-1' ORDER BY r.sequence"
+                ).fetchall()
+                return rows
+
+        yield runs
+
+
+def _reason_kept(run: Mapping[str, Any]) -> bool:
+    return "ended" in (run["detail"] or {}) or "ended" in run["facts"]
+
+
+@requires_postgres
+def test_an_owners_ended_reply_keeps_its_reason_on_the_next_stay_the_event_and_the_decision() -> (
+    None
+):
+    """sy-branch-reuse-after-merge finding 3, CASES 1-2: the checking owner replies @ended itself
+    (no observer signal) with route failure and a reason. The item_run row of the stay entered
+    next has the reason in its detail, the ledger Event of the transition carries it in its
+    facts, and the decision it leads to is asked with it, so a person sees why. Only the stay
+    entered from that reply keeps it: the stays after the decision record none."""
+    why = "no pull request for branch sortyard/ITEM-1"
+    ended: Reply = {"outcome": ENDED, "detail": {"route": "failure", "reason": why}}
+    withdraw = {"answer": "withdraw", "reverse": "admit it again"}
+    fakes = Booked(script={"checking": [ended]}, decisions=[withdraw])
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    with booked(fakes) as runs:
+        assert asyncio.run(scenario())["state"] == "withdrawn"
+        kept = runs()
+    (moved,) = [r for r in kept if r["from_state"] == "checking"]
+    assert (moved["cause"], moved["state"]) == ("owner-failed", "decision")
+    assert moved["detail"]["ended"] == why  # the item_run row of the stay entered next
+    assert moved["facts"]["ended"] == why  # the ledger Event of the transition
+    assert not any(_reason_kept(r) for r in kept if r is not moved)
+    (question,) = fakes.questions
+    assert question["state"] == "checking" and question["detail"]["ended"] == why
+
+
+@requires_postgres
+def test_two_ended_failures_with_other_reasons_are_the_same_question_asked_again() -> None:
+    """A policy that answers resume to a checking failure, then again to the next one with
+    another reason, is asked a repetition: the second goes to a person (as before the reason
+    was kept), and the question the person answers says why."""
+    first, second = "no pull request for branch sortyard/ITEM-1", "the provider said 502"
+    replies: list[Reply] = [
+        {"outcome": ENDED, "detail": {"route": "failure", "reason": why}} for why in (first, second)
+    ]
+    resume = {"answer": "resume", "reverse": "send the item another answer"}
+    fakes = Booked(script={"checking": replies}, decisions=[resume, resume])
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            await k.idle_in(await k.start(), "escalated")
+
+    with booked(fakes) as runs:
+        asyncio.run(scenario())
+        kept = runs()
+    assert [q["detail"]["ended"] for q in fakes.questions] == [first, second]
+    decided = [e["decision"] for e in fakes.events if e["cause"] == "decision"]
+    assert [(d["answer"], d["source"]) for d in decided] == [
+        ("resume", "policy"),
+        ("escalate", "repeat"),
+    ]
+    (person,) = fakes.calls_for("escalated")
+    assert person["detail"]["question"]["detail"]["ended"] == second
+    failed = [r for r in kept if r["from_state"] == "checking"]
+    assert [(r["detail"]["ended"], r["facts"]["ended"]) for r in failed] == [
+        (first, first),
+        (second, second),
+    ]
+
+
+@requires_postgres
+def test_a_stay_that_ends_at_its_limit_records_no_ended_reason() -> None:
+    """CASE 3: a stay that ends at its limit with no @ended reply records no `ended` reason, on
+    the stays it leads to (their item_run rows), their Events or a decision's question."""
+    wait = {"answer": "wait", "reverse": "send the item another answer"}
+    fakes = Booked(script={"merging": [SILENT] * 8}, decisions=[wait])
+
+    async def limit() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for _ in range(4):
+                await k.idle_in(identifier, "merging")
+                await k.clock.advance(timedelta(minutes=30))
+            await k.idle_in(identifier, "waiting")
+
+    with booked(fakes) as runs:
+        asyncio.run(limit())
+        kept = runs()
+    limited = [r for r in kept if r["from_state"] == "merging"]
+    assert limited and all(r["cause"] == "limit" for r in limited)
+    assert not any(_reason_kept(r) for r in kept)
+    assert fakes.questions and all("ended" not in q["detail"] for q in fakes.questions)
+
+
+@requires_postgres
+def test_a_timed_need_that_ends_after_an_ended_failure_records_no_ended_reason() -> None:
+    """CASE 3 through a need whose timer gives its outcome (a model-capacity wait): a recheck
+    during the wait, checking replies @ended, the decision answers wait; when that wait ends
+    silently at its time, the stays that follow record no `ended` reason of the earlier one."""
+    why = "no pull request for branch sortyard/ITEM-1"
+    ended: Reply = {"outcome": ENDED, "detail": {"route": "failure", "reason": why}}
+    recheck = {"answer": "recheck", "reverse": "send the item another answer"}
+    wait = {"answer": "wait", "reverse": "send the item another answer"}
+    fakes = Booked(script={"building": [SILENT], "checking": [ended]}, decisions=[recheck, wait])
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "building")
+            now = (await k.clock.now()).timestamp()
+            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
+            detail = {"head": "h", **capacity_wait(reset, now)}
+            await send_outcome(
+                k.engine, identifier, state="building", outcome="capacity", detail=detail
+            )
+            await k.idle_in(identifier, "waiting")
+            await send_request(
+                k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+            )
+            await until(
+                lambda: asyncio.sleep(0, fakes.states()),
+                lambda states: states.count("waiting") == 2,
+                "the wait answered after the failure",
+            )
+            await k.clock.advance(timedelta(seconds=7200 + CAPACITY_MARGIN))
+            return await k.result(identifier)
+
+    with booked(fakes) as runs:
+        assert asyncio.run(scenario())["state"] == "merged"
+        kept = runs()
+    (moved,) = [r for r in kept if r["from_state"] == "checking" and r["cause"] == "owner-failed"]
+    assert moved["detail"]["ended"] == why and moved["facts"]["ended"] == why
+    waits = [r for r in kept if r["state"] == "waiting"]
+    assert len(waits) == 2
+    after = kept[kept.index(waits[-1]) :]
+    assert [r["from_state"] for r in after[1:2]] == ["waiting"]
+    assert after[1]["cause"] == "outcome"  # the timer's outcome, not the default
+    assert not any(_reason_kept(r) for r in after)
 
 
 def test_an_outcome_from_an_ended_job_the_state_does_not_take_ends_the_stay_as_a_failure() -> None:
