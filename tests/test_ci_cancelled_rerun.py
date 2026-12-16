@@ -21,9 +21,13 @@ evidence that cannot be read, leaves the check red as before.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import os
+import socket
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
@@ -43,7 +47,8 @@ from sortyard.lane.github import (
     Observation,
     Reruns,
 )
-from tests.fake_github import DROP, Fault
+from sortyard.services.check_output import CheckOutput
+from tests.fake_github import APP_ID, DROP, PEM, Fault
 from tests.pg import migrated_database, requires_postgres
 from tests.test_item_workflow import Fakes, kernel, until
 from tests.test_lane_github import TENANT, World, world
@@ -430,14 +435,22 @@ def infra_failed(
     event: str = "push",
     on_head: bool = True,
     reruns: Reruns | None = None,
+    path: str = CI_FILE,
+    connect: Callable[..., psycopg.Connection[Any]] | None = None,
 ) -> Iterator[tuple[World, CiAdapter, Saved, str, Callable[..., int]]]:
     """A pull request whose base requires `test`, whose latest run failed at the upload step
     only (`STEPS`). Its workflow run (`event`; on the pull request's head unless not `on_head`)
     read `CI_FILE`, which GitHub serves at the head as `workflow` (None: not there). The last of
     the five is how another failed attempt of the same run is reported (its new job's id). A push
     run reads the workflow file at the commit it ran on; a pull_request run reads it from a merge
-    with the base that GitHub's replies do not name."""
+    with the base that GitHub's replies do not name. GitHub names the run's file as `path` (which
+    may carry the ref after an `@`); the port keeps its reads in the database `connect` reaches."""
     with world() as w:
+        if connect is not None:
+            port = CheckOutput(
+                APP_ID, PEM, base_url=w.port._base, connect=connect, sleep=lambda seconds: None
+            )
+            w = dataclasses.replace(w, port=port)
         w.fake.granted["walwarden"]["actions"] = "write"
         w.fake.protect(w.repo, "main", ["test"])
         pull = w.open()
@@ -447,6 +460,7 @@ def infra_failed(
         run = w.fake.workflow_run(
             w.repo, found, "failure", event=event, branch=pull.branch, head=ran_on
         )
+        next(each for each in w.repo.actions if each["id"] == run)["workflow"]["path"] = path
         if workflow is not None:
             w.repo.texts[(head, CI_FILE)] = workflow
 
@@ -660,3 +674,209 @@ def test_infra_case_3_an_infrastructure_step_with_no_failure_reported_is_red() -
     with infra_failed() as (w, ci, saved, _, fails):
         fails([(n, "failure" if n == "Tests" else c) for n, c in STEPS])
         red_as_today(w, ci, saved)
+
+
+# sy-hiccups-infra-steps finding 0 (run 22): the workflow that ran, read faithfully, in time.
+
+
+def test_finding_case_1_a_run_path_with_its_ref_reads_the_file_at_the_runs_head() -> None:
+    # GitHub names a run's file with the ref it was read at: the file asked for is the file at
+    # the run's head, never a literal `...@main` path, and the hiccup is proven from it.
+    with infra_failed(path=CI_FILE + "@main") as (w, ci, saved, head, _):
+        seen = look(ci, saved)
+        assert seen.outcome is None and seen.detail["waiting"] == INFRA_ASKED
+        (read,) = w.fake.seen("repos/get-content")
+        assert read.path == f"/repos/{w.repo.full_name}/contents/{CI_FILE}"
+        assert read.query == {"ref": head}
+    # A file whose own name holds an `@` (and no ref after it) is that file.
+    literal = ".github/workflows/ci@nightly.yml"
+    with infra_failed(path=literal) as (w, ci, saved, head, _):
+        w.repo.texts[(head, literal)] = WORKFLOW
+        seen = look(ci, saved)
+        assert seen.outcome is None and seen.detail["waiting"] == INFRA_ASKED
+        (read,) = w.fake.seen("repos/get-content")
+        assert read.path == f"/repos/{w.repo.full_name}/contents/{literal}"
+
+
+def test_finding_case_1_a_run_path_that_could_name_two_files_is_red() -> None:
+    # `ci.yml@release.yml` is the file of that name, or `ci.yml` read at the ref `release.yml`:
+    # with both files there, which one ran is not known, so the check stays red, and neither is
+    # read as the one that ran.
+    ambiguous = CI_FILE + "@release.yml"
+    with infra_failed(path=ambiguous) as (w, ci, saved, head, _):
+        w.repo.texts[(head, ambiguous)] = WORKFLOW
+        red_as_today(w, ci, saved)
+        assert not w.fake.seen("repos/get-content")
+
+
+# YAML 1.1 reads the job ids `on` and `yes` (and `no`, `off`) as booleans, both `True`: one job
+# of the two would hide the other. As GitHub reads it, each is the job it is written as.
+BOOLEAN_IDS = WORKFLOW.replace(
+    b"jobs:\n  test:\n    runs-on",
+    b"""jobs:
+  on:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+"""
+    + LENIENT_TESTS
+    + b"""  yes:
+    name: test
+    runs-on""",
+)
+
+
+def test_finding_case_2_job_ids_yes_and_on_are_kept_as_written_so_none_is_hidden() -> None:
+    assert BOOLEAN_IDS.count(b"name: test\n") == 2
+    with infra_failed(BOOLEAN_IDS) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+        assert w.fake.seen("repos/get-content")
+    # A file with a key twice does not parse as GitHub reads it: red as today.
+    twice = (
+        WORKFLOW
+        + b"""  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+"""
+    )
+    with infra_failed(twice) as (w, ci, saved, _, _):
+        red_as_today(w, ci, saved)
+
+
+class Stall:
+    """A TCP relay to the test's Postgres that relays everything until the client sends a
+    statement naming sortyard.check_run_read; from then on that connection gets no reply (the
+    statement is not passed on), as an established connection whose server stops answering.
+    `spans` holds each connection's (opened, closed by the client) monotonic times. Every
+    connection is closed `release` seconds in, past the owner step, so a client that waits on a
+    stalled reply ends (failing) rather than waiting for ever."""
+
+    def __init__(self, release: float = 70.0) -> None:
+        self._release = threading.Timer(release, self.close)
+        self._release.daemon = True
+        self._release.start()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self.spans: list[list[float]] = []
+        self._sockets: list[socket.socket] = []
+        self._done = threading.Event()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while not self._done.is_set():
+            try:
+                client, _ = self._listener.accept()
+            except OSError:
+                return
+            server = socket.create_connection(
+                (os.environ.get("PGHOST", "localhost"), int(os.environ.get("PGPORT", "5432")))
+            )
+            self._sockets += [client, server]
+            span = [time.monotonic(), float("inf")]
+            self.spans.append(span)
+            stalled = threading.Event()
+            threading.Thread(target=self._up, args=(client, server, stalled, span)).start()
+            threading.Thread(target=self._down, args=(server, client, stalled)).start()
+
+    def _up(
+        self,
+        client: socket.socket,
+        server: socket.socket,
+        stalled: threading.Event,
+        span: list[float],
+    ) -> None:
+        try:
+            while data := client.recv(65536):
+                if b"check_run_read" in data:
+                    stalled.set()
+                if not stalled.is_set():
+                    server.sendall(data)
+        except OSError:
+            pass
+        span[1] = time.monotonic()  # the client closed it (or the relay ended)
+
+    def _down(self, server: socket.socket, client: socket.socket, stalled: threading.Event) -> None:
+        try:
+            while data := server.recv(65536):
+                if not stalled.is_set():
+                    client.sendall(data)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._release.cancel()
+        self._done.set()
+        for each in [self._listener, *self._sockets]:
+            with suppress(OSError):
+                each.shutdown(socket.SHUT_RDWR)
+            each.close()
+
+
+@requires_postgres
+def test_finding_case_3_a_kept_read_lookup_stalled_near_the_cutoff_still_leaves_red_its_log() -> (
+    None
+):
+    # The database stops answering every statement on sortyard.check_run_read (the connection
+    # stays up), and the evidence's lookup of it begins near the evidence cutoff (10 s after the
+    # look began: its 20 s less the name lookup's 10 s), its token minted late. The lookup ends
+    # by the cutoff, not a fresh few seconds after it; the evidence is none; the red look after
+    # it waits its own few seconds for the kept read and its write, and still reports red, with
+    # the log, well within the owner step.
+    with database() as direct:
+        stall = Stall()
+
+        def connect(**settings: Any) -> psycopg.Connection[Any]:
+            return direct(host="127.0.0.1", port=stall.port, **settings)  # type: ignore[call-arg]
+
+        try:
+            with infra_failed(connect=connect) as (w, ci, saved, _, _):
+                began = time.monotonic()
+
+                def late(seen: Any) -> None:
+                    asked = (seen.body or {}).get("permissions") or {}
+                    if seen.operation.endswith("create-installation-access-token") and (
+                        asked.get("contents") == "read"
+                    ):
+                        time.sleep(max(0.0, began + 7.6 - time.monotonic()))
+
+                w.fake.arriving = late
+                w.fake.fail_next(Fault(422), operation="pulls/update-branch")
+                seen = look(ci, saved)
+                spent = time.monotonic() - began
+                cutoff = began + 10
+        finally:
+            stall.close()
+    assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
+    assert not w.fake.seen(RERUN)
+    (said,) = seen.detail["output"]["checks"]
+    assert "12 passed" in said["log"]
+    # The evidence's lookup began before the cutoff and ended by it (a little slack for the
+    # relay seeing the close): no connection was held across the cutoff.
+    assert stall.spans, "the lookup reached the database"
+    for opened, closed in stall.spans:
+        assert not (opened < cutoff and closed > cutoff + 0.5), (opened - began, closed - began)
+    assert spent < 25, spent
+
+
+def test_finding_case_3_a_workflow_parsed_past_the_cutoff_is_no_evidence() -> None:
+    # A workflow large enough to take seconds to parse, received just before the evidence cutoff:
+    # its parse ends at the cutoff and the evidence is none, so no re-run is asked for on late
+    # evidence, and the check is red as before.
+    padded = WORKFLOW.replace(
+        b"jobs:\n",
+        b"env:\n" + b"".join(b"  K%d: value %d\n" % (n, n) for n in range(30_000)) + b"jobs:\n",
+    )
+    assert len(padded) < 1_000_000
+    with infra_failed(padded) as (w, ci, saved, _, _):
+        began = time.monotonic()
+
+        def late(seen: Any) -> None:
+            if seen.operation == "repos/get-content":
+                time.sleep(max(0.0, began + 9.7 - time.monotonic()))
+
+        w.fake.arriving = late
+        red_as_today(w, ci, saved)
+        assert w.fake.seen("repos/get-content")
+        assert time.monotonic() - began < 50
