@@ -304,7 +304,8 @@ def start(
             request = signin.provider.begin(signin.config.redirect_uri, state, reauth)
     except AuthRefused as refused:
         log.warning("sign-in could not begin: %s", refused)
-        return _to_console(refused.code)
+        unavailable = reauth is not None and refused.code == "step_up_unavailable"
+        return _to_console("step_up_unavailable" if unavailable else "issuer_unavailable")
     except AuthError as error:
         log.warning("sign-in could not begin: %s", error)
         return _to_console("issuer_unavailable")

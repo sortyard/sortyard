@@ -37,9 +37,10 @@ import pytest
 from sortyard import principals as p
 from sortyard.api import signin
 from sortyard.api.signin import SignIn, SignInConfig
-from sortyard.auth import AuthConfigError
+from sortyard.api.store import ApiError
+from sortyard.auth import AuthConfigError, stepup
 from sortyard.auth.evidence import EvidenceRule
-from sortyard.auth.fake import ISSUER, FakeProvider
+from sortyard.auth.fake import ISSUER, STEP_UP_ACR, FakeProvider
 from sortyard.auth.oidc import OidcProvider
 from tests import oidc_issuer
 from tests.api_harness import WS, Api, running_api
@@ -749,3 +750,110 @@ def test_a_claim_is_refused_if_an_owner_appeared_meanwhile(api: Api, fake: FakeP
     member(api, "first", "owner")
     assert fake_sign_in(api, fake, "joe", claim=claim.code).error == "owner_exists"
     assert len(owners(api)) == 1
+
+
+# --- step-up (sy-step-up-signin; SY-DEC-042 (4).5) ------------------------------------------
+
+
+def begin_step_up(api: Api, session: str | None) -> Answer:
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if session is not None:
+        headers["Cookie"] = f"{signin.SESSION_COOKIE}={session}"
+    return send(api, "POST", "/v1/auth/start", b"step_up=1", headers)
+
+
+def session_row(api: Api, token: str) -> tuple[Any, ...]:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT id, second_factor_at, second_factor_at_source, revoked_at"
+            " FROM sortyard.principal_session WHERE token_sha256 = %s",
+            [hashlib.sha256(token.encode()).hexdigest()],
+        ).fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+def step_up_passes(api: Api, token: str) -> str | None:
+    """None when the session passes stepup.check now, else the refusal's reason."""
+    with api.db() as conn:
+        live = p.live_session(conn, token)
+    assert live is not None
+    try:
+        stepup.check(live, FakeProvider(), stepup.DEFAULT_MAX_AGE, dt.datetime.now(dt.UTC))
+    except ApiError as error:
+        return error.reason_code
+    return None
+
+
+@requires_postgres
+def test_case_9_a_signed_in_member_steps_up_through_the_browser(
+    api: Api, fake: FakeProvider
+) -> None:
+    member(api, "alice", "member")
+    member(api, "bob", "member")
+    session = session_of(fake_sign_in(api, fake, "alice"))
+    before = session_row(api, session)
+    assert before[2] == "auth_time"  # an ordinary sign-in: not fresh for step-up
+    assert step_up_passes(api, session) == "step_up_required"
+
+    # step_up=1 with the session: sent to the issuer with the reauth parameters.
+    started = begin_step_up(api, session)
+    assert started.status == 303, started.body
+    assert started.location.startswith(ISSUER + "/authorize?")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(started.location).query)
+    assert query["prompt"] == ["login"]
+    assert query["max_age"] == [str(int(stepup.DEFAULT_MAX_AGE.total_seconds()))]
+    assert query["acr_values"] == [STEP_UP_ACR]
+    state = query["state"][0]
+    bound = started.cookie(signin.BROWSER_COOKIE)
+    assert bound is not None
+    code = fake.issue("alice", factor="otp", nonce=nonce(api, state))
+    done = callback(api, {"state": state, "code": code}, bound[0])
+    assert done.status == 303 and done.location == "/console/", done.location
+    assert done.cookie(signin.SESSION_COOKIE) is None  # the same cookie stays
+    after = session_row(api, session)
+    assert after[0] == before[0] and after[2] == "factor" and after[3] is None
+    assert after[1] >= before[1]
+    assert step_up_passes(api, session) is None
+    assert send(api, "GET", "/v1/session", headers=with_cookie(session)).status == 200
+    with api.db() as conn:
+        count = conn.execute("SELECT count(*) FROM sortyard.principal_session").fetchone()
+    assert count is not None and count[0] == 1  # no new session
+
+    # A callback naming another principal is refused, and the session left as it was.
+    other = session_of(fake_sign_in(api, fake, "alice"))
+    kept = session_row(api, other)
+    started = begin_step_up(api, other)
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(started.location).query)["state"][0]
+    bound = started.cookie(signin.BROWSER_COOKIE)
+    assert bound is not None
+    code = fake.issue("bob", factor="otp", nonce=nonce(api, state))
+    refused = callback(api, {"state": state, "code": code}, bound[0])
+    assert refused.error == "other_principal", refused.location
+    assert refused.cookie(signin.SESSION_COOKIE) is None
+    assert session_row(api, other) == kept
+    assert step_up_passes(api, other) == "step_up_required"
+
+    # A stale factor (the issuer ignored reauth) is refused too, the session unchanged.
+    fake.ignore_reauth = True
+    started = begin_step_up(api, other)
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(started.location).query)["state"][0]
+    bound = started.cookie(signin.BROWSER_COOKIE)
+    assert bound is not None
+    code = fake.issue("alice", factor="otp", nonce=nonce(api, state))
+    stale = callback(api, {"state": state, "code": code}, bound[0])
+    assert stale.error == "step_up_refused", stale.location
+    assert session_row(api, other) == kept
+
+    # step_up=1 with no session, or a session no longer live, is refused.
+    assert begin_step_up(api, None).error == "no_session"
+    assert begin_step_up(api, p.SESSION_PREFIX + "unknown").error == "no_session"
+
+
+@requires_postgres
+def test_step_up_needs_an_adapter_with_a_step_up_rule(api: Api, fake: FakeProvider) -> None:
+    member(api, "alice", "member")
+    session = session_of(fake_sign_in(api, fake, "alice"))
+    fake.step_up = False
+    answer = begin_step_up(api, session)
+    assert answer.error == "step_up_unavailable", answer.location

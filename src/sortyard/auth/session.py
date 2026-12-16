@@ -102,7 +102,9 @@ def accept_step_up(assertion: Assertion, reauth: Reauth) -> Assertion:
             "step_up_refused",
             f"the factor's time is not known from the factor itself (from {factor.at_source!r})",
         )
-    if factor.at is None or factor.at < reauth.requested_at:
+    # A token's times are whole seconds (NumericDate): the request's moment is compared at
+    # that resolution, so a factor presented in the same second counts as at or after it.
+    if factor.at is None or factor.at < reauth.requested_at.replace(microsecond=0):
         raise AuthRefused(
             "step_up_refused", "the second factor was presented before the step-up was asked"
         )
