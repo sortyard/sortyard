@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import json
 import pathlib
 from collections.abc import Iterator
@@ -23,7 +25,9 @@ import pytest
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
+from sortyard import principals
 from sortyard.api import connections, permissions
+from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
@@ -195,6 +199,37 @@ def test_seed_documents_are_schema_valid() -> None:
 # --- live ---------------------------------------------------------------------------------
 
 
+#: The admin's, the operator's and the viewer's signed-in sessions (the api fixture's).
+SESSIONS: dict[str, str] = {}
+#: The operations only a person's signed-in session reaches (sortyard.api.notify._person).
+PERSON_OPS = frozenset(
+    {
+        "startAddressBinding",
+        "redeemBindingLink",
+        "acceptAddressBinding",
+        "listAddressBindings",
+        "removeAddressBinding",
+        "getNotifyPreferences",
+        "setNotifyPreferences",
+    }
+)
+
+
+@contextlib.contextmanager
+def as_person(api: Api, op_id: str) -> Iterator[None]:
+    """For a person-only operation, the person roles' calls go by their sessions."""
+    if op_id not in PERSON_OPS:
+        yield
+        return
+    held = dict(api.tokens)
+    api.tokens.update(SESSIONS)
+    try:
+        yield
+    finally:
+        api.tokens.clear()
+        api.tokens.update(held)
+
+
 @pytest.fixture(scope="module")
 def api() -> Iterator[Api]:
     for running in running_api():
@@ -216,6 +251,20 @@ def api() -> Iterator[Api]:
                     " VALUES (%s, %s, %s)",
                     [WS, principal, member_role],
                 )
+                # Their signed-in sessions: a person's notify operations take no operator token.
+                now = dt.datetime.now(dt.UTC)
+                SESSIONS[role] = principals.start_session(
+                    conn,
+                    WS,
+                    Assertion(
+                        principal=Principal(issuer="https://idp.test/", subject=principal),
+                        second_factor=SecondFactor(
+                            asserted=True, method="otp", at=now, source="claim"
+                        ),
+                        issued_at=now,
+                        expires_at=now + dt.timedelta(hours=4),
+                    ),
+                ).token
         # An eval and a recorded run of it, for the eval reads (sy-eval-runner-v2): a run is
         # recorded by the Eval Runner, never through the API.
         running.insert("eval", {**BODIES["createEval"], "id": "eval-1"})
@@ -340,7 +389,7 @@ BODIES: dict[str, Any] = {
     "submitNotificationAnswer": {
         "notification_id": "0" * 32,
         "answer": "confirm",
-        "address": {"channel": "slack", "value": "UCONTRACT"},
+        "address": {"channel": "slack", "value": "TCONTRACT/UCONTRACT"},
         "interaction": "i-1",
     },
     # The workspace's own board: a fork of the built-in one, its spec as shipped.
@@ -972,6 +1021,7 @@ def listed_revision(api: Api, role: str, path: str) -> str:
     return f"{path}?revision={found[0]}" if found and found[0] else path
 
 
+SLACK_ADDRESS = "TCONTRACT/UCONTRACT"
 NOTIFY_FLOW = (
     "claimDeliveries",
     "recordDeliveryOutcome",
@@ -987,13 +1037,14 @@ def notify_call(
 ) -> Response:
     method, _, _ = SPEC_OPS[op_id]
     rows = stored_rows(api) if method == "POST" else {}
-    r = api.call(method, f"/v1/workspaces/{WS}/notify" + path, role, body)
-    assert r.status == expect, (op_id, r.status, r.body)
-    check_response(op_id, r)
-    if op_id != "claimDeliveries":
-        # A claim replayed claims what is eligible then: here nothing, so it adds no row (its
-        # repeat is held by tests/test_notify_addresses.py, CASE 2).
-        check_replay(api, op_id, role, f"/v1/workspaces/{WS}/notify" + path, body, r, rows)
+    with as_person(api, op_id):
+        r = api.call(method, f"/v1/workspaces/{WS}/notify" + path, role, body)
+        assert r.status == expect, (op_id, r.status, r.body)
+        check_response(op_id, r)
+        if op_id != "claimDeliveries":
+            # A claim replayed claims what is eligible then: here nothing, so it adds no row
+            # (its repeat is held by tests/test_notify_addresses.py, CASE 2).
+            check_replay(api, op_id, role, f"/v1/workspaces/{WS}/notify" + path, body, r, rows)
     return r
 
 
@@ -1003,9 +1054,10 @@ def notify_flow(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
     from sortyard.api import notify
 
     monkeypatch.setattr(notify, "step_up_ok", lambda *a, **k: None)
-    slack = api.ws(
-        "POST", "/notify/bindings", "admin", {"channel": "slack", "address": "UCONTRACT"}
-    )
+    with as_person(api, "startAddressBinding"):
+        slack = api.ws(
+            "POST", "/notify/bindings", "admin", {"channel": "slack", "address": SLACK_ADDRESS}
+        )
     assert slack.status == 201, slack.body
     claimed = notify_call(api, "claimDeliveries", "notifier", "/deliveries/claim", {"limit": 5})
     rows = {d["address"]["channel"]: d for d in claimed.body["items"]}
@@ -1061,10 +1113,11 @@ def test_every_operation_succeeds_as_the_spec_says(
         if op_id in ("removeCredential", "removePersonalCredential"):
             path = listed_revision(api, role, path)
         rows = stored_rows(api) if method == "POST" else {}
-        r = api.call(method, path, role, body)
-        assert r.status == expect, (op_id, r.status, r.body)
-        check_response(op_id, r)
-        check_replay(api, op_id, role, path, body, r, rows)
+        with as_person(api, op_id):
+            r = api.call(method, path, role, body)
+            assert r.status == expect, (op_id, r.status, r.body)
+            check_response(op_id, r)
+            check_replay(api, op_id, role, path, body, r, rows)
         if op_id == "rankBacklogEntry":
             check_create_replay_after_edits(api)
         if op_id == "startCodexSignIn":
@@ -1179,7 +1232,8 @@ def test_in_role_calls_are_never_refused_by_the_matrix(api: Api) -> None:
         method, _, op = SPEC_OPS[op_id]
         for role in op["x-sortyard-roles"]:
             path, body = target(op_id, role)
-            r = api.call(method, path, role, body)
+            with as_person(api, op_id):
+                r = api.call(method, path, role, body)
             assert r.status not in (401, 403), (op_id, role, r.status, r.body)
             check_response(op_id, r)
 
