@@ -210,6 +210,14 @@ class ItemSpec:
     spec: Mapping[str, Any]
     #: The repositories and paths it may change of now (plan item X1), never None.
     scope: Mapping[str, Any] = field(default_factory=dict)
+    #: Its admission's sequence number (item.position, given once when it is admitted and
+    #: never reused): its branch is named for it (`github.branch_of`). None: not known.
+    admission: int | None = None
+    #: The branch its own latest push record names (`PUSHED_BRANCH`), which it keeps exactly;
+    #: '': that record names none (from before records named one), so its branch is unknown
+    #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
+    #: is its admission's (`github.branch_of`).
+    pushed: str | None = None
 
 
 class Hold:
@@ -308,6 +316,23 @@ class StoredReruns:
                 )
 
 
+# The branch the item's own latest push record (the audit entry `record_worker_acts` writes of
+# its Job's push) names, since the item was admitted: '' for a record that names none (pushed
+# before records named the branch: unknown, never guessed), NULL for an item that pushed nothing.
+PUSHED_BRANCH = (
+    "(SELECT COALESCE(a.doc -> 'after' ->> 'branch', '') FROM sortyard.audit_log AS a"
+    " WHERE a.workspace_id = i.workspace_id AND a.action = 'push'"
+    "   AND a.doc -> 'object' ->> 'kind' = 'item' AND a.doc -> 'object' ->> 'id' = i.id"
+    "   AND a.recorded_at >= i.created_at"
+    " ORDER BY a.recorded_at DESC LIMIT 1)"
+)
+
+
+def legacy_branch(item: str) -> str:
+    """The name `github.branch_of` gives with no admission known (a stand-in's)."""
+    return f"sortyard/{item}"
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -317,7 +342,7 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}"
+                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH}"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -327,7 +352,19 @@ class Items:
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
         scope = scopes.of(row[6], row[2])
-        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope)
+        return ItemSpec(
+            tenant,
+            item,
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            tuple(row[4]),
+            row[5],
+            scope,
+            row[7],
+            row[8],
+        )
 
     def open_stays(self) -> list[dict[str, Any]]:
         """Every open stay, oldest item first, shaped as the owner's call was: tenant, item,

@@ -1201,9 +1201,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # decision, by id. Only the planning stage's wait names them, so an item on
                     # an older table replays unchanged.
                     added += [g for g in reply["gaps"] if isinstance(g, str) and g not in added]
-                if outcome is not None and outcome[0] not in state.next:
+                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
                     # Not an outcome this state has. Keep it for the record and wait out the
-                    # limit for one that is.
+                    # limit for one that is. The owner's `ENDED` (nothing more will come: a
+                    # pushed head GitHub will not open a pull request for, say) ends the stay
+                    # below, by the route it names, with its reason.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
                 probing = True
         # The start window (a limit worked out from history, sy-checking-limit-from-history):
@@ -1245,7 +1247,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # ends the stay; a run in progress or a pending head waits for the limit.
                     early = None
                     if outcome is not None and outcome[0] not in state.next:
-                        outcome = None
+                        outcome = None if outcome[0] != ENDED else outcome
                     if outcome is None:
                         left = deadline - ctx.now()
                         continue
@@ -1259,7 +1261,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     if later is not None:
                         deadline, left = later, later - ctx.now()
                         continue
-                if outcome is not None and outcome[0] not in state.next:
+                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
                     outcome = None
             break
         if outcome is None and probing:
