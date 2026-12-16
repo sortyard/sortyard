@@ -3041,6 +3041,27 @@ def test_a_lane_env_outside_the_provider_settings_is_refused_at_load(name: str) 
 def test_a_lane_env_value_is_a_string() -> None:
     with pytest.raises(CapabilityError, match="env must be a table of strings"):
         _endpoint_lane("ANTHROPIC_TRACE_LEVEL = 3\n")
+    # A forbidden name is named whatever its value: the name is checked first.
+    for value in ("1", "[1]", "{ a = 1 }", "true"):
+        with pytest.raises(CapabilityError, match=r"lane 'example': env\.PATH is not"):
+            _endpoint_lane(f"PATH = {value}\n")
+
+
+def test_a_withheld_subscription_still_gets_no_endpoint_variable() -> None:
+    # R1: the lessons Secret safeguard withholds the chosen byos/claude credential (it is
+    # read from the lessons Secret); its slot, kept as `withheld`, still keeps the lane's
+    # ANTHROPIC_BASE_URL and the template's OPENAI_BASE_URL off.
+    from sortyard.lane.worker import CHOSEN, Lessons, manifest
+
+    lessons = Lessons(lambda *a: [], {"example": "example"}, {"build": 600}, ("7", "token"))
+    config = replace(ENDPOINT_CONFIG, lessons=lessons)
+    chosen = _on("byos/claude/team", "CLAUDE_CODE_OAUTH_TOKEN")
+    lane = _endpoint_lane(LANE_ENV)
+    job = manifest("sy-x-1", lane, config, 600, chosen=chosen, clean=lambda s, k: True)
+    assert json.loads(job["metadata"]["annotations"][CHOSEN])["withheld"]["slot"]
+    env = {e["name"] for e in _agent_of(job)["env"]}
+    assert not env & {"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"}
+    assert {"EXAMPLE_DEPLOY_TOKEN", "ANTHROPIC_TRACE_LEVEL"} <= env
 
 
 def test_a_lane_literal_never_reaches_the_bootstrap_command_or_a_probe() -> None:
@@ -3050,6 +3071,17 @@ def test_a_lane_literal_never_reaches_the_bootstrap_command_or_a_probe() -> None
     bad = replace(ENDPOINT_CONFIG, command=("sh", "-c", "worker $(ANTHROPIC_BASE_URL)"))
     with pytest.raises(ValueError, match=r"\$\(ANTHROPIC_BASE_URL\)"):
         manifest("sy-x-1", lane, bad, 600)
+    # Only a literal the agent gets, substituted: an escaped $$(NAME) is literal text, and on
+    # a subscription the endpoint is left off, so nothing is substituted.
+    escaped = replace(ENDPOINT_CONFIG, command=("sh", "-c", "worker $$(ANTHROPIC_BASE_URL)"))
+    assert manifest("sy-x-1", lane, escaped, 600)
+    on_byos = _on("byos/claude/team", "CLAUDE_CODE_OAUTH_TOKEN")
+    assert manifest("sy-x-1", lane, bad, 600, chosen=on_byos, clean=lambda s, k: True)
+    on_byok = _on("byok/anthropic/team", "ANTHROPIC_API_KEY")
+    with pytest.raises(ValueError, match=r"\$\(ANTHROPIC_BASE_URL\)"):
+        manifest("sy-x-1", lane, bad, 600, chosen=on_byok, clean=lambda s, k: True)
+    # A lane that gives no literal of that name starts as any other.
+    assert manifest("sy-x-1", _endpoint_lane('ANTHROPIC_TRACE_LEVEL = "x"\n'), bad, 600)
     # Without a stored credential the lane's literals reach the agent as declared...
     env = {e["name"] for e in _agent_of(manifest("sy-x-1", lane, ENDPOINT_CONFIG, 600))["env"]}
     assert {"ANTHROPIC_BASE_URL", "ANTHROPIC_TRACE_LEVEL"} <= env

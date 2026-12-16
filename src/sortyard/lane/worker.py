@@ -1080,6 +1080,21 @@ def label_check(read: SecretLabels) -> Clean:
     return clean
 
 
+def expanded_names(word: str) -> set[str]:
+    """The variables Kubernetes substitutes into a container `command` word: each `$(NAME)`,
+    but never an escaped `$$(NAME)`, which it gives as the literal text `$(NAME)`."""
+    names, i = set(), 0
+    while (i := word.find("$", i)) >= 0:
+        if word.startswith("$$", i):
+            i += 2
+        elif word.startswith("$(", i) and (end := word.find(")", i)) > 0:
+            names.add(word[i + 2 : end])
+            i = end + 1
+        else:
+            i += 1
+    return names
+
+
 def may_pass(
     config: WorkerConfig,
     entry: Mapping[str, Any],
@@ -1653,10 +1668,9 @@ def manifest(
         for n, v in lane.env.items()
         if n in providers.LANE_ENV and n not in taken
     ]
-    for word in config.command:
-        if used := sorted(e["name"] for e in literals if f"$({e['name']})" in word):
-            raise ValueError(f"the worker command names the lane variable $({used[0]})")
-    slot_kind = str(credential.get("slot", "")).rpartition("/")[0]
+    # The kind of the slot the attempt runs on, from `resolved`: a credential withheld
+    # (`delivered`) keeps its slot there, and still keeps the endpoints off a subscription.
+    slot_kind = str(resolved.get("slot", "")).rpartition("/")[0]
     passes = functools.partial(may_pass, config, clean=clean, store_kind=slot_kind)
     lane_secrets = [e for e in [*literals, *declared] if not model or passes(e)] + stored
     env_from = [e for e in imports if not model or passes(e)]
@@ -1664,6 +1678,11 @@ def manifest(
     # name or as a whole-Secret import, and no mount or copy of it, credential or not.
     lane_secrets = [e for e in lane_secrets if not reads_lessons_secret(config, e)]
     env_from = [e for e in env_from if not reads_lessons_secret(config, e)]
+    # No lane literal the agent gets is substituted into the command it starts with (R10).
+    emitted = {e["name"] for e in lane_secrets if e in literals}
+    for word in config.command:
+        if used := sorted(emitted & expanded_names(word)):
+            raise ValueError(f"the worker command names the lane variable $({used[0]})")
     credential_volume = [
         {
             "name": "credential",

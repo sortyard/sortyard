@@ -425,14 +425,17 @@ def load(text: str) -> Lane:
     if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
         raise _fail("malformed-file", lane, f"bases must be distinct branch names: {bases!r}")
     env = raw.get("env", {})
-    if not isinstance(env, Mapping) or not all(isinstance(v, str) for v in env.values()):
+    if not isinstance(env, Mapping):
         raise _fail("malformed-file", lane, "env must be a table of strings")
     # Only provider settings (R10): the agent container starts the trusted worker with this
-    # environment before anything can filter it, so nothing that changes how it starts.
-    for name in env:
+    # environment before anything can filter it, so nothing that changes how it starts. Each
+    # name is checked before its value, so a forbidden one is named whatever it is given.
+    for name, value in env.items():
         if name not in providers.LANE_ENV:
             allowed = ", ".join(sorted(providers.LANE_ENV))
             raise _fail("lane-env", lane, f"env.{name} is not a provider setting ({allowed})")
+        if not isinstance(value, str):
+            raise _fail("malformed-file", lane, f"env must be a table of strings: env.{name}")
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)

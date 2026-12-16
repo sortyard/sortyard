@@ -73,7 +73,8 @@ def test_codex_on_both_its_kinds_and_another_name_load_as_today() -> None:
     ]
 
 
-def test_a_worker_command_naming_a_lane_setting_is_refused_at_start() -> None:
+def test_a_worker_command_naming_a_lane_setting_loads() -> None:
+    # No lane is known at start: a command is refused only where a Job's agent would get a
+    # lane literal Kubernetes substitutes into it (sortyard.lane.worker.manifest).
     text = 'command = ["sh", "-c", "w $(OPENAI_BASE_URL)"]\n' + AGENTS
-    with pytest.raises(SettingsError, match=r"\$\(OPENAI_BASE_URL\)"):
-        worker_config(text)
+    assert list(worker_config(text).command) == ["sh", "-c", "w $(OPENAI_BASE_URL)"]
