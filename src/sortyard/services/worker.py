@@ -2310,20 +2310,24 @@ def _report(
 #: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
 #: answering findings seldom needs, and that drew fresh findings in fix rounds of 12-14/15 (new
 #: state, retries, processes). Each kind: the phrase in the spec that names it (then it is the
-#: item's, not growth; matched as whole words), and what in the diff shows it: an added path, or
-#: an added line's code (its comment cut off first, so words in a comment never count).
-GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None], ...] = (
+#: item's, not growth; matched as whole words, never where the spec rules it out), and what in
+#: the diff shows it: an added path, an added line's code (its comment cut off first, so words in
+#: a comment never count), or a run of added lines' code read together (a hunk: what one line
+#: cannot show, such as a loop that goes round again when an error is caught).
+GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None, str | None], ...] = (
     (
         "migration",
         r"\bmigrations?\b",
         r"(^|/)(migrations?|alembic|versions)/|migration",
         r"\b(alter|create)\s+(table|index|type|schema)\b|\bop\.(add|create|alter)_",
+        None,
     ),
     (
         "new-table",
         r"\b(new|create[sd]?)\s+(\w+\s+)?tables?\b",
         None,
         r"\bcreate\s+(unlogged\s+|temp(orary)?\s+)?table\b|\bop\.create_table\b",
+        None,
     ),
     (
         "retry",
@@ -2331,19 +2335,49 @@ GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None], ...] = (
         None,
         r"\bretr(y|ies|ied|ying)|\bbackoff\b|\btenacity\b|\bfor\s+\w*(attempt|try|tries)\w*\s+in\b"
         r"|\bwhile\b.*\b\w*(attempt|tries)\w*\b|\bmax_attempts\b|\battempts?\s*[+-]=",
+        # A loop that only counts (its index unused) or never ends, with an error in it caught
+        # to go round again: a retry, however it is spelled. A counted loop with no error
+        # swallowed in it is not one.
+        r"\b(for\s+_+\s+in\b|while\s+(true|1)\b)[^\n]*:(\n[^\n]*){0,30}?\n[^\n]*"
+        r"\bexcept\b[^\n:]*:\s*(continue|pass|(time\.|asyncio\.)?sleep)\b",
     ),
     (
         "agent-invocation",
         r"\b(agent invocations?|second agent|invokes? the agent|agent jobs?)\b",
         None,
         r"\b(run_claude|run_codex|run_attested|estate-agent|codex\s+exec|claude\s+-p)\b"
-        r"|\.launch\(|\bcreate_namespaced_job\b|\bLauncher\(|\bsubprocess\.(run|Popen)\(",
+        r"|\.launch\(|\bcreate_namespaced_job\b|\bLauncher\("
+        # A process whose program is an agent's: its name quoted as the first word of an argument
+        # list, wherever the call's lines break (`subprocess.run(\n ["codex", ...])`); a plain
+        # `git` one is not.
+        r"|(^\s*|[\[(]\s*)[\"']([\w./-]*/)?(claude|codex|estate-agent)[\"']\s*[,\])]",
+        None,
     ),
 )
 GROWTH_LIMIT = 8  # entries listed, each with a path and a line of what was added
 #: An added line's comment (cut off before a line is matched), by the commenting forms of the
 #: languages a diff here holds; a line that is all comment has nothing left to match.
 _COMMENT = re.compile(r"^\s*(\*|/\*).*$|(^|\s)(#|//|/\*|--(\s|$)).*$")
+
+
+#: A word that says the spec rules a thing out ("No new tables", "does not add a retry",
+#: "without a migration"). It rules out every phrase after it in its clause, coordinated ones
+#: too ("No new tables or CREATE TABLE statements"), until the clause ends or turns (`but`).
+_NEGATION = re.compile(
+    r"\b(no|not|never|nor|neither|none|nothing|without|avoid\w*|don't|doesn't|won't|isn't"
+    r"|aren't|shouldn't|mustn't|cannot|can't)\b"
+)
+_CLAUSE_END = re.compile(r'[.;:!?"()]|\\n|\bbut\b|\bhowever\b|\bexcept\b')
+
+
+def _names(phrase: str, spec: str) -> bool:
+    """Whether the `spec` text (JSON, lowercased) names `phrase` as the item's: one match no
+    negation earlier in its clause rules out (`_NEGATION`)."""
+    for found in re.finditer(phrase, spec):
+        clause = _CLAUSE_END.split(spec[: found.start()])[-1]
+        if not _NEGATION.search(clause):
+            return True
+    return False
 
 
 def scope_growth(
@@ -2353,6 +2387,9 @@ def scope_growth(
     workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
     and path, `{"id", "kind", "path", "added"}`, the first `GROWTH_LIMIT` of them, and past it
     one `unlisted` entry counting the rest (no review accepts it, so none is dropped unseen).
+    What a kind the spec names matches in a line is the item's, so it is cut from the line
+    before the other kinds read it (a named new table's CREATE TABLE is no migration either),
+    and a path is growth only when what it adds is not all the item's.
     Empty when none, or when the diff cannot be read (the review then reads the diff as it
     always did)."""
     named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
@@ -2360,23 +2397,54 @@ def scope_growth(
         diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
     except WorkerError:
         return []
-    kinds = [k for k in GROWTH_KINDS if not re.search(k[1], named)]
+    kinds = [k for k in GROWTH_KINDS if not _names(k[1], named)]
+    named_by = [k[3] for k in GROWTH_KINDS if k not in kinds and k[3]]
     found: dict[tuple[str, str], dict[str, str]] = {}
-    path = ""
+    # Per path: whether it adds anything the spec names, and the kinds its code shows itself.
+    owned: dict[str, bool] = {}
+    shown: set[tuple[str, str]] = set()
+    by_path_only: list[tuple[str, str]] = []
+    path, hunk = "", list[str]()
+
+    def note(kind: str, what: str) -> None:
+        entry = found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
+        entry["added"] = entry["added"] or what.strip()[:200]
+        shown.add((kind, path))
+
+    def read_hunk() -> None:
+        text = "\n".join(hunk)
+        for kind, _, _, _, by_block in kinds:
+            if by_block and (m := re.search(by_block, text, re.IGNORECASE)):
+                note(kind, m.group(0).splitlines()[0])
+        hunk.clear()
+
     for line in diff.splitlines():
+        if line.startswith(("+++ ", "@@", "-", "diff ")):
+            read_hunk()
         if line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else ""
-            for kind, _, by_path, _ in kinds:
+            for kind, _, by_path, _, _ in kinds:
                 if by_path and path and re.search(by_path, path, re.IGNORECASE):
                     found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
+                    by_path_only.append((kind, path))
             continue
         if not line.startswith("+") or not path:
             continue
         code = _COMMENT.sub("", line[1:])
-        for kind, _, _, by_line in kinds:
+        for pattern in named_by:
+            cut = re.sub(pattern, " ", code, flags=re.IGNORECASE)
+            owned[path] = owned.get(path, False) or cut != code
+            code = cut
+        hunk.append(code)
+        for kind, _, _, by_line, _ in kinds:
             if by_line and re.search(by_line, code, re.IGNORECASE):
-                entry = found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
-                entry["added"] = entry["added"] or code.strip()[:200]
+                note(kind, code)
+    read_hunk()
+    # A path that is growth by its name alone (a migrations/ file) adding only what the spec
+    # names (the new table it names) is the item's.
+    for key in by_path_only:
+        if key not in shown and owned.get(key[1]):
+            found.pop(key, None)
     entries = list(found.values())
     listed = [
         masked({"id": f"{e['kind']}:{e['path'][:150]}", **e, "path": e["path"][:150]})
