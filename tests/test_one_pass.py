@@ -11,9 +11,20 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from sortyard import definitions as d
+from sortyard.kernel import item
 from sortyard.kernel.states import load, one_pass_text, with_checking_limit
 from tests.test_item_workflow import Fakes, first, review, stopped_or_merged
+
+
+@pytest.fixture(autouse=True)
+def _routed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These items start with the merge gate's routes (chart `mergeGate.routes`): a fix's head
+    is reviewed before any merge stay (R9). Without them, tests/test_merge_gate_rollback.py."""
+    monkeypatch.setenv(item.MERGE_GATE_ENV, "true")
+
 
 TABLE = load(one_pass_text())
 D, E = "d" * 40, "e" * 40

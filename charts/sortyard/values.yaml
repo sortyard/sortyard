@@ -382,6 +382,16 @@ drain:
   # the first one that has the drain: then an automatic rollback goes back to a release with it.
   enabled: false
 
+mergeGate:
+  # The merge gate's routes (sy-refusal-after-findings-waive, R9): a fix's head no review saw is
+  # sent from its checks straight to a review, and a head with findings to a person. Off: items
+  # take the merge adapter's way there (merging answers `unreviewed`), which the release before
+  # the gate (5496dcb8) replays; the adapter merges only a head a review approved either way.
+  # A routed item's history is one that release cannot replay, so turn this on in a later
+  # install than the first one that has the gate: then an automatic rollback goes back to a
+  # release with it.
+  routes: false
+
 redMain:
   enabled: false
   # The workspace the triage items are admitted in. Required.

@@ -17,7 +17,7 @@ import functools
 import json
 import pathlib
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import resources
 from typing import Any
@@ -410,6 +410,296 @@ def test_views_are_read_by_admin_operator_and_viewer_only(api: Api) -> None:
     for role in ("filer", "conductor", "build-worker", "sensor", "grooming-agent"):
         assert api.ws("GET", "/views", role).status == 403, role
         assert api.ws("GET", "/views/board", role).status == 403, role
+
+
+# --- saveView (sy-user-views; SY-DEC-023: the API checks a view before storing it) ---------
+
+
+def board_spec(*keys: str) -> dict[str, Any]:
+    """A view that binds listItems and shows a Table of its items' fields (or `keys`)."""
+    return {
+        "route": "/projects/{project_id}/my-board",
+        "a2ui": [
+            {"version": "1.0", "createSurface": {"surfaceId": "board", "catalogId": CATALOG}},
+            {
+                "version": "1.0",
+                "updateComponents": {
+                    "surfaceId": "board",
+                    "components": [
+                        {"id": "root", "component": "Column", "children": ["items"]},
+                        {
+                            "id": "items",
+                            "component": "Table",
+                            "rows": {"@path": "/items/items"},
+                            "columns": [
+                                {"key": k, "header": k, "kind": "text"}
+                                for k in (keys or ("title", "state"))
+                            ],
+                        },
+                    ],
+                },
+            },
+        ],
+        "bindings": [
+            {"path": "/items", "operation": "listItems", "params": {"project_id": "{project_id}"}}
+        ],
+    }
+
+
+@pytest.fixture(scope="module")
+def save_api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def stored_versions(api: Api, view_id: str) -> list[int]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT version FROM sortyard.console_view_version"
+            " WHERE workspace_id = %s AND view_id = %s ORDER BY version",
+            [WS, view_id],
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def view_audits(api: Api, view_id: str) -> list[dict[str, Any]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+            " AND doc -> 'object' ->> 'kind' = 'console_view' AND doc -> 'object' ->> 'id' = %s"
+            " ORDER BY doc ->> 'ts'",
+            [WS, view_id],
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def view_events(api: Api, view_id: str) -> int:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.event"
+            " WHERE object_kind = 'console_view' AND object_id = %s",
+            [view_id],
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+@requires_postgres
+def test_save_case_1_a_new_view_is_stored_at_version_1(save_api: Api) -> None:
+    doc = board_spec()
+    assert view_fields.unbound_values(doc) == [] and views.errors(doc) == []
+    r = save_api.ws("PUT", "/views/my-board", "operator", {"title": "My board", "spec": doc})
+    assert r.status == 201, r.body
+    assert (r.body["id"], r.body["version"], r.body["builtin"]) == ("my-board", 1, False)
+    assert "forked_from" not in r.body
+    got = save_api.ws("GET", "/views/my-board", "viewer")
+    assert got.status == 200, got.body
+    assert (got.body["builtin"], got.body["version"]) == (False, 1)
+    assert (got.body["title"], got.body["spec"]) == ("My board", doc)
+    assert got.body["route"] == doc["route"]
+    assert stored_versions(save_api, "my-board") == [1]
+
+
+@requires_postgres
+def test_save_case_2_a_save_carries_the_version_it_read_else_409(save_api: Api) -> None:
+    doc = board_spec()
+    first = save_api.ws("PUT", "/views/case-2", "operator", {"title": "Two", "spec": doc})
+    assert first.status == 201, first.body
+    again = save_api.ws(
+        "PUT", "/views/case-2", "admin", {"title": "Two again", "spec": doc, "version": 1}
+    )
+    assert again.status == 200, again.body
+    assert again.body["version"] == 2 and again.body["title"] == "Two again"
+    stale = save_api.ws(
+        "PUT", "/views/case-2", "operator", {"title": "Stale", "spec": doc, "version": 1}
+    )
+    assert stale.status == 409, stale.body
+    # A save that carries no version over a stored view is the same stale write.
+    blind = save_api.ws("PUT", "/views/case-2", "operator", {"title": "Blind", "spec": doc})
+    assert blind.status == 409, blind.body
+    got = save_api.ws("GET", "/views/case-2", "viewer")
+    assert (got.body["version"], got.body["title"]) == (2, "Two again")
+    assert stored_versions(save_api, "case-2") == [1, 2]
+    assert len(view_audits(save_api, "case-2")) == 2
+
+
+@requires_postgres
+def test_save_case_3_a_column_not_a_field_of_the_response_is_refused(save_api: Api) -> None:
+    doc = board_spec("title", "colour")
+    expected = view_fields.unbound_values(doc)
+    assert expected and views.errors(doc) == []
+    r = save_api.ws("PUT", "/views/case-3", "operator", {"title": "Three", "spec": doc})
+    assert r.status == 422, r.body
+    for reason in expected:
+        assert reason in r.body["detail"], (reason, r.body)
+    assert any(reason in got for reason in expected for got in r.body["reasons"])
+    # It names the component, the path and the operation.
+    assert "items/columns/1/key" in r.body["detail"]
+    assert "/items/items/0/colour" in r.body["detail"]
+    assert "listItems" in r.body["detail"]
+    assert save_api.ws("GET", "/views/case-3", "viewer").status == 404
+    assert stored_versions(save_api, "case-3") == []
+    assert view_audits(save_api, "case-3") == []
+
+
+@requires_postgres
+def test_save_case_4_the_view_rules_refuse_with_their_reasons(save_api: Api) -> None:
+    outside = board_spec()
+    outside["a2ui"][1]["updateComponents"]["components"].append(
+        {"id": "x", "component": "Marquee", "text": "hello"}
+    )
+    hidden = board_spec()
+    hidden_op = next(
+        op
+        for op, o in permissions.OPERATIONS.items()
+        if o.method == "GET" and "viewer" not in o.roles
+    )
+    hidden["bindings"].append({"path": "/hidden", "operation": hidden_op})
+    for name, doc in (("case-4a", outside), ("case-4b", hidden)):
+        expected = views.errors(doc)
+        assert expected, name
+        r = save_api.ws("PUT", f"/views/{name}", "operator", {"title": "Four", "spec": doc})
+        assert r.status == 422, (name, r.body)
+        assert r.body["reasons"] == expected, name
+        for reason in expected:
+            assert reason in r.body["detail"]
+        assert stored_versions(save_api, name) == []
+        assert view_audits(save_api, name) == []
+
+
+@requires_postgres
+def test_save_case_5_a_save_under_a_builtin_id_forks_it(save_api: Api) -> None:
+    assert "board" in views.builtin_views()
+    doc = board_spec()
+    r = save_api.ws("PUT", "/views/board", "operator", {"title": "Our board", "spec": doc})
+    assert r.status == 201, r.body
+    assert r.body["forked_from"] == "board" and r.body["version"] == 1
+    listed = save_api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    boards = [v for v in listed.body["items"] if v["id"] == "board"]
+    assert len(boards) == 1
+    assert (boards[0]["builtin"], boards[0]["title"], boards[0]["spec"]) == (
+        False,
+        "Our board",
+        doc,
+    )
+    got = save_api.ws("GET", "/views/board", "viewer")
+    assert (got.body["builtin"], got.body["version"], got.body["spec"]) == (False, 1, doc)
+    # A later version replaces the stored view, not a built-in: no fork to name.
+    later = save_api.ws(
+        "PUT", "/views/board", "operator", {"title": "Our board", "spec": doc, "version": 1}
+    )
+    assert later.status == 200, later.body
+    assert "forked_from" not in later.body
+
+
+@requires_postgres
+def test_save_case_6_a_viewer_is_refused_and_each_save_is_audited_once(save_api: Api) -> None:
+    doc = board_spec()
+    for role in ("viewer", "filer", "conductor"):
+        r = save_api.ws("PUT", "/views/case-6", role, {"title": "Six", "spec": doc})
+        assert r.status == 403, (role, r.body)
+    assert stored_versions(save_api, "case-6") == []
+    first = save_api.ws("PUT", "/views/case-6", "operator", {"title": "Six", "spec": doc})
+    assert first.status == 201, first.body
+    second = save_api.ws(
+        "PUT", "/views/case-6", "admin", {"title": "Six", "spec": doc, "version": 1}
+    )
+    assert second.status == 200, second.body
+    refused = save_api.ws(
+        "PUT", "/views/case-6", "admin", {"title": "Six", "spec": doc, "version": 1}
+    )
+    assert refused.status == 409
+    audits = view_audits(save_api, "case-6")
+    assert len(audits) == 2
+    assert [a["action"] for a in audits] == ["create", "update"]
+    assert audits[0]["actor"] == first.body["created_by"]
+    assert all(a["actor"].get("id") for a in audits)
+    assert audits[1]["after"]["version"] == 2
+    assert view_events(save_api, "case-6") == 2
+    assert stored_versions(save_api, "case-6") == [1, 2]
+
+
+def board_view(operation: str, path: str, group_by: str = "state") -> dict[str, Any]:
+    """board_spec with its Table swapped for a Board of `path`, bound to `operation`."""
+    doc = board_spec()
+    components_ = doc["a2ui"][1]["updateComponents"]["components"]
+    components_[1] = {"id": "items", "component": "Board", "items": {"@path": path}}
+    components_[1]["group_by"] = group_by
+    doc["bindings"] = [
+        {"path": "/items", "operation": operation, "params": {"project_id": "{project_id}"}}
+    ]
+    return doc
+
+
+@requires_postgres
+def test_save_case_3_a_board_needs_its_card_and_grouping_fields(save_api: Api) -> None:
+    """A bound Board reads every card's id, title and state (the catalog's BoardItem) and its
+    group_by field, from a list: rows of listItemProjects hold none of them, and a Board of an
+    object is not a list of cards."""
+    for group_by in ("state", "state_kind"):
+        good = board_view("listItems", "/items/items", group_by)
+        assert views.errors(good) == [] and view_fields.unbound_values(good) == []
+        r = save_api.ws("PUT", f"/views/board-{group_by}", "admin", {"title": "B", "spec": good})
+        assert r.status == 201, r.body
+    assert view_fields.board_card_fields() == ["id", "title", "state"]
+    projects = board_view("listItemProjects", "/items/items", "state_kind")
+    projects["bindings"][0].pop("params")
+    problems = view_fields.unbound_values(projects)
+    for name in ("id", "title", "state", "state_kind"):
+        assert any(
+            f"items/items/{name}: /items/items/0/{name}: listItemProjects" in p for p in problems
+        ), (name, problems)
+    not_a_list = board_view("listItems", "/items")
+    assert view_fields.unbound_values(not_a_list) == ["items/items: /items: is not a list"]
+    for name, doc in (("board-projects", projects), ("board-object", not_a_list)):
+        assert views.errors(doc) == [], name
+        r = save_api.ws("PUT", f"/views/{name}", "operator", {"title": "B", "spec": doc})
+        assert r.status == 422, (name, r.body)
+        assert r.body["reasons"] == [
+            f"value not a field of its bound read: {p}" for p in view_fields.unbound_values(doc)
+        ]
+        assert stored_versions(save_api, name) == []
+
+
+@requires_postgres
+def test_save_case_3_4_every_reason_is_named_at_once(save_api: Api) -> None:
+    """A spec the view rules refuse is still field-checked wherever it can be: the 422 names the
+    rules' reasons and every unbound value together. A part too malformed to check is skipped
+    (the rules name it), never a 500."""
+    both = board_spec("title", "colour")
+    both["route"] = "/projects/{project_id}/{project_id}"
+    rules, unbound = views.errors(both), view_fields.unbound_values(both)
+    assert rules and unbound
+    r = save_api.ws("PUT", "/views/both", "operator", {"title": "Both", "spec": both})
+    assert r.status == 422, r.body
+    assert r.body["reasons"] == [
+        *rules,
+        *(f"value not a field of its bound read: {p}" for p in unbound),
+    ]
+    assert any("repeats a parameter" in x for x in r.body["reasons"])
+    assert any("items/columns/1/key" in x and "colour" in x for x in r.body["reasons"])
+    malformed: list[Any] = [None, [], "spec", {}, {"a2ui": None, "bindings": "x"}]
+    mutations: list[Callable[[dict[str, Any]], Any]] = [
+        lambda d: d.update(bindings=[None, {"path": 1}, {"path": "/items"}]),
+        lambda d: d["a2ui"].append({"version": "1.0", "updateComponents": {"components": "x"}}),
+        lambda d: d["a2ui"][1]["updateComponents"]["components"].append(7),
+        lambda d: d["a2ui"][1]["updateComponents"]["components"][1].update(columns=[1, {}]),
+        lambda d: d["a2ui"][1]["updateComponents"]["components"][1].update(linkFields="x"),
+        lambda d: d["a2ui"][1]["updateComponents"]["components"][1].pop("columns"),
+        lambda d: d["a2ui"][1]["updateComponents"]["components"].append(
+            {"id": "c", "component": "Chart", "data": {"@path": "/items/items"}, "x": 1}
+        ),
+        lambda d: d["bindings"].append({"path": "/saved", "operation": "saveView"}),
+    ]
+    for mutate in mutations:
+        doc = board_spec("title", "colour")
+        mutate(doc)
+        malformed.append(doc)
+    for i, doc in enumerate(malformed):
+        r = save_api.ws("PUT", f"/views/bad-{i}", "operator", {"title": "Bad", "spec": doc})
+        assert r.status == 422, (i, r.body)
+        assert r.body["reasons"][: len(views.errors(doc))] == views.errors(doc), i
+        assert stored_versions(save_api, f"bad-{i}") == []
 
 
 # --- the Pickup Preview view (sy-console-view-pickup; owner intent I96) ----------------------

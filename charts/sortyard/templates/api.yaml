@@ -98,6 +98,12 @@ spec:
             - name: SORTYARD_DRAIN_ENABLED
               value: "true"
             {{- end }}
+            {{- if (.Values.mergeGate | default dict).routes }}
+            # Items start with the merge gate's routes (sortyard.kernel.item.MERGE_GATE_ENV): on
+            # only once the release an automatic rollback would go back to has the gate too.
+            - name: SORTYARD_MERGE_GATE_ROUTES
+              value: "true"
+            {{- end }}
             {{- if .Values.engine.enabled }}
             - name: SORTYARD_ENGINE_TARGET
               value: {{ include "sortyard.engine.target" . | quote }}
