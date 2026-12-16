@@ -2318,14 +2318,16 @@ def test_a_branch_named_with_a_plus_is_parsed_from_the_workers_result_and_kept_e
 
 
 def test_an_admission_whose_push_record_names_no_branch_stops_instead_of_guessing() -> None:
-    """An active admission whose latest push record names no branch (written before records
-    named one) and whose Job pushed to `sortyard/ITEM-1+2`: its branch is never guessed as
-    `sortyard/ITEM-1` (whose earlier pull request merged) nor its admission's new name. No
+    """CASE 4. An active admission whose latest push record names no branch (written before
+    records named one) and whose Job pushed to `sortyard/ITEM-1+2`: its branch is never guessed
+    as `sortyard/ITEM-1` (whose earlier pull request merged) nor its admission's new name. No
     brief is made for it, no pull request is looked up or opened, and the item stops with the
-    reason that names it (`BRANCH_UNKNOWN`); nothing is pushed or reset."""
+    reason 'branch of this admission unknown after upgrade'; nothing is pushed, reset or
+    deleted."""
     from sortyard.lane.github import BRANCH_UNKNOWN, BranchUnknown, PushAdapter
     from sortyard.lane.worker import BUILD, FIX, REVIEW, Work, WorkerConfig, brief
 
+    assert BRANCH_UNKNOWN == "branch of this admission unknown after upgrade"
     with pytest.raises(BranchUnknown, match=BRANCH_UNKNOWN):
         branch_of(ITEM, ADMISSIONS[ITEM], "")  # `ItemSpec.pushed` of a branchless record
     agents = {mode: ("agent",) for mode in (BUILD, FIX, REVIEW)}
@@ -2336,6 +2338,7 @@ def test_an_admission_whose_push_record_names_no_branch_stops_instead_of_guessin
     with world() as w:
         merged = _earlier_pull(w, BRANCH, merged=True)
         head = w.fake.push(w.repo, f"{BRANCH}+2")
+        refs = dict(w.repo.refs)
         unknown = Target(REPO, "main", unknown=True)
         push, ci = PushAdapter(w.port), CiAdapter(w.port, lambda t, i: unknown)
         merge = MergeAdapter(w.port, lambda t, i: unknown)
@@ -2345,6 +2348,7 @@ def test_an_admission_whose_push_record_names_no_branch_stops_instead_of_guessin
                 push.look(adapter, stay, unknown, title="the item", body="Sortyard item.")
         assert w.repo.pulls == [merged]  # the merged one is not taken, none is opened
         assert w.repo.refs[f"refs/heads/{BRANCH}+2"] == head
+        assert w.repo.refs == refs  # nothing pushed, reset or deleted
 
 
 def test_a_pushed_head_with_no_open_pull_request_is_never_left_in_checking() -> None:
