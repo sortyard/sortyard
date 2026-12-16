@@ -99,6 +99,9 @@ class Request:
     params: dict[str, str]
     query: dict[str, str]
     body: Any = None
+    #: The body as it came, for a handler that must read its numbers exactly (a budget's money
+    #: limit: `body` holds a JSON fraction as a float).
+    raw_body: bytes = b""
     token_ttl_seconds: int = auth.DEFAULT_TTL_SECONDS
     #: Delivers a signal to a workflow (workflow id, signal name, payload); None when the
     #: service runs without an engine.

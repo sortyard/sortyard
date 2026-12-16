@@ -9,8 +9,12 @@ items of its own, so the spent of one test's budgets counts only its own stays.
 
 from __future__ import annotations
 
+import json
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -282,3 +286,76 @@ def test_case_6_refused_shapes_are_422(api: Api) -> None:
         r = put(api, "c6", body)
         assert r.status == 422, (body, r.body)
     assert stored(api, "c6") == 0 and events(api, "c6") == 0
+
+
+def raw_put(api: Api, bid: str, text: str, role: str = "admin") -> tuple[int, Any]:
+    """A put whose body is sent as written, its answer read with numbers as Decimals: what a
+    JSON number says, digit for digit, both ways."""
+    req = urllib.request.Request(
+        f"{api.base}/v1/workspaces/{WS}/budgets/{bid}", data=text.encode(), method="PUT"
+    )
+    req.add_header("Authorization", f"Bearer {api.tokens[role]}")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read(), parse_float=Decimal)
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read(), parse_float=Decimal)
+
+
+def raw_list(api: Api) -> dict[str, Any]:
+    req = urllib.request.Request(f"{api.base}/v1/workspaces/{WS}/budgets", method="GET")
+    req.add_header("Authorization", f"Bearer {api.tokens['viewer']}")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return {b["id"]: b for b in json.loads(resp.read(), parse_float=Decimal)["items"]}
+
+
+@requires_postgres
+def test_case_5_a_refusal_names_no_project_beyond_the_tokens_reach(api: Api) -> None:
+    other = {"scope": "project", "scope_id": "bud-4", "limit": {"tokens": 100}}
+    assert put(api, "c5-hidden", other).status == 201
+    mine = {"scope": "project", "scope_id": "proj-a", "limit": {"tokens": 100}}
+    for r in (
+        put(api, "c5-hidden", mine, "a-admin"),
+        api.ws("DELETE", "/budgets/c5-hidden", "a-admin"),
+        put(api, "c5-new", other, "a-admin"),
+    ):
+        assert r.status == 403, r.body
+        assert "bud-4" not in json.dumps(r.body)
+    assert stored(api, "c5-hidden") == 1 and events(api, "c5-hidden") == 1
+
+
+@requires_postgres
+def test_case_4_a_money_limit_is_kept_exactly(api: Api) -> None:
+    body = '{"scope": "project", "scope_id": "bud-4", "limit": {"amount": %s, "currency": "EUR"}}'
+    status, doc = raw_put(api, "c4-exact", body % "1000000000000000.00")
+    assert status == 201, doc
+    status, doc = raw_put(api, "c4-exact", body % "1000000000000000.01")
+    assert status == 200, doc
+    assert doc["limit"]["amount"] == Decimal("1000000000000000.01")
+    assert doc["limit_revision"] == 2
+    assert raw_list(api)["c4-exact"]["limit"]["amount"] == Decimal("1000000000000000.01")
+    assert raw_list(api)["c4-exact"]["remaining"]["amount"] == Decimal("1000000000000000.01")
+    written = audits(api, "c4-exact")
+    assert written[-1]["after"]["limit"]["amount"] == "1000000000000000.01"
+    assert written[-1]["before"]["limit"]["amount"] == "1000000000000000"
+    status, doc = raw_put(api, "c4-exact", body % "0.1234567890123456789")
+    assert status == 422, doc
+
+
+@requires_postgres
+def test_case_6_limits_beyond_what_is_stored_are_422(api: Api) -> None:
+    for limit in (
+        {"tokens": 2**63},
+        {"tokens": 10**30},
+        {"amount": 10**18, "currency": "USD"},
+        {"amount": 1e300, "currency": "USD"},
+        {},
+        {"currency": "USD"},
+    ):
+        r = put(api, "c6-big", {"scope": "workspace", "limit": limit})
+        assert r.status == 422, (limit, r.body)
+    assert stored(api, "c6-big") == 0 and events(api, "c6-big") == 0
+    assert put(api, "c6-max", {"scope": "workspace", "limit": {"tokens": 2**63 - 1}}).status == 201
+    assert listed(api)["c6-max"]["limit"] == {"tokens": 2**63 - 1}
+    assert api.ws("DELETE", "/budgets/c6-max", "admin").status == 204

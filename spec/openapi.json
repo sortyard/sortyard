@@ -25030,19 +25030,44 @@
                     "x-sortyard-api-defined": true
                   },
                   "limit": {
-                    "type": "object",
-                    "description": "Money {amount, currency} or tokens {tokens}, not both; positive.",
-                    "properties": {
-                      "amount": {
-                        "type": "number"
+                    "description": "Money {amount, currency} or tokens {tokens}, exactly one; positive.",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "amount",
+                          "currency"
+                        ],
+                        "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
+                        "properties": {
+                          "amount": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "exclusiveMaximum": 1000000000000000000
+                          },
+                          "currency": {
+                            "type": "string",
+                            "pattern": "^[A-Z]{3}$"
+                          }
+                        }
                       },
-                      "currency": {
-                        "type": "string"
-                      },
-                      "tokens": {
-                        "type": "integer"
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "tokens"
+                        ],
+                        "description": "A token limit: input + output tokens, up to the bigint maximum.",
+                        "properties": {
+                          "tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9223372036854775807
+                          }
+                        }
                       }
-                    },
+                    ],
                     "x-sortyard-api-defined": true
                   }
                 }
@@ -26785,9 +26810,12 @@
                   "amount",
                   "currency"
                 ],
+                "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
                 "properties": {
                   "amount": {
-                    "type": "number"
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 1000000000000000000
                   },
                   "currency": {
                     "type": "string",
@@ -26801,9 +26829,12 @@
                 "required": [
                   "tokens"
                 ],
+                "description": "A token limit: input + output tokens, up to the bigint maximum.",
                 "properties": {
                   "tokens": {
-                    "type": "integer"
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9223372036854775807
                   }
                 }
               }

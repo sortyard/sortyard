@@ -219,6 +219,7 @@ def _authorized(
             query=dict(parse_qsl(query_string, keep_blank_values=op.operation_id in KEEPS_BLANK)),
             blank=frozenset(k for k, v in parse_qsl(query_string, keep_blank_values=True) if not v),
             body=body,
+            raw_body=raw_body,
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,
             kernel=kernel,

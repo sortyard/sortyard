@@ -22,9 +22,10 @@ Each write is one AuditLog entry and one ledger Event, in its transaction.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -43,6 +44,7 @@ _COLUMNS = (
     " updated_by, updated_at"
 )
 _BUDGETS = f"SELECT {_COLUMNS} FROM sortyard.budget WHERE workspace_id = %s"
+_LISTED = f"SELECT workspace_id, {_COLUMNS} FROM sortyard.budget WHERE workspace_id = %s"
 
 
 def _limit(row: dict[str, Any]) -> budgets.Limit:
@@ -51,8 +53,10 @@ def _limit(row: dict[str, Any]) -> budgets.Limit:
     return budgets.Limit(amount=Decimal(row["limit_amount"]), currency=row["limit_currency"])
 
 
-def _number(value: Decimal) -> int | float:
-    return int(value) if value == value.to_integral_value() else float(value)
+def _number(value: Decimal) -> int | Decimal:
+    """An amount as it is answered and audited: exactly, never through a float (the service
+    writes a Decimal as its JSON number, digit for digit)."""
+    return int(value) if value == value.to_integral_value() else value
 
 
 def _limit_doc(limit: budgets.Limit) -> Doc:
@@ -86,8 +90,13 @@ def _doc(row: dict[str, Any]) -> Doc:
 
 
 def _summary(doc: Doc) -> Doc:
-    """What the audit log and the ledger keep of a budget: everything but its timestamps."""
-    return {k: doc[k] for k in ("scope", "scope_id", "period", "limit", "limit_revision")}
+    """What the audit log and the ledger keep of a budget: everything but its timestamps, a
+    money limit's amount as its exact decimal string (a JSON document there passes through
+    floats)."""
+    out = {k: doc[k] for k in ("scope", "scope_id", "period", "limit", "limit_revision")}
+    if "amount" in out["limit"]:
+        out["limit"] = {**out["limit"], "amount": str(out["limit"]["amount"])}
+    return out
 
 
 def _reach(req: Request, scope: str, scope_id: str, what: str) -> None:
@@ -96,26 +105,33 @@ def _reach(req: Request, scope: str, scope_id: str, what: str) -> None:
     if scope == "workspace":
         workspace_wide(req.principal, what)
     elif req.principal.project_id is not None and scope_id != req.principal.project_id:
+        # Names neither the budget's project nor anything else of it: a stored budget beyond
+        # the token's project is not disclosed (only that it is beyond the token's reach).
         raise forbidden(
             f"this token is confined to project {req.principal.project_id!r}:"
-            f" {what} of project {scope_id!r} is beyond it",
+            f" {what} beyond it is not reached",
             "project_scope",
         )
 
 
 @handles("listBudgets")
 def list_budgets(req: Request) -> Reply:
-    sql, args = _BUDGETS, [req.workspace_id]
+    sql, args = _LISTED, [req.workspace_id]
     if req.principal.project_id is not None:
         sql += " AND scope = 'project' AND scope_id = %s"
         args.append(req.principal.project_id)
-    now = datetime.now(UTC)
+    start, resets_at = budgets.period_bounds(datetime.now(UTC))
+    # One statement, so one snapshot: the budgets and every budget's usage are read together.
+    sql = (
+        f"SELECT b.*, t.total FROM ({sql}) AS b"
+        f" CROSS JOIN LATERAL ({budgets.TOTAL}) AS t ORDER BY b.id"
+    )
     items = []
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        rows = cursor.execute(sql + " ORDER BY id", args).fetchall()
+        rows = cursor.execute(sql, [*args, start, resets_at]).fetchall()
     for row in rows:
         limit = _limit(row)
-        spend = budgets.spent(req.conn, req.workspace_id, row["scope"], row["scope_id"], limit, now)
+        spend = budgets.spend(limit, row["total"], resets_at)
         items.append(
             {
                 **_doc(row),
@@ -136,15 +152,33 @@ def _budget_id(req: Request) -> str:
 
 
 def _positive(value: Any, what: str) -> Decimal:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    """A money amount, exactly: the body's number is decoded as a Decimal (`_exact_body`),
+    never through a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         raise unprocessable(f"{what} must be a positive number", "limit")
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        raise unprocessable(f"{what} must be a positive number", "limit") from None
+    number = Decimal(value)
     if not number.is_finite() or number <= 0:
         raise unprocessable(f"{what} must be a positive number, not {value!r}", "limit")
+    exponent = number.normalize().as_tuple().exponent
+    if number >= budgets.MAX_AMOUNT or (
+        isinstance(exponent, int) and -exponent > budgets.MAX_SCALE
+    ):
+        raise unprocessable(
+            f"{what} must be below 10^18 with at most {budgets.MAX_SCALE} decimal places",
+            "limit",
+        )
     return number
+
+
+def _exact_body(req: Request) -> Any:
+    """The request's body with its fractional numbers as Decimals: what a JSON number says,
+    digit for digit (the router's decoding reads them as floats)."""
+    if not req.raw_body:
+        return req.body
+    try:
+        return json.loads(req.raw_body, parse_float=Decimal)
+    except (UnicodeDecodeError, ValueError):
+        return req.body
 
 
 def _parse_limit(value: Any) -> budgets.Limit:
@@ -161,8 +195,14 @@ def _parse_limit(value: Any) -> budgets.Limit:
         raise unprocessable(f"unknown limit properties: {sorted(unknown)}", "limit")
     if tokens:
         count = value["tokens"]
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            raise unprocessable(f"a token limit must be a positive integer, not {count!r}", "limit")
+        if (
+            isinstance(count, bool) or not isinstance(count, int)
+            or not 0 < count <= budgets.MAX_TOKENS
+        ):  # fmt: skip
+            raise unprocessable(
+                f"a token limit must be an integer from 1 to {budgets.MAX_TOKENS}, not {count!r}",
+                "limit",
+            )
         return budgets.Limit(tokens=count)
     if not money:
         raise unprocessable("limit must be money {amount, currency} or tokens {tokens}", "limit")
@@ -217,7 +257,8 @@ def put_budget(req: Request) -> Reply:
         scope_id = req.workspace_id
     elif not store.is_id(scope_id):
         raise unprocessable("a project budget names its project in scope_id", "scope_id")
-    limit = _parse_limit(body["limit"])
+    exact = _exact_body(req)
+    limit = _parse_limit(exact["limit"] if isinstance(exact, dict) else body["limit"])
     _reach(req, scope, str(scope_id), "a budget")
     if scope == "project":
         _project_exists(req, str(scope_id))

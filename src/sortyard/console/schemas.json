@@ -4862,8 +4862,11 @@
         "oneOf": [
          {
           "additionalProperties": false,
+          "description": "A money limit: the list-price money equivalent, exact as written (below 10^18, at most 18 decimal places).",
           "properties": {
            "amount": {
+            "exclusiveMaximum": 1000000000000000000,
+            "exclusiveMinimum": 0,
             "type": "number"
            },
            "currency": {
@@ -4879,8 +4882,11 @@
          },
          {
           "additionalProperties": false,
+          "description": "A token limit: input + output tokens, up to the bigint maximum.",
           "properties": {
            "tokens": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
             "type": "integer"
            }
           },
