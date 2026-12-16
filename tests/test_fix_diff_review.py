@@ -26,7 +26,7 @@ from sortyard.kernel.states import State, StateTable, load, shipped, shipped_tex
 from sortyard.report import exit_report
 from tests.api_harness import WS
 from tests.pg import requires_postgres
-from tests.runtime_harness import Service, World, drive, world
+from tests.runtime_harness import Service, World, drive, spec, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
@@ -670,6 +670,174 @@ def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
     assert {"retry:a.py", "agent-invocation:b.py", "new-table:d.sql"} <= set(ids), ids
     assert not any(i.endswith(":c.py") for i in ids), ids
     assert len(few) == GROWTH_LIMIT + 1 and few[-1]["kind"] == "unlisted", ids
+
+
+# --- scope growth reported in full (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40) --------
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("rounds", "reported"),
+    [
+        ([["fix_write.py"]], 2),
+        # The first round also adds a retry to a file named as a suffixed id would be: the second
+        # round's retry in scripts/refresh still gets an id of its own, none dropped.
+        ([["scripts/refresh", "scripts/refresh#round-2"], ["scripts/refresh"]], 3),
+    ],
+)
+def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_holds(
+    tmp_path: pathlib.Path, rounds: list[list[str]], reported: int
+) -> None:
+    """CASE 1: two fix rounds each add a retry in a different function of the same file; the
+    review of the second fix's diff is told of both, and accepting only the first holds the
+    item for a person, the second round's retry unaccepted."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit-retry-rounds:" + json.dumps(rounds),
+            "review": "review-growth-first-only",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                assert w.path("ITEM-1")[-1] == "escalated", w.path("ITEM-1")
+                sent = {"answer": "direct", "reason": "Log no token anywhere."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+
+                def held_again() -> bool:
+                    return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
+
+                await drive(w, service, held_again, "the second held review")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "escalated" and path.count("fixing") == 2, path
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            told = reviews[-1]["scope_growth"]
+            assert len(told) == reported and len(set(told)) == reported, told
+            assert all(i.startswith("retry:" + rounds[0][0]) for i in told), told
+            last = reviews[-1]["text"]
+            assert all(i in last for i in told), told
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+            with w.connect() as conn:
+                row = conn.execute(
+                    "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
+                    " AND from_state = 'reviewing' AND detail->'scope_growth' ? 'unaccepted'"
+                    " ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            assert row is not None
+            assert row[0]["unaccepted"] == told[1:], row
+
+    asyncio.run(scenario())
+
+
+async def _told(tmp_path: pathlib.Path, files: dict[str, str], outcome: str) -> list[str]:
+    """The scope growth ids the review of a fix's diff is told of, when the item's spec says
+    `outcome` and its one fix round adds `files`: built, reviewed, fixed and pushed through the
+    worker, the review accepting what it is told so the item merges."""
+    actions = {
+        "build": "commit:feature.txt",
+        "fix": "commit-files:" + json.dumps(files),
+        "review": "review-growth-accept",
+    }
+    async with world(tmp_path, adopted=None, actions=actions) as w:
+        assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec(outcome)).status == 201
+        service = Service(w)
+        try:
+            await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+        finally:
+            await service.kill()
+        assert w.path("ITEM-1")[-1] == "merged", w.path("ITEM-1")
+        reviews = [b for b in w.ran if b["mode"] == "review"]
+        assert len(reviews) == 2 and "fix-diff-review" in reviews[1]["text"]
+        return sorted(reviews[1].get("scope_growth") or [])
+
+
+_TIMEOUT_RETRY = (
+    "def fetch(call):\n"
+    "    for _ in range(2):\n"
+    "        try:\n"
+    "            return call()\n"
+    "        except TimeoutError:\n"
+    "            continue\n"
+)
+
+
+@requires_postgres
+def test_what_a_fix_adds_is_read_as_retry_and_agent_growth_by_what_it_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2 and 3, as the review of the fix's diff is told: a `for _ in range(2):` loop that
+    goes round again on `except TimeoutError: continue` is a retry; a counted loop that only
+    appends, and a loop skipping bad input, are not. `subprocess.run(["git", "status"])` is no
+    agent invocation; an added `.launch(` is, and so is an agent's program started by a call
+    split over lines."""
+    files = {
+        "retry_timeout.py": _TIMEOUT_RETRY,
+        "counted.py": "def two():\n    out = []\n    for _ in range(2):\n        out.append(None)\n"
+        "    return out\n",
+        "skip_bad.py": "def parse(rows):\n    for row in rows:\n        try:\n"
+        "            yield int(row)\n        except ValueError:\n            continue\n",
+        "git_status.py": 'import subprocess\nsubprocess.run(["git", "status"])\n',
+        "launch.py": "def go(self, call):\n    self.jobs.launch(call)\n",
+        "codex_split.py": 'import subprocess\nsubprocess.run(\n    ["codex", "exec", prompt],\n)\n',
+    }
+    told = asyncio.run(_told(tmp_path, files, "the widget counts to ten"))
+    assert told == [
+        "agent-invocation:codex_split.py",
+        "agent-invocation:launch.py",
+        "retry:retry_timeout.py",
+    ], told
+
+
+_TABLES = {
+    "schema.sql": "CREATE TABLE widget (id int);\n",
+    "migrations/0003_widget_part.sql": "CREATE TABLE widget_part (\n    id int\n);\n",
+    "migrations/0004_widget_index.sql": "CREATE INDEX widget_id ON widget (id);\n",
+}
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("said", "told"),
+    [
+        (
+            "No new tables.",
+            [
+                "migration:migrations/0003_widget_part.sql",
+                "migration:migrations/0004_widget_index.sql",
+                "migration:schema.sql",
+                "new-table:migrations/0003_widget_part.sql",
+                "new-table:schema.sql",
+            ],
+        ),
+        (
+            "No new tables or CREATE TABLE statements.",
+            [
+                "migration:migrations/0003_widget_part.sql",
+                "migration:migrations/0004_widget_index.sql",
+                "migration:schema.sql",
+                "new-table:migrations/0003_widget_part.sql",
+                "new-table:schema.sql",
+            ],
+        ),
+        # The table the spec names is the item's, in schema.sql or a migration of its own; an
+        # index it does not name is still growth.
+        ("It adds a new table for widgets.", ["migration:migrations/0004_widget_index.sql"]),
+    ],
+)
+def test_a_spec_ruling_tables_out_does_not_exempt_a_create_table(
+    tmp_path: pathlib.Path, said: str, told: list[str]
+) -> None:
+    """CASE 4: 'No new tables' (alone or with coordinated phrases) does not exempt an added
+    CREATE TABLE; 'adds a new table' does, as new-table and as migration alike."""
+    assert asyncio.run(_told(tmp_path, _TABLES, said)) == told
 
 
 # --- a recheck of a review held as unanswered-after-fix (sy-hiccups-recheck-asks-v2) ------------
