@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://core.telegram.org/bots/api",
+  "methods": {
+    "sendMessage": {
+      "type": "object",
+      "required": ["chat_id", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "chat_id": {"type": ["integer", "string"]},
+        "text": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "parse_mode": {"type": "string"},
+        "disable_notification": {"type": "boolean"},
+        "protect_content": {"type": "boolean"},
+        "reply_markup": {"$ref": "#/$defs/InlineKeyboardMarkup"}
+      }
+    },
+    "editMessageText": {
+      "type": "object",
+      "required": ["text"],
+      "additionalProperties": false,
+      "properties": {
+        "chat_id": {"type": ["integer", "string"]},
+        "message_id": {"type": "integer"},
+        "inline_message_id": {"type": "string"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "parse_mode": {"type": "string"},
+        "reply_markup": {"$ref": "#/$defs/InlineKeyboardMarkup"}
+      },
+      "oneOf": [
+        {"required": ["chat_id", "message_id"], "not": {"required": ["inline_message_id"]}},
+        {"required": ["inline_message_id"], "not": {"anyOf": [{"required": ["chat_id"]}, {"required": ["message_id"]}]}}
+      ]
+    },
+    "answerCallbackQuery": {
+      "type": "object",
+      "required": ["callback_query_id"],
+      "additionalProperties": false,
+      "properties": {
+        "callback_query_id": {"type": "string"},
+        "text": {"type": "string", "maxLength": 200},
+        "show_alert": {"type": "boolean"},
+        "url": {"type": "string"},
+        "cache_time": {"type": "integer"}
+      }
+    },
+    "setWebhook": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type": "string"},
+        "max_connections": {"type": "integer", "minimum": 1, "maximum": 100},
+        "allowed_updates": {"type": "array", "items": {"type": "string"}},
+        "drop_pending_updates": {"type": "boolean"},
+        "secret_token": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,256}$"}
+      }
+    }
+  },
+  "response": {
+    "type": "object",
+    "required": ["ok"],
+    "properties": {
+      "ok": {"type": "boolean"},
+      "result": {},
+      "error_code": {"type": "integer"},
+      "description": {"type": "string"},
+      "parameters": {
+        "type": "object",
+        "properties": {"retry_after": {"type": "integer"}, "migrate_to_chat_id": {"type": "integer"}}
+      }
+    },
+    "if": {"properties": {"ok": {"const": false}}},
+    "then": {"required": ["error_code", "description"]},
+    "else": {"required": ["result"]}
+  },
+  "$defs": {
+    "User": {
+      "type": "object",
+      "required": ["id", "is_bot", "first_name"],
+      "properties": {
+        "id": {"type": "integer"},
+        "is_bot": {"type": "boolean"},
+        "first_name": {"type": "string"},
+        "last_name": {"type": "string"},
+        "username": {"type": "string"},
+        "language_code": {"type": "string"}
+      }
+    },
+    "Chat": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": {"type": "integer"},
+        "type": {"enum": ["private", "group", "supergroup", "channel"]},
+        "title": {"type": "string"},
+        "username": {"type": "string"},
+        "first_name": {"type": "string"}
+      }
+    },
+    "InlineKeyboardButton": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "text": {"type": "string"},
+        "url": {"type": "string"},
+        "callback_data": {"type": "string", "minLength": 1, "maxLength": 64}
+      },
+      "oneOf": [{"required": ["url"]}, {"required": ["callback_data"]}]
+    },
+    "InlineKeyboardMarkup": {
+      "type": "object",
+      "required": ["inline_keyboard"],
+      "properties": {
+        "inline_keyboard": {
+          "type": "array",
+          "items": {"type": "array", "items": {"$ref": "#/$defs/InlineKeyboardButton"}}
+        }
+      }
+    },
+    "Message": {
+      "type": "object",
+      "required": ["message_id", "date", "chat"],
+      "properties": {
+        "message_id": {"type": "integer"},
+        "from": {"$ref": "#/$defs/User"},
+        "date": {"type": "integer"},
+        "edit_date": {"type": "integer"},
+        "chat": {"$ref": "#/$defs/Chat"},
+        "text": {"type": "string"},
+        "reply_markup": {"$ref": "#/$defs/InlineKeyboardMarkup"}
+      }
+    },
+    "CallbackQuery": {
+      "type": "object",
+      "required": ["id", "from", "chat_instance"],
+      "properties": {
+        "id": {"type": "string"},
+        "from": {"$ref": "#/$defs/User"},
+        "message": {"$ref": "#/$defs/Message"},
+        "inline_message_id": {"type": "string"},
+        "chat_instance": {"type": "string"},
+        "data": {"type": "string"}
+      }
+    },
+    "Update": {
+      "type": "object",
+      "required": ["update_id"],
+      "properties": {
+        "update_id": {"type": "integer"},
+        "message": {"$ref": "#/$defs/Message"},
+        "edited_message": {"$ref": "#/$defs/Message"},
+        "callback_query": {"$ref": "#/$defs/CallbackQuery"}
+      },
+      "maxProperties": 2
+    }
+  }
+}
