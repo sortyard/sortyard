@@ -122,9 +122,7 @@ def step_up_ok(
     re-authentication is not wired here), so this refuses 403 `step_up_unavailable`."""
     age = max_age if max_age is not None else stepup.max_age_from_env()
     if session is None and stepup.available(provider):
-        raise ApiError(
-            401, "Unauthorized", "step-up needs a signed-in session", "step_up_required"
-        )
+        raise ApiError(401, "Unauthorized", "step-up needs a signed-in session", "step_up_required")
     stepup.check(session, provider, age, dt.datetime.now(dt.UTC))
 
 
@@ -283,15 +281,16 @@ def _start_input(body: Doc) -> tuple[str, str | None, Doc]:
         if not EMAIL.fullmatch(address):
             raise unprocessable("address must be an email address")
         address = address.lower()
-    elif channel == "slack":
-        if not SLACK_ID.fullmatch(address):
-            raise unprocessable("address must be a Slack user id")
+    elif channel == "slack" and not SLACK_ID.fullmatch(address):
+        raise unprocessable("address must be a Slack user id")
     if channel == "webpush":
         _webpush_endpoint(address)
         if set(material) != {"p256dh", "auth"} or not all(
             isinstance(material[k], str) and B64URL.fullmatch(material[k]) for k in material
         ):
-            raise unprocessable("a webpush binding's material is the subscription's p256dh and auth")
+            raise unprocessable(
+                "a webpush binding's material is the subscription's p256dh and auth"
+            )
         return channel, address, {"p256dh": material["p256dh"], "auth": material["auth"]}
     if material:
         raise unprocessable(f"a {channel} binding carries no material")
@@ -579,7 +578,10 @@ def claim_deliveries(req: Request) -> Reply:
     closed(body, {"limit", "lease_seconds"})
     limit = body.get("limit", 10)
     lease = body.get("lease_seconds", int(DEFAULT_LEASE.total_seconds()))
-    for name, value, top in (("limit", limit, MAX_CLAIM), ("lease_seconds", lease, MAX_LEASE_SECONDS)):
+    for name, value, top in (
+        ("limit", limit, MAX_CLAIM),
+        ("lease_seconds", lease, MAX_LEASE_SECONDS),
+    ):
         if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= top:
             raise unprocessable(f"{name} must be a whole number from 1 to {top}")
     with req.conn.cursor(row_factory=dict_row) as cur:

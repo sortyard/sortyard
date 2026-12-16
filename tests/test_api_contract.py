@@ -1021,7 +1021,10 @@ def notify_flow(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
     notify_call(
         api, "redeemBindingLink", "operator", f"/links/{email['notification']['id']}/redeem"
     )
-    answer = {**BODIES["submitNotificationAnswer"], "notification_id": rows["slack"]["notification"]["id"]}
+    answer = {
+        **BODIES["submitNotificationAnswer"],
+        "notification_id": rows["slack"]["notification"]["id"],
+    }
     notify_call(api, "submitNotificationAnswer", "notifier", "/answers", answer)
     notify_call(api, "acceptAddressBinding", "admin", f"/bindings/{slack.body['id']}/accept")
     notify_call(

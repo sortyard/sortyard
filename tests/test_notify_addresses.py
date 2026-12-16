@@ -37,7 +37,9 @@ def api() -> Iterator[Api]:
 def channels(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(notify.CHANNELS_ENV, "email,slack,telegram,webpush,sms")
     monkeypatch.setenv(notify.DRAINING_ENV, "sms")
-    monkeypatch.setenv(notify.PUSH_SERVICES_ENV, f"https://{PUSH}, updates.push.services.mozilla.com")
+    monkeypatch.setenv(
+        notify.PUSH_SERVICES_ENV, f"https://{PUSH}, updates.push.services.mozilla.com"
+    )
     monkeypatch.setenv(notify.TELEGRAM_BOT_ENV, "sortyard_bot")
 
 
@@ -109,13 +111,16 @@ def state(api: Api, binding_id: str) -> str:
 
 
 def identity(api: Api, binding_id: str) -> str | None:
-    return one(
+    found: str | None = one(
         api, "SELECT acting_identity_id FROM sortyard.notify_binding WHERE id = %s", binding_id
     )
+    return found
 
 
 def audits(api: Api, oid: str) -> int:
-    return int(one(api, "SELECT count(*) FROM sortyard.audit_log WHERE doc->'object'->>'id' = %s", oid))
+    return int(
+        one(api, "SELECT count(*) FROM sortyard.audit_log WHERE doc->'object'->>'id' = %s", oid)
+    )
 
 
 def snapshot(api: Api) -> list[Any]:
@@ -163,7 +168,14 @@ def test_case_1_a_session_starts_an_email_binding(api: Api) -> None:
     assert r.status == 201, r.body
     bid = r.body["id"]
     assert r.body["state"] == "pending" and r.body["principal_id"] == alice.id
-    assert one(api, "SELECT count(*) FROM sortyard.notification WHERE binding_id = %s AND kind = 'bind'", bid) == 1
+    assert (
+        one(
+            api,
+            "SELECT count(*) FROM sortyard.notification WHERE binding_id = %s AND kind = 'bind'",
+            bid,
+        )
+        == 1
+    )
     deliveries = rows(
         api,
         "SELECT d.kind, d.state FROM sortyard.notify_delivery d JOIN sortyard.notification n"
@@ -184,7 +196,10 @@ def test_case_2_the_notifier_claims_under_a_lease(api: Api) -> None:
     (row,) = claim(api, bid)
     assert row["address"] == {"channel": "email", "value": address, "material": {}}
     assert row["lease_id"] and row["lease_until"] and row["attempt"] == 1
-    attempts = "SELECT attempt, lease_id, outcome FROM sortyard.notify_delivery_attempt WHERE delivery_id = %s ORDER BY attempt"
+    attempts = (
+        "SELECT attempt, lease_id, outcome FROM sortyard.notify_delivery_attempt"
+        " WHERE delivery_id = %s ORDER BY attempt"
+    )
     assert rows(api, attempts, row["id"]) == [(1, row["lease_id"], None)]
     assert claim(api, bid) == []  # the lease holds
     with api.db() as conn:
@@ -322,7 +337,10 @@ def test_case_5_a_telegram_binding_takes_the_vendor_id(api: Api) -> None:
     bid = r.body["id"]
     nid = one(api, "SELECT id FROM sortyard.notification WHERE binding_id = %s", bid)
     assert r.body["link"] == f"https://t.me/sortyard_bot?start={nid}"
-    assert one(api, "SELECT count(*) FROM sortyard.notify_delivery WHERE notification_id = %s", nid) == 0
+    assert (
+        one(api, "SELECT count(*) FROM sortyard.notify_delivery WHERE notification_id = %s", nid)
+        == 0
+    )
     vendor_id = str(uuid.uuid4().int % 10**12)
     answer = {
         "notification_id": nid,
@@ -374,9 +392,7 @@ def test_case_8_a_member_s_acceptance_after_step_up_makes_a_channel_identity(
     )
     assert made == [("channel", ["item.answer_one_tap", "stage.start"])]
     # A principal lacking stage.start: its identity lacks it too.
-    monkeypatch.setitem(
-        p.ROLE_RIGHTS, p.MEMBER, p.ROLE_RIGHTS[p.MEMBER] - {p.START_STAGE}
-    )
+    monkeypatch.setitem(p.ROLE_RIGHTS, p.MEMBER, p.ROLE_RIGHTS[p.MEMBER] - {p.START_STAGE})
     carol = Person(api)
     other, _ = proven_slack(api, carol)
     assert carol.call("POST", f"/bindings/{other}/accept").status == 200
@@ -416,7 +432,10 @@ def test_case_10_webpush_endpoints_are_checked(api: Api) -> None:
     r = alice.start("webpush", endpoint, material=material)
     assert r.status == 201, r.body
     assert "material" not in r.body
-    assert one(api, "SELECT material FROM sortyard.notify_binding WHERE id = %s", r.body["id"]) == material
+    assert (
+        one(api, "SELECT material FROM sortyard.notify_binding WHERE id = %s", r.body["id"])
+        == material
+    )
     (row,) = claim(api, r.body["id"])
     assert row["address"] == {"channel": "webpush", "value": endpoint, "material": material}
 
@@ -488,7 +507,11 @@ def test_case_12_failing_and_revocation(api: Api, monkeypatch: pytest.MonkeyPatc
 def test_case_13_preferences_are_one_s_own(api: Api) -> None:
     alice, bob = Person(api), Person(api)
     r = alice.call("GET", f"/preferences/{alice.id}")
-    assert r.status == 200 and r.body == {"principal_id": alice.id, "escalation": [], "decision": []}
+    assert r.status == 200 and r.body == {
+        "principal_id": alice.id,
+        "escalation": [],
+        "decision": [],
+    }
     r = alice.call("PUT", f"/preferences/{alice.id}", {"escalation": ["slack", "email"]})
     assert r.status == 200 and r.body["escalation"] == ["slack", "email"], r.body
     assert alice.call("GET", f"/preferences/{alice.id}").body["escalation"] == ["slack", "email"]
