@@ -213,16 +213,32 @@ elif action.startswith("commit-growth:"):
     git("add", str(path), str(code))
     git("commit", "-q", "-m", "add " + str(path))
     answer_the_brief()
-elif action == "commit-retry-each-round":
+elif action == "commit-retry-each-round" or action.startswith("commit-retry-rounds:"):
     # A fix that adds a retry in a new function of the same file each round it runs
     # (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40, CASE 1): the same kind and path
     # every round, a different function each time; then it answers the findings.
-    code = pathlib.Path("fix_write.py")
-    had = code.read_text() if code.exists() else ""
-    n = had.count("def write_")
-    code.write_text(had + f"def write_{n}():\n    for attempt in range(3):\n        pass\n")
-    git("add", str(code))
+    # commit-retry-rounds:<json>: round n (from 1) adds one to each file the json's n-th list
+    # names (its last list every round past it).
+    rounds = (json.loads(action.split(":", 1)[1]) if ":" in action else [["fix_write.py"]])
+    first = pathlib.Path(rounds[0][0])
+    n = first.read_text().count("def write_") if first.exists() else 0
+    for name in rounds[min(n, len(rounds) - 1)]:
+        code = pathlib.Path(name)
+        code.parent.mkdir(parents=True, exist_ok=True)
+        had = code.read_text() if code.exists() else ""
+        code.write_text(had + f"def write_{n}():\n    for attempt in range(3):\n        pass\n")
+        git("add", str(code))
     git("commit", "-q", "-m", f"retry write_{n}")
+    answer_the_brief()
+elif action.startswith("commit-files:"):
+    # commit-files:<json>: a fix that adds the files the json maps to their text (what a fix's
+    # diff may grow the item by), then answers the findings.
+    for name, text in json.loads(action.split(":", 1)[1]).items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    git("commit", "-q", "-m", "add the fix's files")
     answer_the_brief()
 elif action.startswith("stuck-until-answered:"):
     # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
