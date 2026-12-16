@@ -19945,7 +19945,8 @@
                           "applied",
                           "reason",
                           "updated_by",
-                          "updated_at"
+                          "updated_at",
+                          "kinds"
                         ],
                         "properties": {
                           "stage": {
@@ -20010,6 +20011,30 @@
                               "null"
                             ],
                             "description": "Why applied is false: null when applied."
+                          },
+                          "kinds": {
+                            "type": "array",
+                            "description": "The provider kinds the entry's provider (harness) runs on, most preferred first, each with the credential store kind that holds it (sortyard.providers): claude runs on subscription (byos/claude) and api-key (byok/anthropic), codex on subscription (byos/codex) and api-key (byok/openai). Given whether the entry is applied or not; empty for view, which runs on no model credential.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "provider_kind",
+                                "store_kind"
+                              ],
+                              "properties": {
+                                "provider_kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "subscription",
+                                    "api-key"
+                                  ]
+                                },
+                                "store_kind": {
+                                  "type": "string"
+                                }
+                              }
+                            }
                           }
                         }
                       }

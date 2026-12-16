@@ -6,6 +6,9 @@
 - applied is false for a stage with no chart template (and always for view); a project-scoped
   admin gets 403 on update; concurrent updates audit their real previous values; a model with
   a trailing newline is 422.
+- Every entry carries `kinds`, its provider's provider kinds with their store kinds
+  (sortyard.providers): build on claude the claude pairs, review on codex the codex pairs, view
+  none, whether applied or not.
 """
 
 from __future__ import annotations
@@ -176,3 +179,28 @@ def test_stages_with_a_chart_template_are_applied_and_view_never_is(
     assert "kernel.worker.agents.review" in got["review"]["reason"]
     monkeypatch.delenv("SORTYARD_WORKER_PROVIDERS")
     assert all(not e["applied"] and e["reason"] for e in read(api).values())
+
+
+CLAUDE_KINDS = [
+    {"provider_kind": "subscription", "store_kind": "byos/claude"},
+    {"provider_kind": "api-key", "store_kind": "byok/anthropic"},
+]
+CODEX_KINDS = [
+    {"provider_kind": "subscription", "store_kind": "byos/codex"},
+    {"provider_kind": "api-key", "store_kind": "byok/openai"},
+]
+
+
+@requires_postgres
+@pytest.mark.parametrize("providers", ["", "claude,codex"])
+def test_each_entry_serves_its_providers_kinds(
+    api: Api, monkeypatch: pytest.MonkeyPatch, providers: str
+) -> None:
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", providers)
+    got = read(api)
+    assert got["build"]["provider"] == "claude" and got["build"]["kinds"] == CLAUDE_KINDS
+    assert got["review"]["provider"] == "codex" and got["review"]["kinds"] == CODEX_KINDS
+    assert got["view"]["kinds"] == []
+    # A stored entry's kinds follow the provider it holds (fix may be stored by another test).
+    want = {"claude": CLAUDE_KINDS, "codex": CODEX_KINDS}
+    assert got["fix"]["kinds"] == want[got["fix"]["provider"]]
