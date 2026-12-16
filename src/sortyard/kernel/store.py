@@ -433,14 +433,19 @@ class Items:
         return None if row is None or row[0] is None else int(row[0])
 
     def last_green_check(self, tenant: str, item: str) -> dict[str, Any] | None:
-        """The most recent green CI outcome, including its exact head and pull request."""
+        """The most recent green CI outcome, including its exact head and pull request: a check
+        stay's green, or a fix's checks-green (a no-change on a head whose required checks
+        passed, read by the CI adapter: sy-no-change-green-to-review), which carries the same."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT r.detail FROM sortyard.item_run AS r"
                 " JOIN sortyard.event AS e ON e.id = r.event_id"
                 " WHERE (r.workspace_id, r.item_id) = (%s, %s)"
-                " AND r.from_state IN ('checking', 'checking-after-fix')"
-                " AND r.cause = 'outcome' AND e.doc->'facts'->>'outcome' = 'green'"
+                " AND ((r.from_state IN ('checking', 'checking-after-fix')"
+                "       AND e.doc->'facts'->>'outcome' = 'green')"
+                "   OR (r.from_state IN ('fixing', 'fixing-checks')"
+                "       AND e.doc->'facts'->>'outcome' = 'checks-green'))"
+                " AND r.cause = 'outcome'"
                 " ORDER BY r.sequence DESC LIMIT 1",
                 (tenant, item),
             ).fetchone()
