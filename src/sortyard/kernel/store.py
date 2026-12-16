@@ -561,8 +561,10 @@ class Items:
     def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The scope growth (sy-repeat-finding-redesign, CASE 2) the pushes of every fix round
         since the item's diff was last approved (its last move from reviewing to merging) found,
-        as their outcomes recorded it, each entry once by id: a review of a fix's diff covers
-        every fix since, so it is told of all of their growth. Empty when none."""
+        as their outcomes recorded it, one entry per round's entry (an id already given out gets
+        the later round's ordinal appended, counted up until no other entry has it): a review of
+        a fix's diff covers every fix since, so it is told of all of their growth. Empty when
+        none."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
@@ -574,11 +576,24 @@ class Items:
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()
+        # A fix round's scan keys its entries by kind and path, so two rounds that each add a
+        # retry to the same file report the same id: the later round's entry keeps its own id
+        # (its round's ordinal appended), never collapsed into the earlier one's, so accepting
+        # the first is not accepting the second.
+        # The suffix is checked against every id already given out, real or suffixed, and
+        # counted up until it is free: a file whose own name ends in `#round-2` never makes an
+        # entry share an id with another, so none is dropped (each round's entries are distinct
+        # by kind and path, its `unlisted` one aside, which is kept the same way).
         seen: dict[str, dict[str, Any]] = {}
-        for (found,) in rows:
+        for n, (found,) in enumerate(rows, start=1):
             for e in found if isinstance(found, list) else []:
-                if isinstance(e, dict) and str(e.get("id")) not in seen:
-                    seen[str(e.get("id"))] = dict(e)
+                if not isinstance(e, dict):
+                    continue
+                key, again = str(e.get("id")), 1
+                while key in seen:
+                    key = f"{e.get('id')}#round-{n}" + (f".{again}" if again > 1 else "")
+                    again += 1
+                seen[key] = {**e, "id": key}
         return list(seen.values())
 
     def pending_redesign(self, tenant: str, item: str) -> dict[str, Any] | None:
