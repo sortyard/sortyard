@@ -40,6 +40,7 @@
  "listEvalVersions": "/v1/workspaces/{workspace_id}/evals/{eval_id}/versions",
  "listEvals": "/v1/workspaces/{workspace_id}/evals",
  "listItemProjects": "/v1/workspaces/{workspace_id}/item-projects",
+ "listItemRequests": "/v1/workspaces/{workspace_id}/items/{item_id}/requests",
  "listItemRuns": "/v1/workspaces/{workspace_id}/items/{item_id}/runs",
  "listItems": "/v1/workspaces/{workspace_id}/projects/{project_id}/items",
  "listLanes": "/v1/workspaces/{workspace_id}/lanes",
