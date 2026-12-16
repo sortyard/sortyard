@@ -62,25 +62,34 @@ def test_only_a_token_with_exactly_the_same_components_authorizes() -> None:
         assert widening_reasons(spec, ask) == [reason(CI)], ask
 
 
-def test_a_written_spec_naming_github_in_any_form_is_compared_by_components() -> None:
-    """The lookalike directory `.github/workflows_` in a spec is its own path, compared by
-    components; Markdown, nesting and case around `.github` in a spec are held as written."""
-    lookalike = {"outcome": "Edit `.github/workflows_/x`"}
-    assert widening_reasons(lookalike, f"Edit {CI} and .github/workflows") == [
-        reason(".github/workflows_/x")
-    ]
-    assert widening_reasons(lookalike, "Edit .github/workflows_/x") == []
+def test_a_written_spec_path_is_guarded_only_by_its_first_two_whole_components() -> None:
+    """A token is a guarded path only when its components start with exactly `.github` and then
+    exactly `workflows` or `actions`; nothing is searched for inside a token, so the lookalike
+    directory `.github/workflows_`, a nested path, another case or Markdown around the path is
+    not one."""
     for written in (
-        f"/__{CI}__",
-        f"__{CI}__",
-        f"tests/fixtures/{CI}",
-        ".GitHub/Workflows/ci.yml",
-        ".github\\workflows\\ci.yml",
-        f"./{CI}",
-        ".github/CODEOWNERS",
-        ".github",
+        CI,
+        ".github/workflows",
+        ".github/workflows/",
+        ".github/actions/setup/action.yml",
     ):
-        assert widening_reasons({"outcome": f"Update {written} now"}, f"Edit {CI}") == [
+        assert widening_reasons({"outcome": f"Update {written} now"}, "count") == [
             reason(written)
         ], written
-    assert widening_reasons({"outcome": "docs/.github.md and x.github.io"}, "count") == []
+    for written in (
+        ".github/workflows_",
+        ".github/workflows_/x",
+        ".github/workflows-backup/example.yml",
+        ".github/actionsx/a.yml",
+        f"/__{CI}__",
+        f"tests/fixtures/{CI}",
+        ".GitHub/Workflows/ci.yml",
+        ".github/Workflows/ci.yml",
+        ".github/CODEOWNERS",
+        ".github",
+        "docs/.github.md",
+        "x.github.io",
+    ):
+        assert widening_reasons({"outcome": f"Update {written} now"}, "count") == [], written
+    lookalike = {"outcome": f"Edit `.github/workflows_` and {CI}"}
+    assert widening_reasons(lookalike, "The widget shows the count") == [reason(CI)]

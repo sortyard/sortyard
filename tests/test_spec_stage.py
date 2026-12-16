@@ -353,10 +353,13 @@ def test_a_written_spec_naming_the_workflow_the_ask_names_is_built(
                 await drive(w, service, lambda: w.states().get("WIDE-2") == "merged", "merged")
             finally:
                 await service.kill()
-            of_record = latest_spec(w, "WIDE-2")
-            assert of_record["outcome"] == WIDE["outcome"]
-            assert of_record["runner"] == "platform" and of_record["ask"] == asked
             assert [brief["mode"] for brief in w.ran][:2] == ["spec", "build"]
+            build_brief = w.ran[1]
+            # The build is briefed on the written spec of record: its outcome, runner platform
+            # and the ask beside it.
+            assert build_brief["spec"]["outcome"] == WIDE["outcome"]
+            assert build_brief["spec"]["runner"] == admission.PLATFORM_RUNNER
+            assert build_brief["spec"]["ask"] == asked
             w.verify()
 
     asyncio.run(scenario())
@@ -430,19 +433,23 @@ def test_every_widening_reason_is_kept_whole_however_many_paths() -> None:
 
 def test_the_review_examples_reach_a_person() -> None:
     """CASE 7 through the launcher: emphasis, a lookalike directory, a nested path and another
-    case in the ask authorize nothing, and in the written spec are held as written."""
-    for ask, outcome, named in (
-        (f"Update /__{CI}__", f"Update {CI}", CI),
-        ("The widget shows the count", f"Update /__{CI}__", f"/__{CI}__"),
-        ("Edit `.github/workflows_`", f"Update {CI}", CI),
-        (f"Edit {CI}", "Edit `.github/workflows_`", ".github/workflows_"),
-        (f"Edit tests/fixtures/{CI}", f"Update {CI}", CI),
-        (f"Edit {CI}", f"Edit tests/fixtures/{CI}", f"tests/fixtures/{CI}"),
-        (".GitHub/Workflows/ci.yml", f"Update {CI}", CI),
-        (f"Edit {CI}", "Update .GitHub/Workflows/ci.yml", ".GitHub/Workflows/ci.yml"),
+    case in the ask authorize nothing."""
+    for ask in (
+        f"Update /__{CI}__",
+        "Edit `.github/workflows_`",
+        f"Edit tests/fixtures/{CI}",
+        ".GitHub/Workflows/ci.yml",
     ):
-        got, written = _written(ask, {**WRITTEN, "outcome": outcome})
-        assert got is not None and got["outcome"] == "needs-spec" and written == [], outcome
-        assert (
-            got["detail"]["reason"] == f"widens-ask: the spec names {named}, which the ask does not"
-        )
+        got, written = _written(ask, {**WRITTEN, "outcome": f"Update {CI}"})
+        assert got is not None and got["outcome"] == "needs-spec" and written == [], ask
+        assert got["detail"]["reason"] == f"widens-ask: the spec names {CI}, which the ask does not"
+
+
+def test_a_lookalike_workflow_directory_in_the_written_spec_is_specified() -> None:
+    """CASE 7: `.github/workflows_` is compared by whole components, so it is not a workflow
+    path, and the spec naming it is written as the spec of record for an unrelated ask."""
+    got, written = _written(
+        "The widget shows the count", {**WRITTEN, "outcome": "Edit `.github/workflows_`"}
+    )
+    assert got is not None and got["outcome"] == "specified", got
+    assert len(written) == 1 and written[0]["outcome"] == "Edit `.github/workflows_`"
