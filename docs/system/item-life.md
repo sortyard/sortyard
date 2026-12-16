@@ -128,7 +128,11 @@ to stop when the acceptance tests pass (#322). The fixer answers each finding; i
 
 Rounds are not counted (SY-DEC-034). They stop on evidence, by separate paths:
 
-- a fix that changes nothing answers `no-change` → decision;
+- a fix that changes nothing answers `no-change` → decision, which offers `recheck` (the head's
+  checks read again: green → `reviewing`). A fix of a red check whose head's required checks
+  have all passed since it was sent (a re-run went green) is `checks-green` instead → `reviewing`
+  with that head, no decision (sy-no-change-green-to-review; the executor's look reads the
+  checks through the CI adapter, read only);
 - the fixer's `stuck`, an `unresolved` finding or an `unrelated-failure` → decision;
 - a recheck with no new head that fails again → decision with cause `no-progress`, not another
   fix round (#323; [`item_workflow`](../../src/sortyard/kernel/item.py#L1130));
