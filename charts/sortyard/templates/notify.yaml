@@ -1,0 +1,113 @@
+{{- if .Values.notify.enabled }}
+{{- /*
+The notification service (SY-DEC-042 Build entry 3): `sortyard-notify`. It claims the API's
+delivery rows as the `notifier`, sends them through the channel adapters it loads, and takes
+verified answers back at POST /notify/<channel>. A client of the API: its token is the
+notifier's, mounted as a file from the Secret notify.tokenSecret names; no operator token and no
+database access reach it. Each adapter's secrets are files mounted from the Secret
+notify.secrets names for its channel.
+*/ -}}
+{{- $n := .Values.notify }}
+{{- $name := printf "%s-notify" (include "sortyard.fullname" .) }}
+{{- $selector := dict "root" . "component" "notify" }}
+{{- $workspace := required "notify.workspace is required when notify.enabled=true: the workspace the notifier token is for" $n.workspace }}
+{{- $token := required "notify.tokenSecret.name is required when notify.enabled=true: the Secret holding the notifier token" $n.tokenSecret.name }}
+{{- $tokenKey := $n.tokenSecret.key | default "token" }}
+{{- if not $n.channels }}
+{{- fail "notify.channels is required when notify.enabled=true: at least one channel to deliver on" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: notify
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sortyard.selector" $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sortyard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: notify
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: notify
+          image: {{ include "sortyard.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sortyard-notify"]
+          ports:
+            - name: http
+              containerPort: {{ $n.port }}
+          env:
+            - name: SORTYARD_API_URL
+              value: {{ printf "http://%s-api:%v" (include "sortyard.fullname" .) .Values.api.service.port | quote }}
+            - name: SORTYARD_WORKSPACE
+              value: {{ $workspace | quote }}
+            - name: SORTYARD_NOTIFY_TOKEN_FILE
+              value: {{ printf "/var/run/sortyard/notify-token/%s" $tokenKey | quote }}
+            - name: SORTYARD_NOTIFY_CHANNELS
+              value: {{ join "," $n.channels | quote }}
+            {{- with $n.draining_channels }}
+            - name: SORTYARD_NOTIFY_DRAINING_CHANNELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: SORTYARD_NOTIFY_SECRETS_DIR
+              value: /var/run/sortyard/notify-secrets
+            - name: SORTYARD_NOTIFY_PORT
+              value: {{ $n.port | quote }}
+            - name: SORTYARD_NOTIFY_INTERVAL_SECONDS
+              value: {{ $n.intervalSeconds | quote }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $n.resources | nindent 12 }}
+          volumeMounts:
+            - name: notify-token
+              mountPath: /var/run/sortyard/notify-token
+              readOnly: true
+            {{- range $channel, $secret := $n.secrets }}
+            - name: {{ printf "notify-secrets-%s" $channel }}
+              mountPath: {{ printf "/var/run/sortyard/notify-secrets/%s" $channel }}
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: notify-token
+          secret:
+            secretName: {{ $token }}
+            items:
+              - key: {{ $tokenKey }}
+                path: {{ $tokenKey }}
+        {{- range $channel, $secret := $n.secrets }}
+        - name: {{ printf "notify-secrets-%s" $channel }}
+          secret:
+            secretName: {{ $secret }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

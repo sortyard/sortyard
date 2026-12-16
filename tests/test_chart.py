@@ -2178,3 +2178,72 @@ def test_the_api_takes_its_notify_channels_from_the_values() -> None:
     env = env_of(containers(by_kind(docs, "Deployment")[0])["api"])
     assert env["SORTYARD_NOTIFY_CHANNELS"]["value"] == "email,slack,webpush"
     assert env["SORTYARD_NOTIFY_DRAINING_CHANNELS"]["value"] == "telegram"
+
+
+NOTIFY_ON = (
+    "--set",
+    "notify.enabled=true",
+    "--set",
+    "notify.channels={fake,fake2}",
+    "--set",
+    "notify.workspace=ws-notify",
+    "--set",
+    "notify.tokenSecret.name=sortyard-notifier-token",
+    "--set",
+    "notify.secrets.fake=sortyard-notify-fake",
+    "--set",
+    "notify.secrets.fake2=sortyard-notify-fake2",
+)
+
+
+def test_the_notify_service_is_rendered_only_when_enabled(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CASE 9 (sy-notify-dispatcher-rest): no notify Deployment by default; with notify.enabled
+    and channels fake,fake2, one Deployment running sortyard-notify with those channels, the
+    notifier token and the adapter secrets mounted from the named Secrets, a /healthz probe and
+    no operator token; the service builds on what it is given."""
+    from sortyard.services import notify
+    from tests.fake_notify_channel import FakeChannel, FakeChannel2, install
+
+    assert not [d for d in render() if "notify" in d["metadata"]["name"]]
+    docs = render(*NOTIFY_ON)
+    (deploy,) = [
+        d for d in by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-notify")
+    ]
+    assert deploy["metadata"]["name"] == "sy-sortyard-notify"
+    made = container_of(deploy, "notify")
+    assert made["command"] == ["sortyard-notify"]
+    env = env_of(made)
+    assert env["SORTYARD_NOTIFY_CHANNELS"]["value"] == "fake,fake2"
+    assert env["SORTYARD_API_URL"]["value"] == "http://sy-sortyard-api:8080"
+    for probe in ("livenessProbe", "readinessProbe"):
+        assert made[probe]["httpGet"]["path"] == "/healthz"
+    # No operator token, nor any credential by value or Secret reference in its environment.
+    assert not [name for name in env if "OPERATOR" in name]
+    assert all("valueFrom" not in each for each in env.values())
+    pod = deploy["spec"]["template"]["spec"]
+    secret_volumes = {v["name"]: v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v}
+    assert set(secret_volumes.values()) == {
+        "sortyard-notifier-token",
+        "sortyard-notify-fake",
+        "sortyard-notify-fake2",
+    }
+    assert pod["automountServiceAccountToken"] is False
+    started = as_started(
+        docs,
+        deploy,
+        "notify",
+        tmp_path,
+        {
+            "sortyard-notifier-token": {"token": "sy_notifier_token"},
+            "sortyard-notify-fake": {"signing": "a-signing-key"},
+            "sortyard-notify-fake2": {"signing": "another-signing-key"},
+        },
+    )
+    assert pathlib.Path(started["SORTYARD_NOTIFY_TOKEN_FILE"]).read_text() == "sy_notifier_token"
+    signing = pathlib.Path(started["SORTYARD_NOTIFY_SECRETS_DIR"]) / "fake" / "signing"
+    assert signing.read_text() == "a-signing-key"
+    install(monkeypatch, {"fake": FakeChannel, "fake2": FakeChannel2})
+    _, channels, _ = notify.build(started)  # the token, the clock and both adapters load
+    assert sorted(channels.enabled) == ["fake", "fake2"]
