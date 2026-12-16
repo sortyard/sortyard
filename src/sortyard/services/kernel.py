@@ -70,6 +70,12 @@ The worker configuration file says how workers run in this deployment
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
   cluster-api = "https://cluster.example/healthz"
+  [lessons]                                          # optional: approved Fidemra Team Memory
+  url = "https://fidemra.example"                    # lessons in build, fix and review briefs
+  team = "noncelogic"                                # (sy-brief-fidemra-lessons); the token is
+  secret = { secret = "fidemra", key = "token" }     # SORTYARD_FIDEMRA_TOKEN, read from this
+  projects = { sortyard = "sortyard" }               # Secret by the kernel alone, never a Job.
+  budgets = { build = 4000, fix = 2000 }             # Characters per mode; none: no lessons.
 
 The runner-pool probe checks only that the cluster answers this service for Jobs in the
 namespace; no port exists yet that exercises a named pool.
@@ -78,6 +84,7 @@ namespace; no port exists yet that exercises a named pool.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import json
 import logging
@@ -106,7 +113,8 @@ from sortyard.kernel.store import pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import Provider, WorkerConfig
+from sortyard.lane.worker import Lessons, Provider, WorkerConfig
+from sortyard.memory.fidemra import Fidemra
 from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.secrets.revision import Slots
@@ -148,7 +156,12 @@ _WORKER_KEYS = {
     "providers",
     "doctrine",
 }
-_WORKER_KEYS |= {"services"}
+_WORKER_KEYS |= {"services", "lessons"}
+_LESSONS_KEYS = {"url", "team", "secret", "projects", "budgets"}
+_LESSON_MODES = ("build", "fix", "review")
+# The variable the kernel's container gets the Fidemra memory:read token in (chart: from the
+# Secret `[lessons] secret` names, on the kernel only).
+FIDEMRA_TOKEN = "SORTYARD_FIDEMRA_TOKEN"
 # The runner doctrine's text is put in every brief (a ConfigMap holds a brief: 1 MiB at most):
 # bounded by the bytes it takes there, escaped as JSON, not by its characters.
 DOCTRINE_LIMIT = 32_000
@@ -157,6 +170,60 @@ DOCTRINE_LIMIT = 32_000
 class SettingsError(Exception):
     """The service cannot start on its configuration. The message names what is wrong and
     never a value that could be a credential."""
+
+
+def lessons_config(raw: Any) -> Lessons:
+    """The `[lessons]` table: where the approved lessons are read and how many characters of
+    them each mode's brief carries. A budget is a positive whole number (a TOML integer); the
+    lookup is bound once the token is read (`Settings.from_env`)."""
+    if not isinstance(raw, dict) or set(raw) - _LESSONS_KEYS:
+        raise ValueError(f"lessons: a table of {sorted(_LESSONS_KEYS)}")
+    url, team = raw.get("url"), raw.get("team")
+    if not isinstance(url, str) or not re.fullmatch(r"https?://[^\s@]+", url):
+        raise ValueError("lessons.url is an http(s) URL with no user information")
+    if not isinstance(team, str) or not team:
+        raise ValueError("lessons.team is the team's slug")
+    secret = raw.get("secret")
+    if not isinstance(secret, dict) or not all(
+        isinstance(secret.get(k), str) and secret[k] for k in ("secret", "key")
+    ):
+        raise ValueError("lessons.secret is { secret = <name>, key = <key> }")
+    projects = raw.get("projects", {})
+    if not isinstance(projects, dict) or not all(
+        isinstance(p, str) and p for p in projects.values()
+    ):
+        raise ValueError("lessons.projects maps a lane to its project's slug")
+    budgets = raw.get("budgets", {})
+    if not isinstance(budgets, dict) or set(budgets) - set(_LESSON_MODES):
+        raise ValueError(f"lessons.budgets names only {list(_LESSON_MODES)}")
+    for mode, budget in budgets.items():
+        if type(budget) is not int or budget <= 0:
+            raise ValueError(f"lessons.budgets.{mode} is a positive whole number of characters")
+    return Lessons(
+        lookup=None,
+        projects={str(lane): project for lane, project in projects.items()},
+        budgets=dict(budgets),
+        secret=(secret["secret"], secret["key"]),
+        url=url,
+        team=team,
+    )
+
+
+def with_lookup(config: WorkerConfig, env: Mapping[str, str]) -> WorkerConfig:
+    """The worker configuration with its lessons read from Fidemra on the kernel's own token."""
+    lessons = config.lessons
+    if lessons is None:
+        return config
+    token = env.get(FIDEMRA_TOKEN, "").strip()
+    if not token:
+        raise SettingsError(f"missing required settings: {FIDEMRA_TOKEN} (worker [lessons] is set)")
+    client = Fidemra(lessons.url, lambda: token)
+    team = lessons.team
+
+    def lookup(project: str) -> list[Any]:
+        return list(client.list_approved(team, project))
+
+    return dataclasses.replace(config, lessons=dataclasses.replace(lessons, lookup=lookup))
 
 
 def worker_config(text: str) -> WorkerConfig:
@@ -181,6 +248,8 @@ def worker_config(text: str) -> WorkerConfig:
                     f"doctrine is text of at most {DOCTRINE_LIMIT} bytes as a brief holds it"
                 )
             options["doctrine"] = raw["doctrine"]
+        if "lessons" in raw:
+            options["lessons"] = lessons_config(raw["lessons"])
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         for name, template in providers.items():  # kinds the store knows, file kinds placed
             for kind in template.credentials:
@@ -299,7 +368,7 @@ class Settings:
                 password=env["SORTYARD_DATABASE_PASSWORD"],
             ),
             lanes=lanes,
-            worker=worker_config(read("SORTYARD_WORKER_CONFIG").decode()),
+            worker=with_lookup(worker_config(read("SORTYARD_WORKER_CONFIG").decode()), env),
             github_app_id=env["SORTYARD_GITHUB_APP_ID"],
             github_app_key=read("SORTYARD_GITHUB_APP_KEY_FILE"),
             github_apps=apps,
