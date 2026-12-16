@@ -198,12 +198,13 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
 
 @requires_postgres
 def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Trust T2, end to end on the shipped table: the review finds what is missing, the fix
     commits it, the checks pass; the merge adapter reads from the item's record that the head is
     not the commit the review saw, so the fix's diff goes to a review of its own (told the
     reviewed commit), and only the commit that review approved is merged."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")  # the merge gate's routes (R9)
 
     async def scenario() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
