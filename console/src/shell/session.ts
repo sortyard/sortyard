@@ -113,6 +113,21 @@ async function apiRequest<T>(
 async function settle<T>(res: Response, epoch: number, token: string | null, probe = false): Promise<T> {
   if (res.status === 401) {
     if (probe) throw new Unauthorized("401");
+    // A 401 step_up_required (acceptAddressBinding) asks for a fresh sign-in for one action: the
+    // session itself is still valid, so it is not cleared.
+    if (res.headers.get("Content-Type")?.includes("json")) {
+      let reason: unknown = null;
+      let detail: unknown = null;
+      try {
+        const problem = (await res.clone().json()) as { reason_code?: unknown; detail?: unknown };
+        reason = problem.reason_code;
+        detail = problem.detail;
+      } catch {
+        // Not a problem body: an ordinary 401.
+      }
+      if (reason === "step_up_required")
+        throw new ApiError(401, typeof detail === "string" ? detail : null, "step_up_required");
+    }
     // Only clear if no sign-in or sign-out happened since the request was issued: a late
     // 401 from a previous session must not erase a newer one, even with the same token.
     if (sessionEpoch === epoch && getToken() === token) {
