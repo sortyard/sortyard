@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
-from importlib import metadata
 
+from sortyard import plugins
 from sortyard.auth.ports import AuthConfigError, AuthProvider
 from sortyard.auth.session import require_capable
 
@@ -25,23 +25,27 @@ ENV = "SORTYARD_AUTH_PROVIDER"
 DEFAULT = "oidc"
 
 
+def _builtin() -> object:
+    """The package's own adapter, before its entry point is installed."""
+    from sortyard.auth.oidc import from_environ
+
+    return from_environ
+
+
 def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., AuthProvider]:
     """The factory of the adapter `SORTYARD_AUTH_PROVIDER` names; an unknown name raises."""
     name = (environ.get(ENV) or DEFAULT).strip()
-    found = [point for point in metadata.entry_points(group=GROUP) if point.name == name]
-    if found:
-        loaded = found[0].load()
-    elif name == DEFAULT:  # the package's own adapter, before its entry point is installed
-        from sortyard.auth.oidc import from_environ as loaded
-    else:
-        known = sorted({point.name for point in metadata.entry_points(group=GROUP)} | {DEFAULT})
+    try:
+        loaded = plugins.load(GROUP, name, builtin=_builtin if name == DEFAULT else None)
+    except plugins.PluginError as missing:
+        known = sorted(set(missing.known) | {DEFAULT})
         raise AuthConfigError(
             f"{ENV}={name!r} names no auth provider (entry point group {GROUP}); "
             f"known: {', '.join(known)}"
-        )
+        ) from None
     if not callable(loaded):
         raise AuthConfigError(f"auth provider {name!r} is not callable")
-    return loaded  # type: ignore[no-any-return]
+    return loaded
 
 
 def open_provider(environ: Mapping[str, str] = os.environ) -> AuthProvider:
