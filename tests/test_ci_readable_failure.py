@@ -263,3 +263,35 @@ def test_finding_case_3_an_unindented_rule_still_ends_the_summary() -> None:
         red = look(ci_on(w, Looks()))
         assert red.outcome == "red", red.detail
         assert read(red)["tests"] == [ONE] and read(red)["summary_line"] == "1 failed in 1.00s"
+
+
+# Indentation, spaces or a tab, is read before the line is cleaned: an indented line inside an
+# entry's message (a rule, a count, a FAILED line) neither ends the summary, nor gives the total,
+# nor names a test.
+INDENTED_TOTAL = "1 failed in 1.00s"
+INDENTED = (
+    "=========================== short test summary info ============================",
+    f"FAILED {ONE} - AssertionError: reports differ",
+    f"  === {INDENTED_TOTAL} ===",
+    f"  {INDENTED_TOTAL}",
+    "\t=== actual report ===",
+    "\tFAILED not/a/test.py::quoted_in_a_message - inside the message",
+    "  FAILED not/a/test.py::quoted_too",
+    f"FAILED {TWO} - KeyError: 'findings'",
+    f"================= {TOTAL} =================",
+    "##[error]Process completed with exit code 1.",
+)
+
+
+def test_finding_case_1_indented_rules_counts_and_tabs_continue_an_entry() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*INDENTED))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, TWO] and read(red)["summary_line"] == TOTAL
+    # Without the real total after it, an indented count is still not the summary line.
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*INDENTED[:8]))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, TWO] and not read(red).get("summary_line")

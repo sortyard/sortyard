@@ -79,6 +79,8 @@ Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# The control characters but a tab: removed before a log line's indentation is read.
+KEEP_INDENT = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
 FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
@@ -269,19 +271,22 @@ class Summaries:
 
     def _line(self, raw: bytes) -> None:
         # Actions' log begins with a byte-order mark, before the first line's timestamp.
-        # A line's indentation is kept until it is classified: an indented line continues an
-        # entry's message, whatever it holds.
-        text = CONTROL.sub("", ANSI.sub("", raw.decode(errors="replace").lstrip("\ufeff")))
+        # A line's indentation (spaces or tabs) is kept until it is classified: an indented line
+        # continues an entry's message, whatever it holds, so it never opens or ends the
+        # summary, names a failed test or gives the total.
+        text = KEEP_INDENT.sub("", ANSI.sub("", raw.decode(errors="replace").lstrip("\ufeff")))
         bare = STAMP.sub("", text)
         line = clean(bare)
-        indented = bare[:1] == " "
+        flush = bare[:1] not in (" ", "\t")
         inner = line.strip("=").strip() if line.startswith("=") and line.endswith("=") else line
-        total = bool(inner) and bool(PYTEST_TOTAL.fullmatch(inner))
+        total = flush and bool(inner) and bool(PYTEST_TOTAL.fullmatch(inner))
         # The summary runs from its head to its end (`SUMMARY_END`, a count): an entry's
         # continuation lines, blank or not, are inside it, so the next entry is read too.
-        ended = total or (not indented and bool(SUMMARY_END.match(line)))
-        self._in = bool(SUMMARY_HEAD.match(line)) or (self._in and not ended)
-        if self._in and len(self.tests) < TESTS and (found := FAILED_TEST.match(line)):
+        ended = total or (flush and bool(SUMMARY_END.match(line)))
+        head = flush and bool(SUMMARY_HEAD.match(line))
+        self._in = head or (self._in and not ended)
+        found = FAILED_TEST.match(line) if flush else None
+        if self._in and len(self.tests) < TESTS and found:
             self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
         if total:
             self.total, self._node = inner[:LINE], {}
