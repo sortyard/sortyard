@@ -2076,3 +2076,72 @@ def test_the_otlp_endpoint_is_a_value_set_on_the_kernel(tmp_path: pathlib.Path) 
         "value": url,
     }
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(api)
+
+
+LESSONS = {
+    "url": "https://fidemra.example",
+    "team": "noncelogic",
+    "projects": {"walwarden": "walwarden"},
+    "secret": {"name": "fidemra-memory", "key": "token"},
+    "budgets": {"build": 4000, "fix": 2000},
+}
+
+
+def worker_toml(docs: list[dict[str, Any]]) -> str:
+    (config,) = [d for d in docs if d["kind"] == "ConfigMap" and "worker.toml" in d.get("data", {})]
+    return str(config["data"]["worker.toml"])
+
+
+def test_case_7_kernel_worker_lessons_renders_the_lessons_table_and_unset_none(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-brief-fidemra-lessons CASE 7: kernel.worker.lessons renders the `[lessons]` table the
+    kernel parses, and the token reaches the kernel alone; unset, nothing of it renders."""
+    worker = {"agents": AGENTS, "lessons": LESSONS}
+    docs = render(*kernel_values(tmp_path, worker=worker))
+    text = worker_toml(docs)
+    parsed = tomllib.loads(text)
+    assert parsed["lessons"] == {
+        "url": "https://fidemra.example",
+        "team": "noncelogic",
+        "secret": {"secret": "fidemra-memory", "key": "token"},
+        "projects": {"walwarden": "walwarden"},
+        "budgets": {"build": 4000, "fix": 2000},
+    }
+    config = kernel.worker_config(text)
+    assert config.lessons is not None and config.lessons.budgets == {"build": 4000, "fix": 2000}
+    assert config.lessons.secret == ("fidemra-memory", "token")
+    pod = component(docs, "Deployment", "kernel")
+    ref = env_of(containers(pod)["kernel"])["SORTYARD_FIDEMRA_TOKEN"]["valueFrom"]
+    assert ref == {"secretKeyRef": {"name": "fidemra-memory", "key": "token"}}
+    for doc in docs:  # read by the kernel's container alone; the config names it
+        if doc is not pod and "worker.toml" not in doc.get("data", {}):
+            assert "fidemra-memory" not in json.dumps(doc), doc["metadata"]["name"]
+    unset = render(*kernel_values(tmp_path))
+    assert "[lessons" not in worker_toml(unset)
+    assert "lessons" not in tomllib.loads(worker_toml(unset))
+    assert "SORTYARD_FIDEMRA_TOKEN" not in json.dumps(unset)
+    assert kernel.worker_config(worker_toml(unset)).lessons is None
+    for missing in ("url", "team", "secret"):
+        given = {k: v for k, v in LESSONS.items() if k != missing}
+        failed = render_fails(*kernel_values(tmp_path, worker={"agents": AGENTS, "lessons": given}))
+        assert f"kernel.worker.lessons.{missing}" in failed
+
+
+@pytest.mark.parametrize("budget", ["0", "-5", "1.5", "true", '"600"', "1e3"])
+def test_case_7_the_parser_refuses_a_budget_that_is_not_a_positive_whole_number(
+    budget: str,
+) -> None:
+    text = (
+        'git-url = "https://github.com/{repository}.git"\n'
+        '[agents]\nbuild = ["a"]\nfix = ["a"]\nreview = ["a"]\n'
+        '[lessons]\nurl = "https://fidemra.example"\nteam = "t"\n'
+        'secret = { secret = "fidemra-memory", key = "token" }\n'
+        f"[lessons.budgets]\nbuild = {budget}\n"
+    )
+    with pytest.raises(kernel.SettingsError, match="positive whole number"):
+        kernel.worker_config(text)
+    good = kernel.worker_config(text.replace(f"build = {budget}", "build = 600"))
+    assert good.lessons is not None and good.lessons.budgets == {"build": 600}
+    with pytest.raises(kernel.SettingsError, match="budgets names only"):
+        kernel.worker_config(text.replace(f"build = {budget}", "spec = 600"))

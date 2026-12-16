@@ -228,6 +228,23 @@ credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not
 {{- range $name, $url := $w.services }}
 {{ toJson $name }} = {{ toJson $url }}
 {{- end }}
+{{- with $w.lessons }}
+
+[lessons]
+url = {{ toJson (required "kernel.worker.lessons.url is required" .url) }}
+team = {{ toJson (required "kernel.worker.lessons.team is required" .team) }}
+secret = { secret = {{ toJson (required "kernel.worker.lessons.secret.name is required" (.secret).name) }}, key = {{ toJson (required "kernel.worker.lessons.secret.key is required" (.secret).key) }} }
+
+[lessons.projects]
+{{- range $lane, $project := .projects }}
+{{ toJson $lane }} = {{ toJson $project }}
+{{- end }}
+
+[lessons.budgets]
+{{- range $mode, $budget := .budgets }}
+{{ toJson $mode }} = {{ toJson $budget }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{- /* The Secret (key `password`) the kernel reads the database password from: the same as the
