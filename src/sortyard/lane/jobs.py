@@ -179,7 +179,8 @@ class Jobs(Protocol):
 
     def history(self, name: str) -> str | None:
         """The rounds the Job was launched with (`launch`'s ``history``), or nothing when it
-        was given none, or the Secret there is not the Job's own."""
+        was given none, or the Secret there is not the Job's own. With no Secret (its write
+        failed after the Job was made), the rounds the Job's own brief ConfigMap carries."""
 
     def status(self, name: str) -> JobStatus | None:
         """The Job's status, or nothing when no Job has the name."""
@@ -229,6 +230,12 @@ class Jobs(Protocol):
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
         (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
+
+
+def _owned(found: Mapping[str, Any], name: str) -> bool:
+    """Whether the object is the Job `name`'s own (it names the Job its owner)."""
+    owners = (found.get("metadata") or {}).get("ownerReferences") or ()
+    return any(o.get("kind") == "Job" and o.get("name") == name for o in owners)
 
 
 def _decoded(value: Any) -> str:
@@ -488,12 +495,22 @@ class KubeJobs:
 
     def history(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}-history", absent=404)
-        if found is None:
+        if found is not None:
+            if not _owned(found, name):
+                return None
+            return _decoded((found.get("data") or {}).get(HISTORY_KEY)) or None
+        # No Secret: its write failed after the Job was made (a launch writes it last). The
+        # brief the Job runs on was made with the same rounds, and its ConfigMap is written
+        # before it: they are read back from there.
+        config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
+        if config is None or not _owned(config, name):
             return None
-        owners = found["metadata"].get("ownerReferences") or ()
-        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+        try:
+            held = json.loads((config.get("data") or {}).get(BRIEF_KEY) or "{}")
+        except ValueError:
             return None
-        return _decoded((found.get("data") or {}).get(HISTORY_KEY)) or None
+        rounds = held.get("history") if isinstance(held, dict) else None
+        return None if rounds is None else json.dumps(rounds, ensure_ascii=False)
 
     def status(self, name: str) -> JobStatus | None:
         return self._status(name, containers=False)
