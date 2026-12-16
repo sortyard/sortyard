@@ -238,6 +238,14 @@ spec:
             {{- end }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
+            {{- with $k.worker.lessons }}
+            # The Fidemra memory:read token (sy-brief-fidemra-lessons): the kernel's alone (R1).
+            - name: SORTYARD_FIDEMRA_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secret.name | quote }}
+                  key: {{ .secret.key | quote }}
+            {{- end }}
             # Where each credential value is kept, a Secret of its own (R3).
             - name: SORTYARD_CREDENTIALS_NAMESPACE
               value: {{ include "sortyard.credentials.namespace" . | quote }}
