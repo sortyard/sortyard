@@ -14,11 +14,17 @@ channels from its configuration.
   group `sortyard.notify_channels`, looked up as `sortyard.auth.discovery` looks up auth
   providers. An unknown name is 422, naming it and the installed names.
 - owner is the actor of the principal that created it (SY-DEC-028), kept on later writes.
-- settings is a flat object of string values. One that `sortyard.redaction.masked` would change
-  (a credential-shaped key or value) is refused 422, naming the keys only, so no part of a
-  credential's value is stored, answered or audited.
+- settings is a flat object of string values. A key naming a credential (BOT_TOKEN, whatever
+  its value, empty included) or any key or value `sortyard.redaction.masked` would change (a
+  credential-shaped string) is refused 422, so no part of a credential's value is stored,
+  answered or audited.
 - secrets is a list of secret names (SY-DEC-042: "its secrets by reference to the credential
   store"): names only. Resolving them is later work.
+
+Every string a caller names that is stored or answered (the connection id, connector, project
+id, settings keys and values, secret names, property names) passes one gate, `_plain`: a string
+`sortyard.redaction.masked` would change is refused 422 without echoing it, so a credential
+pasted into any of them is neither stored, audited nor reflected in a refusal.
 
 A workspace-scoped connection is written only by a workspace-wide admin; a project-confined admin
 writes only its own project's, and a project-confined reader lists only its project's. A new
@@ -135,17 +141,44 @@ def list_connections(req: Request) -> Reply:
     return Reply(200, {"items": [_doc(r) for r in rows]})
 
 
+def _is_plain(text: str) -> bool:
+    """Whether `text` holds nothing credential-shaped: the redactor leaves it as it is."""
+    return bool(redaction.masked(text) == text)
+
+
+def _plain(value: Any, what: str, reason_code: str) -> None:
+    """Refuse a credential-shaped string the caller names, without echoing any part of it."""
+    if isinstance(value, str) and not _is_plain(value):
+        raise unprocessable(
+            f"{what} is shaped like a credential: a connection stores no credential value",
+            reason_code,
+        )
+
+
+def _names_credential(key: str) -> bool:
+    """Whether a settings key names a credential (BOT_TOKEN), whatever value it holds: the
+    redactor masks a non-empty, unmasked value under it."""
+    return bool(redaction.masked({key: "x"}) != {key: "x"})
+
+
 def _settings(value: Any) -> dict[str, str]:
     if not isinstance(value, dict) or not all(
         isinstance(k, str) and k and isinstance(v, str) for k, v in value.items()
     ):
         raise unprocessable("settings must be a flat object of string values", "settings")
-    # Credential-shaped keys or values: named by key only, never by any part of the value.
-    shaped = sorted(k for k, v in value.items() if redaction.masked({k: v}) != {k: v})
+    # A key naming a credential, whatever its value (empty, or already the mask), and any
+    # credential-shaped key or value. A refusal names a key only when the key is itself plain,
+    # and never any part of a value.
+    shaped = [
+        k for k, v in value.items() if _names_credential(k) or not _is_plain(k) or not _is_plain(v)
+    ]
     if shaped:
+        named = sorted(repr(k) for k in shaped if _is_plain(k))
+        hidden = len(shaped) - len(named)
+        under = named + ([f"{hidden} key(s) shaped like a credential"] if hidden else [])
         raise unprocessable(
-            "settings hold a credential-shaped key or value under "
-            + ", ".join(repr(k) for k in shaped)
+            "settings hold a credential-named key or a credential-shaped key or value under "
+            + ", ".join(under)
             + ": a connection stores no credential value; name the secret in secrets instead",
             "settings_credential",
         )
@@ -159,20 +192,47 @@ def _secrets(value: Any) -> list[str]:
         raise unprocessable(
             "secrets must be a list of secret names (letters, digits, '.', '_', '-')", "secrets"
         )
+    for name in value:
+        _plain(name, "a secret name", "secrets_credential")
     if len(set(value)) != len(value):
         raise unprocessable("secrets names a secret more than once", "secrets")
     return value
 
 
-@handles("putConnection")
-def put_connection(req: Request) -> Reply:
+def _connection_id(req: Request) -> str:
     connection_id = req.params["connection_id"]
+    _plain(connection_id, "the connection id", "connection_id")
     if CONNECTION_ID.fullmatch(connection_id) is None:
         raise unprocessable(f"{connection_id!r} is not a connection id", "connection_id")
+    return connection_id
+
+
+def _project_exists(req: Request, project_id: str) -> None:
+    """A project-scoped connection names a project of this workspace."""
+    row = req.conn.execute(
+        "SELECT 1 FROM sortyard.project WHERE workspace_id = %s AND id = %s",
+        (req.workspace_id, project_id),
+    ).fetchone()
+    if row is None:
+        raise unprocessable(
+            f"no project {project_id!r} in this workspace: a project-scoped connection names"
+            " a project of its workspace",
+            "project_id",
+        )
+
+
+@handles("putConnection")
+def put_connection(req: Request) -> Reply:
+    connection_id = _connection_id(req)
     body = object_body(req)
     unknown = set(body) - FIELDS
     if unknown:
-        raise unprocessable(f"unknown properties: {sorted(unknown)}")
+        named = sorted(k for k in unknown if _is_plain(k))
+        hidden = len(unknown) - len(named)
+        raise unprocessable(
+            f"unknown properties: {named}"
+            + (f" and {hidden} shaped like a credential" if hidden else "")
+        )
     missing = {"direction", "connector", "scope"} - set(body)
     if missing:
         raise unprocessable(f"required properties missing: {sorted(missing)}")
@@ -183,7 +243,10 @@ def put_connection(req: Request) -> Reply:
         raise unprocessable("a workspace-scoped connection names no project_id", "project_id")
     if scope == "project" and not store.is_id(project_id):
         raise unprocessable("a project-scoped connection names its project_id", "project_id")
+    _plain(project_id, "project_id", "project_id")
     _reach(req, scope, project_id, "a connection")
+    if scope == "project":
+        _project_exists(req, str(project_id))
     direction, connector = body["direction"], body["connector"]
     if direction not in DIRECTIONS:
         raise unprocessable(f"direction must be one of {', '.join(DIRECTIONS)}", "direction")
@@ -193,6 +256,7 @@ def put_connection(req: Request) -> Reply:
         )
     if not isinstance(connector, str) or not connector:
         raise unprocessable("connector must be the name of an installed adapter", "connector")
+    _plain(connector, "connector", "connector")
     names = installed(direction)
     if connector not in names:
         raise _unknown_connector(
@@ -268,7 +332,7 @@ def put_connection(req: Request) -> Reply:
 
 @handles("deleteConnection")
 def delete_connection(req: Request) -> Reply:
-    connection_id = req.params["connection_id"]
+    connection_id = _connection_id(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(
             _CONNECTIONS + " AND id = %s FOR UPDATE", (req.workspace_id, connection_id)

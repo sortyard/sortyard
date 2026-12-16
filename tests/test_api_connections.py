@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from sortyard.api import auth, connections
-from tests.api_harness import WS, Api, role_binding, running_api
+from tests.api_harness import OTHER_WS, WS, Api, project, role_binding, running_api
 from tests.pg import requires_postgres
 
 ADMIN = {"kind": "operator", "id": "op-admin"}
@@ -202,6 +202,60 @@ def test_case_4_credential_shaped_settings_are_refused_without_their_value(api: 
         rows = conn.execute("SELECT doc::text FROM sortyard.audit_log").fetchall()
     logged = "\n".join(r[0] for r in rows)
     assert "plain-looking" not in logged and TOKEN_VALUE[5:20] not in logged
+
+
+GH_TOKEN = "ghp_" + "A1b2C3d4E5" * 4
+
+
+@requires_postgres
+def test_case_4_a_credential_named_key_is_refused_whatever_its_value(api: Api) -> None:
+    for value in ("", "***"):
+        r = put(api, "case-4-key", settings={"ROOM": "ops", "BOT_TOKEN": value})
+        assert r.status == 422, (value, r.body)
+        assert "BOT_TOKEN" in r.body["detail"]
+    assert stored(api, "case-4-key") == 0 and events(api, "case-4-key") == 0
+
+
+@requires_postgres
+def test_case_4_no_credential_is_stored_or_reflected_from_any_named_string(api: Api) -> None:
+    """A credential pasted into a settings key, a secret name, the connector, the connection id,
+    the project id or a property name is refused 422, and no refusal or audit holds it."""
+    refusals = [
+        put(api, "case-4-any", settings={f"ROOM-{TOKEN_VALUE}": "ops"}),
+        put(api, "case-4-any", secrets=["bot", GH_TOKEN]),
+        put(api, "case-4-any", connector=GH_TOKEN),
+        put(api, GH_TOKEN),
+        api.ws("DELETE", f"/connections/{GH_TOKEN}", "admin"),
+        put(api, "case-4-any", scope="project", project_id=GH_TOKEN),
+        api.ws("PUT", "/connections/case-4-any", "admin", {**body(), GH_TOKEN: "x"}),
+    ]
+    for i, r in enumerate(refusals):
+        assert r.status == 422, (i, r.body)
+        text = json.dumps(r.body)
+        assert TOKEN_VALUE[5:20] not in text and GH_TOKEN[4:20] not in text, text
+    assert stored(api, "case-4-any") == stored(api, GH_TOKEN) == 0
+    with api.db() as conn:
+        rows = conn.execute("SELECT doc::text FROM sortyard.audit_log").fetchall()
+        kept = conn.execute(
+            "SELECT id, settings::text, secrets::text, connector,"
+            " coalesce(project_id, '') FROM sortyard.connection"
+        ).fetchall()
+    logged = "\n".join(r[0] for r in rows) + "\n".join(" ".join(k) for k in kept)
+    assert TOKEN_VALUE[5:20] not in logged and GH_TOKEN[4:20] not in logged
+
+
+@requires_postgres
+def test_a_project_scoped_connection_names_a_project_of_its_workspace(api: Api) -> None:
+    api.insert("project", {**project("proj-other-ws"), "workspace_id": OTHER_WS})
+    for pid in ("proj-nosuch", "proj-other-ws"):
+        r = put(api, "case-proj", scope="project", project_id=pid)
+        assert r.status == 422, (pid, r.body)
+        assert pid in r.body["detail"]
+    assert put(api, "case-proj", scope="project", project_id="proj-a").status == 201
+    moved = put(api, "case-proj", scope="project", project_id="proj-nosuch", revision=1)
+    assert moved.status == 422, moved.body
+    assert listed(api)["case-proj"]["project_id"] == "proj-a"
+    assert stored(api, "case-proj") == 1 and events(api, "case-proj") == 1
 
 
 @requires_postgres
