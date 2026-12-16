@@ -9,6 +9,10 @@ caller passes the configured adapter's waiver (`waiver_of`) and the assertion ca
 reason (`waived`); the session records it as such. An adapter cannot waive the factor by itself,
 and a caller that passes no waiver (an invite's redemption) stays strict. The capability check
 has no waiver.
+
+Step-up (SY-DEC-042 (4).5): `accept_step_up` accepts an assertion as evidence of a fresh second
+factor only when the factor is asserted, was presented at or after the re-authentication was
+asked for, and the adapter knew that time from the factor itself (`at_source` `factor`).
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from sortyard.auth.ports import (
     AuthRefused,
     Callback,
     Capabilities,
+    Reauth,
 )
 
 
@@ -83,3 +88,32 @@ def sign_in(
     """Complete a sign-in through `provider` and keep it only if core accepts it."""
     require_capable(provider)
     return accept(provider.complete(response), now, waiver_of(provider))
+
+
+def accept_step_up(
+    assertion: Assertion, reauth: Reauth, now: dt.datetime | None = None
+) -> Assertion:
+    """The assertion, if it evidences a second factor presented for this step-up (asserted,
+    presented at or after `reauth.requested_at`, its time known from the factor itself, and
+    fresh at `now`: no older than `reauth.max_age` and not later than `now` by any amount);
+    else `AuthRefused` `step_up_refused`."""
+    factor = assertion.second_factor
+    if factor.asserted is not True:
+        raise AuthRefused("step_up_refused", "no second factor is asserted for this sign-in")
+    if factor.at_source != "factor":
+        raise AuthRefused(
+            "step_up_refused",
+            f"the factor's time is not known from the factor itself (from {factor.at_source!r})",
+        )
+    # Compared with the request's actual moment: a token's whole-second time in the same
+    # second as the request may predate it, so it is not taken as at or after it.
+    if factor.at is None or factor.at < reauth.requested_at:
+        raise AuthRefused(
+            "step_up_refused", "the second factor was presented before the step-up was asked"
+        )
+    moment = now or dt.datetime.now(dt.UTC)
+    if factor.at > moment:
+        raise AuthRefused("step_up_refused", "the second factor's time lies in the future")
+    if moment - factor.at > reauth.max_age:
+        raise AuthRefused("step_up_refused", "the second factor is older than the step-up age")
+    return assertion

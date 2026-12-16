@@ -162,6 +162,11 @@ spec:
             - name: SORTYARD_AUTH_LABEL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .stepUpMaxAgeSeconds }}
+            # How fresh a step-up's second factor must be (src/sortyard/auth/stepup.py).
+            - name: SORTYARD_NOTIFY_STEP_UP_MAX_AGE
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .oidc }}
             {{- with .issuer }}
             - name: SORTYARD_AUTH_OIDC_ISSUER

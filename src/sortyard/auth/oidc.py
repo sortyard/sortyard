@@ -65,6 +65,7 @@ from sortyard.auth.ports import (
     Callback,
     Capabilities,
     Principal,
+    Reauth,
 )
 
 ENV_PREFIX = "SORTYARD_AUTH_OIDC_"
@@ -543,7 +544,15 @@ class OidcProvider:
 
     # The port.
 
-    def begin(self, redirect_uri: str, state: str) -> AuthRequest:
+    @property
+    def step_up(self) -> bool:
+        """Whether the evidence rule carries a step-up rule (SY-DEC-042 (4).5)."""
+        return self.evidence is not None and self.evidence.step_up
+
+    def begin(self, redirect_uri: str, state: str, reauth: Reauth | None = None) -> AuthRequest:
+        """The authorization URL; with `reauth`, a step-up re-authentication: `prompt=login`,
+        `max_age` (seconds) and `acr_values` (the step-up rule's acr). A step-up asked of an
+        adapter with no step-up rule is `AuthRefused` `step_up_unavailable`."""
         if not state or len(state) < 16:
             raise ValueError("state must be an unguessable value of at least 16 characters")
         _check_url(redirect_uri, "redirect_uri")
@@ -562,6 +571,14 @@ class OidcProvider:
         }
         if self.claims_request:
             params["claims"] = json.dumps(self.claims_request, separators=(",", ":"))
+        if reauth is not None:
+            if self.evidence is None or self.evidence.step_up_acr is None:
+                raise AuthRefused(
+                    "step_up_unavailable", "the evidence rule configures no step-up rule"
+                )
+            params["prompt"] = "login"
+            params["max_age"] = str(max(0, int(reauth.max_age.total_seconds())))
+            params["acr_values"] = self.evidence.step_up_acr
         endpoint = str(self.discovery()["authorization_endpoint"])
         joiner = "&" if urllib.parse.urlsplit(endpoint).query else "?"
         return AuthRequest(

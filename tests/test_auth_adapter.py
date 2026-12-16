@@ -35,8 +35,10 @@ from sortyard.auth import (
     Callback,
     Capabilities,
     Principal,
+    Reauth,
     SecondFactor,
     accept,
+    accept_step_up,
     discovery,
     jws,
     oidc,
@@ -45,6 +47,7 @@ from sortyard.auth import (
     resolve,
     sign_in,
 )
+from sortyard.auth import session as auth_session
 from sortyard.auth.evidence import EvidenceRule
 from sortyard.auth.fake import FakeProvider
 from sortyard.auth.oidc import OidcProvider, from_environ
@@ -163,7 +166,7 @@ class LaxAdapter:
         default_factory=lambda: Capabilities(second_factor=True, interactive=False)
     )
 
-    def begin(self, redirect_uri: str, state: str) -> Any:
+    def begin(self, redirect_uri: str, state: str, reauth: Any = None) -> Any:
         raise NotImplementedError
 
     def complete(self, response: Callback | str) -> Assertion:
@@ -1410,3 +1413,236 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
         server.close()
     # Nothing of the fake outlives the test, whatever the fetch did.
     assert not thread.is_alive() and not any(sender.is_alive() for sender in threads)
+
+
+# Step-up (sy-step-up-signin; SY-DEC-042 (4).5): Reauth, at_source and accept_step_up.
+
+STEP_UP_ACR = "urn:example:step-up"
+STEP_UP_POLICY = "https://issuer.example/policies/step-up"
+MFA_STEP_UP = {**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": STEP_UP_POLICY}}
+
+
+def stepped(fake: FakeProvider, reauth: Reauth, subject: str = "alice") -> Assertion:
+    request = fake.begin(REDIRECT, STATE, reauth)
+    code = fake.authorize(request, subject, factor="totp")
+    return sign_in(fake, Callback(request=request, state=STATE, code=code))
+
+
+def test_case_1_the_fake_honours_reauth_with_a_fresh_factor() -> None:
+    fake = FakeProvider()
+    requested = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    reauth = Reauth(dt.timedelta(minutes=5), requested)
+    request = fake.begin(REDIRECT, STATE, reauth)
+    query = parse_qs(urlsplit(request.url).query)
+    assert query["prompt"] == ["login"] and query["max_age"] == ["300"]
+    assertion = stepped(fake, reauth)
+    factor = assertion.second_factor
+    assert factor.at is not None and factor.at >= requested
+    assert factor.at_source == "factor"
+    assert accept_step_up(assertion, reauth) is assertion
+
+
+def test_case_2_a_fake_ignoring_reauth_is_refused_as_step_up_but_signs_in() -> None:
+    fake = FakeProvider(ignore_reauth=True)
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC))
+    request = fake.begin(REDIRECT, STATE, reauth)
+    code = fake.authorize(request, "alice", factor="totp")
+    assertion = sign_in(fake, Callback(request=request, state=STATE, code=code))
+    assert assertion.second_factor.at is not None
+    assert assertion.second_factor.at < reauth.requested_at
+    with pytest.raises(AuthRefused) as caught:
+        accept_step_up(assertion, reauth)
+    assert caught.value.code == "step_up_refused"
+    # The same assertion still starts an ordinary sign-in.
+    assert auth_session.accept(assertion) is assertion
+
+
+def test_the_fake_omitting_auth_time_or_on_a_remembered_device_is_no_step_up() -> None:
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1))
+    for fake, source in (
+        (FakeProvider(omit_auth_time=True), "issued_at"),
+        (FakeProvider(remembered_device=True), "auth_time"),
+    ):
+        assertion = stepped(fake, reauth)
+        assert assertion.second_factor.at_source == source
+        with pytest.raises(AuthRefused) as caught:
+            accept_step_up(assertion, reauth)
+        assert caught.value.code == "step_up_refused"
+    # An ordinary sign-in is not step-up evidence either.
+    fake = FakeProvider()
+    ordinary = sign_in(fake, fake.issue("alice", factor="totp"))
+    assert ordinary.second_factor.at_source == "auth_time"
+    # Nor can a fake with no step-up rule begin one.
+    with pytest.raises(AuthRefused) as unavailable:
+        FakeProvider(step_up=False).begin(REDIRECT, STATE, reauth)
+    assert unavailable.value.code == "step_up_unavailable"
+
+
+def test_case_3_oidc_begin_with_reauth_asks_for_a_fresh_step_up(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA_STEP_UP)
+    plain = parse_qs(urlsplit(provider.begin(REDIRECT, STATE).url).query)
+    for name in ("prompt", "max_age", "acr_values"):
+        assert name not in plain
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC))
+    stepping = parse_qs(urlsplit(provider.begin(REDIRECT, STATE, reauth).url).query)
+    assert stepping["prompt"] == ["login"]
+    assert stepping["max_age"] == ["300"]
+    assert stepping["acr_values"] == [STEP_UP_ACR]
+    # Everything else as without reauth.
+    same = {k for k in plain if k not in ("state", "nonce", "code_challenge")}
+    assert {k: plain[k] for k in same} == {k: stepping[k] for k in same}
+
+
+def oidc_step_up(
+    provider: OidcProvider, issuer: Issuer, claims: Mapping[str, Any], reauth: Reauth
+) -> Assertion:
+    request = provider.begin(REDIRECT, STATE, reauth)
+    code = issuer.authorize(request.url, claims)
+    return sign_in(provider, Callback(request=request, state=STATE, code=code))
+
+
+def test_case_4_an_id_token_without_auth_time_is_issued_at_and_no_step_up(
+    issuer: Issuer,
+) -> None:
+    provider = adapter(issuer, MFA_STEP_UP)
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5))
+    # The test issuer emits no auth_time unless told to: a fresh iat alone.
+    assertion = oidc_step_up(provider, issuer, {"amr": ["pwd", "mfa"], "acr": STEP_UP_ACR}, reauth)
+    assert assertion.second_factor.asserted is True
+    assert assertion.second_factor.at_source == "issued_at"
+    with pytest.raises(AuthRefused) as caught:
+        accept_step_up(assertion, reauth)
+    assert caught.value.code == "step_up_refused"
+
+
+def test_case_5_only_the_step_up_acr_makes_a_fresh_auth_time_a_factor(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA_STEP_UP)
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5))
+    fresh = int(time.time())
+    remembered = oidc_step_up(provider, issuer, {"amr": ["pwd", "mfa"], "auth_time": fresh}, reauth)
+    assert remembered.second_factor.at_source == "auth_time"
+    with pytest.raises(AuthRefused) as caught:
+        accept_step_up(remembered, reauth)
+    assert caught.value.code == "step_up_refused"
+    other_acr = oidc_step_up(
+        provider,
+        issuer,
+        {"amr": ["pwd", "mfa"], "auth_time": fresh, "acr": STEP_UP_ACR + ":not"},
+        reauth,
+    )
+    assert other_acr.second_factor.at_source == "auth_time"
+    exact = oidc_step_up(
+        provider, issuer, {"amr": ["pwd", "mfa"], "auth_time": fresh, "acr": STEP_UP_ACR}, reauth
+    )
+    assert exact.second_factor.at_source == "factor"
+    assert accept_step_up(exact, reauth) is exact
+    # Without a step-up rule configured, the same token is never `factor`.
+    plain = flow(
+        adapter(issuer, MFA),
+        issuer,
+        {"amr": ["pwd", "mfa"], "auth_time": fresh, "acr": STEP_UP_ACR},
+    )
+    assert plain.second_factor.at_source == "auth_time"
+
+
+def test_case_6_a_step_up_rule_needs_its_policy_and_a_provider_that_offers_one() -> None:
+    with pytest.raises(AuthConfigError, match="policy"):
+        EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR}})
+    with pytest.raises(AuthConfigError, match="policy"):
+        EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": "http://x.example"}})
+    with pytest.raises(AuthConfigError, match="acr"):
+        EvidenceRule.parse({**MFA, "step_up": {"policy": STEP_UP_POLICY}})
+    for provider in ("entra", "google", "workos"):
+        with pytest.raises(AuthConfigError, match=f"not offered for provider '{provider}'"):
+            EvidenceRule.parse({**MFA_STEP_UP, "provider": provider})
+    rule = EvidenceRule.parse(MFA_STEP_UP)
+    assert rule.step_up and rule.step_up_acr == STEP_UP_ACR
+    assert not EvidenceRule.parse(MFA).step_up
+
+
+def test_oidc_without_a_step_up_rule_cannot_begin_one(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA)
+    assert provider.step_up is False
+    with pytest.raises(AuthRefused) as caught:
+        provider.begin(REDIRECT, STATE, Reauth(dt.timedelta(minutes=5), dt.datetime.now(dt.UTC)))
+    assert caught.value.code == "step_up_unavailable"
+
+
+def test_a_factor_before_the_request_in_the_same_second_is_no_step_up() -> None:
+    requested = dt.datetime.now(dt.UTC).replace(microsecond=700000)
+    reauth = Reauth(dt.timedelta(minutes=5), requested)
+    base = an_assertion(True)
+    # Judged a second after the request: no factor here lies after that clock.
+    clock = requested + dt.timedelta(seconds=1)
+
+    def at(moment: dt.datetime) -> Assertion:
+        factor = dataclasses.replace(base.second_factor, at=moment, at_source="factor")
+        return dataclasses.replace(base, second_factor=factor)
+
+    for before in (requested.replace(microsecond=0), requested - dt.timedelta(microseconds=1)):
+        with pytest.raises(AuthRefused) as caught:
+            accept_step_up(at(before), reauth, clock)
+        assert caught.value.code == "step_up_refused"
+    assert accept_step_up(at(requested), reauth, clock).second_factor.at == requested
+    # The fake's factor time keeps the clock's precision.
+    fake = FakeProvider(clock=lambda: requested.timestamp() + 0.1)
+    stepped_up = stepped(fake, reauth)
+    assert stepped_up.second_factor.at == requested + dt.timedelta(milliseconds=100)
+    accept_step_up(stepped_up, reauth, clock)
+
+
+def test_a_token_whose_claims_name_a_provider_without_step_up_is_no_factor() -> None:
+    rule = EvidenceRule.parse(MFA_STEP_UP)
+    fresh = int(time.time())
+    base = {"amr": ["pwd", "mfa"], "auth_time": fresh, "acr": STEP_UP_ACR}
+    assert rule.evaluate(base).at_source == "factor"
+    for named in (
+        {"tid": "72f988bf-86f1-41af-91ab-2d7cd011db47"},
+        {"azp": "123-abc.apps.googleusercontent.com"},
+        {"aud": ["x", "123-abc.apps.googleusercontent.com"]},
+    ):
+        factor = rule.evaluate({**base, **named})
+        assert factor.asserted is True
+        assert factor.at_source == "auth_time", named
+
+
+def test_a_malformed_step_up_policy_reference_is_a_named_configuration_error() -> None:
+    for bad in (
+        "https://x y.example/policy",
+        "https://issuer.example:port/policy",
+        "https://[issuer.example/policy",
+        "https:///policy",
+        "https://localhost/policy",
+        "https://user@issuer.example/policy",
+    ):
+        with pytest.raises(AuthConfigError, match="policy"):
+            EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": bad}})
+
+
+def test_a_step_up_policy_with_an_invalid_percent_escape_is_refused() -> None:
+    """One parser (`policy_reference`) judges every policy reference: the evidence rule's and
+    the token adapter's. An invalid percent escape is refused through the policy error."""
+    from sortyard.auth.evidence import policy_reference
+    from sortyard.auth.token import ConfigError, TokenConfig
+
+    for bad in (
+        "https://issuer.example/policies/%GG",
+        "https://issuer.example/policies/%4",
+        "https://issuer.example/policies/%",
+        "https://issuer%zz.example/step-up",
+    ):
+        assert policy_reference(bad) is False
+        with pytest.raises(AuthConfigError, match="policy"):
+            EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": bad}})
+        with pytest.raises(ConfigError, match="step_up_policy"):
+            TokenConfig(
+                issuer="https://auth.example.test",
+                audience="app",
+                jwks_url="https://auth.example.test/jwks",
+                algorithms=("RS256",),
+                second_factor_claim="factor",
+                second_factor_values=("otp",),
+                step_up_acr=STEP_UP_ACR,
+                step_up_policy=bad,
+            )
+    assert policy_reference("https://issuer.example/policies/step%2Dup")
