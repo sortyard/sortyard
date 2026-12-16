@@ -59,7 +59,8 @@ class CredentialStore(Protocol):
 
 
 def _builtin() -> object:
-    """The package's own store, before its entry point is installed."""
+    """The package's own store (imported only when its name is asked for), handed to the
+    loader as it is for when its entry point is not installed yet."""
     from sortyard.secrets.kubernetes import KubernetesCredentialStore
 
     return KubernetesCredentialStore
@@ -73,7 +74,7 @@ def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., Credential
     """
     name = environ.get(ENV) or DEFAULT
     try:
-        loaded = plugins.load(GROUP, name, builtin=_builtin if name == DEFAULT else None)
+        loaded = plugins.load(GROUP, name, builtin=_builtin() if name == DEFAULT else None)
     except plugins.PluginError as missing:
         known = sorted(set(missing.known) | {DEFAULT})
         raise CredentialStoreError(

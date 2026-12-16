@@ -42,27 +42,61 @@ DENIED: dict[str, tuple[tuple[str, ...], str]] = {
 }
 
 
+def _normalized(distribution: str) -> str:
+    """A distribution name as Python packaging compares it (PEP 503): runs of `-`, `_` and
+    `.` are one `-`, and case is folded, so `slack_sdk`, `slack.sdk` and `Slack--SDK` are all
+    `slack-sdk`."""
+    return re.sub(r"[-_.]+", "-", distribution).lower()
+
+
 def _distribution(requirement: str) -> str:
-    return re.split(r"[\s\[<>=!~;@]", requirement.strip(), maxsplit=1)[0].lower().replace("_", "-")
+    return _normalized(re.split(r"[\s\[<>=!~;@(]", requirement.strip(), maxsplit=1)[0])
 
 
 def _matches(distribution: str, patterns: tuple[str, ...]) -> bool:
     return any(
-        distribution.startswith(p[:-1]) if p.endswith("*") else distribution == p for p in patterns
+        distribution.startswith(_normalized(p[:-1]).rstrip("-") + "-")
+        if p.endswith("*")
+        else distribution == _normalized(p)
+        for p in patterns
     )
 
 
-def sdks_imported(source: str) -> set[str]:
-    """The denied SDKs a source imports, by any form `imported_modules` or `dotted_imports`
-    sees (`import`, `from ... import`, a literal `importlib.import_module`)."""
+def _needs(sdk: str, name: str) -> tuple[str, ...]:
+    """The distributions an import of `name` (the SDK `sdk` or a submodule) needs declared.
+    A namespace SDK (a pattern ending in `*`, such as `google.cloud`) is split across
+    distributions: its submodule `google.cloud.storage` needs `google-cloud-storage` itself,
+    not any `google-cloud-*`."""
+    dists, _ = DENIED[sdk]
+    if name != sdk and any(d.endswith("*") for d in dists):
+        part = name[len(sdk) + 1 :].split(".")[0]
+        return tuple(d[:-1] + part for d in dists if d.endswith("*"))
+    return dists
+
+
+def _imports(source: str) -> dict[str, set[str]]:
+    """The denied SDKs a source imports, each with the dotted names it imports of it, by any
+    form `imported_modules` or `dotted_imports` sees (`import`, `from ... import`, a literal
+    `importlib.import_module`)."""
     names = dotted_imports(source) | imported_modules(source)
-    return {sdk for sdk in DENIED for name in names if name == sdk or name.startswith(sdk + ".")}
+    found: dict[str, set[str]] = {}
+    for sdk in DENIED:
+        for name in names:
+            if name == sdk or name.startswith(sdk + "."):
+                found.setdefault(sdk, set()).add(name)
+    return found
+
+
+def sdks_imported(source: str) -> set[str]:
+    """The denied SDKs a source imports."""
+    return set(_imports(source))
 
 
 def violations(sources: Mapping[str, str], project: Mapping[str, Any]) -> dict[str, set[str]]:
     """Each module (path relative to `src/sortyard`) or `pyproject.toml` with the SDKs it
     wrongly brings in: a runtime dependency on a denied SDK, or a denied import outside an
-    `adapters` package or of an SDK no optional extra declares."""
+    `adapters` package or of an SDK (each distribution the import needs) no optional extra
+    declares."""
     runtime = {_distribution(r) for r in project.get("dependencies", [])}
     extras = {
         _distribution(r) for reqs in project.get("optional-dependencies", {}).values() for r in reqs
@@ -70,19 +104,24 @@ def violations(sources: Mapping[str, str], project: Mapping[str, Any]) -> dict[s
     in_runtime = {
         sdk for sdk, (dists, _) in DENIED.items() if any(_matches(d, dists) for d in runtime)
     }
-    optional = {
-        sdk for sdk, (dists, _) in DENIED.items() if any(_matches(d, dists) for d in extras)
-    }
+
+    def declared(sdk: str, name: str) -> bool:
+        return any(_matches(d, _needs(sdk, name)) for d in extras)
+
     found: dict[str, set[str]] = {}
     if in_runtime:
         found["pyproject.toml"] = in_runtime
     for path, source in sources.items():
-        sdks = sdks_imported(source)
+        imports = _imports(source)
         package = pathlib.PurePosixPath(path).parts[:-1]
         if "adapters" in package:
-            sdks = {sdk for sdk in sdks if sdk in in_runtime or sdk not in optional}
-        if sdks:
-            found[path] = sdks
+            imports = {
+                sdk: names
+                for sdk, names in imports.items()
+                if sdk in in_runtime or not all(declared(sdk, n) for n in names)
+            }
+        if imports:
+            found[path] = set(imports)
     return found
 
 
@@ -132,6 +171,38 @@ def test_an_adapters_package_may_import_an_sdk_declared_as_an_extra() -> None:
         "pyproject.toml": {"slack_sdk"},
         "notify/adapters/slack.py": {"slack_sdk"},
     }
+
+
+def test_distribution_names_compare_as_packaging_normalizes_them() -> None:
+    sources = {"notify/adapters/slack.py": "from slack_sdk import WebClient"}
+    for spelling in ("slack.sdk>=3", "slack--sdk", "Slack_SDK", "slack-_.sdk ; python_version>'3'"):
+        runtime = {"dependencies": [spelling], "optional-dependencies": {}}
+        assert violations(sources, runtime) == {
+            "pyproject.toml": {"slack_sdk"},
+            "notify/adapters/slack.py": {"slack_sdk"},
+        }, spelling
+        extra = {"dependencies": [], "optional-dependencies": {"slack": [spelling]}}
+        assert violations(sources, extra) == {}, spelling
+    near = {"dependencies": [], "optional-dependencies": {"slack": ["slack-sdks"]}}
+    assert violations(sources, near) == {"notify/adapters/slack.py": {"slack_sdk"}}
+
+
+def test_a_namespace_sdk_needs_the_extra_of_the_part_it_imports() -> None:
+    bigquery = {"dependencies": [], "optional-dependencies": {"gcp": ["google-cloud-bigquery"]}}
+    for source in (
+        "from google.cloud import storage",
+        "import google.cloud.storage",
+        "import importlib\nimportlib.import_module('google.cloud.storage')",
+        "from google.cloud import bigquery, storage",
+    ):
+        assert violations({"store/adapters/gcs.py": source}, bigquery) == {
+            "store/adapters/gcs.py": {"google.cloud"}
+        }, source
+    both = {"dependencies": [], "optional-dependencies": {"gcp": ["google.cloud_Storage>=2"]}}
+    assert violations({"store/adapters/gcs.py": "from google.cloud import storage"}, both) == {}
+    assert violations({"store/adapters/bq.py": "from google.cloud import bigquery"}, bigquery) == {}
+    runtime = {"dependencies": ["google_cloud.bigquery"], "optional-dependencies": {}}
+    assert violations({}, runtime) == {"pyproject.toml": {"google.cloud"}}
 
 
 def test_the_repository_holds_every_vendor_sdk_out_of_core() -> None:

@@ -26,7 +26,8 @@ DEFAULT = "oidc"
 
 
 def _builtin() -> object:
-    """The package's own adapter, before its entry point is installed."""
+    """The package's own adapter (imported only when its name is asked for), handed to the
+    loader as it is for when its entry point is not installed yet."""
     from sortyard.auth.oidc import from_environ
 
     return from_environ
@@ -36,7 +37,7 @@ def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., AuthProvid
     """The factory of the adapter `SORTYARD_AUTH_PROVIDER` names; an unknown name raises."""
     name = (environ.get(ENV) or DEFAULT).strip()
     try:
-        loaded = plugins.load(GROUP, name, builtin=_builtin if name == DEFAULT else None)
+        loaded = plugins.load(GROUP, name, builtin=_builtin() if name == DEFAULT else None)
     except plugins.PluginError as missing:
         known = sorted(set(missing.known) | {DEFAULT})
         raise AuthConfigError(

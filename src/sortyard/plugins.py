@@ -5,11 +5,14 @@ An adapter is a Python entry point of a group (`sortyard.credential_stores`,
 names, without calling it; `load_all` does the same for a list of names, in order, and loads
 none when any is missing. A missing name raises `PluginError`, whose text names the group, the
 name and the installed names; a caller with its own error class catches it and raises that.
+An installed entry point that fails while loading raises `PluginLoadError` (never a
+`PluginError`, even when the failure is a `PluginError` of the adapter's own lookups), so a
+caller that treats `PluginError` as "not installed" never reports an installed adapter missing.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from importlib import metadata
 
 
@@ -26,6 +29,24 @@ class PluginError(LookupError):
         )
 
 
+class PluginLoadError(RuntimeError):
+    """The entry point `name` of `group` is installed, but loading it raised a `PluginError`
+    (a lookup the adapter makes while it is imported); that error is the `__cause__`."""
+
+    def __init__(self, group: str, name: str, cause: PluginError) -> None:
+        self.group = group
+        self.name = name
+        super().__init__(f"entry point {name!r} in group {group} failed to load: {cause}")
+
+
+def _load(group: str, point: metadata.EntryPoint) -> object:
+    """The object `point` names; a `PluginError` while loading it is not a miss of `point`."""
+    try:
+        return point.load()
+    except PluginError as failure:
+        raise PluginLoadError(group, point.name, failure) from failure
+
+
 def _points(group: str) -> dict[str, metadata.EntryPoint]:
     """The group's entry points by name; the first of a repeated name wins."""
     points: dict[str, metadata.EntryPoint] = {}
@@ -34,17 +55,17 @@ def _points(group: str) -> dict[str, metadata.EntryPoint]:
     return points
 
 
-def load(group: str, name: str, *, builtin: Callable[[], object] | None = None) -> object:
+def load(group: str, name: str, *, builtin: object | None = None) -> object:
     """The object the entry point `name` of `group` names, not called.
 
-    `builtin`, when given, supplies the package's own default for `name` before its entry
-    point is installed: it is called (to import it) only when no entry point has that name.
+    `builtin`, when given, is the package's own default for `name` before its entry point is
+    installed: it is returned as it is (never called) when no entry point has that name.
     """
     points = _points(group)
     if name in points:
-        return points[name].load()
+        return _load(group, points[name])
     if builtin is not None:
-        return builtin()
+        return builtin
     raise PluginError(group, name, list(points))
 
 
@@ -55,4 +76,4 @@ def load_all(group: str, names: Sequence[str]) -> list[object]:
     for name in names:
         if name not in points:
             raise PluginError(group, name, list(points))
-    return [points[name].load() for name in names]
+    return [_load(group, points[name]) for name in names]
