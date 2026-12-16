@@ -1,2 +1,1 @@
-"""The notification channel adapters shipped with Sortyard (SY-DEC-042 (1)), each an entry point
-of the group `sortyard.notify_channels`."""
+"""Notification channel adapters (SY-DEC-042): each an entry point of `sortyard.notify_channels`."""
