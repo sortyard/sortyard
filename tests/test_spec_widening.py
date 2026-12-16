@@ -1,10 +1,12 @@
-"""CASE 5 of the spec stage's scope comparison (SY-DEC-045, spec.ask), and the path rules of
-`admission.widening_reasons`: which texts it reads, which paths are workflow paths, and what in
-the ask allows one."""
+"""CASE 5 and CASE 7 of the spec stage's scope comparison (SY-DEC-045, spec.ask): the path rules
+of `admission.widening_reasons`, which texts it reads, which tokens are `.github` paths and what
+in the ask authorizes one."""
 
 from __future__ import annotations
 
 from sortyard.kernel.admission import widening_reasons
+
+CI = ".github/workflows/ci.yml"
 
 
 def reason(path: str) -> str:
@@ -25,55 +27,60 @@ def test_src_and_tests_paths_and_prose_about_github_actions_widen_nothing() -> N
 
 def test_every_text_is_read_but_the_ask() -> None:
     for key in ("outcome", "cases", "acceptance", "feasibility", "holds"):
-        value = {"outcome": ".github/workflows/a.yml"}[key] if key == "outcome" else None
-        spec = {key: value or [{"name": "x", "test": ".github/workflows/a.yml"}]}
-        assert widening_reasons(spec, "count") == [reason(".github/workflows/a.yml")], key
-    assert widening_reasons({"ask": ".github/workflows/a.yml"}, "count") == []
+        value = CI if key == "outcome" else [{"name": "x", "test": CI}]
+        assert widening_reasons({key: value}, "count") == [reason(CI)], key
+    assert widening_reasons({"ask": CI}, "count") == []
 
 
-def test_workflow_mentions_are_read_from_the_raw_text() -> None:
-    """Any word containing `.github/workflows` or `.github/actions/` (any case, `\\` as a
-    separator) is a reason, as written; `.github/CODEOWNERS` and `docs/.github.md` are not."""
-    spec = {
-        "outcome": "edit `.github/workflows/ci.yml`, .github/actions/setup/action.yml.",
-        "cases": ["CASE 1. every file in .github/workflows/ is linted", "docs/.github.md"],
-    }
+def test_tokens_are_split_on_whitespace_and_backticks_only() -> None:
+    spec = {"outcome": f"edit `{CI}`, and `{CI}` again; .github/actions/setup/action.yml."}
     assert widening_reasons(spec, "count") == [
-        reason("`.github/workflows/ci.yml`"),
-        reason(".github/actions/setup/action.yml"),
-        reason(".github/workflows/"),
+        reason(CI),
+        reason(".github/actions/setup/action.yml."),
     ]
-    assert widening_reasons({"outcome": ".github/CODEOWNERS"}, "count") == []
-    assert widening_reasons({"outcome": ".github/actions"}, "count") == []
-    for written in (
-        "__.github/workflows/ci.yml__",
-        "/__.github/workflows/ci.yml__",
-        "`.github/workflows_`",
-        ".github/workflows-backup/example.yml",
-        "tests/fixtures/.github/workflows/ci.yml",
-        ".github/workflows/CI.yml",
-        ".GITHUB/WORKFLOWS/ci.yml",
-        ".github\\workflows\\ci.yml",
-        "./.github/workflows/ci.yml",
+    assert widening_reasons(spec, f"Edit `{CI}` and .github/actions/setup/action.yml.") == []
+
+
+def test_only_a_token_with_exactly_the_same_components_authorizes() -> None:
+    """CASE 7: in the ask, emphasis around the path, a lookalike directory, a nested path, another
+    case, the directory alone or prose authorize nothing."""
+    spec = {"outcome": f"Update {CI} now"}
+    assert widening_reasons(spec, f"Add a lint step to {CI}") == []
+    assert widening_reasons(spec, f"Add a lint step to `{CI}`") == []
+    for ask in (
+        f"Update /__{CI}__",
+        f"Update __{CI}__",
+        "Update .github/workflows_/x",
+        "Update `.github/workflows_`",
+        f"Update tests/fixtures/{CI}",
+        "Update .GitHub/Workflows/ci.yml",
+        "Update .github/workflows/CI.yml",
+        "Update .github/workflows and .github/workflows/",
+        f"Update ./{CI} or {CI}.",
+        "Fix the workflow files so CI caches pip",
     ):
-        assert widening_reasons({"outcome": f"Update {written} now"}, "count") == [
+        assert widening_reasons(spec, ask) == [reason(CI)], ask
+
+
+def test_a_written_spec_naming_github_in_any_form_is_compared_by_components() -> None:
+    """The lookalike directory `.github/workflows_` in a spec is its own path, compared by
+    components; Markdown, nesting and case around `.github` in a spec are held as written."""
+    lookalike = {"outcome": "Edit `.github/workflows_/x`"}
+    assert widening_reasons(lookalike, f"Edit {CI} and .github/workflows") == [
+        reason(".github/workflows_/x")
+    ]
+    assert widening_reasons(lookalike, "Edit .github/workflows_/x") == []
+    for written in (
+        f"/__{CI}__",
+        f"__{CI}__",
+        f"tests/fixtures/{CI}",
+        ".GitHub/Workflows/ci.yml",
+        ".github\\workflows\\ci.yml",
+        f"./{CI}",
+        ".github/CODEOWNERS",
+        ".github",
+    ):
+        assert widening_reasons({"outcome": f"Update {written} now"}, f"Edit {CI}") == [
             reason(written)
         ], written
-
-
-def test_the_ask_authorizes_no_workflow_mention() -> None:
-    """Whatever the ask names (the path, its directory, `workflow files`), it allows nothing."""
-    spec = {"outcome": ".github/workflows/ci.yml and .github/actions/setup/action.yml"}
-    both = [reason(".github/workflows/ci.yml"), reason(".github/actions/setup/action.yml")]
-    for ask in (
-        "Edit .github/workflows/ci.yml and .github/actions/setup/action.yml",
-        "Everything in .github/workflows and .github/actions",
-        "fix the WORKFLOW FILES",
-    ):
-        assert widening_reasons(spec, ask) == both, ask
-    # Case variants are distinct mentions, each its own reason.
-    variants = {"outcome": ".github/workflows/ci.yml, .github/workflows/CI.yml"}
-    assert widening_reasons(variants, "count") == [
-        reason(".github/workflows/ci.yml"),
-        reason(".github/workflows/CI.yml"),
-    ]
+    assert widening_reasons({"outcome": "docs/.github.md and x.github.io"}, "count") == []
