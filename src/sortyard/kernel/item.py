@@ -88,6 +88,7 @@ from sortyard.kernel.states import (
     from_record,
     parse_duration,
     planned_queue,
+    request_decision,
     shipped,
     to_record,
 )
@@ -821,7 +822,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # How the item came to enter `state`; written into the transition event.
     move: dict[str, Any] = {"from_state": None, "from_kind": None, "cause": "start"}
     sequence = 0
-    deciders = [candidate for candidate in table.states.values() if candidate.decision]
+    # The decision a request is put to first (`states.request_decision`, the rule
+    # policy.rechecks reads a pinned table by): every `deciders[0]` below is that one.
+    first = request_decision(table)
+    deciders = [first] if first is not None else []
+    deciders += [s for s in table.states.values() if s.decision and s is not first]
     inputs = _Inputs(ctx, take_requests=bool(deciders))
     # The stay a request interrupted (state, dispatch, deadline), and the one to resume next.
     interrupted: tuple[str, int, datetime | None] | None = None

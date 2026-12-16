@@ -584,8 +584,11 @@ FIX_DIFF_REVIEW = (
 ANSWER_RULE = (
     "Answer every finding below by its key, and change code only for those you fix. End your "
     "answer with one line holding a single JSON object: "
-    '{"answers":{"<finding key>":{"answer":"<fixed|already-fixed|stale|disagree|conflicts-with>",'
-    '"reason":"<why>","with":"<for conflicts-with: the key of the finding it conflicts with>"}}}. '
+    '{"answers":[{"key":"<finding key>","answer":"<fixed|already-fixed|stale|disagree|'
+    'conflicts-with>","reason":"<why>","with":"<for conflicts-with: the key of the finding it '
+    'conflicts with>"}, ...]}: a flat list with one object per finding, in any order. For '
+    'example: {"answers":[{"key":"k1","answer":"fixed","reason":"the check now runs first"},'
+    '{"key":"k2","answer":"disagree","reason":"the value is never read"}]}. '
     "fixed: you committed its fix in this round. already-fixed or stale: the code at this head "
     "already does it, or the finding no longer applies; quote that code as the reason. "
     "disagree: the finding is wrong; say why. conflicts-with: fixing it would undo the fix of "
@@ -616,9 +619,9 @@ UNRELATED_RULE = (
     "If a failed check above fails for a reason this change does not cause (it fails the same "
     "way on the base, or on something outside the repository), commit nothing for it and end "
     "your answer with one line holding a single JSON object: "
-    '{"answers":{"<check name>":{"answer":"unrelated-failure","reason":"<why, with the output '
-    "that shows it>\"}}}. A person then decides, with the check's output and yours. Otherwise "
-    "fix it and commit."
+    '{"answers":[{"key":"<check name>","answer":"unrelated-failure","reason":"<why, with the '
+    'output that shows it>"}, ...]}: a flat list with one object per such check. A person '
+    "then decides, with the check's output and yours. Otherwise fix it and commit."
 )
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
@@ -1663,7 +1666,7 @@ def manifest(
     # escaped so Kubernetes substitutes nothing into them; a Secret-backed entry of the same
     # name wins. They reach the agent alone, never the command it starts with (R10).
     taken = {e["name"] for e in declared} | {e["name"] for e in stored}
-    literals = [
+    literals: list[dict[str, Any]] = [
         {"name": n, "value": str(v).replace("$", "$$")}
         for n, v in lane.env.items()
         if n in providers.LANE_ENV and n not in taken
@@ -1672,7 +1675,9 @@ def manifest(
     # (`delivered`) keeps its slot there, and still keeps the endpoints off a subscription.
     slot_kind = str(resolved.get("slot", "")).rpartition("/")[0]
     passes = functools.partial(may_pass, config, clean=clean, store_kind=slot_kind)
-    lane_secrets = [e for e in [*literals, *declared] if not model or passes(e)] + stored
+    lane_secrets: list[dict[str, Any]] = [
+        e for e in [*literals, *declared] if not model or passes(e)
+    ] + stored
     env_from = [e for e in imports if not model or passes(e)]
     # The lessons token's Secret is the kernel's alone (R1): no reference to it, under any
     # name or as a whole-Secret import, and no mount or copy of it, credential or not.
@@ -3793,7 +3798,11 @@ def probes(
         return ProbeResult(status < 500, f"GET {url} answered {status}")
 
     def worker_image(need: Need, lane: Lane) -> ProbeResult:
-        pod = manifest("probe", lane, config, config.deadline)["spec"]["template"]["spec"]
+        # The image a Job runs does not rest on the lane's literal settings: the probe leaves
+        # them out, so that a command naming one is judged where a work Job is assembled
+        # (`manifest`, R10), on the credential that Job runs on, and not here on none.
+        bare = replace(lane, env={})
+        pod = manifest("probe", bare, config, config.deadline)["spec"]["template"]["spec"]
         runs = {c["image"] for c in [*pod["initContainers"], *pod["containers"]]}
         if runs != {lane.worker_image.reference} or not _DIGEST.fullmatch(min(runs)):
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
