@@ -56,7 +56,7 @@ def _limit(row: dict[str, Any]) -> budgets.Limit:
 def _number(value: Decimal) -> int | Decimal:
     """An amount as it is answered and audited: exactly, never through a float (the service
     writes a Decimal as its JSON number, digit for digit)."""
-    return int(value) if value == value.to_integral_value() else value
+    return int(value) if value == value.to_integral_value(context=budgets.CONTEXT) else value
 
 
 def _limit_doc(limit: budgets.Limit) -> Doc:
@@ -159,12 +159,11 @@ def _positive(value: Any, what: str) -> Decimal:
     number = Decimal(value)
     if not number.is_finite() or number <= 0:
         raise unprocessable(f"{what} must be a positive number, not {value!r}", "limit")
-    exponent = number.normalize().as_tuple().exponent
-    if number >= budgets.MAX_AMOUNT or (
-        isinstance(exponent, int) and -exponent > budgets.MAX_SCALE
-    ):
+    # Counted from the number's own digits, never through a context that would round it.
+    if not budgets.supported_amount(number):
         raise unprocessable(
-            f"{what} must be below 10^18 with at most {budgets.MAX_SCALE} decimal places",
+            f"{what} must have at most {budgets.MAX_INTEGER_DIGITS} integer digits and at most"
+            f" {budgets.MAX_SCALE} decimal places (the supported precision)",
             "limit",
         )
     return number

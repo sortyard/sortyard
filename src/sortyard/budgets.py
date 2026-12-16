@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 from typing import Any
 
 #: The one period there is (SY-DEC-029 (5).1).
@@ -58,10 +58,44 @@ class Spend:
 
 
 #: The bounds a limit is stored within (migration 0049): a token limit is a bigint, a money
-#: limit's amount below 10^18 with at most 18 decimal places.
+#: limit's amount at most 18 integer digits with at most 18 decimal places (the supported
+#: precision).
 MAX_TOKENS = 2**63 - 1
-MAX_AMOUNT = Decimal(10) ** 18
+MAX_INTEGER_DIGITS = 18
 MAX_SCALE = 18
+
+#: The one context budget money is computed in: 40 digits hold any supported limit (18 + 18
+#: digits) and the 19-digit token bound exactly, so a limit less its spent is never rounded
+#: by Python's default 28-digit context.
+CONTEXT = Context(prec=40, rounding=ROUND_HALF_EVEN)
+#: The places a money amount is answered with.
+QUANTUM = Decimal(1).scaleb(-MAX_SCALE)
+
+
+def digits(number: Decimal) -> tuple[int, int]:
+    """`number`'s integer and fractional digit counts, read exactly from its digits (trailing
+    fractional zeros not counted; no context rounding is applied)."""
+    _, digit_tuple, exponent = number.as_tuple()
+    assert isinstance(exponent, int), "a finite number"
+    figures = list(digit_tuple)
+    while len(figures) > 1 and figures[-1] == 0 and exponent < 0:
+        figures.pop()
+        exponent += 1
+    while len(figures) > 1 and figures[0] == 0:
+        figures.pop(0)
+    if figures == [0]:
+        return 0, 0
+    return max(len(figures) + exponent, 0), max(-exponent, 0)
+
+
+def supported_amount(number: Decimal) -> bool:
+    """Whether a money amount is within the supported precision: at most 18 integer and at
+    most 18 fractional digits."""
+    if not number.is_finite():
+        return False
+    integer, fraction = digits(number)
+    return integer <= MAX_INTEGER_DIGITS and fraction <= MAX_SCALE
+
 
 #: One budget's total this period, as a LATERAL subquery over the budget row aliased ``b``
 #: (its ``workspace_id``, ``scope``, ``scope_id``, ``limit_currency`` and ``limit_tokens``),
@@ -89,9 +123,16 @@ def spend(limit: Limit, total: Any, resets_at: datetime) -> Spend:
     """A budget's Spend from its period's `total` (what `TOTAL` answers)."""
     spent_total = Decimal(total) if total is not None else Decimal(0)
     value = limit.value
+    # Comparison is exact in any context; the subtraction is done in `CONTEXT`, where every
+    # supported limit and its remaining fit, and a money remaining is quantized to 18 places.
+    remaining = CONTEXT.subtract(value, spent_total)
+    if remaining <= 0:
+        remaining = Decimal(0)
+    elif limit.tokens is None:
+        remaining = remaining.quantize(QUANTUM, context=CONTEXT).normalize(CONTEXT)
     return Spend(
         spent=spent_total,
-        remaining=max(value - spent_total, Decimal(0)),
+        remaining=remaining,
         spent_state=spent_total >= value,
         resets_at=resets_at,
     )

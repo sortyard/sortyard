@@ -359,3 +359,26 @@ def test_case_6_limits_beyond_what_is_stored_are_422(api: Api) -> None:
     assert put(api, "c6-max", {"scope": "workspace", "limit": {"tokens": 2**63 - 1}}).status == 201
     assert listed(api)["c6-max"]["limit"] == {"tokens": 2**63 - 1}
     assert api.ws("DELETE", "/budgets/c6-max", "admin").status == 204
+
+
+@requires_postgres
+def test_case_2_remaining_keeps_the_supported_precision(api: Api) -> None:
+    body = '{"scope": "workspace", "limit": {"amount": %s, "currency": "CHF"}}'
+    widest = "999999999999999999.999999999999999999"
+    status, doc = raw_put(api, "c2-widest", body % widest)
+    assert status == 201, doc
+    listed_budget = raw_list(api)["c2-widest"]
+    assert listed_budget["limit"]["amount"] == Decimal(widest)
+    assert listed_budget["spent"]["amount"] == 0
+    assert listed_budget["remaining"]["amount"] == Decimal(widest)
+    assert listed_budget["spent_state"] is False
+    for refused in (
+        "1000000000000000000",
+        "9999999999999999999.5",
+        "999999999999999999.9999999999999999999",
+        "1e18",
+    ):
+        status, doc = raw_put(api, "c2-refused", body % refused)
+        assert status == 422, (refused, doc)
+    assert stored(api, "c2-refused") == 0 and events(api, "c2-refused") == 0
+    assert api.ws("DELETE", "/budgets/c2-widest", "admin").status == 204
