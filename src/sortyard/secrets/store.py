@@ -20,8 +20,9 @@ from __future__ import annotations
 import inspect
 import os
 from collections.abc import Callable, Mapping
-from importlib import metadata
 from typing import Protocol
+
+from sortyard import plugins
 
 GROUP = "sortyard.credential_stores"
 DEFAULT = "kubernetes"
@@ -57,6 +58,14 @@ class CredentialStore(Protocol):
         when there is none."""
 
 
+def _builtin() -> object:
+    """The package's own store (imported only when its name is asked for), handed to the
+    loader as it is for when its entry point is not installed yet."""
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+
+    return KubernetesCredentialStore
+
+
 def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., CredentialStore]:
     """The factory of the store SORTYARD_CREDENTIAL_STORE names; an unknown name raises.
 
@@ -64,20 +73,17 @@ def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., Credential
     the first request that needs a credential.
     """
     name = environ.get(ENV) or DEFAULT
-    found = [point for point in metadata.entry_points(group=GROUP) if point.name == name]
-    if found:
-        loaded = found[0].load()
-    elif name == DEFAULT:  # the package's own store, before its entry point is installed
-        from sortyard.secrets.kubernetes import KubernetesCredentialStore as loaded
-    else:
-        known = sorted({point.name for point in metadata.entry_points(group=GROUP)} | {DEFAULT})
+    try:
+        loaded = plugins.load(GROUP, name, builtin=_builtin() if name == DEFAULT else None)
+    except plugins.PluginError as missing:
+        known = sorted(set(missing.known) | {DEFAULT})
         raise CredentialStoreError(
             f"{ENV}={name!r} names no credential store (entry point group {GROUP}); "
             f"known: {', '.join(known)}"
-        )
+        ) from None
     if not callable(loaded):
         raise CredentialStoreError(f"credential store {name!r} is not callable")
-    return loaded  # type: ignore[no-any-return]  # open_store passes environ= when it takes one
+    return loaded  # open_store passes environ= when it takes one
 
 
 def open_store(environ: Mapping[str, str] = os.environ) -> CredentialStore:
