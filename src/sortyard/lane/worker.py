@@ -66,6 +66,7 @@ that what the image or the lane lacks is found before any build is dispatched.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
 import json
@@ -77,11 +78,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Any, Protocol
 
+from sortyard import providers
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, trace_ids
 from sortyard.kernel import policy as policies
@@ -622,10 +624,10 @@ UNRELATED_RULE = (
 # secret, so the agent cannot fall back on one; the preflight's probe passes them while one is.
 MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (
-        frozenset({"byos/claude", "byok/anthropic"}),
+        frozenset(providers.store_kinds("claude")),
         frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}),
     ),
-    (frozenset({"byos/codex", "byok/openai"}), frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})),
+    (frozenset(providers.store_kinds("codex")), frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})),
 )
 # The Secret the documented lane mapping reads model keys from (`MODEL_API_KEY`: models/api-key),
 # and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
@@ -972,7 +974,12 @@ def label_check(read: SecretLabels) -> Clean:
     return clean
 
 
-def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None = None) -> bool:
+def may_pass(
+    config: WorkerConfig,
+    entry: Mapping[str, Any],
+    clean: Clean | None = None,
+    store_kind: str = "",
+) -> bool:
     """Whether a lane or template `env` or `envFrom` entry may reach the agent of a Job given a
     model credential (R1): the one rule, on what the entry reads, never on what it is called
     alone. An entry that reads a model credential source (`known_model_source`: a Secret of
@@ -983,10 +990,17 @@ def may_pass(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None
     its Secret holds when the pod starts, keys nobody here sees (one may be an API key, under
     any name). Every other entry passes as the lane configures it, with no declaration: one
     that reads no Secret (a plain value), or a Secret and key whose value ``clean`` read and
-    found no model credential in (the deploy token, trace settings)."""
+    found no model credential in (the deploy token, trace settings).
+
+    ``store_kind`` is the kind of the credential the attempt runs on (its slot's): on a
+    subscription (byos/*) no endpoint variable (`providers.ENDPOINTS`) passes, whatever it
+    reads, a plain value too: a subscription is never sent through a gateway or proxy. On an
+    API key (byok/*) one passes by the rules above, as any other entry."""
     if "secretRef" in entry or "configMapRef" in entry:
         return False
     if str(entry.get("name", "")) in MODEL_NAMES:
+        return False
+    if providers.is_subscription(store_kind) and str(entry.get("name", "")) in providers.ENDPOINTS:
         return False
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
@@ -1485,8 +1499,22 @@ def manifest(
         {"secretRef": {"name": str(secret)}}
         for secret in dict.fromkeys((chosen or {}).get("env_from") or ())
     ]
-    lane_secrets = [e for e in declared if not model or may_pass(config, e, clean)] + stored
-    env_from = [e for e in imports if not model or may_pass(config, e, clean)]
+    # The lane's literal provider settings (`Lane.env`, names `providers.LANE_ENV` admits),
+    # escaped so Kubernetes substitutes nothing into them; a Secret-backed entry of the same
+    # name wins. They reach the agent alone, never the command it starts with (R10).
+    named = {e["name"] for e in declared} | {e["name"] for e in stored}
+    literals = [
+        {"name": n, "value": str(v).replace("$", "$$")}
+        for n, v in lane.env.items()
+        if n in providers.LANE_ENV and n not in named
+    ]
+    for word in config.command:
+        if used := sorted(e["name"] for e in literals if f"$({e['name']})" in word):
+            raise ValueError(f"the worker command names the lane variable $({used[0]})")
+    slot_kind = str(credential.get("slot", "")).rpartition("/")[0]
+    passes = functools.partial(may_pass, config, clean=clean, store_kind=slot_kind)
+    lane_secrets = [e for e in [*literals, *declared] if not model or passes(e)] + stored
+    env_from = [e for e in imports if not model or passes(e)]
     credential_volume = [
         {
             "name": "credential",
@@ -3658,7 +3686,8 @@ def probe_manifest(
     agent gets them), running `sortyard-worker probe` as the result container. A secret the
     cluster does not hold is optional here, so that the pod starts and reports it unread rather
     than never starting. It mounts no per-job secret: a probe holds no token."""
-    job = manifest(name, lane, config, PROBE_DEADLINE, labels, chosen, clean)
+    # The lane's literal settings go to work Jobs alone: none satisfies a preflight need.
+    job = manifest(name, replace(lane, env={}), config, PROBE_DEADLINE, labels, chosen, clean)
     job["spec"]["ttlSecondsAfterFinished"] = config.ttl  # a probe runs no worker action
     job["spec"]["template"]["metadata"].pop("finalizers", None)  # nothing of it is collected
     pod = job["spec"]["template"]["spec"]
