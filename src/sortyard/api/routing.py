@@ -25,6 +25,7 @@ from sortyard.api import definitions as _definitions  # noqa: F401  (registers i
 from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
 from sortyard.api import evals as _evals  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
+from sortyard.api import requests as _requests  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
@@ -280,5 +281,5 @@ _BODY_REQUIRED = {
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
-    "createEval", "proposeEvalVersion", "createEvalRun",
+    "createEval", "proposeEvalVersion", "createEvalRun", "saveView",
 }  # fmt: skip

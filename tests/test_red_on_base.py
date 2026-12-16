@@ -80,7 +80,15 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
     declared = Repository(REPO)
     lane: Any = SimpleNamespace(repositories={REPO: declared})
     spec = SimpleNamespace(
-        lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+        lane="l",
+        repository=REPO,
+        base="main",
+        needs=(),
+        spec={},
+        item="ITEM-1",
+        title="t",
+        admission=None,
+        pushed=None,
     )
     items = SimpleNamespace(
         spec=lambda t, i: spec,
@@ -304,6 +312,7 @@ def test_an_unrelated_failure_answer_beside_a_commit_is_not_dropped(tmp_path: pa
         "outcome": UNRELATED,
         "head": pushed,
         "pushed": pushed,
+        "branch": "sortyard/ITEM-7",
         "answers": {"codes": "-,u", "reasons": {"1": "red on main too"}},
     }
 

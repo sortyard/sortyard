@@ -20,7 +20,6 @@ import pathlib
 from collections.abc import Callable
 from typing import Any
 
-from sortyard.lane.github import branch_of
 from sortyard.services import kernel
 from tests.api_harness import WS
 from tests.pg import requires_postgres
@@ -135,7 +134,7 @@ def test_case_1_an_entry_holds_only_references(tmp_path: pathlib.Path) -> None:
         async with _reraise_world(tmp_path) as w:
             w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
             entry = await _filed_from_reraise(w)
-            pull = w.repo.pull_of(branch_of("ITEM-1"))
+            pull = w.repo.pull_of(w.branch("ITEM-1"))
             assert entry["project_id"] == "proj-a" and entry["state"] == "open"
             finding = entry["spec"]["finding"]
             assert set(finding) == REFERENCES

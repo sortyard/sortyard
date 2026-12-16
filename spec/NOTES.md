@@ -176,6 +176,11 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   they are the tracker's own record of work before admission, not the Phase 1 Task. `lane`,
   `repository`, `base` and `risk_tier` may be null until they are known; `blocked_by` names
   entries or items, and becomes the item's links when it is admitted.
+- `milestone` (`createBacklogEntry`, `updateBacklogEntry`): the milestone an entry belongs to,
+  a short label (a slug: `a-z`, `0-9` and `-`, 1 to 64 characters) or null for none
+  (sy-backlog-milestones, migration 0046). `listBacklog` keeps one milestone when its
+  `milestone` query parameter names it. A label, not a record: the legacy `sortyard.milestone`
+  table is not consulted. The item admitted from an entry carries it as its `milestone_id`.
 - `spec`, `scope`, `blocked_by`, `priority`, `reason` (`amendItem`): a queued item's inputs,
   each given replacing that input whole, and why. Each amendment is a new input version in
   `sortyard.item_input` (migration 0022) beside the write-once `item_spec`; `scope` is the
@@ -220,6 +225,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   `invitee`. That is a sign-in assertion from the auth adapter, carrying a verified second
   factor, and the code is the invitee's other credential. `sortyard.principals.accept_invite(conn,
   workspace_id, code, assertion)` does the redemption, bound to the workspace named.
+- `title`, `spec`, `version` (`saveView`): a console view's title, its spec (`{route, a2ui,
+  bindings}`, ConsoleView's `spec`, checked by `sortyard.console.views` and the field check before
+  it is stored) and the stored version the writer read, required to save over a stored view (409
+  otherwise). Views have no §3 schema: they are `sortyard.console_view` rows (migration 0007).
 - `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
   `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
   subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are

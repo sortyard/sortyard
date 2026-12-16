@@ -97,9 +97,12 @@ def api() -> Iterator[Api]:
 
 
 @requires_postgres
-def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling() -> None:
+def test_one_pass_findings_answered_in_one_fix_round_show_the_open_count_falling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """SY-DEC-043: three findings (one security) to one fix round that answers each; the round
     leaves open only the finding the fixer disagreed with, and the item merges."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")  # the merge gate's routes (R9)
     answers = {"codes": "f,d,c0", "reasons": {"1": f"not so: {SECRET}", "2": "undoes 0"}}
     ran = merged_run(
         load(one_pass_text()),

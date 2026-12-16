@@ -1543,12 +1543,14 @@ def record_worker_acts(
     _audit_lock(conn, run.id, job)  # the check and the insert of each, one recorder at a time
     done: list[str] = []
     pushed, reported = acts.get("pushed"), acts.get("report")
+    branch = {"branch": acts["branch"]} if isinstance(acts.get("branch"), str) else {}
     # The pod of the Job that wrote it: each pod's push and report is its own evidence, kept by
     # pod (R4), so one pod's report never stands for another's push.
     pod = acts.get("pod") if isinstance(acts.get("pod"), str) else None
     where = {"pod": pod} if pod else {}
     for action, after in (
-        ("push", {"head": pushed} if isinstance(pushed, str) and pushed else None),
+        # With the branch the result names (the item keeps it: `store.PUSHED_BRANCH`).
+        ("push", {"head": pushed, **branch} if isinstance(pushed, str) and pushed else None),
         ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
         # The one Job deleted with no result collected: its pod was known never to start.
         ("delete", {"reason": "its pod never started"} if acts.get("unstarted") else None),

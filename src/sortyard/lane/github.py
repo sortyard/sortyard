@@ -36,7 +36,10 @@ nothing and the stay stays open. `observe` is the same look for a poller: it ret
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
 dispatch: nothing is remembered between calls (what must be, the merge adapter saves on the
 stay), and the pull request of an item is found each
-time by its branch name, `sortyard/<item id>`.
+time by its branch name, `sy/<item id>@a<admission>` (`branch_of`: the admission's sequence
+number, so no admission pushes to a branch an earlier one's pull request is on; an item that
+has pushed keeps the branch its latest push record names; `PushAdapter` opens the pull request
+of a pushed head: sy-branch-reuse-after-merge).
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
 `GitHubError` carries only the status, the method, the path and GitHub's own message.
@@ -70,6 +73,7 @@ from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,
+    ENDED,
     HEAD,
     LIMIT_STATUS,
     OUTPUT_UNAVAILABLE,
@@ -81,6 +85,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.item import MERGE_OWNER as MERGE_OWNER  # the owner this module is
 from sortyard.kernel.preflight import ProbeResult
+from sortyard.kernel.store import legacy_branch
 from sortyard.lane.retry import STANDARD, Policy, Retryable, retry
 
 # The committer of a commit GitHub makes itself (a branch update's merge), which it signs.
@@ -170,6 +175,9 @@ BASE_GREEN = "base-green"
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # What GitHub answers a revocation of a token that is expired or revoked already: done.
 REVOKED = frozenset({401, 404})
+# How many merges of the base on top of the reviewed commit are followed before giving up (a
+# stay of a table before level 9, which the merge gate does not record).
+BASE_MERGES = 10
 _Read = TypeVar("_Read")
 
 
@@ -777,6 +785,16 @@ class Target:
     workflow_files: bool = False
     checks: tuple[str, ...] | None = None
     resolver: str | None = None  # the lane's: who a fault of the pipeline is put to
+    #: The item's branch (`branch_of(item, admission, pushed)`); None: `branch_of(item)`.
+    branch: str | None = None
+    #: Its active admission's branch cannot be read from its own push records (`BranchUnknown`):
+    #: no branch is guessed, so every look by branch raises it.
+    unknown: bool = False
+
+    def branch_of(self, item: str) -> str:
+        if self.unknown:
+            raise BranchUnknown(item)
+        return self.branch or branch_of(item)
 
 
 # From (tenant, item) to the item's repository and base branch.
@@ -851,9 +869,122 @@ class MemoryReruns:
 Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
-def branch_of(item: str) -> str:
-    """The branch an item's change is pushed to. Its pull request is found by this name."""
-    return f"sortyard/{item}"
+#: Why an item stops when its active admission pushed and its latest push record names no
+#: branch (written before records named it): its branch is never guessed, so a person restarts
+#: it. Nothing is pushed or reset, so no commit is lost.
+BRANCH_UNKNOWN = "branch of this admission unknown after upgrade"
+
+
+class BranchUnknown(Exception):
+    """The item's active admission pushed, and its latest push record names no branch."""
+
+    def __init__(self, item: str) -> None:
+        super().__init__(f"{BRANCH_UNKNOWN} (item {item}): a person restarts it")
+        self.item = item
+
+
+def branch_of(item: str, admission: int | None = None, pushed: str | None = None) -> str:
+    """The branch an item's change is pushed to; its pull request is found by this name.
+
+    `pushed`: the branch the item's own latest push record names (`ItemSpec.pushed`). An item
+    that has pushed keeps exactly that branch, so nothing changes under an active item on an
+    upgrade; '' (its latest record names none) raises `BranchUnknown`, never a guess.
+    Otherwise it is named for the item's admission (`admission`, its sequence number:
+    `ItemSpec.admission`), `sy/<item>@a<admission>`, so an item admitted again never pushes to
+    the branch of an earlier admission's pull request, merged or closed
+    (sy-branch-reuse-after-merge). No item id holds `@` and none of the earlier names starts
+    `sy/`, so no other item's branch, of now or of before, ever has that name. None: no
+    admission known (a test's stand-in), the one name there was before, `sortyard/<item>`."""
+    if pushed == "":
+        raise BranchUnknown(item)
+    if pushed:
+        return pushed
+    return legacy_branch(item) if admission is None else f"sy/{item}@a{admission}"
+
+
+#: The detail key of a look that found no pull request for the item's branch (its name).
+NO_PULL = "no_pull"
+
+
+def refused(error: GitHubError) -> bool:
+    """Whether GitHub's answer is a refusal that asking again will not change: a 4xx other than
+    a timeout (408), a rate limit (429, or a 403 that says the rate limit is spent). No answer
+    (0) and a 5xx may pass."""
+    if not 400 <= error.status < 500 or error.status in (408, 429):
+        return False
+    return "rate limit" not in error.said.lower()
+
+
+class PushAdapter:
+    """The pull request of the item's branch (sy-branch-reuse-after-merge).
+
+    The branch is the admission's own (`branch_of`). After every push, `ensure` opens the
+    branch's pull request unless it has one open or merged, so checks run on the head; and
+    `look` makes sure a checking stay never waits on a pushed head with no pull request: it
+    opens one, or ends the stay with a reason naming the missing pull request."""
+
+    def __init__(self, port: GitHub) -> None:
+        self._port = port
+
+    def ensure(
+        self,
+        repository: str,
+        branch: str,
+        *,
+        base: str,
+        title: str,
+        body: str,
+        token: Token | None = None,
+    ) -> None:
+        """Open the branch's pull request unless it has one that is open or merged. Finding it
+        first, and looking again when GitHub refuses the create, keeps that to one."""
+        token = token or self._port.token(
+            repository, {"pull_requests": "write", "contents": "read"}
+        )
+
+        def there() -> bool:
+            found = self._port.find_pull(token, repository, branch)
+            return found is not None and (found.open or found.merged)
+
+        if there():
+            return
+        try:
+            self._port.open_pull(
+                token, repository, branch=branch, base=base, title=title, body=body
+            )
+        except GitHubError as error:
+            # Refused because another pass opened it a moment ago: then it is there now.
+            if error.status != 422 or not there():
+                raise
+
+    def look(
+        self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
+    ) -> Observation:
+        """The adapter's look at the stay, and when it found no pull request for the item's
+        branch, one opened for it: the stay waits for the next look. When GitHub refuses to open
+        one (no such branch, no permission: `refused`), the stay ends now, by its table's failure
+        route, with a reason naming the missing pull request; it never waits out its limit for
+        one. An answer that may pass (none, a 5xx, a rate limit) waits for the next look."""
+        seen = adapter.observe(call)
+        branch = seen.detail.get(NO_PULL)
+        if seen.outcome is not None or not isinstance(branch, str):
+            return seen
+        try:
+            self.ensure(target.repository, branch, base=target.base, title=title, body=body)
+        except GitHubError as error:
+            if not refused(error):
+                return _waiting(
+                    f"no pull request for branch {branch}: {error}", **{NO_PULL: branch}
+                )
+            return missing_pull(branch, error)
+        return _waiting(f"pull request opened for branch {branch}", **{NO_PULL: branch})
+
+
+def missing_pull(branch: str, error: GitHubError) -> Observation:
+    """The stay ends, by its table's failure route, naming the pull request GitHub would not
+    open for the pushed head on `branch`."""
+    why = f"no pull request for branch {branch}, and GitHub would not open one: {error}"
+    return Observation(ENDED, {"reason": why[:500], "route": "failure", NO_PULL: branch})
 
 
 def _job_candidate(key: object, job: Mapping[str, Any], name: str) -> bool | None:
@@ -997,10 +1128,10 @@ class _Adapter:
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
-        branch = branch_of(call["item"])
+        branch = target.branch_of(call["item"])
         pull = self._port.find_pull(token, target.repository, branch)
         if pull is None:
-            return self._stuck(f"no pull request for branch {branch}")
+            return self._stuck(f"no pull request for branch {branch}", **{NO_PULL: branch})
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
             return self._stuck(f"pull request targets {pull.base}, not {target.base}", **seen)
@@ -1257,7 +1388,7 @@ class CiAdapter(_Adapter):
             # GitHub refused the update (422): nothing to update, a conflict, or a head that
             # moved. The pull request read before is not evidence of which (its mergeable may be
             # stale, or not computed yet), so it is read again now.
-            again = self._port.find_pull(token, target.repository, branch_of(call["item"]))
+            again = self._port.find_pull(token, target.repository, target.branch_of(call["item"]))
             if again is None or again.head != pull.head or again.base != pull.base:
                 return _waiting("red: the pull request moved while it was read", **seen)
             if again.mergeable is None:
@@ -1635,6 +1766,22 @@ class MergeAdapter(_Adapter):
             )
         return self._stuck(f"GitHub will not merge: {said}", **seen)
 
+    def _reviewed(self, token: Token, repository: str, pull: Pull, reviewed: Any) -> bool:
+        """Whether the head is the reviewed commit, or the reviewed commit with only merges of
+        the base branch on top: a moved base does not ask for another review (3.6). Only a stay
+        of a table before level 9 (no `approved_head`, no outcomes) is looked at this way."""
+        sha = pull.head
+        for _ in range(BASE_MERGES):
+            if sha == reviewed or not isinstance(reviewed, str):
+                break
+            parents = self._port.parents(token, repository, sha)
+            if len(parents) != 2:
+                return False
+            if not self._port.on_branch(token, repository, pull.base, parents[1]):
+                return False
+            sha = parents[0]
+        return bool(sha == reviewed)
+
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
@@ -1651,19 +1798,35 @@ class MergeAdapter(_Adapter):
         else:
             reviewed = stay.get("head")
         # The head the item's workflow recorded for this stay as approved (R9; APPROVED in
-        # sortyard.kernel.item): its sole merge authorization, on every stay, whatever table or
-        # time recorded it. The live head must be it exactly, a base update's merge included.
-        # A stay that names none (one recorded before the merge gate, a missing or malformed
-        # candidate, None) never merges and never falls back to the stay's head: it goes back
-        # to a review, or, on a table whose merging cannot send it there, to a person.
+        # sortyard.kernel.item): on every stay of a level 9 table (the gate records it; the
+        # stay is sent its outcomes), its sole merge authorization. The live head
+        # must be it exactly, a base update's merge included. A stay that names none (one
+        # recorded before the merge gate, a missing or malformed candidate, None) never merges
+        # and never falls back to the stay's head: it goes back to a review, or, on a table
+        # whose merging cannot send it there, to a person.
+        gated = APPROVED_HEAD in stay or isinstance(takes, list)
         authorized = stay.get(APPROVED_HEAD)
         bound = isinstance(authorized, str) and bool(HEAD.fullmatch(authorized))
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
-        if not bound or pull.head != authorized:
+        if not gated:
+            # A stay of a table before level 9 (its workflow writes no `approved_head` and sends
+            # no outcomes): merged as the table was pinned to merge, the stay's head or it with
+            # only the base merged on top, as the release before the gate did (estate-gitops#464:
+            # an item started on a version 8 table merges, never sent back to its fix). A level
+            # 9 stay the release before the gate opened, on a table whose merging takes no
+            # `unreviewed`, has the same shape and is merged as that release merges it; every
+            # stay a level 9 workflow opens from here on names `approved_head`.
+            if not self._reviewed(token, repository, pull, reviewed):
+                return Observation("moved", seen)
+        elif not bound or pull.head != authorized:
             if isinstance(takes, list) and UNREVIEWED in takes:
-                since = {"since": reviewed} if isinstance(reviewed, str) else {}
+                # Reviewed for its diff since the last verdict's commit; a head that commit is
+                # itself (a review gave it findings, or held it, and none approved it) is
+                # reviewed whole: a diff of a commit with itself shows nothing to review.
+                diff = isinstance(reviewed, str) and reviewed != pull.head
+                since = {"since": reviewed} if diff else {}
                 return Observation(UNREVIEWED, {**seen, **since})
             if bound:  # a table whose merging takes no `unreviewed`: back to its checks
                 return Observation("moved", seen)
@@ -1699,7 +1862,7 @@ class MergeAdapter(_Adapter):
                 raise
             # GitHub would not. Look again before saying why: it may be merged by now (this
             # call delivered twice), or the head moved under the call.
-            now = self._port.find_pull(token, repository, branch_of(call["item"]))
+            now = self._port.find_pull(token, repository, target.branch_of(call["item"]))
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if now is None or now.head != pull.head:

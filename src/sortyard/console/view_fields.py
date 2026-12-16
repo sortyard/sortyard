@@ -1,31 +1,37 @@
 """The field-check rule for console views, as one shared check (sy-console-view-delivery's review).
 
-Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json:
+Every value a view shows is a field of its bound read's 200 response schema in spec/openapi.json
+(read from the packaged bundle, console/schemas.json, so the API runs it with no checkout):
 one the schema declares directly or through any part of an "allOf". The check walks every message
 of the view's a2ui list that carries components (createSurface and updateComponents), not only
 the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
 data), and the row-relative selectors over a bound list (a Table's column keys and link fields, a
-Chart's x and y of each point). Every view test uses this one walker, so no two walkers disagree.
+Chart's x and y of each point, a Board's card fields: id, title, state and its group_by field).
+Every view test uses this one walker, so no two walkers disagree.
 """
 
 from __future__ import annotations
 
-import functools
-import json
 import pathlib
 from collections.abc import Iterator
 from typing import Any
 
-from sortyard.console.views import SPEC
+from sortyard.console import views
 
 VIEWS_DIR = pathlib.Path(__file__).with_name("views")
 
 
-@functools.cache
+def board_card_fields() -> list[str]:
+    """The fields every card of a bound Board needs: the catalog's BoardItem's required ones."""
+    item = views.bundle()["schemas"][views.CATALOG_ID]["$defs"]["BoardItem"]
+    return [str(name) for name in item["required"]]
+
+
 def _document(name: str) -> dict[str, Any]:
     """A spec document by its file name under spec/ (openapi.json or a *.schema.json it
-    references), read when first needed (a checkout's: the check is run by its tests)."""
-    out: dict[str, Any] = json.loads((SPEC / name).read_text())
+    references), from the packaged bundle (``views.bundle()``'s responses): the API runs this
+    check on every saved view, in an image with no spec/ directory."""
+    out: dict[str, Any] = views.bundle()["responses"][name]
     return out
 
 
@@ -81,7 +87,10 @@ def response_schema(operation_id: str) -> Node:
     for item in _openapi()["paths"].values():
         for op in item.values():
             if isinstance(op, dict) and op.get("operationId") == operation_id:
-                schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+                ok = (op.get("responses") or {}).get("200") or {}
+                schema = ((ok.get("content") or {}).get("application/json") or {}).get("schema")
+                if not isinstance(schema, dict):
+                    raise KeyError(f"{operation_id} has no 200 application/json response")
                 return _deref(schema)
     raise KeyError(f"no operation {operation_id}")
 
@@ -173,19 +182,41 @@ def _path_bindings(value: Any, where: str) -> Iterator[tuple[str, Any]]:
 
 def view_components(spec: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Every component of every message of a view spec that carries components (createSurface
-    and updateComponents), in order."""
-    for message in spec.get("a2ui", []):
+    and updateComponents), in order. Malformed parts (a message, a component list or a component
+    that is not what A2UI says) are skipped: views.errors names them."""
+    messages = spec.get("a2ui")
+    for message in messages if isinstance(messages, (list, tuple)) else ():
         if not isinstance(message, dict):
             continue
         for kind, body in message.items():
             if kind != "version" and isinstance(body, dict):
-                yield from body.get("components") or []
+                components = body.get("components")
+                if isinstance(components, (list, tuple)):
+                    yield from (c for c in components if isinstance(c, dict))
+
+
+def _listed(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
 
 
 def unbound_values(spec: dict[str, Any]) -> list[str]:
     """Every value the view spec shows that is not a field of its bound read's 200 response
-    schema, as "<component>/<where>: <path>: <why>". Empty when every shown value is a field."""
-    by_path = {b["path"]: b["operation"] for b in spec.get("bindings", [])}
+    schema, as "<component>/<where>: <path>: <why>". Empty when every shown value is a field.
+
+    It runs on any JSON value, a spec views.errors refuses included, so the API names every
+    reason at once: a part too malformed to check (a binding that is not {path, operation} as
+    strings, a column without a key, a message without a component list) is skipped, never
+    raised, as views.errors names it."""
+    if not isinstance(spec, dict):
+        return []
+    bindings = spec.get("bindings")
+    by_path = {
+        b["path"]: b["operation"]
+        for b in (bindings if isinstance(bindings, list) else [])
+        if isinstance(b, dict)
+        and isinstance(b.get("path"), str)
+        and isinstance(b.get("operation"), str)
+    }
     problems: list[str] = []
 
     def check(where: str, pointer: Any, extra: list[str] = ()) -> list[Node] | None:  # type: ignore[assignment]
@@ -232,15 +263,26 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         for where, pointer in _path_bindings(c, cid):
             check(where, pointer)
         if c.get("component") == "Table" and isinstance(c.get("rows"), dict):
-            sels = [(f"{cid}/columns/{i}/key", col["key"]) for i, col in enumerate(c["columns"])]
-            sels += [
-                (f"{cid}/linkFields/{i}/field", f["field"])
-                for i, f in enumerate(c.get("linkFields", []))
+            sels = [
+                (f"{cid}/{name}/{i}/{key}", entry[key])
+                for name, key in (("columns", "key"), ("linkFields", "field"))
+                for i, entry in enumerate(_listed(c.get(name)))
+                if isinstance(entry, dict) and isinstance(entry.get(key), str)
             ]
             check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
         elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):
-            sels = [(f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if axis in c]
+            sels = [
+                (f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if isinstance(c.get(axis), str)
+            ]
             check_list(f"{cid}/data", c["data"].get("@path"), sels)
+        elif c.get("component") == "Board" and isinstance(c.get("items"), dict):
+            # A card is an item as the API lists it: the catalog's BoardItem requires id, title
+            # and state, and the Board groups its cards by group_by's field.
+            group = c.get("group_by")
+            fields = board_card_fields()
+            fields += [group] if isinstance(group, str) and group not in fields else []
+            sels = [(f"{cid}/items/{name}", name) for name in fields]
+            check_list(f"{cid}/items", c["items"].get("@path"), sels)
     return problems
 
 

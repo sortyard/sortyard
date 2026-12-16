@@ -140,6 +140,8 @@ _OPERATIONS = [
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
+    # The item's requests with their delivery marks (sy-asks-inbox): a read of records kept.
+    _op("listItemRequests", "GET", "/items/{item_id}/requests", "admin operator viewer"),
     # The operator drain (sy-operator-drain): no new worker Job until resume. Who may start and
     # resume it is the decision policy's (cause drain) as well; any reader sees whether it is quiet.
     _op("getDrain", "GET", "/drain", "admin operator viewer"),
@@ -179,6 +181,7 @@ _OPERATIONS = [
     # Console views (owner intent I96): the workspace's stored views and the built-in ones.
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
+    _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
     # The definition registry (SY-DEC-040): the item state table and the decision policy of
     # the workspace or a project. Read by viewers; checked and adopted by operators; the
     # image's default has no write.

@@ -28,8 +28,9 @@ that fill the surface's data model. Its spec is::
   hours) is the instant that many hours before each read, in RFC 3339 UTC, as the console
   fills it at every read (a view's "the last day" holds no date).
 
-The installed API holds no spec/ directory, so the schemas and each operation's query
-parameters are read from the packaged bundle ``schemas.json`` beside this module.
+The installed API holds no spec/ directory, so the schemas, each operation's query parameters
+and the read responses the field check (``view_fields``) reads are in the packaged bundle
+``schemas.json`` beside this module.
 ``python -m sortyard.console.views`` rewrites it from spec/; tests/test_api_views.py fails
 when the bundle and spec/ differ.
 
@@ -123,9 +124,33 @@ def build_bundle(spec: pathlib.Path = SPEC) -> str:
     doc = {
         "schemas": schemas,
         "query_parameters": dict(sorted(query.items())),
+        "responses": response_documents(spec, openapi),
         "xid": xid_ranges(),
     }
     return json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=False) + "\n"
+
+
+def response_documents(spec: pathlib.Path, openapi: dict[str, Any]) -> dict[str, Any]:
+    """What the field check (``view_fields.unbound_values``) reads, keyed by file name as under
+    spec/: openapi.json cut to each GET operation's id and 200 response with the components'
+    schemas, and every ``*.schema.json`` a response may reference."""
+    paths: dict[str, Any] = {}
+    for path, item in openapi["paths"].items():
+        op = item.get("get")
+        if op is None or "200" not in op.get("responses", {}):
+            continue
+        paths[path] = {
+            "get": {"operationId": op["operationId"], "responses": {"200": op["responses"]["200"]}}
+        }
+    docs: dict[str, Any] = {
+        "openapi.json": {
+            "paths": paths,
+            "components": {"schemas": openapi.get("components", {}).get("schemas", {})},
+        }
+    }
+    for path in sorted(spec.glob("*.schema.json")):
+        docs[path.name] = json.loads(path.read_text())
+    return docs
 
 
 #: Lists the code point ranges ("first-last", hex) of XID_Start and XID_Continue as the
@@ -161,7 +186,7 @@ def xid_ranges() -> dict[str, Any]:
 
 
 @functools.cache
-def _bundle() -> dict[str, Any]:
+def bundle() -> dict[str, Any]:
     text = resources.files("sortyard.console").joinpath("schemas.json").read_text()
     doc: dict[str, Any] = json.loads(text)
     return doc
@@ -177,7 +202,7 @@ def _char_class(ranges: list[str], extra: str = "") -> str:
 
 @functools.cache
 def _xid_classes() -> dict[str, str]:
-    xid = _bundle()["xid"]
+    xid = bundle()["xid"]
     return {
         "[\\p{XID_Start}_]": _char_class(xid["start"], "_"),
         "[\\p{XID_Continue}]": _char_class(xid["continue"]),
@@ -227,7 +252,7 @@ def _for_python(node: Any) -> Any:
 
 @functools.cache
 def _message_validator() -> Any:
-    schemas = {uri: _for_python(doc) for uri, doc in _bundle()["schemas"].items()}
+    schemas = {uri: _for_python(doc) for uri, doc in bundle()["schemas"].items()}
     slot = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": CATALOG_SLOT,
@@ -254,7 +279,7 @@ def _path_params(operation: permissions.Operation) -> set[str]:
 @functools.cache
 def catalog_components() -> frozenset[str]:
     """The component names Sortyard's catalog declares (its top-level oneOf)."""
-    catalog = _bundle()["schemas"][CATALOG_ID]
+    catalog = bundle()["schemas"][CATALOG_ID]
     return frozenset(b["$ref"].removeprefix("#/$defs/") for b in catalog["oneOf"])
 
 
@@ -275,7 +300,7 @@ def _outside_catalog(where: str, body: Any) -> list[str]:
 def _unique_by() -> dict[str, dict[str, str]]:
     """Per component, its list props marked ``x-sortyard-unique-by`` and the key that is
     unique within each (a rule JSON Schema cannot state; the console's validator keeps it)."""
-    defs = _bundle()["schemas"][CATALOG_ID]["$defs"]
+    defs = bundle()["schemas"][CATALOG_ID]["$defs"]
     out: dict[str, dict[str, str]] = {}
     for name in catalog_components():
         for prop, schema in defs[name].get("properties", {}).items():
@@ -361,7 +386,7 @@ def _binding_errors(i: int, binding: Any, params_of_route: set[str]) -> list[str
     if not isinstance(params, dict):
         return [*out, f"{where}/params: an object of parameter values"]
     path_params = _path_params(operation)
-    taken = path_params | set(_bundle()["query_parameters"].get(name, []))
+    taken = path_params | set(bundle()["query_parameters"].get(name, []))
     for key in sorted(set(params) - taken):
         out.append(f"{where}/params: {name} takes no parameter {key!r} (it takes {sorted(taken)})")
     for key in sorted(path_params - set(params)):

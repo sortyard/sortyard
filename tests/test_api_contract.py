@@ -23,6 +23,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard.api import permissions
+from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
@@ -316,12 +317,15 @@ BODIES: dict[str, Any] = {
         "title": "A backlog entry",
         "lane": "example",
         "blocked_by": ["item-1"],
+        "milestone": "contract-milestone",
         "spec": {
             "outcome": "the contract test writes a backlog entry",
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is listed"}],
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    # The workspace's own board: a fork of the built-in one, its spec as shipped.
+    "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
     "adoptDefinitionVersion": {
         "text": states.shipped_text().replace('limit = "10m"', 'limit = "30m"', 1),
         "project_id": "proj-a",
@@ -335,7 +339,7 @@ BODIES: dict[str, Any] = {
     "updateItemCredentialSetting": {"credential_pin": "byos/claude/team", "credential_kind": None},
     "startClaudeSignIn": {"name": "contract"},
     "submitClaudeSignIn": {"code": "good-code"},
-    "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
+    "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None, "milestone": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
     "admitBacklogEntry": {"repository": "example/app", "needs": []},
@@ -478,6 +482,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listCredentials", "viewer", 200),
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
+    ("saveView", "operator", 201),
     ("getDefaultDefinition", "viewer", 200),
     ("checkDefinition", "operator", 200),
     ("adoptDefinitionVersion", "operator", 201),
@@ -503,6 +508,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getProjectHandActions", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
+    ("listItemRequests", "viewer", 200),
     ("listItemRuns", "grooming-agent", 200),
     ("listRuns", "filer", 200),
     ("getItemFindings", "viewer", 200),
@@ -607,6 +613,26 @@ def test_list_runs_is_in_the_spec_and_the_permission_table() -> None:
     assert (routed.method, routed.path) == (method, path)
     assert routed.roles == permissions.OPERATIONS["listItemRuns"].roles
     assert set(op["x-sortyard-roles"]) == set(SPEC_OPS["listItemRuns"][2]["x-sortyard-roles"])
+
+
+def test_a_backlog_entry_milestone_is_in_the_spec() -> None:
+    """CASE 6 (sy-backlog-milestones): a backlog entry carries `milestone`, a slug or null, set
+    by createBacklogEntry and updateBacklogEntry, and listBacklog filters by it."""
+    slug = "^[a-z0-9-]{1,64}$"
+    entry = OPENAPI["components"]["schemas"]["BacklogEntry"]
+    assert "milestone" in entry["required"]
+    assert entry["properties"]["milestone"]["type"] == ["string", "null"]
+    assert entry["properties"]["milestone"]["pattern"] == slug
+    for name in ("createBacklogEntry", "updateBacklogEntry"):
+        body = SPEC_OPS[name][2]["requestBody"]["content"]["application/json"]["schema"]
+        assert body["properties"]["milestone"]["pattern"] == slug, name
+        assert body["properties"]["milestone"]["type"] == ["string", "null"], name
+    method, _, op = SPEC_OPS["listBacklog"]
+    assert method == "GET"
+    named = {p.get("name") or p["$ref"].rsplit("/", 1)[-1]: p for p in op["parameters"]}
+    assert set(named) == {"state", "milestone", "cursor", "limit"}
+    assert named["milestone"]["in"] == "query"
+    assert named["milestone"]["schema"]["pattern"] == slug
 
 
 def persisted(api: Api) -> dict[str, str]:
@@ -1066,3 +1092,14 @@ def test_lists_paginate(api: Api) -> None:
     filtered = api.ws("GET", "/tasks?project_id=proj-b", "viewer").body["items"]
     assert {t["project_id"] for t in filtered} == {"proj-b"}
     assert api.ws("GET", "/tasks?limit=0", "viewer").status == 400
+
+
+def test_list_item_requests_is_in_the_spec_and_the_permission_table() -> None:
+    """CASE 7 (sy-asks-inbox): listItemRequests reads the path requestItemChange posts to, for
+    admin, operator and viewer, in the spec and in the permission table alike."""
+    (method, path, op) = SPEC_OPS["listItemRequests"]
+    assert method == "GET" and path.endswith("/items/{item_id}/requests")
+    assert set(op["x-sortyard-roles"]) == {"admin", "operator", "viewer"}
+    table = permissions.OPERATIONS["listItemRequests"]
+    assert table.method == "GET"
+    assert set(table.roles) == {"admin", "operator", "viewer"}

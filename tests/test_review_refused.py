@@ -336,13 +336,14 @@ def test_an_old_pin_takes_a_refusal_as_a_failed_review_whatever_its_routes_and_p
 
 @requires_postgres
 def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 4 on a pin adopted with this change, with a policy rule for a refusal: the
     reviewing state declares `refused = "decision"`, so the refusal is given as `refused` and
     routed as declared, and the policy's answer is the decision's. The shipped merging state
     sends the head no review approved to a review (`unreviewed`), which approves; the merge gate
     does so before any merge stay is entered for it (sy-refusal-after-findings-waive)."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")  # the merge gate's routes (R9)
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
     assert 'refused = "decision" }' in text and 'unreviewed = "reviewing" }' in text
 

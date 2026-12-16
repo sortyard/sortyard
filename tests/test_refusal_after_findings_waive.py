@@ -21,12 +21,22 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
 from sortyard import definitions
 from sortyard.kernel import item
 from sortyard.kernel.states import shipped, shipped_text, to_record
 from sortyard.lane.github import MergeAdapter
 from tests.test_item_workflow import Fakes, first, kernel, stopped_or_merged, until
 from tests.test_lane_github import BRANCH, call, world
+
+
+@pytest.fixture(autouse=True)
+def _routed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These items start with the merge gate's routes (chart `mergeGate.routes`). Without them
+    (the default until a rollback target has the gate), tests/test_merge_gate_rollback.py."""
+    monkeypatch.setenv(item.MERGE_GATE_ENV, "true")
+
 
 H, H2 = "c" * 40, "e" * 40
 WHY = "This content was flagged for possible cybersecurity risk. Try rephrasing the request."
@@ -252,8 +262,16 @@ def test_a_held_fix_diff_review_takes_back_an_earlier_approval_of_its_head() -> 
 def test_an_old_merge_stay_naming_no_approved_head_never_merges_after_green_checks() -> None:
     """A level 9 merge stay recorded before the gate names no approved head at all (no key):
     the adapter never falls back to the stay's head, whatever the table's merging takes, and
-    a stay with no head (a dispatched outcome routed to merging with no candidate) neither."""
-    for outcomes in (["conflict", "merged", "moved", "unreviewed"], ["conflict", "merged"], None):
+    a stay with no head (a dispatched outcome routed to merging with no candidate) neither.
+    A stay of a table before level 9 (no key, no outcomes: version 8 pins never carry either)
+    merges as it was pinned to, its head once checked green (estate-gitops#464)."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        adapter = MergeAdapter(w.port, w.target_of, reviewed_of=_reviewed(pull.head))
+        reply = adapter(call("merging", head=pull.head))
+        assert reply is not None and reply["outcome"] == "merged", reply
+    for outcomes in (["conflict", "merged", "moved", "unreviewed"], ["conflict", "merged"]):
         for with_head in (True, False):
             with world() as w:
                 pull = w.open()
