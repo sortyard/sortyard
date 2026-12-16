@@ -2313,20 +2313,40 @@ GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None], ...] = (
         r"\bretr(y|ies|ied|ying)\b",
         None,
         r"\bretr(y|ies|ied|ying)|\bbackoff\b|\btenacity\b|\bfor\s+\w*(attempt|try|tries)\w*\s+in\b"
-        r"|\bwhile\b.*\b\w*(attempt|tries)\w*\b|\bmax_attempts\b|\battempts?\s*[+-]=",
+        r"|\bwhile\b.*\b\w*(attempt|tries)\w*\b|\bmax_attempts\b|\battempts?\s*[+-]="
+        # A bounded loop whose index is unused, and an error swallowed to go round again.
+        r"|\bfor\s+_+\s+in\s+range\s*\(|\bexcept\b[^:#]*:\s*continue\b",
     ),
     (
         "agent-invocation",
         r"\b(agent invocations?|second agent|invokes? the agent|agent jobs?)\b",
         None,
         r"\b(run_claude|run_codex|run_attested|estate-agent|codex\s+exec|claude\s+-p)\b"
-        r"|\.launch\(|\bcreate_namespaced_job\b|\bLauncher\(|\bsubprocess\.(run|Popen)\(",
+        r"|\.launch\(|\bcreate_namespaced_job\b|\bLauncher\("
+        # A process started only when it runs an agent's command (a plain `git` one is not).
+        r"|\bsubprocess\.\w+\(\s*\[?\s*[\"'](claude|codex|estate-agent)\b",
     ),
 )
 GROWTH_LIMIT = 8  # entries listed, each with a path and a line of what was added
 #: An added line's comment (cut off before a line is matched), by the commenting forms of the
 #: languages a diff here holds; a line that is all comment has nothing left to match.
 _COMMENT = re.compile(r"^\s*(\*|/\*).*$|(^|\s)(#|//|/\*|--(\s|$)).*$")
+
+
+#: A word that, among the few before a spec's phrase, says the spec rules the thing out
+#: ("No new tables", "does not add a retry", "without a migration"): it names it as not the item's.
+_NEGATION = re.compile(r"\b(no|not|never|nor|without|don't|doesn't|won't|isn't)\b")
+
+
+def _names(phrase: str, spec: str) -> bool:
+    """Whether the `spec` text (JSON) names `phrase` as the item's: one match not negated by a
+    word among the three before it in its clause (`_NEGATION`)."""
+    for found in re.finditer(phrase, spec):
+        clause = re.split(r'[.;:!?"]|\\n', spec[max(0, found.start() - 60) : found.start()])[-1]
+        before = re.findall(r"[\w']+", clause)[-3:]
+        if not _NEGATION.search(" ".join(before)):
+            return True
+    return False
 
 
 def scope_growth(
@@ -2343,7 +2363,7 @@ def scope_growth(
         diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
     except WorkerError:
         return []
-    kinds = [k for k in GROWTH_KINDS if not re.search(k[1], named)]
+    kinds = [k for k in GROWTH_KINDS if not _names(k[1], named)]
     found: dict[tuple[str, str], dict[str, str]] = {}
     path = ""
     for line in diff.splitlines():

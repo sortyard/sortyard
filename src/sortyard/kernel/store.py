@@ -561,7 +561,8 @@ class Items:
     def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The scope growth (sy-repeat-finding-redesign, CASE 2) the pushes of every fix round
         since the item's diff was last approved (its last move from reviewing to merging) found,
-        as their outcomes recorded it, each entry once by id: a review of a fix's diff covers
+        as their outcomes recorded it, one entry per round's entry (an id an earlier round already
+        reported gets the later round's ordinal appended): a review of a fix's diff covers
         every fix since, so it is told of all of their growth. Empty when none."""
         with self._connect() as conn:
             rows = conn.execute(
@@ -574,11 +575,20 @@ class Items:
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()
+        # A fix round's scan keys its entries by kind and path, so two rounds that each add a
+        # retry to the same file report the same id: the later round's entry keeps its own id
+        # (its round's ordinal appended), never collapsed into the earlier one's, so accepting
+        # the first is not accepting the second.
         seen: dict[str, dict[str, Any]] = {}
-        for (found,) in rows:
+        for n, (found,) in enumerate(rows, start=1):
             for e in found if isinstance(found, list) else []:
-                if isinstance(e, dict) and str(e.get("id")) not in seen:
-                    seen[str(e.get("id"))] = dict(e)
+                if not isinstance(e, dict):
+                    continue
+                key = str(e.get("id"))
+                if key in seen:
+                    key = f"{key}#round-{n}"
+                if key not in seen:
+                    seen[key] = {**e, "id": key}
         return list(seen.values())
 
     def pending_redesign(self, tenant: str, item: str) -> dict[str, Any] | None:

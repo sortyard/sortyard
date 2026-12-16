@@ -672,6 +672,117 @@ def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
     assert len(few) == GROWTH_LIMIT + 1 and few[-1]["kind"] == "unlisted", ids
 
 
+# --- scope growth reported in full (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40) --------
+
+
+@requires_postgres
+def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_holds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: two fix rounds each add a retry in a different function of the same file; the
+    review of the second fix's diff is told of both, and accepting only the first holds the
+    item for a person, the second round's retry unaccepted."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit-retry-each-round",
+            "review": "review-growth-first-only",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                assert w.path("ITEM-1")[-1] == "escalated", w.path("ITEM-1")
+                sent = {"answer": "direct", "reason": "Log no token anywhere."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+
+                def held_again() -> bool:
+                    return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
+
+                await drive(w, service, held_again, "the second held review")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "escalated" and path.count("fixing") == 2, path
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            told = reviews[-1]["scope_growth"]
+            assert len(told) == 2 and len(set(told)) == 2, told
+            assert all(i.startswith("retry:fix_write.py") for i in told), told
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+            with w.connect() as conn:
+                row = conn.execute(
+                    "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
+                    " AND from_state = 'reviewing' AND detail->'scope_growth' ? 'unaccepted'"
+                    " ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            assert row is not None
+            assert row[0]["unaccepted"] == told[1:], row
+
+    asyncio.run(scenario())
+
+
+def _growth(tmp_path: pathlib.Path, files: dict[str, str], spec: dict[str, Any]) -> list[str]:
+    """The ids `scope_growth` reports for one commit adding `files`, under `spec`."""
+    import subprocess
+
+    from sortyard.services.worker import scope_growth
+
+    def run(*args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    who = ("-c", "user.name=t", "-c", "user.email=t@t")
+    run("init", "-q")
+    run(*who, "commit", "-q", "--allow-empty", "-m", "0")
+    before = run("rev-parse", "HEAD")
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    run("add", ".")
+    run(*who, "commit", "-q", "-m", "1")
+    return [e["id"] for e in scope_growth(tmp_path, before, run("rev-parse", "HEAD"), spec)]
+
+
+def test_a_bounded_loop_that_continues_on_timeout_is_retry_growth(tmp_path: pathlib.Path) -> None:
+    """CASE 2: `for _ in range(2):` with `except TimeoutError: continue` is a retry."""
+    code = (
+        "def fetch(call):\n"
+        "    for _ in range(2):\n"
+        "        try:\n"
+        "            return call()\n"
+        "        except TimeoutError:\n"
+        "            continue\n"
+    )
+    assert _growth(tmp_path, {"a.py": code}, {"outcome": "a widget"}) == ["retry:a.py"]
+
+
+def test_a_git_subprocess_is_no_agent_invocation_but_launch_is(tmp_path: pathlib.Path) -> None:
+    """CASE 3: an added `subprocess.run(["git", "status"])` is not an agent invocation; an added
+    `.launch(` still is."""
+    files = {
+        "g.py": 'import subprocess\nsubprocess.run(["git", "status"])\n',
+        "l.py": "self.jobs.launch(call)\n",
+    }
+    ids = _growth(tmp_path, files, {"outcome": "a widget"})
+    assert ids == ["agent-invocation:l.py"], ids
+
+
+@pytest.mark.parametrize(
+    ("said", "exempt"), [("No new tables.", False), ("It adds a new table for widgets.", True)]
+)
+def test_a_spec_ruling_tables_out_does_not_exempt_a_create_table(
+    tmp_path: pathlib.Path, said: str, exempt: bool
+) -> None:
+    """CASE 4: 'No new tables' does not exempt an added CREATE TABLE; 'adds a new table' does."""
+    ids = _growth(tmp_path, {"t.sql": "CREATE TABLE w (id int);\n"}, {"outcome": said})
+    assert ("new-table:t.sql" in ids) is not exempt, ids
+
+
 # --- a recheck of a review held as unanswered-after-fix (sy-hiccups-recheck-asks-v2) ------------
 
 

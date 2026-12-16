@@ -213,6 +213,17 @@ elif action.startswith("commit-growth:"):
     git("add", str(path), str(code))
     git("commit", "-q", "-m", "add " + str(path))
     answer_the_brief()
+elif action == "commit-retry-each-round":
+    # A fix that adds a retry in a new function of the same file each round it runs
+    # (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40, CASE 1): the same kind and path
+    # every round, a different function each time; then it answers the findings.
+    code = pathlib.Path("fix_write.py")
+    had = code.read_text() if code.exists() else ""
+    n = had.count("def write_")
+    code.write_text(had + f"def write_{n}():\n    for attempt in range(3):\n        pass\n")
+    git("add", str(code))
+    git("commit", "-q", "-m", f"retry write_{n}")
+    answer_the_brief()
 elif action.startswith("stuck-until-answered:"):
     # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
     # then it commits a repair and answers the findings it was handed.
@@ -354,6 +365,21 @@ elif action in ("review-growth-accept", "review-growth-silent"):
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+elif action == "review-growth-first-only":
+    # The first review finds one ordinary thing; the review of the first fix's diff raises a
+    # security problem (held: a person directs a second fix); the review of the second fix's
+    # diff approves and accepts only the first scope growth entry its brief names.
+    handed = brief()
+    grown = handed.get("scope_growth") or []
+    if "fix-diff-review" not in handed.get("text", ""):
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+    elif len(grown) < 2:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
+    else:
+        print(json.dumps({"verdict": "approve", "checked": ["keep-me", "leak"],
+                          "evidence": ["git diff"], "scope-growth-accepted": grown[:1]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.
