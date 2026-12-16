@@ -128,7 +128,9 @@ def event_for(
         "reason": transition["reason"],
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
-        **{key: transition[key] for key in ("left_open",) if key in transition},
+        # And for a stay an owner's @ended reply ended, the reason it gave (`ended`): only
+        # when given, so the Event of every other transition is as before.
+        **{key: transition[key] for key in ("left_open", "ended") if key in transition},
         # What a review of a fix's diff recorded of the findings sent to the fix (rule
         # fix-diff-review): the places of those answered and unanswered, numbers only.
         # Only on the transition out of the review that made it (a retry of the next stay

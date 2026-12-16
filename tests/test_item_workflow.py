@@ -874,6 +874,53 @@ def test_a_terminated_job_ends_the_stay_at_once_by_the_tables_default() -> None:
     assert len(fakes.calls_for("building")) == 1
 
 
+def test_an_owners_ended_reply_keeps_its_reason_on_the_next_stay_the_event_and_the_decision() -> (
+    None
+):
+    """sy-branch-reuse-after-merge finding 3: the checking owner replies @ended itself (no
+    observer signal) with route failure and a reason. The run of the stay entered next has the
+    reason in its detail, the ledger Event of the transition carries it in its facts, and the
+    decision it leads to is asked with it, so a person sees why. A stay that ends at its limit
+    with no @ended reply records no `ended` reason."""
+    from sortyard.kernel.ledger import event_for
+
+    why = "no pull request for branch sortyard/ITEM-1"
+    ended: Reply = {"outcome": ENDED, "detail": {"route": "failure", "reason": why}}
+    withdraw = {"answer": "withdraw", "reverse": "admit it again"}
+    fakes = Fakes(script={"checking": [ended]}, decisions=[withdraw])
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    assert asyncio.run(scenario())["state"] == "withdrawn"
+    (moved,) = [e for e in fakes.events if e.get("from_state") == "checking"]
+    assert (moved["cause"], moved["state"]) == ("owner-failed", "decision")
+    assert moved["detail"]["ended"] == why  # the item_run row of the stay entered next
+    assert event_for(moved)["facts"]["ended"] == why  # the ledger Event of the transition
+    (question,) = fakes.questions
+    assert question["state"] == "checking" and question["detail"]["ended"] == why
+
+    # CASE 3: a stay that ends at its limit, no @ended reply, records no reason.
+    wait = {"answer": "wait", "reverse": "send the item another answer"}
+    fakes = Fakes(script={"merging": [SILENT] * 8}, decisions=[wait])
+
+    async def limit() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for _ in range(4):
+                await k.idle_in(identifier, "merging")
+                await k.clock.advance(timedelta(minutes=30))
+            await k.idle_in(identifier, "waiting")
+
+    asyncio.run(limit())
+    limited = [e for e in fakes.events if e.get("from_state") == "merging"]
+    assert limited and all(e["cause"] == "limit" for e in limited)
+    assert not any("ended" in e or "ended" in (e.get("detail") or {}) for e in limited)
+    assert not any("ended" in event_for(e)["facts"] for e in limited)
+    assert all("ended" not in q["detail"] for q in fakes.questions)
+
+
 def test_an_outcome_from_an_ended_job_the_state_does_not_take_ends_the_stay_as_a_failure() -> None:
     """#238 review: an outcome read from an ended Job (JOB_ENDED on its input) that the pinned
     table does not take for this state ends the stay as a failure, not at the limit; the same

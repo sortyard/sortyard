@@ -1303,6 +1303,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "action": default.action,
                 **({"ended": ended} if ended is not None else {}),
             }
+            # The reason an @ended reply gave is kept on the stay entered next (its run's
+            # detail) and so on a decision's question; a stay that ended any other way
+            # carries no `ended` of an earlier one.
+            if ended is not None:
+                detail = {**detail, "ended": ended}
+            elif "ended" in detail:
+                detail = {k: v for k, v in detail.items() if k != "ended"}
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
