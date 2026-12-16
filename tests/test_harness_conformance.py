@@ -16,6 +16,7 @@ import pytest
 
 from sortyard import harness
 from sortyard.harness import conformance
+from tests.pg import requires_postgres
 
 FAKE = pathlib.Path(__file__).parent / "fake_harness.py"
 
@@ -468,8 +469,9 @@ def test_a_relative_root_is_taken_from_the_working_directory(
 # A build's conformance run cannot make a result too large for its stats (its failure reason is
 # at most a 300-character git tail, the stats at most ~900 bytes), so the packings that drop
 # stats are driven through the worker's own entry point (`sortyard-worker push`, `main`) with
-# the agent's outcome given, and judged by the same reading of its result and log that
-# `conformance.run` does.
+# the agent's outcome given, and judged by the same reading of its result and of what it says on
+# its evidence descriptor that `conformance.run` does. The packed size is said there alone: the
+# Job's log (whose kept-log cap every attempt of a dispatch shares) never holds it.
 
 CMD = sorted(name for name in harness.STATS if name.startswith("cmd_"))
 
@@ -482,7 +484,8 @@ def _pushed(
     stats: dict[str, int],
 ) -> tuple[int, dict[str, Any], int | None]:
     """`sortyard-worker push` ending failed with `reason` and the agent's `stats`: its exit, the
-    result the lane reads from its termination message, and the packed size its log says."""
+    result the lane reads from its termination message, and the packed size it says on its
+    evidence descriptor. Its log is its message alone: no packing line in it."""
     from sortyard.services import worker
 
     brief, result = tmp_path / "brief.json", tmp_path / "result.json"
@@ -498,10 +501,19 @@ def _pushed(
         raise worker.Reported(worker.WorkerError(reason), stats, False)
 
     monkeypatch.setattr(worker, "push", push)
+    said, to = os.pipe()
+    os.set_blocking(said, False)  # what it said is there once it returns: never wait for more
+    monkeypatch.setenv(worker.EVIDENCE_FD_ENV, str(to))
     capsysbinary.readouterr()
-    code = worker.main(["push"])
+    code = worker.main(["push"])  # it closes `to` when it has said
+    with os.fdopen(said, "rb") as heard:
+        try:
+            packed_at = conformance._packed_at(heard.read())
+        except BlockingIOError:
+            packed_at = None  # it said nothing
     log = capsysbinary.readouterr().out
-    return code, conformance._result(tmp_path), conformance._packed_at(log)
+    assert log.splitlines() == [result.read_bytes()], log  # the message, and nothing after
+    return code, conformance._result(tmp_path), packed_at
 
 
 def _stats_breaches(
@@ -574,7 +586,7 @@ def test_every_packing_through_the_worker_entry_point_is_no_breach(
 
 def test_a_conformance_run_reports_the_packed_size_and_no_breach(tmp_path: pathlib.Path) -> None:
     """CASE 3 through the runner and its CLI: every stat kept, judged at the size the push
-    step's log says it packed them against."""
+    step says on its evidence descriptor it packed them against."""
     stats = {"turns": 3, **{name: harness.STAT_MAX for name in CMD}}
     code, report = cli(tmp_path, "stats", "--stats", json.dumps(stats))
     assert code == 0 and report["breaches"] == []
@@ -588,7 +600,8 @@ def test_packing_never_displaces_any_of_the_result(
     capsysbinary: pytest.CaptureFixture[bytes],
 ) -> None:
     """A result that fits its budget without the stats is the message whole when they do not
-    fit: what says the packing goes to the log, never into the result (R9)."""
+    fit: what says the packing goes to a conformance run's descriptor alone, never into the
+    result or the Job's log (R9)."""
     from sortyard.services import worker
 
     findings = [{"key": f"k{n}", "severity": "minor", "line": n} for n in range(6)]
@@ -601,6 +614,118 @@ def test_packing_never_displaces_any_of_the_result(
         capsysbinary.readouterr()
         message = json.loads(worker._fit(worker._with_stats(packed, stats)))
         assert message == result
-        # Kept for `main` to print as the step's last line, after the record (R9): none now.
+        # Kept for `main` to send to a conformance run, never printed (R9).
         assert capsysbinary.readouterr().out == b""
         assert worker._PACKED_AT[:] == [worker._size(result)]
+
+
+class _Kept:
+    """The parts of a lane worker `Launcher._whole` reads: the kept log's lines, a clock."""
+
+    def __init__(self, kept: list[tuple[str, str]]) -> None:
+        self._kept = kept
+
+    def _full_log(self, *_: Any) -> list[tuple[str, str]]:
+        return self._kept
+
+    @staticmethod
+    def _clock() -> float:
+        return 0.0
+
+
+# The line the worker printed, on this item's earlier rounds, to say the packed size in the Job's
+# log: no step prints it now.
+_OLD_PACKING_LINE = "sortyard-worker: stats packed at "
+
+
+@requires_postgres
+def test_a_two_attempt_failover_review_recovers_its_six_finding_record_whole(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9 (stats-marker-displaces-full-result-log): a review dispatch whose first Job's agent,
+    which reported stats, ends out of capacity, and whose failover Job's agent, which reported
+    stats too, answers six findings too long for the message. Both Jobs' logs are kept in the
+    dispatch's one log, under a cap with room for every line main printed through the record
+    and nothing more. No step prints what it packed the stats at (it goes to a conformance
+    run's descriptor alone), so the record survives and the kernel reads all six findings back
+    from the kept log, never result-unreadable."""
+    from datetime import UTC, datetime
+
+    import psycopg
+
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.kernel.store import LOG_TRUNCATED, JobLogs, read_log
+    from sortyard.lane.joblog import failover_names
+    from sortyard.lane.jobs import RESULT_CONTAINER, result_line
+    from sortyard.lane.worker import Launcher
+    from sortyard.services import worker as entry
+    from tests.api_harness import ITEM, WS, running_api
+    from tests.test_worker_entry import brief, push_branch
+    from tests.worker_harness import agent_command, make_remote, run_worker
+
+    six = [
+        {"key": f"six-{n}", "kind": "other", "text": f"At src/m{n}.py:{n + 1}, " + "fix. " * 120}
+        for n in range(6)
+    ]
+    said = json.dumps({"verdict": "findings", "findings": six})
+    stats = json.dumps({"turns": 12, "tool_calls": 30, "input_tokens": 9000})
+    capacity = json.dumps({"capacity": {"reset": None}})
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    first, failover = failover_names("j")[:2]
+    printed: list[tuple[str, str, str]] = []  # (Job, its container, the line)
+    messages = []
+    for job, action in (
+        (first, f"stats:{stats}|exit:75:{capacity}"),
+        (failover, f"stats:{stats}|say:{said}"),
+    ):
+        agent = agent_command(tmp_path, action, job)
+
+        def forward(step: str, line: str, job: str = job) -> None:
+            printed.append((job, step, line.rstrip("\n")))
+
+        status, text = run_worker(
+            tmp_path / job, brief(bare, "review", agent), forward=forward, stats=True
+        )
+        messages.append(result_line(text))
+    assert json.loads(messages[0])["outcome"] == "capacity", messages[0]
+    assert "stats" in json.loads(messages[0])  # its stats were packed
+    message = messages[1]
+    packed = json.loads(message)
+    assert status == 0 and packed["outcome"] == "findings", message
+    assert packed["full"]["findings"] == 6, packed
+    # Neither attempt's log says what it packed the stats at.
+    assert not [line for *_, line in printed if line.startswith(_OLD_PACKING_LINE)]
+    (record,) = [
+        n
+        for n, (job, step, line) in enumerate(printed)
+        if job == failover and step == RESULT_CONTAINER and line.startswith(entry.FULL_MARKER)
+    ]
+    # Room for every line both Jobs printed on main up to the record, the record included.
+    cap = sum(len(line.encode()) for *_, line in printed[: record + 1])
+
+    t0 = datetime(2026, 12, 16, tzinfo=UTC)
+    apis = running_api()
+    api = next(apis)
+    try:
+        conninfo = api.conninfo
+        logs = JobLogs(lambda: psycopg.connect(conninfo), cap=cap)
+        for job in (first, failover):
+            for container in ("clone", "agent", RESULT_CONTAINER):
+                lines = [(t0, line) for j, c, line in printed if (j, c) == (job, container)]
+                logs.keep(WS, ITEM, 1, job, container, None, lines, (t0, len(lines)))
+        with psycopg.connect(conninfo) as conn:
+            read = read_log(conn, WS, ITEM, 1).lines
+    finally:
+        next(apis, None)  # the API and its database torn down
+    kept = [(str(line["container"]), str(line["text"])) for line in read]
+    assert any(text.startswith(entry.FULL_MARKER) for _, text in kept), "the record was cut"
+    stay = {"tenant": WS, "item": ITEM, "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": ["findings", RESULT_UNREADABLE]}}  # fmt: skip
+    reply = {"outcome": "findings", "detail": {"findings": packed["findings"]}}
+    got = Launcher._whole(_Kept(kept), stay, failover, message, reply)  # type: ignore[arg-type]
+    assert got["outcome"] == "findings", got
+    assert [f["key"] for f in got["detail"]["findings"]] == [f"six-{n}" for n in range(6)]
+    whole = ("fix. " * 120).strip()
+    assert all(whole in f["text"] for f in got["detail"]["findings"])
+    assert kept[-1][1] == LOG_TRUNCATED  # cut at the cap, just past the record

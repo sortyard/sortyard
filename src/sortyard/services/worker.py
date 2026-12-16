@@ -127,13 +127,13 @@ agent stopped at its limit says `"timeout": true`. `agent` reads the file once t
 what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
 alone, and seals them with the exit status and the answer; `push` puts them on the result as
 `stats`, a failed result's too, when they fit its budget. The size it packed them against (the
-result's bytes before them) goes to the Job's log (`PACKED_MARKER`), never into the result, whose
-budget it would take from, and as the step's last line, after its whole result and its message,
-so the kept log's cap drops the marker before any of the record (R9): `_fit` may shorten the
-result afterwards, so a judge of the packing (sortyard.harness.conformance) reads that size
-rather than rebuilding it. Nothing else of the file is kept. The brief's `trace` (the item's
-trace id and this Job's span id) is printed by `clone` as the Job's first log line and given
-to the agent as `TRACEPARENT`.
+result's bytes before them) is said only to a conformance run, on its evidence descriptor
+(`PACKED_KEY`): never into the result, whose budget it would take from, and never to the Job's
+log, whose kept-log cap is shared by every attempt of the dispatch and is the room a review's
+whole record needs (R9). `_fit` may shorten the result afterwards, so a judge of the packing
+(sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing else of the
+file is kept. The brief's `trace` (the item's trace id and this Job's span id) is printed by
+`clone` as the Job's first log line and given to the agent as `TRACEPARENT`.
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -222,12 +222,13 @@ TERMINATION_LOG = "/dev/termination-log"
 # does not parse. The budget is under the smallest share a Job has had, so every result parses.
 TERMINATION_TOTAL, TERMINATION_MOST = 12288, 4096
 TEXT_LIMIT, RESULT_BUDGET = 600, 2900
-#: The Job log line's prefix that says the size, in bytes, `_with_stats` packed the agent's stats
+#: The evidence field that says the size, in bytes, `_with_stats` packed the agent's stats
 #: against (the result without them): `_fit` may shorten the result after, so the final message
-#: does not say what the packing saw (sortyard.harness.conformance). It is a log line, outside
-#: the result's budget, so saying it never displaces any of the result.
-PACKED_MARKER = "sortyard-worker: stats packed at "
-# The size `_with_stats` last packed stats against, for `main` to print as the step's last line.
+#: does not say what the packing saw (sortyard.harness.conformance). The `push` step sends it on
+#: a conformance run's evidence descriptor alone: outside the result's budget and outside the
+#: Job's log, so saying it never displaces any of the result or of the kept log (R9).
+PACKED_KEY = "packed_at"
+# The size `_with_stats` last packed stats against, for `main` to send to a conformance run.
 _PACKED_AT: list[int] = []
 # The work this worker does, by the brief's mode: the spec stage's (SY-DEC-045) and the design
 # workflow's two (SY-DEC-046) read and answer, like a review.
@@ -470,8 +471,8 @@ def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict
     """`result` with the agent's `stats`, when there are some and they fit its budget. When
     they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
     before they were added; when that does not fit either, no stats. When there are stats, the
-    size they were packed against is kept for `main` to print to the Job's log (`PACKED_MARKER`)
-    after everything else the step prints, never added to the result."""
+    size they were packed against is kept for `main` to send to a conformance run (`PACKED_KEY`),
+    never added to the result or printed to the Job's log."""
     if stats:
         _PACKED_AT[:] = [_size(result)]
     if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
@@ -2639,6 +2640,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return claude_signin.main(args[1:])
     step = args[:1]
     _PACKED_AT.clear()  # this step's packing alone is said
+    # A conformance run's descriptor for `push` (none in a Job): taken first, so nothing the
+    # step starts inherits it.
+    packing_fd = _evidence_fd() if step == ["push"] else None
     result: dict[str, Any]
     to: object = None  # the brief's branch: a result naming a pushed head names it too
     try:
@@ -2696,8 +2700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(FULL_MARKER + full_line(result.whole), flush=True)
     text = _fit(result)
     print(text, flush=True)
-    if _PACKED_AT:  # last of all: past the kept log's cap it is the marker that is dropped
-        print(f"{PACKED_MARKER}{_PACKED_AT[-1]}", flush=True)
+    _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})
     if step == ["witness"]:
         return 0  # the witness's message is its record or none: never a report
     _termination().write_text(text)

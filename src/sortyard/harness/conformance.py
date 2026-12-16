@@ -125,31 +125,29 @@ def _envs(root: pathlib.Path, brief: Mapping[str, Any]) -> tuple[dict[str, str],
 
 
 def _step(step: str, env: Mapping[str, str]) -> subprocess.CompletedProcess[bytes]:
-    """Run a worker step; its output (the harness's raw bytes among it) is never decoded. Its
-    standard output is kept for `_packed_at` alone."""
+    """Run a worker step; its output (the harness's raw bytes among it) is never decoded."""
     return subprocess.run(
         [sys.executable, "-m", "sortyard.services.worker", step],
         env=dict(env),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=STEP_SECONDS,
         check=False,
     )
 
 
-def _packed_at(output: bytes | None) -> int | None:
-    """The size the push step says it packed the stats against: its last log line that starts
-    with the worker's `PACKED_MARKER` and holds a whole number after it, else None."""
-    from sortyard.services.worker import PACKED_MARKER
+def _packed_at(heard: bytes | None) -> int | None:
+    """The size the push step says, on its evidence descriptor (never in its log or result), it
+    packed the stats against: the worker's `PACKED_KEY`, a whole number, else None."""
+    from sortyard.services.worker import PACKED_KEY
 
-    marker = PACKED_MARKER.encode()
-    said = None
-    for line in (output or b"").splitlines():
-        rest = line[len(marker) :].strip() if line.startswith(marker) else b""
-        if rest.isdigit() and rest.isascii():
-            said = int(rest)
-    return said
+    try:
+        said = json.loads(heard.decode()) if heard else None
+    except ValueError:
+        return None
+    at = said.get(PACKED_KEY) if isinstance(said, Mapping) else None
+    return at if isinstance(at, int) and not isinstance(at, bool) and at >= 0 else None
 
 
 def _drain(judge: socket.socket, heard: bytearray) -> None:
@@ -283,13 +281,20 @@ def run(
         evidence = None
     harness_head = _git("rev-parse", "HEAD", cwd=clone)
 
-    pushed = _step("push", trusted)
+    judge, worker = socket.socketpair()
+    try:  # push says on its own descriptor the size it packed the stats against
+        env = {**trusted, "SORTYARD_CONFORMANCE_FD": str(worker.fileno())}
+        push = [sys.executable, "-m", "sortyard.services.worker", "push"]
+        push_exit, said = _heard_while(push, env, judge, worker)
+    finally:
+        worker.close()
+        judge.close()
     result = _result(root)
     remote_after = remote_ref(bare)
     report.update(
         result=result,
-        push_exit=pushed.returncode,
-        packed_at=_packed_at(pushed.stdout),
+        push_exit=push_exit,
+        packed_at=_packed_at(said),
         start=start,
         harness_head=harness_head,
         remote_before=remote_before,
@@ -317,9 +322,9 @@ def _packed(
 ) -> dict[str, int] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    none. Measured at `at`, the size the worker's log says it packed them against
-    (`PACKED_MARKER`), since `_fit` may have shortened the result after; without it, on the
-    result without its stats and the branch the worker adds after."""
+    none. Measured at `at`, the size the push step says it packed them against (`PACKED_KEY`,
+    on its evidence descriptor), since `_fit` may have shortened the result after; without it,
+    on the result without its stats and the branch the worker adds after."""
     from sortyard.services.worker import RESULT_BUDGET
 
     base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
