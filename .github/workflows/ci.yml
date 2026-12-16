@@ -34,8 +34,9 @@ jobs:
     services:
       postgres:
         # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
-        # official image comes from Google's Docker Hub mirror without that limit.
-        image: mirror.gcr.io/library/postgres:16-alpine
+        # official image comes from Google's Docker Hub mirror without that limit, pinned to
+        # the digest Docker Hub serves for 16-alpine (checked 2026-12-16) so the mirror cannot differ.
+        image: mirror.gcr.io/library/postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
         env:
           POSTGRES_PASSWORD: postgres
         ports:
