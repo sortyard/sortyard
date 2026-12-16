@@ -3,7 +3,7 @@ import { Badge } from "../components/ui/badge";
 import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
+import { consoleSegments, isBindLink, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -33,11 +33,16 @@ interface Route {
   screen?: string;
   /** The id in `items/<id>` (one encoded segment), else undefined. */
   item?: string;
+  /** The bind-link page (isBindLink): reserved, never a view, an item or a no-view path. */
+  bindLink?: true;
 }
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
 export function routeFromHash(): Route {
+  // A bind link is reserved before any other routing: its fragment (the secret notification id)
+  // is never read, so it reaches no view parameter, no item, no shown path and no API request.
+  if (isBindLink()) return { segments: [""], path: "", bad: false, bindLink: true };
   const segments = consoleSegments();
   if (segments === null) {
     const raw = window.location.hash.replace(/^#\/*/, "") || window.location.pathname.replace(/^\/console\/?/, "");
@@ -165,10 +170,11 @@ export function Shell({
   const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
   // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
   const canonical = route.segments[0] === "v" && route.segments.length >= 2 && route.segments[1] !== "";
-  const pending = !chosen && !route.bad && !viewsSettled && !canonical;
-  const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
-  const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
-  const noView = !pending && route.path !== "" && !fixed && !target;
+  const bindLink = route.bindLink === true;
+  const pending = !chosen && !route.bad && !bindLink && !viewsSettled && !canonical;
+  const target = route.bad || bindLink || chosen || pending ? null : viewTarget(route.segments, views);
+  const fixed = chosen ?? (target || pending || bindLink ? undefined : viewOf(route));
+  const noView = !pending && !bindLink && route.path !== "" && !fixed && !target;
   // A view's navigation entry carries the route parameters the shell knows (project_id: the
   // project picked above); one whose route needs a parameter the shell lacks cannot be opened here.
   const navPath = (v: ConsoleView): string | null => {
@@ -178,7 +184,7 @@ export function Shell({
     return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
   };
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
-  const itemId = noView || target || chosen ? undefined : route.item;
+  const itemId = noView || target || chosen || bindLink ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -282,6 +288,8 @@ export function Shell({
           >
             {pending ? (
               <p role="status">Loading…</p>
+            ) : bindLink ? (
+              <p role="status">This link confirms a notification address. It is not opened from this console yet.</p>
             ) : noView ? null : target ? (
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
