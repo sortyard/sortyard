@@ -944,12 +944,17 @@ def test_an_item_on_a_table_with_no_decision_state_runs_to_merged() -> None:
 
 
 def test_recheck_is_offered_only_when_the_decision_a_request_is_put_to_routes_it() -> None:
-    """A request is put to the table's first decision state: recheck is offered for
-    unanswered-after-fix only when that decision routes it, whatever a later one routes."""
+    """A request is put to the decision state whose name sorts first (`request_decision`), in
+    whatever order the table has its states: recheck is offered for unanswered-after-fix only
+    when that decision routes it, whatever another one routes."""
     table = shipped()
     decision = table.states["decision"]
-    no_route = replace(decision, next={k: v for k, v in decision.next.items() if k != "recheck"})
-    later = replace(decision, name="decision-late")
+    no_route = replace(
+        decision,
+        name="a-decision",
+        next={k: v for k, v in decision.next.items() if k != "recheck"},
+    )
+    later = replace(decision, name="z-decision")
 
     def with_states(*first: State) -> StateTable:
         rest = {n: s for n, s in table.states.items() if n != "decision"}
@@ -958,7 +963,10 @@ def test_recheck_is_offered_only_when_the_decision_a_request_is_put_to_routes_it
     cause = policies.UNANSWERED_AFTER_FIX
     answers = {cause: ["withdraw"]}
     assert "recheck" not in policies.offered(answers, cause, with_states(no_route, later))
-    assert "recheck" in policies.offered(answers, cause, with_states(later, no_route))
+    assert "recheck" not in policies.offered(answers, cause, with_states(later, no_route))
+    routes, blocked = replace(decision, name="a-decision"), replace(no_route, name="z-decision")
+    assert "recheck" in policies.offered(answers, cause, with_states(routes, blocked))
+    assert "recheck" in policies.offered(answers, cause, with_states(blocked, routes))
     assert "recheck" in policies.offered(answers, cause, table)
 
 
@@ -1188,14 +1196,21 @@ def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_wit
 # puts a request to the first decision by)
 
 REQUEST_DECISION = "a-request-decision"
+#: How the request decision's question lists its answers in a test table: as shipped (recheck not
+#: listed for unanswered-after-fix), with recheck listed for it, or with no answers maps at all.
+ANSWERS = ("shipped", "listed", "none")
+#: How the item's pin names the request decision: named (`to_record` now), or not at all (a pin
+#: made before the name was kept, read back from jsonb in its key order).
+PINS = ("named", "before")
 
 
-def _two_decisions(*, request_rechecks: bool) -> str:
+def _two_decisions(*, request_rechecks: bool, answers: str = "shipped") -> str:
     """The shipped table with a second decision state, `a-request-decision`, before `decision`
     in TOML order: requests are put to it. Exactly one of the two routes recheck to the checks:
     the request decision when `request_rechecks`, else `decision`; the other sends it to a wait
     (no checks, no review after them). A wait's limit leads to the request decision, so it is
-    reached. jsonb orders keys shorter first: `decision` comes back first."""
+    reached. jsonb orders keys shorter first: `decision` comes back first. `answers`: see
+    ANSWERS."""
     text = shipped_text()
     at = text.index("[states.decision]\n")
     end = text.index("\n[states.decision.answers]")
@@ -1209,6 +1224,15 @@ def _two_decisions(*, request_rechecks: bool) -> str:
         block = block.replace(route, elsewhere, 1)
     assert elsewhere in (decision if request_rechecks else block)
     text = text[:at] + block + "\n" + decision + text[end:]
+    if answers == "listed":
+        listed = 'unanswered-after-fix = ["direct", '
+        assert text.count(listed) == 1
+        text = text.replace(listed, 'unanswered-after-fix = ["recheck", "direct", ')
+    elif answers == "none":
+        at = text.index("\n[states.decision.answers]\n")
+        end = text.index("\n[states.escalated]", at)
+        text = text[:at] + text[end:]
+        assert ".answers]" not in text
     waits = 'default = { to = "decision" }\nreason = "waiting-on-need"'
     assert waits in text
     return text.replace(waits, waits.replace('"decision"', f'"{REQUEST_DECISION}"'), 1)
@@ -1224,16 +1248,37 @@ def _as_jsonb(value: Any) -> Any:
     return value
 
 
+def _pin_made_before(w: World, pin: str) -> None:
+    """With `pin` "before", the item's pin as one made before the request decision was named:
+    its jsonb table_record without the name (the running workflow keeps its own input)."""
+    if pin == "before":
+        with w.connect() as conn:  # a pin is written once: its guard is set aside to age it
+            conn.execute("SET LOCAL session_replication_role = replica")
+            conn.execute(
+                "UPDATE sortyard.item_pin SET table_record = table_record - 'request_decision'"
+                " WHERE item_id = 'ITEM-1'"
+            )
+
+
+def _asked(w: World) -> dict[str, Any]:
+    item: dict[str, Any] = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+    assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+    return item
+
+
 @requires_postgres
+@pytest.mark.parametrize("pin", PINS)
+@pytest.mark.parametrize("answers", ANSWERS)
 def test_recheck_is_not_offered_when_the_request_decision_does_not_route_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, answers: str, pin: str
 ) -> None:
     """CASE 1: `decision` routes recheck and `a-request-decision` (first in TOML order, the one
     a request is put to) does not: getItem does not offer recheck and requestItemChange with
-    recheck is refused."""
+    recheck is refused. So too when the table lists recheck for the question, when it lists no
+    answers at all, and when the item's pin was made before the request decision was named."""
 
     async def scenario() -> None:
-        table = _two_decisions(request_rechecks=False)
+        table = _two_decisions(request_rechecks=False, answers=answers)
         async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
             service = Service(w)
             try:
@@ -1242,9 +1287,9 @@ def test_recheck_is_not_offered_when_the_request_decision_does_not_route_it(
                 await drive(w, service, lambda: _state(w) in ENDED, "the held review")
             finally:
                 await service.kill()
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-            assert "recheck" not in item["question"]["answers"], item["question"]
+            _pin_made_before(w, pin)
+            question = _asked(w)["question"]
+            assert question is None or "recheck" not in question["answers"], question
             sent = {"answer": "recheck", "reason": "the lead pushed a fix for the held finding"}
             reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
             assert reply.status == 422, reply.body
@@ -1253,18 +1298,26 @@ def test_recheck_is_not_offered_when_the_request_decision_does_not_route_it(
 
 
 @requires_postgres
+@pytest.mark.parametrize("pin", PINS)
+@pytest.mark.parametrize("answers", ANSWERS)
 def test_recheck_is_offered_and_run_when_the_request_decision_routes_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, answers: str, pin: str
 ) -> None:
     """CASE 2: the same table with the routes swapped: recheck is offered, accepted, and the
-    workflow runs the checks on the lead's new head."""
+    workflow runs the checks on the lead's new head; whatever the table lists for the question,
+    and whether or not the item's pin names the request decision."""
 
     async def scenario() -> None:
-        table = _two_decisions(request_rechecks=True)
+        table = _two_decisions(request_rechecks=True, answers=answers)
         async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
             service = Service(w)
             try:
-                await _held_after_fix(w, service)  # recheck is offered
+                admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+                assert admitted.status == 201, admitted.body
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                _pin_made_before(w, pin)
+                question = _asked(w)["question"]
+                assert question is not None and "recheck" in question["answers"], question
                 held = len(w.path("ITEM-1"))
                 branch = [b for b in w.ran if b["mode"] == "review"][-1]["branch"]
                 _lead_pushes(w, branch)
@@ -1283,20 +1336,35 @@ def test_recheck_is_offered_and_run_when_the_request_decision_routes_it(
 def test_a_table_restored_from_its_record_puts_requests_to_the_same_decision() -> None:
     """CASE 3: a table restored through states.from_record, from its record as jsonb orders it,
     picks the same request decision as the table it was made from, so the API offers recheck
-    exactly when the workflow's request decision routes it."""
-    from sortyard.kernel.states import from_record, to_record
+    exactly when the workflow's request decision routes it: also from a record made before the
+    name was kept, read in TOML order (a workflow's input) or jsonb order (a pin, a definition),
+    and the record made again from such a table names the same one."""
+    from sortyard.kernel.states import decision_answers, from_record, request_decision, to_record
 
     cause = policies.UNANSWERED_AFTER_FIX
-    for text, offered in (
-        (shipped_text(), True),
-        (_two_decisions(request_rechecks=False), False),
-        (_two_decisions(request_rechecks=True), True),
-    ):
-        table = load(text)
-        restored = from_record(_as_jsonb(json.loads(json.dumps(to_record(table)))))
-        assert policies.rechecks(table) is offered
-        assert policies.rechecks(restored) is offered
-        assert ("recheck" in policies.offered({}, cause, restored)) is offered
-    # The jsonb order does put `decision` first: the record, not the order, says which.
-    restored = from_record(_as_jsonb(to_record(load(_two_decisions(request_rechecks=False)))))
+    for answers in ANSWERS:
+        for text, offered in (
+            (shipped_text(), True),
+            (_two_decisions(request_rechecks=False, answers=answers), False),
+            (_two_decisions(request_rechecks=True, answers=answers), True),
+        ):
+            table = load(text)
+            record = json.loads(json.dumps(to_record(table)))
+            before = {k: v for k, v in record.items() if k != "request_decision"}
+            picked = request_decision(table)
+            assert picked is not None
+            for kept in (record, _as_jsonb(record), before, _as_jsonb(before)):
+                restored = from_record(kept)
+                assert request_decision(restored) is not None
+                assert request_decision(restored).name == picked.name, kept.keys()  # type: ignore[union-attr]
+                assert to_record(restored).get("request_decision") == picked.name
+                assert policies.rechecks(restored) is offered
+                listed = decision_answers(restored)
+                assert ("recheck" in policies.offered(listed, cause, restored)) is offered
+            assert policies.rechecks(table) is offered
+    # The case table's request decision is the one first in TOML order, and jsonb puts the other
+    # first: the rule, not the order, says which.
+    table = load(_two_decisions(request_rechecks=False))
+    assert request_decision(table).name == REQUEST_DECISION  # type: ignore[union-attr]
+    restored = from_record(_as_jsonb(to_record(table)))
     assert next(n for n, s in restored.states.items() if s.decision) == "decision"

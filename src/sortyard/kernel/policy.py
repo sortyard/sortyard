@@ -132,11 +132,15 @@ def cause_of(question: Mapping[str, Any] | None) -> str:
 def offered(answers: Mapping[str, Any], cause: str, table: Any = None) -> tuple[str, ...]:
     """The answers a table's decision state lists for `cause`; a cause it does not name (an
     outcome such as unrunnable) is a limit's. With the item's pinned `table`, an
-    unanswered-after-fix question takes recheck too when that table sends a recheck to the
-    checks and their green to a review (`rechecks`): a new head is then reviewed whole."""
+    unanswered-after-fix question takes recheck exactly when that table sends a recheck to the
+    checks and their green to a review (`rechecks`): a new head is then reviewed whole. Listed
+    or not, it is never offered there when the decision a request is put to sends it elsewhere
+    (a wait, say), nor without a pinned table to say where it goes."""
     found = tuple(answers.get(cause, answers.get("limit", ())))
-    if cause == UNANSWERED_AFTER_FIX and RECHECK not in found and rechecks(table):
-        found += (RECHECK,)
+    if cause == UNANSWERED_AFTER_FIX:
+        found = tuple(answer for answer in found if answer != RECHECK)
+        if rechecks(table):
+            found += (RECHECK,)
     return found
 
 
