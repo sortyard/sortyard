@@ -1959,3 +1959,83 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
 
         replies.append({"outcome": "stuck", "detail": {}})  # nothing pushed: nothing opened
         assert look(building)["outcome"] == "stuck"
+
+
+def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pull_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-branch-reuse-after-merge, finding 2 (run 10): at a checking stay's limit with the CI
+    provider's status page unread, a pushed branch with no pull request is still found. CASE 1:
+    GitHub refuses to open one (403): the stay ends by its failure route naming the missing pull
+    request. CASE 2: GitHub opens it: the stay waits. CASE 3: with the pull request there, the
+    look waits as before ('the CI provider's status was not read'), though the head's required
+    check passed: read, the same look answers green."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.capabilities import Repository
+    from sortyard.kernel.item import ENDED, LIMIT_STATUS
+    from sortyard.lane.runtime import build
+    from tests.test_lane_github import REPO as REPOSITORY
+    from tests.test_lane_github import call
+    from tests.test_lane_github import world as github_world
+
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: Repository(REPOSITORY)})
+    spec = SimpleNamespace(
+        lane="l",
+        repository=REPOSITORY,
+        base="main",
+        needs=(),
+        spec={},
+        item="ITEM-1",
+        title="t",
+        admission=7,
+        pushed=None,
+    )
+    items = MagicMock()
+    items.spec = lambda t, i: spec
+    monkeypatch.setattr(runtime, "Items", lambda connect: items)
+    status: dict[str, bool | None] = {"read": None}  # None: the status page cannot be read
+    with github_world() as w:
+        built = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
+            ci_outage=lambda: status["read"],
+        )
+        limit = {**call("checking"), "cause": LIMIT_STATUS}
+        look = built.looks[limit["owner"]]
+        branch = "sy/ITEM-1@a7"
+        head = w.fake.push(w.repo, branch)
+        # The head's required check passed: only the unread status keeps the look from green.
+        w.fake.protect(w.repo, "main", ["test"])
+        w.fake.check(w.repo, head, "test")
+
+        # CASE 1: no pull request, and GitHub refuses to open one.
+        w.fake.refuse_once("pulls/create", 403)
+        ended = look(limit)
+        assert ended is not None and ended["outcome"] == ENDED
+        assert ended["detail"]["route"] == "failure"
+        assert f"no pull request for branch {branch}" in ended["detail"]["reason"]
+        assert not [p for p in w.repo.pulls if p.branch == branch]
+
+        # CASE 2: GitHub opens it; the stay waits for the next look.
+        assert look(limit) is None
+        pull = w.repo.pull_of(branch)
+        assert pull is not None and pull.open and pull.head == head
+
+        # CASE 3: the pull request is there: waiting on the unread status, as before.
+        creates = w.calls("pulls/create")
+        assert look(limit) is None
+        assert w.calls("pulls/create") == creates
+        assert [p.number for p in w.repo.pulls if p.branch == branch] == [pull.number]
+
+        # The same look with the status page read operational: the passing check is green.
+        status["read"] = False
+        green = look(limit)
+        assert green is not None and green["outcome"] == "green"
+        assert green["detail"]["head"] == head and green["detail"]["checks"] == ["test"]
