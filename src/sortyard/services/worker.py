@@ -166,6 +166,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sortyard import layers, telemetry
+from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
 from sortyard.redaction import masked
 
@@ -203,6 +204,8 @@ DEADLINE_ENV = "SORTYARD_DEADLINE"
 # Where the agent command may write its stats (in the workspace, never the clone), and the most
 # of it that is read.
 STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
+# Opt-in, a conformance run only: the descriptor `agent` reports what it observed on.
+EVIDENCE_FD_ENV = "SORTYARD_CONFORMANCE_FD"
 _TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
 # The seal of the stored credential's write the launcher chose, and the one its Secret held when
 # this pod started (sortyard.lane.worker.manifest): the agent runs only on the write chosen.
@@ -261,7 +264,7 @@ FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
 BLOCKING = ("security", "data-loss")
 FAILED = "failed"
 # The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
-CAPACITY_STATUS = "75"
+CAPACITY_STATUS = CAPACITY  # the agent command contract (sortyard.harness)
 # The exit status of a review agent command Codex refused, and the most of its reason kept.
 REFUSED_STATUS, REFUSED_REASON = "76", 300
 # What an approve verdict must carry to be an approval: the findings the reviewer checked and
@@ -289,7 +292,7 @@ ANSWER_LIMIT, SENTINEL_LIMIT, REAP_SECONDS, POLL_SECONDS = 1 << 20, 8 << 20, 20.
 # The exit status of an agent command stopped at its limit (by itself or by the entry point, as
 # timeout(1) gives it), and the seconds a command told to stop (SIGTERM) has to commit what it
 # has and exit before it is killed (SY-DEC-037).
-LIMIT_STATUS, STOP_GRACE = "124", 60.0
+LIMIT_STATUS, STOP_GRACE = LIMIT, 60.0  # LIMIT: the agent command contract
 FORCED = " (stopped at its limit)"  # the status of a command killed at its limit, after its code
 # In the workspace: when `clone` began (seconds since the epoch), until `agent` takes it.
 CLOCK = "agent-clock"
@@ -387,17 +390,58 @@ def _agent_env(
 
 def _stats(work: pathlib.Path) -> dict[str, int]:
     """The numbers the agent command reported in its stats file, if any; the file is removed."""
+    return _stats_read(work)[1]
+
+
+def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
+    """One read of the stats file, which is then removed: how it went (`absent` when there is
+    no file, `read`, or `unreadable`: any other failure to open or read it as one JSON object),
+    the numbers kept (`clean_stats`), and the name of every field it dropped (never their
+    values; all of them, bounded by the read's `STATS_LIMIT`), for a conformance run's
+    evidence."""
     path = work / STATS_FILE
     found: dict[str, int] = {}
+    rejected: list[str] = []
+    disposition = "absent"
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            disposition = "unreadable"
             if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                found = telemetry.clean_stats(json.loads(file.read(STATS_LIMIT)))
-    except (OSError, ValueError, RecursionError):
+                raw = json.loads(file.read(STATS_LIMIT))
+                found = telemetry.clean_stats(raw)
+                if isinstance(raw, Mapping):
+                    disposition = "read"
+                    rejected = [str(name) for name in raw if name not in found]
+    except FileNotFoundError:
         found = {}
+    except (OSError, ValueError, RecursionError):
+        found, rejected, disposition = {}, [], "unreadable"
     with contextlib.suppress(OSError):
         path.unlink()
-    return found
+    return disposition, found, rejected
+
+
+def _evidence_fd() -> int | None:
+    """The descriptor a conformance run (sortyard.harness.conformance) handed this step alone
+    to hear what it observed, taken out of the environment so the command never names it; it
+    is not inheritable, and the command is started with every other descriptor closed. None
+    outside a conformance run: nothing changes there."""
+    said = os.environ.pop(EVIDENCE_FD_ENV, None)
+    try:
+        fd = int(said) if said is not None else None
+        if fd is not None:
+            os.set_inheritable(fd, False)
+    except (ValueError, OSError):
+        return None
+    return fd
+
+
+def _send_evidence(fd: int | None, evidence: Mapping[str, Any]) -> None:
+    """Write `evidence` as one JSON line to the conformance run's descriptor, then close it."""
+    if fd is None:
+        return
+    with contextlib.suppress(OSError), os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(json.dumps(evidence) + "\n")
 
 
 def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dict[str, int]:
@@ -1684,6 +1728,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
+    evidence_fd = _evidence_fd()
     _check_seal()
     key = _key_path(work).read_text()
     _key_path(work).unlink()
@@ -1757,7 +1802,21 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             status = "with processes that could not be killed"
         if ran:
             # Read once the command and all it left are gone; with what the worker knows.
-            stats = {**_stats(work), **_own_stats(brief, limit, time.monotonic() - began)}
+            disposition, accepted, rejected = _stats_read(work)
+            own = _own_stats(brief, limit, time.monotonic() - began)
+            stats = {**accepted, **own}
+            lines = [line for line in answer.splitlines() if line.strip()]
+            _send_evidence(  # the whole last line: the answer is bounded (ANSWER_LIMIT)
+                evidence_fd,
+                {
+                    "status": status,
+                    "last_line": lines[-1] if lines else "",
+                    "stats": disposition,
+                    "accepted": accepted,
+                    "own": own,
+                    "rejected": rejected,
+                },
+            )
             sealed = {
                 "status": status,
                 "answer": answer,
