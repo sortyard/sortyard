@@ -499,10 +499,10 @@ def build(
     def _green_or(stay: Payload, reply: Payload) -> Payload:
         """A fix's no-change on a head whose required checks have all passed since the fix was
         sent (sy-no-change-green-to-review): the stay ends checks-green, and the table takes the
-        item on to its review with that head, no decision. Only a stay whose table takes the
-        outcome is answered so, and only a fix of a red check (no review findings handed to
-        it); a head still red, pending or moved, or checks that cannot be read, keep the
-        no-change, which goes to the decision as before."""
+        item on with that head (before its review, to the review), no decision. Only a stay
+        whose table takes the outcome is answered so, and only a fix of a red check (no review
+        findings handed to it); a head still red, pending or moved, or checks that cannot be
+        read, keep the no-change, which goes to the decision as before."""
         detail = stay.get("detail")
         offered = detail.get("outcomes") if isinstance(detail, Mapping) else None
         handed = detail.get("findings") if isinstance(detail, Mapping) else None

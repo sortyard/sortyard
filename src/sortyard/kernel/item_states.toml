@@ -55,8 +55,10 @@
 #   fixing, fixing-checks
 #                       a fix of a red check (no review findings handed to it) that answers
 #                       no-change on a head whose required checks have all passed since it was
-#                       sent (a re-run went green, say) is checks-green: the item goes on to
-#                       reviewing with that head, no decision (sy-no-change-green-to-review).
+#                       sent (a re-run went green, say) is checks-green: no decision
+#                       (sy-no-change-green-to-review). Before the review (fixing-checks) the
+#                       item goes on to reviewing with that head; after it (fixing) to its
+#                       checks after the fix, so the item keeps its one full review.
 #                       The executor's look reads the head's checks through the CI adapter,
 #                       read only. A head still red, pending or moved keeps the no-change, which
 #                       goes to the decision as before; that decision offers recheck too, which
@@ -373,7 +375,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", checks-green = "reviewing", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", checks-green = "checking-after-fix", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
