@@ -41,6 +41,33 @@ DENIED: dict[str, tuple[tuple[str, ...], str]] = {
     "sendgrid": (("sendgrid",), "e-mail delivery is one notification channel"),
 }
 
+# A namespace SDK's versioned submodule (`pubsub_v1`, `bigquery_storage_v1beta2`,
+# `bigquery_storage_v1alpha`, `firestore_v1p1beta1`) is published by the distribution of the
+# unversioned name: the version suffix is never part of a distribution name. It is stripped by
+# this one rule, so no version a namespace may add is left to a guessed `...-v1alpha`.
+_VERSION_SUFFIX = re.compile(r"_v\d+(?:p\d+)?(?:(?:alpha|beta)\d*)?$")
+
+# A namespace SDK's submodule (version suffix stripped) -> the distribution that publishes it,
+# where that is not the guess (the namespace's `*` pattern with the submodule's name, compared
+# as packaging normalizes it, so `bigquery_storage` is already `google-cloud-bigquery-storage`):
+# names the distribution spells differently (`secretmanager` in `google-cloud-secret-manager`)
+# and admin or helper modules shipped inside another distribution (`spanner_admin_database`).
+# A submodule missing here falls back to the guess (`storage` -> `google-cloud-storage`).
+NAMESPACE_DISTRIBUTIONS: dict[str, dict[str, str]] = {
+    "google.cloud": {
+        "firestore_admin": "google-cloud-firestore",
+        "firestore_bundle": "google-cloud-firestore",
+        "spanner_admin_database": "google-cloud-spanner",
+        "spanner_admin_instance": "google-cloud-spanner",
+        "bigtable_admin": "google-cloud-bigtable",
+        "secretmanager": "google-cloud-secret-manager",
+        "resourcemanager": "google-cloud-resource-manager",
+        "artifactregistry": "google-cloud-artifact-registry",
+        "iam_credentials": "google-cloud-iam",
+        "iam_admin": "google-cloud-iam",
+    },
+}
+
 
 def _normalized(distribution: str) -> str:
     """A distribution name as Python packaging compares it (PEP 503): runs of `-`, `_` and
@@ -66,10 +93,16 @@ def _needs(sdk: str, name: str) -> tuple[str, ...]:
     """The distributions an import of `name` (the SDK `sdk` or a submodule) needs declared.
     A namespace SDK (a pattern ending in `*`, such as `google.cloud`) is split across
     distributions: its submodule `google.cloud.storage` needs `google-cloud-storage` itself,
-    not any `google-cloud-*`."""
+    not any `google-cloud-*`. The submodule's version suffix is dropped first
+    (`google.cloud.bigquery_storage_v1alpha` is `bigquery_storage`); the distribution is then
+    the one `NAMESPACE_DISTRIBUTIONS` names for it, and otherwise the guess from its name
+    (`google-cloud-bigquery-storage`)."""
     dists, _ = DENIED[sdk]
     if name != sdk and any(d.endswith("*") for d in dists):
-        part = name[len(sdk) + 1 :].split(".")[0]
+        part = _VERSION_SUFFIX.sub("", name[len(sdk) + 1 :].split(".")[0])
+        known = NAMESPACE_DISTRIBUTIONS.get(sdk, {}).get(part)
+        if known is not None:
+            return (known,)
         return tuple(d[:-1] + part for d in dists if d.endswith("*"))
     return dists
 
@@ -203,6 +236,65 @@ def test_a_namespace_sdk_needs_the_extra_of_the_part_it_imports() -> None:
     assert violations({"store/adapters/bq.py": "from google.cloud import bigquery"}, bigquery) == {}
     runtime = {"dependencies": ["google_cloud.bigquery"], "optional-dependencies": {}}
     assert violations({}, runtime) == {"pyproject.toml": {"google.cloud"}}
+
+
+def test_a_namespace_submodule_needs_the_distribution_that_publishes_it() -> None:
+    """CASE 1-3: `google.cloud.bigquery_storage_v1` is published by
+    `google-cloud-bigquery-storage`, not by the guessed `google-cloud-bigquery-storage-v1`."""
+    real = {
+        "dependencies": [],
+        "optional-dependencies": {"bq": ["google-cloud-bigquery-storage>=2"]},
+    }
+    guessed = {
+        "dependencies": [],
+        "optional-dependencies": {"bq": ["google-cloud-bigquery-storage-v1"]},
+    }
+    for source in (
+        "from google.cloud import bigquery_storage_v1",
+        "import google.cloud.bigquery_storage_v1",
+        "from google.cloud.bigquery_storage_v1 import BigQueryReadClient",
+        "import importlib\nimportlib.import_module('google.cloud.bigquery_storage_v1')",
+    ):
+        sources = {"store/adapters/bq.py": source}
+        # CASE 1: the distribution that publishes it, declared as an extra.
+        assert violations(sources, real) == {}, source
+        # CASE 2: a name no distribution publishes for it.
+        assert violations(sources, guessed) == {"store/adapters/bq.py": {"google.cloud"}}, source
+    # Every versioned BigQuery Storage module is that same distribution, and the guessed
+    # suffix-specific name is refused for each of them.
+    for version in ("v1alpha", "v1beta", "v1beta2", "v1"):
+        module = f"bigquery_storage_{version}"
+        sources = {"store/adapters/bq.py": f"from google.cloud import {module}"}
+        assert violations(sources, real) == {}, module
+        suffixed = {
+            "dependencies": [],
+            "optional-dependencies": {"bq": [f"google-cloud-bigquery-storage-{version}"]},
+        }
+        assert violations(sources, suffixed) == {"store/adapters/bq.py": {"google.cloud"}}, module
+    # The rule is not one table entry per version: any versioned submodule drops its suffix.
+    for module, dist in (
+        ("pubsub_v1", "google-cloud-pubsub"),
+        ("firestore_v1p1beta1", "google-cloud-firestore"),
+        ("spanner_admin_database_v1", "google-cloud-spanner"),
+        ("secretmanager_v1beta2", "google-cloud-secret-manager"),
+        ("kms_v1", "google-cloud-kms"),
+    ):
+        sources = {"store/adapters/m.py": f"import google.cloud.{module}"}
+        extra = {"dependencies": [], "optional-dependencies": {"gcp": [dist]}}
+        assert violations(sources, extra) == {}, module
+        wrong = {"dependencies": [], "optional-dependencies": {"gcp": [f"google-cloud-{module}"]}}
+        assert violations(sources, wrong) == {"store/adapters/m.py": {"google.cloud"}}, module
+    # Another mapped submodule, spelled as packaging normalizes it.
+    secrets = {"store/adapters/sm.py": "from google.cloud import secretmanager_v1"}
+    sm = {"dependencies": [], "optional-dependencies": {"gcp": ["Google_Cloud.Secret-Manager"]}}
+    assert violations(secrets, sm) == {}
+    # CASE 3: an unmapped submodule still needs its own distribution.
+    gcs = {"store/adapters/gcs.py": "from google.cloud import storage"}
+    storage = {"dependencies": [], "optional-dependencies": {"gcp": ["google-cloud-storage"]}}
+    assert violations(gcs, storage) == {}
+    bigquery = {"dependencies": [], "optional-dependencies": {"gcp": ["google-cloud-bigquery"]}}
+    assert violations(gcs, bigquery) == {"store/adapters/gcs.py": {"google.cloud"}}
+    assert violations(gcs, real) == {"store/adapters/gcs.py": {"google.cloud"}}
 
 
 def test_the_repository_holds_every_vendor_sdk_out_of_core() -> None:
