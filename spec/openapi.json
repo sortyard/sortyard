@@ -21945,6 +21945,100 @@
             "$ref": "#/components/responses/NotFound"
           }
         }
+      },
+      "put": {
+        "operationId": "saveView",
+        "summary": "Save a console view",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Writes the workspace's view of that id (SY-DEC-023: checked before it is stored). The spec is refused (422, every reason named) when src/sortyard/console/views.py refuses it (a component outside the catalog, a binding to an operation a viewer may not call, ...) or when a value it shows is not a field of its bound read's 200 response schema. A new view is written at version 1; saving an existing stored view carries the version it read (`version`), else 409, and writes the next version. Each save appends one console_view_version row and writes one AuditLog entry and ledger Event. Saving under a built-in view's id stores the workspace's own version of it, which listViews and getView serve in its place: the first such save answers `forked_from` with the built-in's id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "title",
+                  "spec"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "x-sortyard-api-defined": true
+                  },
+                  "spec": {
+                    "type": "object",
+                    "description": "The view's spec: {route, a2ui, bindings} (ConsoleView.spec).",
+                    "x-sortyard-api-defined": true
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The version of the stored view this save replaces; required when one is stored.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored view's next version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The view's first stored version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
       }
     },
     "/v1/workspaces/{workspace_id}/members": {
@@ -25358,6 +25452,10 @@
             ],
             "format": "date-time",
             "description": "When it was last written; null for a built-in view."
+          },
+          "forked_from": {
+            "type": "string",
+            "description": "saveView only, on the first version of a stored view whose id is a built-in view's: that built-in view's id (the stored view now replaces it in listViews and getView)."
           }
         }
       },

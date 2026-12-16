@@ -281,5 +281,5 @@ _BODY_REQUIRED = {
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
-    "createEval", "proposeEvalVersion", "createEvalRun",
+    "createEval", "proposeEvalVersion", "createEvalRun", "saveView",
 }  # fmt: skip
