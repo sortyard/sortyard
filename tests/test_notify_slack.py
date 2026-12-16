@@ -1,0 +1,218 @@
+"""Acceptance (SY-DEC-042 Build entry 6): the Slack channel adapter against the strict fake.
+
+CASE 1-8 of sy-notify-slack-v2, through `sortyard.notify.adapters.slack` loaded by its entry
+point name, talking HTTP to tests/fake_slack.py.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import importlib.metadata
+import json
+import urllib.parse
+from collections.abc import Iterator
+
+import pytest
+
+from sortyard.notify.ports import (
+    CLOSED_TEXT,
+    CONTENT_FREE_TEXT,
+    Address,
+    AnswerOption,
+    DeliveryFailed,
+    DeliveryRef,
+    NotAnAnswer,
+    Notification,
+    NotificationItem,
+    NotificationUpdate,
+    NotifyChannel,
+    SignatureRefused,
+)
+from tests.fake_slack import BOT_TOKEN, SIGNING_SECRET, TEAM_ID, FakeSlack
+
+USER = "U0ALICE001"
+ADDRESS = Address("slack", f"{TEAM_ID}/{USER}")
+LINK = "https://sortyard.example/console/items/it-7"
+SECRETS = {"bot_token": BOT_TOKEN.encode(), "signing_secret": SIGNING_SECRET}
+
+
+def _factory() -> object:
+    (entry,) = [
+        e for e in importlib.metadata.entry_points(group="sortyard.notify_channels") if e.name == "slack"
+    ]
+    return entry.load()
+
+
+@pytest.fixture
+def slack() -> Iterator[FakeSlack]:
+    fake = FakeSlack(workspace_users={USER})
+    fake.base = fake.start()  # type: ignore[attr-defined]
+    try:
+        yield fake
+    finally:
+        fake.stop()
+
+
+@pytest.fixture
+def adapter(slack: FakeSlack) -> NotifyChannel:
+    factory = _factory()
+    channel = factory({"API_BASE": slack.base}, SECRETS.__getitem__)  # type: ignore[operator,attr-defined]
+    assert isinstance(channel, NotifyChannel)
+    return channel
+
+
+ANSWERS = (
+    AnswerOption("approve", "Approve", "one_tap"),
+    AnswerOption("reject", "Reject", "one_tap"),
+    AnswerOption("discuss", "Discuss in console", "console"),
+)
+FULL = NotificationItem(
+    workspace="acme-ws",
+    project="rocket",
+    item_id="it-7",
+    title="Secret launch plan title",
+    state="held",
+    reason="Reason text that is private",
+)
+QUESTION = "Ship the private change?"
+
+
+def note(item: NotificationItem | None, question: str = "") -> Notification:
+    return Notification(
+        id="n-42",
+        kind="item",
+        item=item,
+        question=question,
+        answers=ANSWERS,
+        link=LINK,
+        expires=dt.datetime(2027, 1, 1, tzinfo=dt.UTC),
+    )
+
+
+SENT = note(NotificationItem(workspace="acme-ws"))
+FILLED = note(FULL, QUESTION)
+
+
+def where(ref: DeliveryRef) -> tuple[str, str]:
+    channel, _, ts = ref.ref.partition("/")
+    return channel, ts
+
+
+def test_case1_send_posts_content_free_to_dm(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    ref = adapter.send(ADDRESS, SENT)
+    assert [c.method for c in slack.calls] == ["conversations.open", "chat.postMessage"]
+    assert slack.calls[0].params["users"] == USER
+    channel = slack.calls[0].response["channel"]["id"]
+    assert slack.calls[1].params["channel"] == channel
+    assert ref == DeliveryRef("slack", f"{channel}/{slack.calls[1].response['ts']}")
+    shown = slack.shown_text(*where(ref))
+    assert CONTENT_FREE_TEXT in shown and "acme-ws" in shown
+    for secret in (FULL.title, FULL.reason, QUESTION):
+        assert secret not in json.dumps(slack.calls[1].params)
+    buttons = slack.buttons(*where(ref))
+    assert [b["text"]["text"] for b in buttons] == [a.label for a in ANSWERS]
+    assert all(b["url"] == LINK and "value" not in b for b in buttons)
+
+
+def test_case2_fill_shows_content_and_one_tap_buttons(
+    slack: FakeSlack, adapter: NotifyChannel
+) -> None:
+    ref = adapter.send(ADDRESS, SENT)
+    adapter.edit(ref, FILLED)
+    assert slack.calls[-1].method == "chat.update" and slack.calls[-1].status == 200
+    assert (slack.calls[-1].params["channel"], slack.calls[-1].params["ts"]) == where(ref)
+    shown = slack.shown_text(*where(ref))
+    for content in (FULL.title, FULL.reason, QUESTION):
+        assert content in shown
+    actions = [b for b in slack.buttons(*where(ref)) if "value" in b]
+    assert len(actions) == 2
+    for button, option in zip(actions, ANSWERS[:2], strict=True):
+        assert json.loads(button["value"]) == {"n": "n-42", "a": option.answer}
+    links = [b for b in slack.buttons(*where(ref)) if "url" in b]
+    assert [b["text"]["text"] for b in links] == ["Discuss in console"]
+
+
+def test_case3_update_closes(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    ref = adapter.send(ADDRESS, SENT)
+    adapter.edit(ref, FILLED)
+    adapter.edit(ref, NotificationUpdate("n-42", LINK))
+    assert slack.calls[-1].method == "chat.update"
+    shown = slack.shown_text(*where(ref))
+    assert CLOSED_TEXT in shown and LINK in shown
+    assert FULL.title not in shown
+    assert slack.buttons(*where(ref)) == []
+
+
+def test_case4_never_filled_stays_content_free(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    ref = adapter.send(ADDRESS, SENT)
+    shown = slack.shown_text(*where(ref))
+    assert CONTENT_FREE_TEXT in shown
+    assert all("value" not in b for b in slack.buttons(*where(ref)))
+    # A fill with an empty item gives the same content-free rendering.
+    before = slack.shown(*where(ref))
+    adapter.edit(ref, note(NotificationItem(workspace="acme-ws")))
+    assert slack.shown(*where(ref)) == before
+
+
+def _filled(slack: FakeSlack, adapter: NotifyChannel) -> tuple[str, str]:
+    ref = adapter.send(ADDRESS, SENT)
+    adapter.edit(ref, FILLED)
+    return where(ref)
+
+
+def test_case5_receive_press(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    channel, ts = _filled(slack, adapter)
+    request = slack.press(channel, ts, "sortyard_answer_1", USER)
+    answer = adapter.receive(request)
+    payload = json.loads(urllib.parse.parse_qs(request.body.decode())["payload"][0])
+    assert answer.notification_id == "n-42" and answer.answer == "reject"
+    assert answer.address == Address("slack", f"{TEAM_ID}/{USER}")
+    assert answer.interaction == payload["trigger_id"]
+    # A button value naming another user changes nothing: the address is the payload's.
+    forged = json.dumps({"n": "n-42", "a": "approve", "u": "U0MALLORY1", "t": "T0OTHER"})
+    answer = adapter.receive(slack.press(channel, ts, "sortyard_answer_0", USER, value=forged))
+    assert answer.address == ADDRESS and answer.answer == "approve"
+
+
+def test_case6_replay_is_same_interaction(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    channel, ts = _filled(slack, adapter)
+    request = slack.press(channel, ts, "sortyard_answer_0", USER)
+    first = adapter.receive(request)
+    assert adapter.receive(request).interaction == first.interaction
+    second = adapter.receive(slack.press(channel, ts, "sortyard_answer_0", USER))
+    assert second.interaction != first.interaction
+
+
+def test_case7_refusals(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    channel, ts = _filled(slack, adapter)
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=6)
+    with pytest.raises(SignatureRefused):
+        adapter.receive(slack.press(channel, ts, "sortyard_answer_0", USER, at=old))
+    with pytest.raises(SignatureRefused):
+        adapter.receive(
+            slack.press(channel, ts, "sortyard_answer_0", USER, signing_secret=b"wrong")
+        )
+    request = slack.press(channel, ts, "sortyard_answer_0", USER)
+    headers = {k: v for k, v in request.headers.items() if k != "X-Slack-Signature"}
+    with pytest.raises(SignatureRefused):
+        adapter.receive(dataclasses.replace(request, headers=headers))
+    with pytest.raises(NotAnAnswer):
+        adapter.receive(slack.press(channel, ts, "sortyard_answer_0", USER, kind="view_submission"))
+    # A press of a URL button is not an answer either.
+    with pytest.raises(NotAnAnswer):
+        adapter.receive(slack.press(channel, ts, "sortyard_link_2", USER))
+
+
+def test_case8_errors(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    ref = adapter.send(ADDRESS, SENT)
+    slack.fail_next("chat.update", error="message_not_found")
+    with pytest.raises(DeliveryFailed) as gone:
+        adapter.edit(ref, FILLED)
+    assert gone.value.retryable is False
+    slack.fail_next("chat.update", status=429)
+    with pytest.raises(DeliveryFailed) as limited:
+        adapter.edit(ref, FILLED)
+    assert limited.value.retryable is True
+    for failure in (gone.value, limited.value):
+        assert BOT_TOKEN not in failure.reason and BOT_TOKEN not in str(failure)
