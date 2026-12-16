@@ -49,7 +49,8 @@ FIRST = ["installation", "workspace"]
 # and the operator drain (migration 0036), and held eval run requests (migration 0042),
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
 # item the kernel's meter has counted (migration 0044), and the notification outbox
-# (migration 0045), and the connector registry's connections (migration 0047).
+# (migration 0045), and the connector registry's connections (migration 0047), and budgets
+# (migration 0049).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -97,6 +98,7 @@ INFRASTRUCTURE = {
     "eval_request",
     "notify_outbox",
     "connection",
+    "budget",
 }
 
 
@@ -845,4 +847,68 @@ def test_0047_the_connection_migration_applies_and_reverses(
     again = empty_db.migrate(upto)
     assert again.returncode == 0, again.stderr
     assert "applying 0047_connection" in again.stdout
+    assert empty_db.value(exists) == "t"
+
+
+@requires_postgres
+def test_0049_the_budget_migration_applies_and_reverses(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """sy-budget-api-v2 CASE 7: 0049 follows 0048, adds sortyard.budget (a limit in money or in
+    tokens, never both; period month only), and the reverse its header names takes it out again,
+    so a later migrate applies it anew."""
+    names = [p.name for p in migration_files()]
+    at = names.index("0049_budget.sql")
+    assert names[at - 1].startswith("0048_")
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0049":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    exists = "SELECT to_regclass('sortyard.budget') IS NOT NULL"
+    assert empty_db.value(exists) == "f"
+
+    shutil.copy(MIGRATIONS / "0049_budget.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0049_budget" in second.stdout
+    assert empty_db.value(exists) == "t"
+    workspace = schema("workspace")["examples"][0]["id"]
+    row = (
+        "INSERT INTO sortyard.budget (workspace_id, id, scope, scope_id, period, limit_amount,"
+        " limit_currency, limit_tokens, limit_revision, updated_by)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s)"
+    )
+    actor = '{"kind": "operator", "id": "op-1"}'
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(row, [workspace, "b-money", "workspace", workspace, "month", 100, "USD",
+                           None, actor])  # fmt: skip
+        conn.execute(row, [workspace, "b-tokens", "project", "proj-a", "month", None, None,
+                           2_000_000, actor])  # fmt: skip
+        for bad in (
+            ["b-both", "workspace", workspace, "month", 1, "USD", 5, actor],
+            ["b-none", "workspace", workspace, "month", None, None, None, actor],
+            ["b-zero", "workspace", workspace, "month", None, None, 0, actor],
+            ["b-week", "workspace", workspace, "week", None, None, 5, actor],
+            ["b-ai", "acting_identity", "ai-1", "month", None, None, 5, actor],
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(row, [workspace, *bad])
+        text = (MIGRATIONS / "0049_budget.sql").read_text()
+        reverse = [
+            line.removeprefix("--").strip()
+            for line in text.splitlines()
+            if line.startswith("--   ")
+        ]
+        assert reverse, "the migration names how it reverses"
+        for statement in reverse:
+            conn.execute(statement)
+    assert empty_db.value(exists) == "f"
+    again = empty_db.migrate(upto)
+    assert again.returncode == 0, again.stderr
+    assert "applying 0049_budget" in again.stdout
     assert empty_db.value(exists) == "t"
