@@ -37,7 +37,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -118,6 +119,14 @@ READ, NONE, LISTING = {"actions": "read"}, Token("", "", {}), 32_000_000
 # look's start (less `LOOKUP`), so the red look after it keeps the rest of its step; a workflow
 # file larger than `WORKFLOW_BYTES` is not read.
 EVIDENCE, WORKFLOW_BYTES = 20.0, 1_000_000
+# Seconds one read or write of a run's kept read (sortyard.check_run_read) may take, at most what
+# its caller's deadline leaves: a stalled database (a lock, a host that does not answer) costs a
+# look at most this much each time, and the look goes on as if nothing were kept.
+KEPT = 3.0
+# A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
+# hold an `@`). A run's `path` names its workflow file, and may carry the ref it was read at after
+# an `@` (`.github/workflows/build.yml@main`): `workflow_file` reads it.
+WORKFLOW_FILE = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
 FAILED = (
     RecursionError,
     OSError,
@@ -127,6 +136,94 @@ FAILED = (
     http.client.HTTPException,
     GitHubError,
 )
+
+
+class _Workflow(yaml.SafeLoader):
+    """A workflow file as GitHub reads it (YAML 1.2): only `true` and `false` are booleans (a job
+    or key named `on`, `yes`, `no` or `off` stays as written), and a mapping with a key twice
+    does not parse (GitHub refuses it; YAML 1.1 keeps the last silently)."""
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            try:
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"duplicate key {key!r}", key_node.start_mark
+                    )
+                seen.add(key)
+            except TypeError:  # an unhashable key: the base class refuses it
+                break
+        return super().construct_mapping(node, deep)
+
+
+_Workflow.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+for _first in "tTfF":
+    _Workflow.yaml_implicit_resolvers.setdefault(_first, []).insert(
+        0, ("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"))
+    )
+
+
+class _Late(Exception):
+    """A workflow's parse that ran past its deadline."""
+
+
+def workflow_document(raw: bytes, deadline: float = float("inf")) -> object:
+    """A workflow file's document (`_Workflow`), or none when it does not parse. The parse checks
+    the clock at each event it reads and raises `_Late` once `deadline` is past."""
+
+    class Timed(_Workflow):
+        def check_event(self, *choices: Any) -> bool:
+            if time.monotonic() >= deadline:
+                raise _Late
+            return bool(super().check_event(*choices))
+
+    try:
+        return yaml.load(raw.decode(), Loader=Timed)
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return None
+
+
+def workflow_file(path: str) -> str | None:
+    """The workflow file a run's `path` names, or none when it names none or could name more than
+    one: the path itself, or the part before an `@` (the ref the file was read at), whichever is a
+    workflow file's path (`WORKFLOW_FILE`). `ci.yml@release.yml` could be the file of that name or
+    `ci.yml` at the ref `release.yml`: it names none this can tell."""
+    found = {path[:at] for at, char in enumerate(path) if char == "@"} | {path}
+    files = [each for each in found if WORKFLOW_FILE.fullmatch(each)]
+    return files[0] if len(files) == 1 else None
+
+
+class _Bounded:
+    """A connection's waits, each ended with TimeoutError once `ends` is past: psycopg sends its
+    wait generator a no-ready event at least every `_WAIT_INTERVAL` (0.1 s) while the socket is
+    silent, and the clock is checked at each, so a server that stops answering on an established
+    connection (a statement, its commit or rollback) holds the caller no longer than `ends`."""
+
+    def __init__(self, wait: Callable[..., Any], ends: float) -> None:
+        self._wait, self._ends = wait, ends
+
+    def __call__(self, gen: Any, *args: Any, **kw: Any) -> Any:
+        return self._wait(self._timed(gen), *args, **kw)
+
+    def _timed(self, gen: Any) -> Any:
+        try:
+            if time.monotonic() >= self._ends:
+                raise TimeoutError("no time left")
+            state = next(gen)
+            while True:
+                ready = yield state
+                if time.monotonic() >= self._ends:
+                    raise TimeoutError("no time left")
+                state = gen.send(ready)
+        except StopIteration as done:
+            return done.value
+        finally:
+            gen.close()
 
 
 class _Clocked(io.RawIOBase):
@@ -354,7 +451,7 @@ def field(entries: list[dict[str, Any]], more: int) -> dict[str, Any]:
 
 class CheckOutput(HttpGitHub):
     def __init__(
-        self, *args: Any, connect: Callable[[], psycopg.Connection[Any]] | None = None, **kw: Any
+        self, *args: Any, connect: Callable[..., psycopg.Connection[Any]] | None = None, **kw: Any
     ) -> None:
         super().__init__(*args, **kw)
         self._reads: dict[tuple[str, int], tuple[str, Read]] = {}
@@ -381,7 +478,7 @@ class CheckOutput(HttpGitHub):
             token = self._logs_token(repository, deadline, EVIDENCE_READS)  # access still had
             if (known := self._attempts.get(key)) is not None:
                 return known
-            if key in self._reads or self._kept(repository, int(job)) is not None:
+            if key in self._reads or self._kept(repository, int(job), deadline) is not None:
                 # A red look already read this run for its output: its evidence (which does not
                 # change once the job ends) did not prove a hiccup then, or was not read; it is
                 # red as before, and the run is not read again.
@@ -398,7 +495,9 @@ class CheckOutput(HttpGitHub):
             )
             run_id = int(said["run_id"])
             run = self._json(f"/repos/{repository}/actions/runs/{run_id}", token, deadline)
-            run_head, file = str(run["head_sha"]), str(run["path"])
+            run_head = str(run["head_sha"])
+            if (file := workflow_file(str(run["path"]))) is None:
+                return None  # no one workflow file this can read
             query = urllib.parse.urlencode({"ref": run_head})
             path = f"/repos/{repository}/contents/{file}"
             reply = json.loads(self._get(path, token, deadline, WORKFLOW_BYTES * 2, query)[0])
@@ -407,10 +506,7 @@ class CheckOutput(HttpGitHub):
             raw = base64.b64decode(str(reply["content"]))
             if len(raw) > WORKFLOW_BYTES or time.monotonic() >= deadline:
                 return None
-            try:
-                document = yaml.safe_load(raw.decode())
-            except (UnicodeDecodeError, yaml.YAMLError):
-                document = None
+            document = workflow_document(raw, deadline)
             found = Attempt(
                 job=int(said["id"]),
                 name=str(said["name"]),
@@ -424,7 +520,9 @@ class CheckOutput(HttpGitHub):
                 path=file,
                 workflow=document,
             )
-        except (*FAILED, binascii.Error, AttributeError):
+        except (*FAILED, binascii.Error, AttributeError, _Late):
+            return None
+        if time.monotonic() >= deadline:  # evidence had late stands for none of it
             return None
         if found.status == "completed":
             self._attempts[key] = found
@@ -490,7 +588,8 @@ class CheckOutput(HttpGitHub):
         kept read is private Actions output: it is given only once a token that reads Actions is
         had now."""
         logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
-        if (done := self._reads.get((repository, job)) or self._kept(repository, job)) is None:
+        done = self._reads.get((repository, job)) or self._kept(repository, job, deadline)
+        if done is None:
             try:
                 said = self._jobs.get((repository, job)) or self._json(
                     f"/repos/{repository}/actions/jobs/{job}", logs, deadline
@@ -502,36 +601,33 @@ class CheckOutput(HttpGitHub):
                 done = (self._tail(whole), {**made, **({"summary_line": total} if total else {})})
             except FAILED as error:
                 return why(error), None
-            self._keep(repository, job, done)
+            self._keep(repository, job, done, deadline)
         self._reads[(repository, job)] = done
         while len(self._reads) > READS:
             self._reads.pop(next(iter(self._reads)))
         return done
 
-    def _kept(self, repository: str, job: int) -> tuple[str, Read] | None:
-        """A run's read kept in the database; none without one, or when it cannot be read."""
-        if self._connect is None:
-            return None
+    def _kept(self, repository: str, job: int, deadline: float) -> tuple[str, Read] | None:
+        """A run's read kept in the database; none without one, or when it cannot be read within
+        `KEPT` seconds and `deadline` (`_database`)."""
         try:
-            with self._connect() as conn:
+            with self._database(deadline) as conn:
                 row = conn.execute(
                     "SELECT tail, failure FROM sortyard.check_run_read"
                     " WHERE repository = %s AND run_id = %s",
                     (repository, job),
                 ).fetchone()
-        except psycopg.Error:
+        except (psycopg.Error, TimeoutError):
             return None
         if row is None or row[1] is None:  # a failed read kept before reads that failed weren't
             return None
         return str(row[0]), dict(row[1])
 
-    def _keep(self, repository: str, job: int, done: tuple[str, Read]) -> None:
+    def _keep(self, repository: str, job: int, done: tuple[str, Read], deadline: float) -> None:
         """Keep a run's read in the database (the first one stays, unless it is a failed read
-        kept before failed reads were not); a failed write loses it."""
-        if self._connect is None:
-            return
+        kept before failed reads were not); a failed or late write loses it."""
         try:
-            with self._connect() as conn:
+            with self._database(deadline) as conn:
                 conn.execute(
                     "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
                     " VALUES (%s, %s, %s, %s) ON CONFLICT (repository, run_id) DO UPDATE"
@@ -539,8 +635,37 @@ class CheckOutput(HttpGitHub):
                     " WHERE sortyard.check_run_read.failure = 'null'::jsonb",
                     (repository, job, done[0], Jsonb(done[1])),
                 )
-        except psycopg.Error:
+        except (psycopg.Error, TimeoutError):
             pass
+
+    @contextmanager
+    def _database(self, deadline: float) -> Iterator[psycopg.Connection[Any]]:
+        """A connection for one statement, bounded by one client-side deadline (`ends`: `KEPT`
+        seconds, at most `deadline`): none is made without two whole seconds left (libpq's least
+        connect timeout, which it rounds down to), the connection is asked for within them and
+        given up when it came late, and every wait on it after (its settings, the statement, the
+        commit or rollback that ends it) ends at `ends` (`_Bounded`), whether or not the server
+        answers; the server is asked to end its statement and locks by then too. Raises
+        TimeoutError without a database or the time."""
+        ends = min(deadline, time.monotonic() + KEPT)
+        if self._connect is None or ends - time.monotonic() < 2:
+            raise TimeoutError("no database, or no time left for it")
+        conn = self._connect(connect_timeout=int(ends - time.monotonic()))
+        try:
+            conn.wait = _Bounded(conn.wait, ends)  # type: ignore[method-assign]
+            left = int((ends - time.monotonic()) * 1000)
+            if left <= 0:
+                raise TimeoutError("no time left")
+            conn.execute(
+                "SELECT set_config('statement_timeout', %(left)s, false),"
+                " set_config('lock_timeout', %(left)s, false),"
+                " set_config('idle_in_transaction_session_timeout', %(left)s, false)",
+                {"left": str(left)},
+            )
+            with conn:  # commits, or rolls back on an error, within `ends`
+                yield conn
+        finally:
+            conn.close()  # whether or not the commit or rollback came in time
 
     def _left(self, deadline: float) -> float:
         """The socket timeout of one request: the time left, at most the client's (none: error)."""
