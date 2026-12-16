@@ -601,4 +601,6 @@ def test_packing_never_displaces_any_of_the_result(
         capsysbinary.readouterr()
         message = json.loads(worker._fit(worker._with_stats(packed, stats)))
         assert message == result
-        assert conformance._packed_at(capsysbinary.readouterr().out) == worker._size(result)
+        # Kept for `main` to print as the step's last line, after the record (R9): none now.
+        assert capsysbinary.readouterr().out == b""
+        assert worker._PACKED_AT[:] == [worker._size(result)]

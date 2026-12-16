@@ -156,3 +156,89 @@ class _Bare:
     @staticmethod
     def _clock() -> float:
         return 0.0
+
+
+@requires_postgres
+def test_a_six_finding_review_recovers_whole_from_a_log_cut_just_past_its_record(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9 (stats-marker-displaces-full-result-log): a six-finding review too long for its
+    message, whose agent reported stats, prints its whole record and its packing marker. The
+    kept log's cap holds everything up to and including the record and nothing more: the record
+    survives (the marker, printed last, is what the cap drops) and the kernel reads every
+    finding back from the kept log, never result-unreadable."""
+    from datetime import UTC, datetime
+
+    import psycopg
+
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.kernel.store import LOG_TRUNCATED, JobLogs, read_log
+    from sortyard.lane.jobs import RESULT_CONTAINER, result_line
+    from sortyard.lane.worker import Launcher
+    from tests.api_harness import ITEM, WS, running_api
+    from tests.test_worker_entry import brief, push_branch
+    from tests.worker_harness import agent_command, make_remote, run_worker
+
+    six = [
+        {"key": f"six-{n}", "kind": "other", "text": f"At src/m{n}.py:{n + 1}, " + "fix. " * 120}
+        for n in range(6)
+    ]
+    said = json.dumps({"verdict": "findings", "findings": six})
+    stats = json.dumps({"turns": 12, "tool_calls": 30, "input_tokens": 9000})
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    agent = agent_command(tmp_path, f"stats:{stats}|say:{said}", "review")
+    printed: list[tuple[str, str]] = []
+    status, text = run_worker(
+        tmp_path / "job",
+        brief(bare, "review", agent),
+        forward=lambda step, line: printed.append((step, line.rstrip("\n"))),
+        stats=True,
+    )
+    message = result_line(text)
+    packed = json.loads(message)
+    assert status == 0 and packed["outcome"] == "findings", text
+    assert packed["full"]["findings"] == 6, packed
+    marks = [n for n, (_, line) in enumerate(printed) if line.startswith(entry.PACKED_MARKER)]
+    (record,) = [n for n, (_, line) in enumerate(printed) if line.startswith(entry.FULL_MARKER)]
+    assert marks, "the agent's stats were packed, and the log says at what size"
+
+    t0 = datetime(2026, 12, 16, tzinfo=UTC)
+    # Room for every line up to the record, the record included, but not for the marker too:
+    # the record fits by itself, as it did before the marker was printed.
+    cap = sum(
+        len(line.encode())
+        for _, line in printed[: record + 1]
+        if not line.startswith(entry.PACKED_MARKER)
+    )
+    apis = running_api()
+    api = next(apis)
+    try:
+        conninfo = api.conninfo
+        lines = [(t0, line) for _, line in printed]
+        logs = JobLogs(lambda: psycopg.connect(conninfo), cap=cap)
+        logs.keep(WS, ITEM, 1, "j", RESULT_CONTAINER, None, lines, (t0, 1))
+        with psycopg.connect(conninfo) as conn:
+            read = read_log(conn, WS, ITEM, 1).lines
+    finally:
+        next(apis, None)  # the API and its database torn down
+    kept = [(str(line["container"]), str(line["text"])) for line in read]
+    assert kept[-1][1] == LOG_TRUNCATED  # cut at the cap, past the record
+    stay = {"tenant": WS, "item": ITEM, "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": ["findings", RESULT_UNREADABLE]}}  # fmt: skip
+    reply = {"outcome": "findings", "detail": {"findings": packed["findings"]}}
+    got = Launcher._whole(_Kept(kept), stay, "j", message, reply)  # type: ignore[arg-type]
+    assert got["outcome"] == "findings", got
+    assert [f["key"] for f in got["detail"]["findings"]] == [f"six-{n}" for n in range(6)]
+    whole = ("fix. " * 120).strip()
+    assert all(whole in f["text"] for f in got["detail"]["findings"])
+
+
+class _Kept(_Bare):
+    """`_Bare`, reading the kept log's lines it was given."""
+
+    def __init__(self, kept: list[tuple[str, str]]) -> None:
+        self._kept = kept
+
+    def _full_log(self, *_: Any) -> list[tuple[str, str]]:  # type: ignore[override]
+        return self._kept
