@@ -174,6 +174,10 @@ class StateTable:
     #: Rules level 9: `[history]`, the outcomes that end a round (`rounds`), how many rounds
     #: are kept (`keep`) and the characters kept of what a round said (`said`). None: none.
     history: Mapping[str, Any] | None = None
+    #: The decision a person's request is put to, as its record names it (`to_record`). None:
+    #: the decision state whose name sorts first, whatever order the states are in
+    #: (`request_decision`).
+    request_decision: str | None = None
 
     def state(self, name: str) -> State:
         return self.states[name]
@@ -600,6 +604,22 @@ def _duration(value: float | None) -> timedelta | None:
     return None if value is None else timedelta(seconds=value)
 
 
+def request_decision(table: StateTable) -> State | None:
+    """The decision state the item workflow puts a person's request to (and every other way to
+    "the" decision: a recheck's no new head, say), and the one whose routes say what a request
+    may be answered (policy.rechecks). It is the decision the table's record
+    names (`to_record`), else the decision state whose name sorts first. Never the order the
+    states come in: a table loaded from TOML has them in its TOML order, one restored from a
+    jsonb `table_record` (a pin, a definition) in jsonb key order, and a workflow's input in
+    the order its record was made from; a record made before the name was kept names none, and
+    each of them must pick the same one. None: the table has no decision state."""
+    named = table.states.get(table.request_decision or "")
+    if named is not None and named.decision:
+        return named
+    deciding = sorted(name for name, state in table.states.items() if state.decision)
+    return table.states[deciding[0]] if deciding else None
+
+
 def to_record(table: StateTable) -> dict[str, Any]:
     """The checked table as plain JSON values, for handing to a workflow.
 
@@ -643,6 +663,9 @@ def to_record(table: StateTable) -> dict[str, Any]:
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
         record["history"] = dict(table.history) if table.history is not None else None
+        decider = request_decision(table)
+        if decider is not None:  # named, not left to the order of a jsonb object's keys
+            record["request_decision"] = decider.name
     return record
 
 
@@ -688,6 +711,7 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
         record["initial"],
         "",
         record.get("history"),
+        record.get("request_decision"),
     )
 
 
