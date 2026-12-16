@@ -785,11 +785,12 @@ DESIGN_ANSWERS_BY_CAUSE: Mapping[str, tuple[str, ...]] = {
 
 
 def decision_answers(table: StateTable) -> dict[str, tuple[str, ...]]:
-    """The answers by cause the table's decision state lists (D3), with those a later release
+    """The answers by cause the table's decision state lists (D3), with the one a later release
     gave a design stop the table was pinned before: an item whose design review's `unagreed`
-    goes to that decision takes `DESIGN_ANSWERS_BY_CAUSE[unagreed]` (`direct` among them) where
-    its pin lists fewer, its pinned states unchanged (`direct` there is `@fix`, which sends an
-    unagreed design back to its designer, `item.fix_state`). Empty: no decision lists answers."""
+    goes to that decision takes `direct` where its pin does not list it, and only where the
+    pinned decision sends `direct` to `@fix` (which sends an unagreed design back to its
+    designer, `item.fix_state`). No other answer the pin did not list is added. Empty: no
+    decision lists answers."""
     decider = next((s for s in table.states.values() if s.decision and s.answers), None)
     if decider is None:
         return {}
@@ -797,8 +798,8 @@ def decision_answers(table: StateTable) -> dict[str, tuple[str, ...]]:
     reviewed = [s for s in table.states.values() if s.next.get(UNAGREED) == decider.name]
     if reviewed and any(s.next.get("revise") in table.states for s in reviewed):
         had = found.get(UNAGREED, ())
-        added = [a for a in DESIGN_ANSWERS_BY_CAUSE[UNAGREED] if a in decider.next]
-        found[UNAGREED] = (*had, *(a for a in added if a not in had))
+        if "direct" not in had and decider.next.get("direct") == FIX:
+            found[UNAGREED] = (*had, "direct")
     return found
 
 

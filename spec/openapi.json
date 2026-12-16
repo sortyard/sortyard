@@ -19430,6 +19430,150 @@
           }
         }
       ],
+      "get": {
+        "operationId": "listItemRequests",
+        "summary": "An item's requests, with whether each reached the item and whether it went on with it",
+        "tags": [
+          "Work"
+        ],
+        "description": "The requests sent to the item with requestItemChange, oldest first, read from what is already recorded; nothing is written. Each has its id, answer, reason, who sent it (`by`) and when (`sent_at`), from the audit log entry requestItemChange writes. `delivered` is when the item's workflow took the request: the ts of the item's timeline Event whose transition is `request` and whose `facts.request.id` is the request's, with that Event's `facts.sequence` and the state it entered (`to`); null when the workflow never took it (a request bound to a stay that had ended, a repeated id). `picked_up` is the first worker Job of the item started at or after `delivered.at`: its start and dispatch; null when none has started since (an answer that ends the item, say). A project-confined token reads only its own project's items.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "answer",
+                          "reason",
+                          "by",
+                          "sent_at",
+                          "delivered",
+                          "picked_up"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "answer": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "by": {
+                            "type": "object"
+                          },
+                          "sent_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "delivered": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "additionalProperties": false,
+                            "required": [
+                              "at",
+                              "sequence",
+                              "to"
+                            ],
+                            "properties": {
+                              "at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "sequence": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "to": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            }
+                          },
+                          "picked_up": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "additionalProperties": false,
+                            "required": [
+                              "at",
+                              "dispatch"
+                            ],
+                            "properties": {
+                              "at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "dispatch": {
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      },
       "post": {
         "operationId": "requestItemChange",
         "summary": "Ask an item's workflow for a change",
