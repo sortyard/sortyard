@@ -20,3 +20,7 @@ Telegram sends the webhook's secret in the `X-Telegram-Bot-Api-Secret-Token` hea
 
 The byte limit of `callback_data` is not expressible in JSON Schema (`maxLength` counts
 characters); the fake checks it in UTF-8 bytes besides the schema.
+
+`InlineKeyboardButton` is closed: `text` and exactly one action, `url` or `callback_data`. The
+documented other actions (`callback_game`, `login_url`, `pay`, ...) are refused, as is any button
+with two actions, so the fake answers 400 to a button the adapter must never send.

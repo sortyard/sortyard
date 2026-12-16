@@ -8,26 +8,33 @@ user's numeric Telegram id (a username never is one).
   workspace name, and every answer as a URL button to the console link ((2).5). The ref is
   `"<chat_id>/<message_id>"`.
 - `edit(ref, notification)` (the `fill`) calls `editMessageText` with the item's content and an
-  inline keyboard: one-tap answers carry `callback_data` `"<notification id>:<index>:<answer>"`
-  (at most 64 bytes, refused before any call when longer), console answers are URL buttons.
+  inline keyboard: one-tap answers carry `callback_data` `"<notification id>:<index>"` (the
+  answer's index in `Notification.answers`; at most 64 bytes, refused before any call when
+  longer), console answers are URL buttons.
 - `edit(ref, update)` calls `editMessageText` to `CLOSED_TEXT` and the link without
-  `reply_markup`, so one call changes the text and removes the keyboard.
+  `reply_markup`, so one call changes the text and removes the keyboard. Telegram's "message is
+  not modified" to an `editMessageText` means the message already shows what was asked: success.
 - `receive` checks `X-Telegram-Bot-Api-Secret-Token` against `webhook_secret` with
   `hmac.compare_digest`. A private chat's callback query is an `Answer` (interaction =
-  `callback_query.id`); a private `/start <notification id>` message is a `confirm` (interaction
-  = `update_id`); anything else is `NotAnAnswer`.
+  `callback_query.id`, and `answer` the decoded index as a decimal string, which the answer API
+  resolves against the notification's stored answers: the adapter holds no state); a private
+  `/start <notification id>` message is a `confirm` (interaction = `update_id`); anything else
+  is `NotAnAnswer`.
 """
 
 from __future__ import annotations
 
 import hmac
+import http.client
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
+from sortyard.notify.loader import NotifyConfigError
 from sortyard.notify.ports import (
     CLOSED_TEXT,
     CONTENT_FREE_TEXT,
@@ -56,13 +63,36 @@ PERMANENT_DESCRIPTIONS = (
     "chat not found",
     "bot was blocked by the user",
 )
+# The one answer to editMessageText that means it already shows what was asked (a repeated close).
+NOT_MODIFIED = "message is not modified"
 _START = re.compile(r"/start(?:@\w+)? ([0-9a-f]{32})")
 _REF = re.compile(r"(-?[0-9]+)/([0-9]+)")
+_CALLBACK = re.compile(r"([0-9a-f]{32}):(0|[1-9][0-9]{0,2})")
 
 
-def callback_data(notification_id: str, index: int, answer: str) -> str:
-    """The `callback_data` of a one-tap answer's button."""
-    return SEPARATOR.join((notification_id, str(index), answer))
+def callback_data(notification_id: str, index: int) -> str:
+    """The `callback_data` of a one-tap answer's button: the notification id and the index."""
+    return f"{notification_id}{SEPARATOR}{index}"
+
+
+def _api_base(value: str) -> str:
+    """The validated `API_BASE`: an absolute http(s) URL with a host and nothing after the path.
+    Checked before any token is joined to it, so no error about it can carry the token."""
+    base = value.strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(base)
+        valid = (
+            parts.scheme in ("https", "http")
+            and bool(parts.hostname)
+            and not parts.query
+            and not parts.fragment
+            and not any(c.isspace() or ord(c) < 32 for c in base)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise NotifyConfigError("Telegram API_BASE must be an absolute http(s) URL with a host")
+    return base
 
 
 class TelegramChannel:
@@ -71,7 +101,7 @@ class TelegramChannel:
     )
 
     def __init__(self, settings: Mapping[str, str], secret: SecretReader) -> None:
-        self._api_base = settings.get("API_BASE", DEFAULT_API_BASE).rstrip("/")
+        self._api_base = _api_base(settings.get("API_BASE", DEFAULT_API_BASE))
         self._secret = secret
 
     # Outbound.
@@ -120,7 +150,7 @@ class TelegramChannel:
         rows: list[list[dict[str, str]]] = []
         for index, option in enumerate(notification.answers):
             if option.mode == "one_tap":
-                data = callback_data(notification.id, index, option.answer)
+                data = callback_data(notification.id, index)
                 if len(data.encode()) > CALLBACK_DATA_LIMIT:
                     raise DeliveryFailed(
                         f"answer {index}'s callback_data would be {len(data.encode())} bytes,"
@@ -134,24 +164,41 @@ class TelegramChannel:
         return rows
 
     def _call(self, method: str, params: Mapping[str, Any]) -> Any:
-        token = self._secret("bot_token").decode()
-        request = urllib.request.Request(
-            f"{self._api_base}/bot{token}/{method}",
-            data=json.dumps(params).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-                status, raw = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, raw = error.code, error.read()
-        except (urllib.error.URLError, OSError) as error:
-            # Only the class: a URL error's text may carry the URL, and so the token.
+            token = self._secret("bot_token").decode("ascii")
+        except UnicodeDecodeError:
+            raise DeliveryFailed("the Telegram bot token is not ASCII", retryable=False) from None
+        # Every error between here and the response is reported by its class alone, never its
+        # text and never chained: the URL, and so the token, may be in it.
+        try:
+            request = urllib.request.Request(
+                f"{self._api_base}/bot{token}/{method}",
+                data=json.dumps(params).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+        except ValueError as error:
             raise DeliveryFailed(
-                f"{method}: Telegram could not be reached ({type(error).__name__})",
-                retryable=True,
+                f"{method}: the Telegram request URL is invalid ({type(error).__name__})",
+                retryable=False,
             ) from None
+        status: int | None = None
+        try:
+            try:
+                with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                    status = response.status
+                    raw = response.read()
+            except urllib.error.HTTPError as error:
+                status = error.code
+                raw = error.read()
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            # An unreadable or cut-short body keeps the status it came with for classification.
+            if status is None or status == 200:
+                raise DeliveryFailed(
+                    f"{method}: Telegram could not be reached ({type(error).__name__})",
+                    retryable=True,
+                ) from None
+            raw = b""
         try:
             body = json.loads(raw)
         except ValueError:
@@ -164,6 +211,8 @@ class TelegramChannel:
         code = body.get("error_code", status)
         code = code if isinstance(code, int) else status
         lowered = description.lower()
+        if method == "editMessageText" and NOT_MODIFIED in lowered:
+            return None
         if any(text in lowered for text in PERMANENT_DESCRIPTIONS):
             retryable = False
         else:
@@ -232,17 +281,12 @@ def _callback_answer(query: dict[str, Any]) -> Answer:
     interaction, data = query.get("id"), query.get("data")
     if not isinstance(interaction, str) or not interaction or not isinstance(data, str):
         raise NotAnAnswer("a callback query without an id or data")
-    parts = data.split(SEPARATOR, 2)
-    if (
-        len(parts) != 3
-        or not re.fullmatch(r"[0-9a-f]{32}", parts[0])
-        or not parts[1].isdigit()
-        or not parts[2]
-    ):
+    match = _CALLBACK.fullmatch(data)
+    if match is None:
         raise NotAnAnswer("callback data this adapter did not write")
     return Answer(
-        notification_id=parts[0],
-        answer=parts[2],
+        notification_id=match[1],
+        answer=match[2],
         address=Address(CHANNEL, str(user_id)),
         interaction=interaction,
     )

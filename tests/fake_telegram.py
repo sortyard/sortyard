@@ -8,7 +8,8 @@ to the vendored contract:
   `callback_data` must be at most 64 bytes of UTF-8 (a violation is answered 400, as Telegram
   does, and recorded in `violations`, which the tests require empty);
 - `sendMessage` makes a message in the chat, `editMessageText` changes a stored one (a message it
-  never sent answers 400 "message to edit not found") and keeps every version in `history`;
+  never sent answers 400 "message to edit not found", an edit that changes nothing 400 "message
+  is not modified") and keeps every version in `history`;
   without `reply_markup` the keyboard is removed;
 - `fail_next(code, description)` makes the next call fail as Telegram would;
 - `callback_update`, `start_update` and `text_update` build updates (validated against `Update`)
@@ -71,6 +72,7 @@ class FakeTelegram:
         self.violations: list[str] = []
         self.messages: dict[tuple[int, int], Message] = {}
         self._failures: list[tuple[int, str]] = []
+        self._truncate_next = False
         self._ids = itertools.count(100)
         self._updates = itertools.count(5000)
         self._queries = itertools.count(1)
@@ -83,11 +85,15 @@ class FakeTelegram:
                 status, body = fake._handle(self.path, self.rfile.read(length))
                 validate("#/response", body)
                 raw = json.dumps(body).encode()
+                truncate, fake._truncate_next = fake._truncate_next, False
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                # A truncated response: the connection ends before the body Content-Length names.
+                self.wfile.write(raw[: len(raw) // 2] if truncate else raw)
+                if truncate:
+                    self.close_connection = True
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -104,8 +110,10 @@ class FakeTelegram:
         self._server.shutdown()
         self._server.server_close()
 
-    def fail_next(self, code: int, description: str) -> None:
+    def fail_next(self, code: int, description: str, truncated: bool = False) -> None:
+        """The next call fails with `code`; `truncated` cuts its response body short."""
         self._failures.append((code, description))
+        self._truncate_next = truncated
 
     def chat(self, chat_id: int) -> list[Message]:
         return [m for (c, _), m in sorted(self.messages.items()) if c == chat_id]
@@ -165,6 +173,15 @@ class FakeTelegram:
                 "ok": False,
                 "error_code": 400,
                 "description": "Bad Request: message to edit not found",
+            }
+        if params["text"] == message.text and params.get("reply_markup") == message.reply_markup:
+            # As Telegram answers an edit that changes nothing.
+            return 400, {
+                "ok": False,
+                "error_code": 400,
+                "description": "Bad Request: message is not modified: specified new message"
+                " content and reply markup are exactly the same as a current content and reply"
+                " markup of the message",
             }
         message.text = params["text"]
         message.reply_markup = params.get("reply_markup")

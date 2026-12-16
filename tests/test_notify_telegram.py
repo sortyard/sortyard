@@ -7,13 +7,15 @@ vendored contract (tests/contracts/telegram).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import uuid
 from collections.abc import Callable, Iterator
 
+import jsonschema  # type: ignore[import-untyped]
 import pytest
 
-from sortyard.notify.loader import load_channels
+from sortyard.notify.loader import NotifyConfigError, load_channels
 from sortyard.notify.ports import (
     CLOSED_TEXT,
     CONTENT_FREE_TEXT,
@@ -28,7 +30,7 @@ from sortyard.notify.ports import (
     NotifyChannel,
     SignatureRefused,
 )
-from tests.fake_telegram import FakeTelegram
+from tests.fake_telegram import FakeTelegram, validate
 
 TOKEN = "123456:AAH-secret-bot-token_x"
 WEBHOOK_SECRET = "hook-secret_1"
@@ -44,17 +46,22 @@ def fake() -> Iterator[FakeTelegram]:
     assert server.violations == []
 
 
-@pytest.fixture
-def channel(fake: FakeTelegram) -> NotifyChannel:
-    def secret_for(name: str) -> Callable[[str], bytes]:
-        assert name == "telegram"
-        return {"bot_token": TOKEN.encode(), "webhook_secret": WEBHOOK_SECRET.encode()}.__getitem__
+def secret_for(name: str) -> Callable[[str], bytes]:
+    assert name == "telegram"
+    return {"bot_token": TOKEN.encode(), "webhook_secret": WEBHOOK_SECRET.encode()}.__getitem__
 
+
+def load(api_base: str) -> NotifyChannel:
     environ = {
         "SORTYARD_NOTIFY_CHANNELS": "telegram",
-        "SORTYARD_NOTIFY_TELEGRAM_API_BASE": fake.api_base,
+        "SORTYARD_NOTIFY_TELEGRAM_API_BASE": api_base,
     }
     return load_channels(environ, secret_for).enabled["telegram"]
+
+
+@pytest.fixture
+def channel(fake: FakeTelegram) -> NotifyChannel:
+    return load(fake.api_base)
 
 
 def notification(answers: tuple[AnswerOption, ...] | None = None) -> Notification:
@@ -114,7 +121,8 @@ def test_case2_fill_shows_content_and_one_callback_button_per_one_tap_answer(
     callbacks = [b for b in message.buttons if "callback_data" in b]
     assert [b["text"] for b in callbacks] == ["Approve", "Reject"]
     assert all(len(b["callback_data"].encode()) <= 64 for b in callbacks)
-    assert all(n.id in b["callback_data"] for b in callbacks)
+    # The settled encoding: the notification id, the separator and the answer's index.
+    assert [b["callback_data"] for b in callbacks] == [f"{n.id}:0", f"{n.id}:1"]
     assert any(b.get("url") == LINK and b["text"] == "Details" for b in message.buttons)
 
 
@@ -132,6 +140,11 @@ def test_case3_closing_edit_removes_the_keyboard_in_one_call(
     assert CLOSED_TEXT in message.text and LINK in message.text
     assert message.buttons == []
     assert "Secret title" not in message.text
+    # The trailing close of SY-DEC-042: the message already shows it, Telegram answers "message
+    # is not modified", and that is success.
+    channel.edit(ref, NotificationUpdate(n.id, LINK))
+    assert [m for m, _ in fake.calls][-2:] == ["editMessageText", "editMessageText"]
+    assert message.text.startswith(CLOSED_TEXT) and message.buttons == []
 
 
 def test_case4_a_notification_never_filled_stays_content_free(
@@ -160,7 +173,9 @@ def test_case5_a_press_gives_an_answer_from_the_presser(
     approve = message.buttons[0]["callback_data"]  # type: ignore[attr-defined]
     update = fake.callback_update(message, approve, USER)  # type: ignore[arg-type]
     answer = channel.receive(fake.deliver(update))
-    assert answer.notification_id == n.id and answer.answer == "approve"
+    # The index of "approve" in the notification's answers; the answer API resolves it.
+    assert answer.notification_id == n.id and answer.answer == "0"
+    assert n.answers[int(answer.answer)].answer == "approve"
     assert answer.address == Address("telegram", str(USER))
     assert answer.interaction == update["callback_query"]["id"]
     again = channel.receive(fake.deliver(update))
@@ -203,12 +218,17 @@ def test_case7_start_binds_and_other_updates_are_not_answers(
         channel.receive(fake.deliver(fake.text_update("hello", USER)))
     with pytest.raises(NotAnAnswer):
         channel.receive(fake.deliver(fake.text_update(f"/start {nid}", USER, "group")))
+    # Callback data this adapter does not write: the old three-field form, no index, a bad id.
+    for bad in (f"{nid}:0:approve", nid, f"{nid}:", f"{nid}:x", f"{nid[:31]}:0", f"{nid}:01"):
+        with pytest.raises(NotAnAnswer):
+            channel.receive(fake.deliver(fake.callback_update(message, bad, USER)))  # type: ignore[arg-type]
 
 
 def test_case8_errors_are_classified_and_never_carry_the_token(
     fake: FakeTelegram, channel: NotifyChannel
 ) -> None:
-    long = notification((AnswerOption("a" * 40, "Long", "one_tap"),))
+    # An id that is not the 32 hex characters makes the encoding pass 64 bytes.
+    long = dataclasses.replace(notification(), id="f" * 70)
     ref = channel.send(Address("telegram", str(USER)), long)
     before = len(fake.calls)
     with pytest.raises(DeliveryFailed) as refused:
@@ -240,4 +260,36 @@ def test_case8_errors_are_classified_and_never_carry_the_token(
     assert down.value.retryable
     reasons.append(down.value.reason)
 
+    fake.fail_next(429, "Too Many Requests: retry after 3", truncated=True)
+    with pytest.raises(DeliveryFailed) as cut:
+        channel.edit(ref, n)
+    assert cut.value.retryable and "429" in cut.value.reason
+    reasons.append(cut.value.reason)
+
+    fake.fail_next(400, "Bad Request: message is not modified")
+    with pytest.raises(DeliveryFailed) as unmodified:
+        channel.send(Address("telegram", str(USER)), n)
+    assert not unmodified.value.retryable
+    reasons.append(unmodified.value.reason)
+
     assert all(TOKEN not in reason for reason in reasons)
+
+
+@pytest.mark.parametrize(
+    "api_base", ["api.telegram.org", "127.0.0.1:1", "ftp://api.telegram.org", "https://", " "]
+)
+def test_case8_a_bad_api_base_is_refused_without_the_token(api_base: str) -> None:
+    with pytest.raises(NotifyConfigError) as refused:
+        load(api_base)
+    assert TOKEN not in str(refused.value)
+    assert all(TOKEN not in str(e) for e in (refused.value.__cause__, refused.value.__context__))
+
+
+def test_case8_the_contract_refuses_a_button_with_another_or_a_second_action() -> None:
+    for button in (
+        {"text": "x", "url": LINK, "callback_game": {}},
+        {"text": "x", "callback_game": {}},
+        {"text": "x", "url": LINK, "callback_data": "d"},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            validate("#/$defs/InlineKeyboardButton", button)
