@@ -9,6 +9,8 @@ SY-DEC-010); and the project's runtime dependencies name none of the SDKs.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import pathlib
 import re
 import tomllib
@@ -72,6 +74,52 @@ VENDOR_DISTRIBUTIONS = frozenset(
 CORE_PACKAGES = ("sortyard.engine", "sortyard.kernel", "sortyard.lane", "sortyard.api")
 
 
+def package_of(path: pathlib.Path) -> str:
+    """The package a module file under src/ is in (`sortyard.notify` for its `loader.py` and
+    its `__init__.py`), the anchor its relative imports resolve against."""
+    parts = path.relative_to(ROOT / "src").with_suffix("").parts
+    return ".".join(parts[:-1])
+
+
+def imports_of(source: str, package: str) -> set[str]:
+    """Every full dotted name `source`, a module of `package`, imports: what `dotted_imports`
+    reads, with each relative import resolved against `package` (`from .. import kernel` in
+    `sortyard.notify` names `sortyard.kernel`), whether a `from . import`, or a relative name
+    given to a dynamic importer (`dotted_imports` leaves one it cannot anchor as it is)."""
+    found = set()
+    for name in dotted_imports(source):
+        resolved = _resolve(name, package) if name.startswith(".") else name
+        if resolved is not None:
+            found.add(resolved)
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            module = _resolve("." * node.level + (node.module or ""), package)
+            if module is None:
+                found.add("." * node.level + (node.module or ""))  # beyond the top: kept
+                continue
+            found.add(module)
+            found.update(f"{module}.{alias.name}" for alias in node.names)
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith(".")
+            # A relative name given to any call (`import_module('..api', __package__)`) is
+            # anchored at the module's own package, whatever package argument it is given.
+            and (module := _resolve(node.args[0].value, package)) is not None
+        ):
+            found.add(module)
+    return found
+
+
+def _resolve(name: str, package: str) -> str | None:
+    try:
+        return importlib.util.resolve_name(name, package)
+    except (ImportError, ValueError):
+        return None
+
+
 def core_files() -> list[pathlib.Path]:
     return [path for path in sorted(NOTIFY.rglob("*.py")) if ADAPTERS not in path.parents]
 
@@ -85,7 +133,7 @@ def test_no_vendor_sdk_outside_the_adapters() -> None:
     found = {
         f"{path.relative_to(ROOT)}: {name}"
         for path in core_files()
-        for name in dotted_imports(path.read_text())
+        for name in imports_of(path.read_text(), package_of(path))
         if name.split(".")[0] in VENDOR_SDKS
     }
     assert not found
@@ -95,7 +143,7 @@ def test_notify_imports_nothing_of_the_engine_kernel_lane_or_api() -> None:
     found = {
         f"{path.relative_to(ROOT)}: {name}"
         for path in sorted(NOTIFY.rglob("*.py"))
-        for name in dotted_imports(path.read_text())
+        for name in imports_of(path.read_text(), package_of(path))
         if any(name == package or name.startswith(f"{package}.") for package in CORE_PACKAGES)
         # `from sortyard import kernel` names `sortyard.kernel` too.
     }
@@ -108,6 +156,18 @@ def test_the_checks_see_what_they_look_for() -> None:
         "import importlib\nimportlib.import_module('pywebpush')\n"
     )
     assert {"slack_sdk.web", "telegram", "sortyard.kernel", "pywebpush"} <= names
+    relative = imports_of(
+        "from .. import kernel\nfrom ..engine.run import x\nfrom . import ports\n"
+        "import importlib\nimportlib.import_module('..lane', 'sortyard.notify')\n"
+        "importlib.import_module('..api', package=__package__)\n",
+        "sortyard.notify",
+    )
+    assert {"sortyard.kernel", "sortyard.engine.run", "sortyard.notify.ports", "sortyard.lane"} <= (
+        relative
+    )
+    assert imports_of("from ... import kernel\n", "sortyard.notify.adapters") >= {"sortyard.kernel"}
+    assert package_of(NOTIFY / "__init__.py") == "sortyard.notify"
+    assert package_of(NOTIFY / "loader.py") == "sortyard.notify"
 
 
 def test_runtime_dependencies_name_no_vendor_sdk() -> None:

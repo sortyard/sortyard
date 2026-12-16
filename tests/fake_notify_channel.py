@@ -10,12 +10,21 @@ It implements `sortyard.notify.ports.NotifyChannel` and holds its callers to the
   only by a `fill` edit, (2).5), or when an item notification goes to an address the test
   marked `pending`, `failing` or `revoked`, or never marked; a `bind` notification may go to a
   `pending` address.
+- An item `send` shows every answer as a `console` button (a link), whatever its mode: the
+  first message carries no one-tap button ((2).5). A one-tap answer on a channel without
+  `buttons` or `inbound` fails the test, in a `send` and in a `fill`.
 - `edit` is refused for a `DeliveryRef` it did not return from `send`, and for an update whose
-  rendering would show a button (`render_update` is the rendering; a test may replace it).
+  rendering would show a button (`render_update` is the rendering; a test may replace it). A
+  `fill` (a `Notification` given to `edit`) is refused on a channel without `inbound`: content
+  is filled only on a channel with `inbound` and `edit` ((1).1, (2).5); a `fill` of a `bind`
+  notification is refused too.
 - `receive` builds an `Answer` only from a request carrying its test signature (an
-  HMAC-SHA256 of the body under its `signing` secret, in `X-Fake-Signature`), else
-  `SignatureRefused`; `press` makes such a request, a new press each time unless an
-  `interaction` is given to replay one.
+  HMAC-SHA256 of the body under its `signing` secret, in `X-Fake-Signature`, as 64 lower-case
+  hex digits), else `SignatureRefused` (a missing, malformed or non-ASCII signature included);
+  a signed body that is not a JSON press whose `notification_id`, `answer`, `user` and
+  `interaction` are all nonempty strings raises `NotAnAnswer`, never an `Answer` with a
+  made-up field. `press` makes such a request, a new press each time unless an `interaction`
+  is given to replay one.
 - Every applied `send` and `edit` is recorded in `log`, in order, with the message as it is
   then shown; `fail_next` makes the next send or edit fail retryably, permanently, or
   ambiguously (the message is recorded, then the failure raised).
@@ -33,6 +42,7 @@ import hashlib
 import hmac
 import itertools
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from importlib import metadata
@@ -57,6 +67,8 @@ from sortyard.notify.ports import (
 )
 
 SIGNATURE_HEADER = "X-Fake-Signature"
+SIGNATURE = re.compile(r"[0-9a-f]{64}")
+PRESS_FIELDS = ("notification_id", "answer", "user", "interaction")
 SIGNING_SECRET = "signing"
 AddressState = Literal["pending", "live", "failing", "revoked"]
 Failure = Literal["retryable", "permanent", "ambiguous"]
@@ -149,16 +161,12 @@ class FakeChannel:
                 f"{notification.kind} notification sent to a {state or 'unknown'} address "
                 f"{address.value!r}"
             )
-        if not self.capabilities.buttons and any(
-            option.mode == "one_tap" for option in notification.answers
-        ):
-            raise FakeChannelViolation("a one-tap button on a channel without buttons")
-        if not self.capabilities.inbound and any(
-            option.mode == "one_tap" for option in notification.answers
-        ):
-            raise FakeChannelViolation("a one-tap button on a channel without inbound")
+        self._one_tap_allowed(notification)
         ref = DeliveryRef(self.channel, f"msg-{next(self._refs)}")
-        shown = Shown(CONTENT_FREE_TEXT, notification.link, notification.answers)
+        answers = notification.answers
+        if notification.kind == "item":
+            answers = tuple(dataclasses.replace(option, mode="console") for option in answers)
+        shown = Shown(CONTENT_FREE_TEXT, notification.link, answers)
         failure = self._fail.pop("send", None)
         self._failing(failure, "send")
         self.log.append(Record("send", ref, address, notification.id, shown))
@@ -183,6 +191,14 @@ class FakeChannel:
             if shown.buttons:
                 raise FakeChannelViolation("a NotificationUpdate rendering adds a button")
         else:
+            if not self.capabilities.inbound:
+                raise FakeChannelViolation(
+                    f"a fill on {self.channel}, whose capabilities have no inbound: content is "
+                    "filled only on a channel with inbound and edit (SY-DEC-042 (2).5)"
+                )
+            if update.kind != "item":
+                raise FakeChannelViolation(f"a fill of a {update.kind} notification")
+            self._one_tap_allowed(update)
             shown = self.render_fill(update)
         failure = self._fail.pop("edit", None)
         self._failing(failure, "edit")
@@ -196,16 +212,30 @@ class FakeChannel:
         signature = _header(request.headers, SIGNATURE_HEADER)
         if signature is None:
             raise SignatureRefused("no signature")
-        if not hmac.compare_digest(signature, self.sign(request.body)):
+        if not isinstance(signature, str) or not SIGNATURE.fullmatch(signature):
+            raise SignatureRefused("malformed signature")
+        if not isinstance(request.body, bytes):
+            raise SignatureRefused("no body bytes to verify")
+        if not hmac.compare_digest(signature.encode("ascii"), self.sign(request.body).encode()):
             raise SignatureRefused("bad signature")
-        payload = json.loads(request.body)
+        try:
+            payload = json.loads(request.body)
+        except ValueError:
+            raise NotAnAnswer("not JSON") from None
         if not isinstance(payload, dict) or payload.get("type") != "press":
             raise NotAnAnswer("not a button press")
+        bad = [
+            name
+            for name in PRESS_FIELDS
+            if not isinstance(payload.get(name), str) or not payload[name]
+        ]
+        if bad:
+            raise NotAnAnswer(f"a press without {', '.join(bad)}")
         return Answer(
-            notification_id=str(payload["notification_id"]),
-            answer=str(payload["answer"]),
-            address=Address(self.channel, str(payload["user"]), {}),
-            interaction=str(payload["interaction"]),
+            notification_id=payload["notification_id"],
+            answer=payload["answer"],
+            address=Address(self.channel, payload["user"], {}),
+            interaction=payload["interaction"],
         )
 
     # Rendering (a test may replace either to stand in for a faulty adapter).
@@ -254,6 +284,14 @@ class FakeChannel:
         if signed:
             headers[SIGNATURE_HEADER] = self.sign(body)
         return InboundRequest(headers, body, received_at or dt.datetime.now(dt.UTC))
+
+    def _one_tap_allowed(self, notification: Notification) -> None:
+        if not any(option.mode == "one_tap" for option in notification.answers):
+            return
+        if not self.capabilities.buttons:
+            raise FakeChannelViolation("a one-tap button on a channel without buttons")
+        if not self.capabilities.inbound:
+            raise FakeChannelViolation("a one-tap button on a channel without inbound")
 
     def _failing(self, failure: Failure | None, op: str) -> None:
         if failure == "retryable":

@@ -7,6 +7,7 @@ the strict fake channel adapter holding to its capabilities and the content rule
 
 from __future__ import annotations
 
+import abc
 import dataclasses
 import datetime as dt
 import json
@@ -140,7 +141,7 @@ def test_a_name_in_both_lists_is_refused(monkeypatch: pytest.MonkeyPatch) -> Non
             super().__init__(settings, secret)
 
     install(monkeypatch, {"fake": Counted, "fake2": FakeChannel2})
-    with pytest.raises(NotifyConfigError, match="fake2 named in both"):
+    with pytest.raises(NotifyConfigError, match=r"fake2 named in both.*known: fake, fake2"):
         load_channels(
             {
                 "SORTYARD_NOTIFY_CHANNELS": "fake,fake2",
@@ -181,6 +182,47 @@ class NoEdit(_Raises):
     capabilities: ClassVar[ChannelCapabilities] = ChannelCapabilities(True, True, True)
 
 
+class InheritsTheStub(_Raises, NotifyChannel):
+    """Subclasses the protocol and leaves `edit` to its stub, which would silently do nothing."""
+
+    capabilities: ClassVar[ChannelCapabilities] = ChannelCapabilities(True, True, True)
+
+
+class OnlyTheProtocol(NotifyChannel):
+    capabilities: ClassVar[ChannelCapabilities] = ChannelCapabilities(True, True, True)
+
+    def __init__(self, settings: Mapping[str, str], secret: Callable[[str], bytes]) -> None:
+        raise AssertionError("constructed before it was checked")
+
+
+class AbstractEdit(_Raises):
+    capabilities: ClassVar[ChannelCapabilities] = ChannelCapabilities(True, True, True)
+
+    @abc.abstractmethod
+    def edit(self, ref: DeliveryRef, update: Any) -> None: ...
+
+
+class NotCallableEdit(_Raises):
+    capabilities: ClassVar[ChannelCapabilities] = ChannelCapabilities(True, True, True)
+    edit = None
+
+
+class _Computed:
+    def __get__(self, instance: object, owner: type) -> ChannelCapabilities:
+        return ChannelCapabilities(True, True, True)
+
+
+class _Dynamic(type):
+    def __getattr__(cls, name: str) -> Any:
+        if name == "capabilities":
+            return ChannelCapabilities(True, True, True)
+        raise AttributeError(name)
+
+
+class _SubCapabilities(ChannelCapabilities):
+    pass
+
+
 class NoCapabilities(_Raises):
     def edit(self, ref: DeliveryRef, update: Any) -> None:
         raise NotImplementedError
@@ -188,6 +230,32 @@ class NoCapabilities(_Raises):
 
 class DictCapabilities(NoCapabilities):
     capabilities: ClassVar[Any] = {"buttons": True, "inbound": True, "edit": True}
+
+
+class DescriptorCapabilities(NoCapabilities):
+    capabilities = _Computed()
+
+
+class PropertyOnMetaclass(type):
+    @property
+    def capabilities(cls) -> ChannelCapabilities:
+        return ChannelCapabilities(True, True, True)
+
+
+class MetaclassPropertyCapabilities(NoCapabilities, metaclass=PropertyOnMetaclass):
+    pass
+
+
+class MetaclassGetattrCapabilities(NoCapabilities, metaclass=_Dynamic):
+    pass
+
+
+class SubclassCapabilities(NoCapabilities):
+    capabilities: ClassVar[Any] = _SubCapabilities(True, True, True)
+
+
+def a_factory_function(settings: Mapping[str, str], secret: Callable[[str], bytes]) -> Any:
+    raise AssertionError("constructed before it was checked")
 
 
 class InstanceCapabilities(NoCapabilities):
@@ -202,6 +270,15 @@ class InstanceCapabilities(NoCapabilities):
     ("adapter", "reason"),
     [
         (NoEdit, "has no edit"),
+        (InheritsTheStub, "has no edit"),
+        (OnlyTheProtocol, "has no send, receive, edit"),
+        (AbstractEdit, "has no edit"),
+        (NotCallableEdit, "has no edit"),
+        (a_factory_function, "not an adapter class"),
+        (DescriptorCapabilities, "no static ChannelCapabilities.*_Computed"),
+        (MetaclassPropertyCapabilities, "no static ChannelCapabilities"),
+        (MetaclassGetattrCapabilities, "no static ChannelCapabilities"),
+        (SubclassCapabilities, "no static ChannelCapabilities.*_SubCapabilities"),
         (NoCapabilities, "no static ChannelCapabilities"),
         (DictCapabilities, "no static ChannelCapabilities.*dict"),
         (InstanceCapabilities, "no static ChannelCapabilities"),
@@ -211,8 +288,44 @@ def test_a_class_off_the_port_is_refused_before_it_is_made(
     monkeypatch: pytest.MonkeyPatch, adapter: type, reason: str
 ) -> None:
     install(monkeypatch, {"fake": FakeChannel, "odd": adapter})
-    with pytest.raises(NotifyConfigError, match=f"'odd'.*{reason}"):
+    with pytest.raises(NotifyConfigError, match=f"'odd'.*{reason}.*known: fake, odd"):
         load_channels({"SORTYARD_NOTIFY_CHANNELS": "fake,odd"}, secrets)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "draining", "reason"),
+    [
+        # `fake`'s prefix SORTYARD_NOTIFY_FAKE_ would read fake-extra's (or fake_extra's).
+        ("fake,fake-extra", "", "'fake-extra', not a channel name"),
+        ("fake,fake_extra", "", "'fake_extra', not a channel name"),
+        ("fake", "fake_extra", "'fake_extra', not a channel name"),
+        ("Fake", "", "'Fake', not a channel name"),
+        ("fake", "2fa", "'2fa', not a channel name"),
+        # `draining`'s prefix would read the service's own SORTYARD_NOTIFY_DRAINING_CHANNELS.
+        ("fake,draining", "", "'draining'.*SORTYARD_NOTIFY_DRAINING_CHANNELS"),
+        ("fake,fake", "", "fake more than once"),
+    ],
+)
+def test_names_whose_settings_could_reach_another_are_refused_before_construction(
+    monkeypatch: pytest.MonkeyPatch, enabled: str, draining: str, reason: str
+) -> None:
+    built: list[str] = []
+
+    class Counted(FakeChannel):
+        def __init__(self, settings: Mapping[str, str], secret: Callable[[str], bytes]) -> None:
+            built.append("x")
+            super().__init__(settings, secret)
+
+    names = {"fake", "fake-extra", "fake_extra", "Fake", "2fa", "draining"}
+    install(monkeypatch, dict.fromkeys(names, Counted))
+    environ = {
+        "SORTYARD_NOTIFY_CHANNELS": enabled,
+        "SORTYARD_NOTIFY_DRAINING_CHANNELS": draining,
+        "SORTYARD_NOTIFY_FAKE_EXTRA_REGION": "us",
+    }
+    with pytest.raises(NotifyConfigError, match=f"{reason}.*known: 2fa, Fake, draining"):
+        load_channels(environ, secrets)
+    assert built == []
 
 
 def test_answer_needs_an_interaction_and_addresses_compare_on_channel_and_value() -> None:
@@ -231,6 +344,90 @@ def test_answer_needs_an_interaction_and_addresses_compare_on_channel_and_value(
 
 
 # CASE 6-8: the strict fake channel.
+
+
+def test_the_fake_shows_only_console_links_first_and_fills_only_where_it_may() -> None:
+    channel = fake()
+    ref = channel.send(ALICE, notification())
+    assert all(option.mode == "console" for option in channel.shown(ref).buttons)
+    # A fill on a channel without inbound (content and one-tap buttons) fails the test.
+    for capabilities in ({"inbound": False}, {"buttons": False, "inbound": False}):
+        quiet = fake(**capabilities)
+        quiet_ref = quiet.send(ALICE, dataclasses.replace(notification(), answers=BUTTONS[1:]))
+        with pytest.raises(FakeChannelViolation, match="no inbound"):
+            quiet.edit(quiet_ref, fill())
+        with pytest.raises(FakeChannelViolation, match="no inbound"):
+            quiet.edit(quiet_ref, dataclasses.replace(fill(), answers=BUTTONS[1:]))
+        # ... and so does a one-tap button in its first message.
+        with pytest.raises(FakeChannelViolation, match="one-tap button"):
+            quiet.send(ALICE, notification("n-2"))
+        assert [record.op for record in quiet.log] == ["send"]
+    # A one-tap button in a fill on a channel with inbound but without buttons.
+    plain = fake(buttons=False)
+    plain_ref = plain.send(ALICE, dataclasses.replace(notification(), answers=BUTTONS[1:]))
+    with pytest.raises(FakeChannelViolation, match="without buttons"):
+        plain.edit(plain_ref, fill())
+    # A fill of a bind notification.
+    channel.mark(BOB, "pending")
+    bind_ref = channel.send(BOB, notification("b-1", kind="bind"))
+    with pytest.raises(FakeChannelViolation, match="fill of a bind"):
+        channel.edit(bind_ref, notification("b-1", kind="bind"))
+
+
+def _press_body(**fields: Any) -> bytes:
+    press: dict[str, Any] = {
+        "type": "press",
+        "notification_id": "n-1",
+        "answer": "approve",
+        "user": "alice",
+        "interaction": "press-1",
+    }
+    press.update(fields)
+    return json.dumps({k: v for k, v in press.items() if v is not ...}).encode()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"interaction": None},
+        {"interaction": ""},
+        {"interaction": ...},
+        {"interaction": 7},
+        {"user": None},
+        {"user": ""},
+        {"notification_id": None},
+        {"answer": ...},
+        {"answer": ["approve"]},
+    ],
+)
+def test_the_fake_builds_no_answer_from_a_signed_press_missing_a_field(
+    fields: dict[str, Any],
+) -> None:
+    channel = fake()
+    with pytest.raises(NotAnAnswer):
+        channel.receive(channel.request(_press_body(**fields)))
+
+
+@pytest.mark.parametrize(
+    "signature",
+    ["é" * 64, "\u00ff", "", "zz", "A" * 64, None, b"0" * 64],
+)
+def test_the_fake_refuses_a_malformed_signature(signature: Any) -> None:
+    channel = fake()
+    good = channel.request(_press_body())
+    request = dataclasses.replace(good, headers={"X-Fake-Signature": signature})
+    with pytest.raises(SignatureRefused):
+        channel.receive(request)
+    upper = channel.sign(good.body).upper()
+    with pytest.raises(SignatureRefused):
+        channel.receive(dataclasses.replace(good, headers={"X-Fake-Signature": upper}))
+
+
+@pytest.mark.parametrize("body", [b"not json", b"\xff\xfe", b"[]", b"null"])
+def test_the_fake_says_a_signed_body_that_is_no_press_is_not_an_answer(body: bytes) -> None:
+    channel = fake()
+    with pytest.raises(NotAnAnswer):
+        channel.receive(channel.request(body))
 
 
 def test_the_fake_holds_to_its_capabilities() -> None:
@@ -316,7 +513,9 @@ def test_the_fake_records_sends_and_edits_in_order_as_shown() -> None:
     channel.edit(ref, NotificationUpdate("n-1", "https://sortyard.example/notify/n-1"))
     assert [record.op for record in channel.log] == ["send", "edit", "edit"]
     sent, filled, closed = (record.shown for record in channel.log)
-    assert sent == Shown(CONTENT_FREE_TEXT, "https://sortyard.example/notify/n-1", BUTTONS)
+    # The first message shows every answer as a console link, one-tap ones included ((2).5).
+    console = tuple(dataclasses.replace(option, mode="console") for option in BUTTONS)
+    assert sent == Shown(CONTENT_FREE_TEXT, "https://sortyard.example/notify/n-1", console)
     assert "Ship it" in filled.text and "Retry?" in filled.text and filled.buttons == BUTTONS
     assert closed == Shown(CLOSED_TEXT, "https://sortyard.example/notify/n-1", ())
     assert channel.shown(ref) == closed
