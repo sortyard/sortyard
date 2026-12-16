@@ -1999,6 +1999,24 @@ def _said(answer: str, key: str, stray_braces: bool = False) -> Any:
     return None
 
 
+def _by_key(given: Any) -> Mapping[str, Any]:
+    """A fix's answers by key (sy-fix-answers-as-list). The brief asks for a flat list, one object
+    per finding (`[{"key", "answer", "reason"}, ...]`), so a fixer cannot close the container
+    after the first entry; the first object naming a key is its answer. The nested map asked for
+    before (`{"<key>": {"answer", "reason"}}`) is read as before for one release, so items running
+    when this shipped are not stranded. Anything else answers nothing: a finding missing from it
+    stays unresolved."""
+    if isinstance(given, Mapping):  # the nested map of the release before (CASE 3)
+        return given
+    if not isinstance(given, list):
+        return {}
+    found: dict[str, Any] = {}
+    for said in given:
+        if isinstance(said, Mapping) and isinstance(said.get("key"), str):
+            found.setdefault(said["key"], said)
+    return found
+
+
 _JSON_SPACE = " \t\r\n"  # whitespace as JSON has it; nothing else is taken away
 
 
@@ -2033,8 +2051,7 @@ def _fixed_result(
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
     if not handed:
         return None
-    given = _said(answer, "answers", stray_braces=True)
-    given = given if isinstance(given, Mapping) else {}
+    given = _by_key(_said(answer, "answers", stray_braces=True))
     keys = [str(f["key"]) for f in handed]
     codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
@@ -2085,8 +2102,8 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
     index in the brief's order ("u", or "-" for a check not so answered) and their reasons, cut
     to fit the termination message. None when the brief hands none or none is so answered."""
     handed = [str(name) for name in brief.get("unrelated") or [] if isinstance(name, str)]
-    given = _said(answer, "answers") if handed else None
-    if not isinstance(given, Mapping):
+    given = _by_key(_said(answer, "answers")) if handed else {}
+    if not given:
         return None
     codes, reasons = [], {}
     for n, name in enumerate(handed):

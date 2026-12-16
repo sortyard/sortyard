@@ -584,8 +584,11 @@ FIX_DIFF_REVIEW = (
 ANSWER_RULE = (
     "Answer every finding below by its key, and change code only for those you fix. End your "
     "answer with one line holding a single JSON object: "
-    '{"answers":{"<finding key>":{"answer":"<fixed|already-fixed|stale|disagree|conflicts-with>",'
-    '"reason":"<why>","with":"<for conflicts-with: the key of the finding it conflicts with>"}}}. '
+    '{"answers":[{"key":"<finding key>","answer":"<fixed|already-fixed|stale|disagree|'
+    'conflicts-with>","reason":"<why>","with":"<for conflicts-with: the key of the finding it '
+    'conflicts with>"}, ...]}: a flat list with one object per finding, in any order. For '
+    'example: {"answers":[{"key":"k1","answer":"fixed","reason":"the check now runs first"},'
+    '{"key":"k2","answer":"disagree","reason":"the value is never read"}]}. '
     "fixed: you committed its fix in this round. already-fixed or stale: the code at this head "
     "already does it, or the finding no longer applies; quote that code as the reason. "
     "disagree: the finding is wrong; say why. conflicts-with: fixing it would undo the fix of "
@@ -616,9 +619,9 @@ UNRELATED_RULE = (
     "If a failed check above fails for a reason this change does not cause (it fails the same "
     "way on the base, or on something outside the repository), commit nothing for it and end "
     "your answer with one line holding a single JSON object: "
-    '{"answers":{"<check name>":{"answer":"unrelated-failure","reason":"<why, with the output '
-    "that shows it>\"}}}. A person then decides, with the check's output and yours. Otherwise "
-    "fix it and commit."
+    '{"answers":[{"key":"<check name>","answer":"unrelated-failure","reason":"<why, with the '
+    'output that shows it>"}, ...]}: a flat list with one object per such check. A person '
+    "then decides, with the check's output and yours. Otherwise fix it and commit."
 )
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
