@@ -27,6 +27,7 @@ from sortyard.api import definitions as _definitions  # noqa: F401  (registers i
 from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
 from sortyard.api import evals as _evals  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
+from sortyard.api import notify as _notify  # noqa: F401  (registers its handlers)
 from sortyard.api import requests as _requests  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
@@ -99,6 +100,7 @@ def dispatch(
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
     credential_store: credentials.Credentials | None = None,
+    step_up_provider: Any = None,
 ) -> Answer | None:
     """The answer to one request, or None when no operation has this route."""
     path, _, query_string = target.partition("?")
@@ -149,6 +151,7 @@ def dispatch(
                 credential_store,
                 console,
                 connect,
+                step_up_provider,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -169,6 +172,7 @@ def _authorized(
     credential_store: credentials.Credentials | None = None,
     console: str | None = None,
     connect: Callable[[], Conn] | None = None,
+    step_up_provider: Any = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
@@ -225,6 +229,7 @@ def _authorized(
             kernel=kernel,
             credentials=credential_store,
             connect=connect,
+            step_up_provider=step_up_provider,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
@@ -286,4 +291,6 @@ _BODY_REQUIRED = {
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
     "createEval", "proposeEvalVersion", "createEvalRun", "saveView", "putConnection",
     "putBudget",
+    "startAddressBinding", "setNotifyPreferences", "recordDeliveryOutcome",
+    "submitNotificationAnswer",
 }  # fmt: skip

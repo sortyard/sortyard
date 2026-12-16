@@ -120,6 +120,10 @@ class Request:
     #: The query parameters given with an empty value (`claims=`), which `query` leaves out: a
     #: handler that must tell an empty value from an omitted one reads it here.
     blank: frozenset[str] = frozenset()
+    #: The browser sign-in's adapter (`sortyard.api.signin.SignIn.provider`), whose step-up
+    #: rule (`sortyard.auth.stepup.available`) operations needing a fresh factor check
+    #: against; None when browser sign-in is off.
+    step_up_provider: Any = None
 
     @property
     def actor(self) -> Doc:

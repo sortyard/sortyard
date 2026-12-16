@@ -1,7 +1,7 @@
 """Budgets (SY-DEC-029 (5).1, (5).6, build entry 3; sy-budget-api-v2): `listBudgets`,
 `putBudget` and `deleteBudget`.
 
-A budget is a record of the workspace (`sortyard.budget`, migration 0049): its scope (the
+A budget is a record of the workspace (`sortyard.budget`, migration 0050): its scope (the
 workspace, or one project), its period (`month`, the calendar month in UTC; the only one) and
 its limit, either money (``{"amount", "currency"}``, the list-price money equivalent) or tokens
 (``{"tokens"}``: input + output). The record carries no spend: `listBudgets` answers each budget

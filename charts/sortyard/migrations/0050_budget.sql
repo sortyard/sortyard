@@ -1,4 +1,4 @@
--- 0049 — budgets: spend limits as records (sy-budget-api-v2, SY-DEC-029 (5).1, (5).6 and its
+-- 0050 — budgets: spend limits as records (sy-budget-api-v2, SY-DEC-029 (5).1, (5).6 and its
 -- build entry 3; SORTYARD-308).
 --
 -- One row per budget of a workspace, written through the API (putBudget, deleteBudget;
@@ -11,10 +11,10 @@
 -- The record carries no spend: src/sortyard/budgets.py computes it from the stays' usage.
 --
 -- Reverses with (the schema and its migration record in one transaction, so a later migrate.sh
--- applies 0049 again rather than skipping it):
+-- applies 0050 again rather than skipping it):
 --   BEGIN;
 --   DROP TABLE IF EXISTS sortyard.budget;
---   DELETE FROM sortyard.schema_migration WHERE version = '0049_budget';
+--   DELETE FROM sortyard.schema_migration WHERE version = '0050_budget';
 --   COMMIT;
 CREATE TABLE sortyard.budget (
     workspace_id text NOT NULL REFERENCES sortyard.workspace (id),

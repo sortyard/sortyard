@@ -57,7 +57,7 @@ class Spend:
     resets_at: datetime
 
 
-#: The bounds a limit is stored within (migration 0049): a token limit is a bigint, a money
+#: The bounds a limit is stored within (migration 0050): a token limit is a bigint, a money
 #: limit's amount at most 18 integer digits with at most 18 decimal places (the supported
 #: precision).
 MAX_TOKENS = 2**63 - 1

@@ -58,6 +58,7 @@
   ],
   "getMilestone": [],
   "getMirror": [],
+  "getNotifyPreferences": [],
   "getOperator": [],
   "getPickupPreview": [
    "claims",
@@ -94,6 +95,7 @@
   "getView": [],
   "getWorkspace": [],
   "listActingIdentities": [],
+  "listAddressBindings": [],
   "listAgentVersions": [
    "cursor",
    "limit"
@@ -239,6 +241,7 @@
    "limit",
    "repo_id"
   ],
+  "listNotifyChannels": [],
   "listOperators": [
    "cursor",
    "limit"
@@ -4706,7 +4709,8 @@
        "conductor",
        "build-worker",
        "sensor",
-       "grooming-agent"
+       "grooming-agent",
+       "notifier"
       ]
      },
      "BacklogEntry": {
@@ -4852,7 +4856,7 @@
      },
      "Budget": {
       "additionalProperties": false,
-      "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0049): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
+      "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0050): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
       "properties": {
        "id": {
         "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
@@ -6048,6 +6052,230 @@
        "null"
       ]
      },
+     "NotifyAnswerResult": {
+      "additionalProperties": false,
+      "properties": {
+       "binding_id": {
+        "type": "string"
+       },
+       "interaction": {
+        "type": "string"
+       },
+       "notification_id": {
+        "type": "string"
+       },
+       "state": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "notification_id",
+       "interaction",
+       "binding_id",
+       "state"
+      ],
+      "type": "object"
+     },
+     "NotifyBinding": {
+      "additionalProperties": false,
+      "description": "A principal's notification address on one channel (SY-DEC-042 Build entry 2; sortyard.notify_binding, migration 0049). Its material is never answered here.",
+      "properties": {
+       "accepted_at": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "acting_identity_id": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "address": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "channel": {
+        "type": "string"
+       },
+       "expires_at": {
+        "description": "When its bind notification expires (startAddressBinding's answer).",
+        "format": "date-time",
+        "type": "string"
+       },
+       "id": {
+        "type": "string"
+       },
+       "link": {
+        "description": "telegram: the bot's deep link carrying the bind notification's id.",
+        "format": "uri",
+        "type": "string"
+       },
+       "principal_id": {
+        "type": "string"
+       },
+       "proven_at": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "revoked_at": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "started_at": {
+        "format": "date-time",
+        "type": "string"
+       },
+       "state": {
+        "enum": [
+         "pending",
+         "proven",
+         "live",
+         "failing",
+         "revoked"
+        ],
+        "type": "string"
+       },
+       "vendor_name": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "principal_id",
+       "channel",
+       "address",
+       "state",
+       "started_at"
+      ],
+      "type": "object"
+     },
+     "NotifyClaimedDelivery": {
+      "additionalProperties": false,
+      "properties": {
+       "address": {
+        "additionalProperties": false,
+        "properties": {
+         "channel": {
+          "type": "string"
+         },
+         "material": {
+          "type": "object"
+         },
+         "value": {
+          "type": [
+           "string",
+           "null"
+          ]
+         }
+        },
+        "required": [
+         "channel",
+         "value",
+         "material"
+        ],
+        "type": "object"
+       },
+       "attempt": {
+        "minimum": 1,
+        "type": "integer"
+       },
+       "id": {
+        "type": "string"
+       },
+       "kind": {
+        "enum": [
+         "send",
+         "edit"
+        ],
+        "type": "string"
+       },
+       "lease_id": {
+        "type": "string"
+       },
+       "lease_until": {
+        "format": "date-time",
+        "type": "string"
+       },
+       "notification": {
+        "additionalProperties": false,
+        "properties": {
+         "binding_id": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "expires_at": {
+          "format": "date-time",
+          "type": "string"
+         },
+         "id": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "id",
+         "kind",
+         "binding_id",
+         "expires_at"
+        ],
+        "type": "object"
+       }
+      },
+      "required": [
+       "id",
+       "kind",
+       "attempt",
+       "lease_id",
+       "lease_until",
+       "notification",
+       "address"
+      ],
+      "type": "object"
+     },
+     "NotifyPreferences": {
+      "additionalProperties": false,
+      "properties": {
+       "decision": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "escalation": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "principal_id": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "principal_id",
+       "escalation",
+       "decision"
+      ],
+      "type": "object"
+     },
      "PickupPreview": {
       "additionalProperties": false,
       "properties": {
@@ -6440,7 +6668,8 @@
               "conductor",
               "build-worker",
               "sensor",
-              "grooming-agent"
+              "grooming-agent",
+              "notifier"
              ],
              "type": "string"
             },
@@ -9666,6 +9895,94 @@
          }
         },
         "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/notify/bindings": {
+     "get": {
+      "operationId": "listAddressBindings",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/NotifyBinding"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "The bindings"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/notify/channels": {
+     "get": {
+      "operationId": "listNotifyChannels",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "draining": {
+             "items": {
+              "type": "string"
+             },
+             "type": "array"
+            },
+            "enabled": {
+             "items": {
+              "type": "string"
+             },
+             "type": "array"
+            },
+            "webpush_vapid_public_key": {
+             "type": [
+              "string",
+              "null"
+             ]
+            }
+           },
+           "required": [
+            "enabled",
+            "draining"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "The channels"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/notify/preferences/{principal_id}": {
+     "get": {
+      "operationId": "getNotifyPreferences",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/NotifyPreferences"
+          }
+         }
+        },
+        "description": "The preferences"
        }
       }
      }

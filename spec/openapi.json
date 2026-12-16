@@ -54,6 +54,10 @@
     {
       "name": "Tuning",
       "description": "Live-editable lanes and conductor configuration (\u00a73.4, \u00a75.3)."
+    },
+    {
+      "name": "Notify",
+      "description": "Notification addresses and the notifier (SY-DEC-042)."
     }
   ],
   "paths": {
@@ -251,7 +255,8 @@
                         "conductor",
                         "build-worker",
                         "sensor",
-                        "grooming-agent"
+                        "grooming-agent",
+                        "notifier"
                       ]
                     },
                     "actor": {
@@ -357,6 +362,11 @@
             "serviceAccountToken": [
               "grooming-agent"
             ]
+          },
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
           }
         ],
         "x-sortyard-roles": [
@@ -367,7 +377,8 @@
           "conductor",
           "build-worker",
           "sensor",
-          "grooming-agent"
+          "grooming-agent",
+          "notifier"
         ],
         "x-sortyard-mcp-tool": "get_session"
       }
@@ -25152,6 +25163,959 @@
           "admin"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/notify/channels": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listNotifyChannels",
+        "summary": "List the notification channels",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The enabled channels (SORTYARD_NOTIFY_CHANNELS less the draining ones) and the draining ones (SORTYARD_NOTIFY_DRAINING_CHANNELS), which the chart sets from notify.channels and notify.draining_channels; with webpush, the VAPID public key a browser subscribes with (SORTYARD_NOTIFY_WEBPUSH_VAPID_PUBLIC_KEY).",
+        "responses": {
+          "200": {
+            "description": "The channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "enabled",
+                    "draining"
+                  ],
+                  "properties": {
+                    "enabled": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "draining": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "webpush_vapid_public_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/bindings": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listAddressBindings",
+        "summary": "List address bindings",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The caller's own bindings; an owner or admin sees the workspace's.",
+        "responses": {
+          "200": {
+            "description": "The bindings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/NotifyBinding"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      },
+      "post": {
+        "operationId": "startAddressBinding",
+        "summary": "Start an address binding",
+        "tags": [
+          "Notify"
+        ],
+        "description": "A person's session starts binding an address on an enabled channel: a pending binding, its bind notification (expiring after SORTYARD_NOTIFY_BIND_TTL, 15 minutes by default) and one pending send delivery; telegram has no delivery and its answer carries the deep link https://t.me/<SORTYARD_NOTIFY_TELEGRAM_BOT>?start=<notification id>, and its address is the numeric id the confirm reports. A webpush endpoint must be https on port 443 with no userinfo at a push service of SORTYARD_NOTIFY_WEBPUSH_PUSH_SERVICES (else 422 push_endpoint_refused, nothing written); its material is the subscription's p256dh and auth. An address held by a binding that is not revoked is 409; a channel not enabled, or draining, is 422. Each write leaves an AuditLog entry and a ledger Event.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "channel"
+                ],
+                "properties": {
+                  "channel": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The channel: email, slack, telegram or webpush.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "address": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The address on the channel (an email address, a Slack address: the team id and user id as <team_id>/<user_id>, a webpush endpoint); none for telegram.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "material": {
+                    "x-sortyard-api-defined": true,
+                    "description": "webpush: the subscription's p256dh and auth.",
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "vendor_name": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The name the vendor shows for the address.",
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The pending binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyBinding"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the channel and address",
+          "status": "409"
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/bindings/{binding_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "binding_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "removeAddressBinding",
+        "summary": "Remove an address binding",
+        "tags": [
+          "Notify"
+        ],
+        "description": "Revokes the binding and its acting identity in one transaction. The binding's principal removes it; an owner or admin may remove any.",
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/bindings/{binding_id}/accept": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "binding_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "acceptAddressBinding",
+        "summary": "Accept a proven address binding",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The starting principal's session makes a proven binding live. A slack or telegram binding of a principal holding item.answer_one_tap or stage.start gets an acting identity of kind channel with those of the two it holds, behind step-up (notify.step_up_ok: 403 step_up_unavailable while no step-up rule is configured); a principal with neither gets a delivery-only binding. Another principal is refused 403.",
+        "responses": {
+          "200": {
+            "description": "The live binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyBinding"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the binding the path names",
+          "status": "409"
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/links/{notification_id}/redeem": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "notification_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "redeemBindingLink",
+        "summary": "Redeem a binding link",
+        "tags": [
+          "Notify"
+        ],
+        "description": "email and webpush: the link sent to the address, redeemed by the starting principal's session, proves and accepts the binding in one step (live, no acting identity). Another principal's session is answered 404 and changes nothing.",
+        "responses": {
+          "200": {
+            "description": "The live binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyBinding"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the notification the path names",
+          "status": "409"
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/preferences/{principal_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "principal_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getNotifyPreferences",
+        "summary": "Read notification preferences",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The caller's own channels per event kind (none by default); another principal's are 403.",
+        "responses": {
+          "200": {
+            "description": "The preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyPreferences"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      },
+      "put": {
+        "operationId": "setNotifyPreferences",
+        "summary": "Set notification preferences",
+        "tags": [
+          "Notify"
+        ],
+        "description": "Sets the caller's own channels per event kind; another principal's are 403, a channel not enabled is 422.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                  "escalation": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Channels for escalations.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decision": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Channels for decisions.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyPreferences"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/deliveries/claim": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "claimDeliveries",
+        "summary": "Claim deliveries",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The notifier claims pending deliveries (bind rows only in this slice), each under a lease (60 s by default) with an attempt record; a lapsed lease's attempt is closed lease_lapsed by the next claim. Eligibility is rechecked at claim. Each claimed row carries its target address with its material.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "limit": {
+                    "x-sortyard-api-defined": true,
+                    "description": "At most this many rows.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  },
+                  "lease_seconds": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lease's length.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The claimed deliveries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/NotifyClaimedDelivery"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "notifier"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "200"
+        },
+        "x-sortyard-mcp-tool": "claim_deliveries"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/deliveries/{delivery_id}/outcome": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "delivery_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "recordDeliveryOutcome",
+        "summary": "Record a delivery's outcome",
+        "tags": [
+          "Notify"
+        ],
+        "description": "Under the lease: sent with the delivery ref, retryable, or permanent (which marks a live binding failing and never revokes it). An outcome under a lapsed or other lease is 409 and changes nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "lease_id",
+                  "outcome"
+                ],
+                "properties": {
+                  "lease_id": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lease the claim gave.",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The delivery's outcome.",
+                    "type": "string",
+                    "enum": [
+                      "sent",
+                      "retryable",
+                      "permanent"
+                    ]
+                  },
+                  "delivery_ref": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The vendor's reference of the sent message.",
+                    "type": "string"
+                  },
+                  "error": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The vendor's error.",
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The delivery's state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "state",
+                    "delivery_ref"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "delivery_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "notifier"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the lease",
+          "status": "409"
+        },
+        "x-sortyard-mcp-tool": "record_delivery_outcome"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/notify/answers": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "submitNotificationAnswer",
+        "summary": "Submit a verified answer",
+        "tags": [
+          "Notify"
+        ],
+        "description": "The notifier submits the verified Answer(notification_id, answer, address, interaction) of SY-DEC-042 (1).1; bind notifications only in this slice (another kind is 422). A confirm from the claimed address moves a pending binding to proven and does nothing else; the same interaction again answers the stored result.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "notification_id",
+                  "answer",
+                  "address",
+                  "interaction"
+                ],
+                "properties": {
+                  "notification_id": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The notification answered.",
+                    "type": "string"
+                  },
+                  "answer": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The answer: confirm for a bind notification.",
+                    "type": "string"
+                  },
+                  "address": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The address the answer came from, as the vendor verified it.",
+                    "type": "object",
+                    "required": [
+                      "channel",
+                      "value"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "channel": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "interaction": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The vendor's id of the interaction.",
+                    "type": "string"
+                  },
+                  "vendor_name": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The name the vendor shows for the address.",
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyAnswerResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "notifier"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the notification and interaction",
+          "status": "200"
+        },
+        "x-sortyard-mcp-tool": "submit_notification_answer"
+      }
     }
   },
   "components": {
@@ -25285,7 +26249,8 @@
           "conductor",
           "build-worker",
           "sensor",
-          "grooming-agent"
+          "grooming-agent",
+          "notifier"
         ],
         "description": "\u00a77 agent roles of agent-service-account RoleBindings."
       },
@@ -26768,7 +27733,7 @@
       "Budget": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0049): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
+        "description": "A budget (SY-DEC-029 (5); sortyard.budget, migration 0050): a spend limit for a scope (the workspace or one project) over the calendar month in UTC, in the list-price money equivalent or in tokens (input + output). The record carries no spend: listBudgets adds spent, remaining, spent_state and resets_at for the current period.",
         "required": [
           "id",
           "scope",
@@ -26926,6 +27891,230 @@
             "type": "string",
             "format": "date-time",
             "description": "The next calendar month's start, UTC."
+          }
+        }
+      },
+      "NotifyBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A principal's notification address on one channel (SY-DEC-042 Build entry 2; sortyard.notify_binding, migration 0049). Its material is never answered here.",
+        "required": [
+          "id",
+          "principal_id",
+          "channel",
+          "address",
+          "state",
+          "started_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "proven",
+              "live",
+              "failing",
+              "revoked"
+            ]
+          },
+          "vendor_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "acting_identity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "proven_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When its bind notification expires (startAddressBinding's answer)."
+          },
+          "link": {
+            "type": "string",
+            "format": "uri",
+            "description": "telegram: the bot's deep link carrying the bind notification's id."
+          }
+        }
+      },
+      "NotifyPreferences": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "principal_id",
+          "escalation",
+          "decision"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string"
+          },
+          "escalation": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decision": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "NotifyClaimedDelivery": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "attempt",
+          "lease_id",
+          "lease_until",
+          "notification",
+          "address"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "send",
+              "edit"
+            ]
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "lease_id": {
+            "type": "string"
+          },
+          "lease_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "notification": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "binding_id",
+              "expires_at"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "binding_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "address": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "channel",
+              "value",
+              "material"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "material": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "NotifyAnswerResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "notification_id",
+          "interaction",
+          "binding_id",
+          "state"
+        ],
+        "properties": {
+          "notification_id": {
+            "type": "string"
+          },
+          "interaction": {
+            "type": "string"
+          },
+          "binding_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
           }
         }
       }

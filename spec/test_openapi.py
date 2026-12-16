@@ -26,7 +26,13 @@ RUNTIME_MATRIX = SPEC.parent / "src" / "sortyard" / "api" / "permissions.py"
 DESIGN = "design"
 
 HUMAN_ROLES = ["admin", "operator", "viewer", "filer"]  # RoleBinding roles of operators (§3.9)
-AGENT_ROLES = ["conductor", "build-worker", "sensor", "grooming-agent"]  # §7 service accounts
+AGENT_ROLES = [
+    "conductor",
+    "build-worker",
+    "sensor",
+    "grooming-agent",
+    "notifier",
+]  # §7 service accounts
 # A person redeeming an invite, who holds no RoleBinding yet (SY-DEC-028 (2); acceptInvite only).
 INVITEE_ROLES = ["invitee"]
 ROLES = HUMAN_ROLES + AGENT_ROLES + INVITEE_ROLES
@@ -306,8 +312,17 @@ class SpecStructureTest(unittest.TestCase):
                     self.assertEqual(method, "get")
 
     def test_viewer_never_mutates(self):
+        # Save a viewer's own notification addresses and preferences (SY-DEC-042 Build entry 2;
+        # NOTES.md): a viewer binds delivery-only addresses.
+        own = {
+            "startAddressBinding",
+            "acceptAddressBinding",
+            "removeAddressBinding",
+            "redeemBindingLink",
+            "setNotifyPreferences",
+        }
         for _, method, op in self.ops:
-            if "viewer" in op["x-sortyard-roles"]:
+            if "viewer" in op["x-sortyard-roles"] and op["operationId"] not in own:
                 with self.subTest(op=op["operationId"]):
                     self.assertEqual(method, "get")
 

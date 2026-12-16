@@ -243,7 +243,19 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   usage names acting identities), its period (`month`, the calendar month in UTC; the only one)
   and its limit, money `{amount, currency}` (the list-price money equivalent) or tokens `{tokens}`
   (input + output), not both. Budgets have no §3 schema: they are `sortyard.budget` rows
-  (migration 0049); listBudgets adds the current period's spent, computed on the call.
+  (migration 0050); listBudgets adds the current period's spent, computed on the call.
+- `channel`, `address`, `material`, `vendor_name` (`startAddressBinding`), `escalation`,
+  `decision` (`setNotifyPreferences`), `limit`, `lease_seconds` (`claimDeliveries`),
+  `lease_id`, `outcome`, `delivery_ref`, `error` (`recordDeliveryOutcome`), `notification_id`,
+  `answer`, `address`, `interaction` (`submitNotificationAnswer`): notification addresses
+  (SY-DEC-042 Build entry 2; `sortyard.api.notify`, migration 0049). A binding's channel, its
+  address on it, the channel's material (webpush: the subscription's p256dh and auth) and the
+  name the vendor shows; the channels a principal chooses per event kind; how many deliveries
+  the notifier claims and for how long; a claimed delivery's lease, outcome, vendor reference
+  and error; and the verified answer to a bind notification, with the vendor's interaction id.
+  They have no §3 schema: they are rows of the notify tables. The person's operations admit the
+  viewer role, which otherwise never mutates: a viewer binds and removes their own delivery
+  addresses and sets their own preferences (`test_viewer_never_mutates` names them).
 - `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
   `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
   subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are

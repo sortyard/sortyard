@@ -50,7 +50,7 @@ FIRST = ["installation", "workspace"]
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
 # item the kernel's meter has counted (migration 0044), and the notification outbox
 # (migration 0045), and the connector registry's connections (migration 0047), and budgets
-# (migration 0049).
+# (migration 0050).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -99,6 +99,11 @@ INFRASTRUCTURE = {
     "notify_outbox",
     "connection",
     "budget",
+    "notify_binding",
+    "notify_preference",
+    "notification",
+    "notify_delivery",
+    "notify_delivery_attempt",
 }
 
 
@@ -851,20 +856,20 @@ def test_0047_the_connection_migration_applies_and_reverses(
 
 
 @requires_postgres
-def test_0049_the_budget_migration_applies_and_reverses(
+def test_0050_the_budget_migration_applies_and_reverses(
     empty_db: Database, tmp_path: pathlib.Path
 ) -> None:
-    """sy-budget-api-v2 CASE 7: 0049 follows 0048, adds sortyard.budget (a limit in money or in
+    """sy-budget-api-v2 CASE 7: 0050 follows 0049, adds sortyard.budget (a limit in money or in
     tokens, never both; period month only), and the reverse its header names takes it out again,
     so a later migrate applies it anew."""
     names = [p.name for p in migration_files()]
-    at = names.index("0049_budget.sql")
-    assert names[at - 1].startswith("0048_")
+    at = names.index("0050_budget.sql")
+    assert names[at - 1].startswith("0049_")
     upto = tmp_path / "migrations"
     upto.mkdir()
     shutil.copy(MIGRATIONS / "migrate.sh", upto)
     for p in migration_files():
-        if p.name < "0049":
+        if p.name < "0050":
             shutil.copy(p, upto)
     first = empty_db.migrate(upto)
     assert first.returncode == 0, first.stderr
@@ -872,10 +877,10 @@ def test_0049_the_budget_migration_applies_and_reverses(
     exists = "SELECT to_regclass('sortyard.budget') IS NOT NULL"
     assert empty_db.value(exists) == "f"
 
-    shutil.copy(MIGRATIONS / "0049_budget.sql", upto)
+    shutil.copy(MIGRATIONS / "0050_budget.sql", upto)
     second = empty_db.migrate(upto)
     assert second.returncode == 0, second.stderr
-    assert "applying 0049_budget" in second.stdout
+    assert "applying 0050_budget" in second.stdout
     assert empty_db.value(exists) == "t"
     workspace = schema("workspace")["examples"][0]["id"]
     row = (
@@ -898,7 +903,7 @@ def test_0049_the_budget_migration_applies_and_reverses(
         ):
             with pytest.raises(psycopg.errors.CheckViolation):
                 conn.execute(row, [workspace, *bad])
-        text = (MIGRATIONS / "0049_budget.sql").read_text()
+        text = (MIGRATIONS / "0050_budget.sql").read_text()
         reverse = [
             line.removeprefix("--").strip()
             for line in text.splitlines()
@@ -910,5 +915,5 @@ def test_0049_the_budget_migration_applies_and_reverses(
     assert empty_db.value(exists) == "f"
     again = empty_db.migrate(upto)
     assert again.returncode == 0, again.stderr
-    assert "applying 0049_budget" in again.stdout
+    assert "applying 0050_budget" in again.stdout
     assert empty_db.value(exists) == "t"

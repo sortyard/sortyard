@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import json
 import pathlib
 from collections.abc import Iterator
@@ -23,7 +25,9 @@ import pytest
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
+from sortyard import principals
 from sortyard.api import connections, permissions
+from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
@@ -45,6 +49,7 @@ ROLES = [
     "build-worker",
     "sensor",
     "grooming-agent",
+    "notifier",
 ]
 
 # The Phase 1 surface this task delivers (tasks, lanes, policy read paths, decision-log read),
@@ -194,13 +199,49 @@ def test_seed_documents_are_schema_valid() -> None:
 # --- live ---------------------------------------------------------------------------------
 
 
+#: The admin's, the operator's and the viewer's signed-in sessions (the api fixture's).
+SESSIONS: dict[str, str] = {}
+#: The operations only a person's signed-in session reaches (sortyard.api.notify._person).
+PERSON_OPS = frozenset(
+    {
+        "listNotifyChannels",
+        "startAddressBinding",
+        "redeemBindingLink",
+        "acceptAddressBinding",
+        "listAddressBindings",
+        "removeAddressBinding",
+        "getNotifyPreferences",
+        "setNotifyPreferences",
+    }
+)
+
+
+@contextlib.contextmanager
+def as_person(api: Api, op_id: str) -> Iterator[None]:
+    """For a person-only operation, the person roles' calls go by their sessions."""
+    if op_id not in PERSON_OPS:
+        yield
+        return
+    held = dict(api.tokens)
+    api.tokens.update(SESSIONS)
+    try:
+        yield
+    finally:
+        api.tokens.clear()
+        api.tokens.update(held)
+
+
 @pytest.fixture(scope="module")
 def api() -> Iterator[Api]:
     for running in running_api():
         # The admin's and the operator's tokens name workspace members (SY-DEC-028 (2)): a
         # personal credential's operations are a member's own.
         with running.db() as conn:
-            for role, member_role in (("admin", "admin"), ("operator", "member")):
+            for role, member_role in (
+                ("admin", "admin"),
+                ("operator", "member"),
+                ("viewer", "viewer"),
+            ):
                 principal = f"op-{role}"
                 conn.execute(
                     "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
@@ -211,6 +252,20 @@ def api() -> Iterator[Api]:
                     " VALUES (%s, %s, %s)",
                     [WS, principal, member_role],
                 )
+                # Their signed-in sessions: a person's notify operations take no operator token.
+                now = dt.datetime.now(dt.UTC)
+                SESSIONS[role] = principals.start_session(
+                    conn,
+                    WS,
+                    Assertion(
+                        principal=Principal(issuer="https://idp.test/", subject=principal),
+                        second_factor=SecondFactor(
+                            asserted=True, method="otp", at=now, source="claim"
+                        ),
+                        issued_at=now,
+                        expires_at=now + dt.timedelta(hours=4),
+                    ),
+                ).token
         # An eval and a recorded run of it, for the eval reads (sy-eval-runner-v2): a run is
         # recorded by the Eval Runner, never through the API.
         running.insert("eval", {**BODIES["createEval"], "id": "eval-1"})
@@ -327,6 +382,18 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    # Notification addresses (sy-notify-addresses-api-v2): an email binding, preferences, and
+    # the notifier's calls (their ids are the flow's, after the scenario's loop).
+    "startAddressBinding": {"channel": "email", "address": "op@example.com"},
+    "setNotifyPreferences": {"escalation": ["email"], "decision": []},
+    "claimDeliveries": {"limit": 5},
+    "recordDeliveryOutcome": {"lease_id": "lease-x", "outcome": "sent", "delivery_ref": "m-1"},
+    "submitNotificationAnswer": {
+        "notification_id": "0" * 32,
+        "answer": "confirm",
+        "address": {"channel": "slack", "value": "TCONTRACT/UCONTRACT"},
+        "interaction": "i-1",
+    },
     # The workspace's own board: a fork of the built-in one, its spec as shipped.
     "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
     # A connection to the test channel adapter `fake` (installed for the scenario, below).
@@ -506,6 +573,18 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("putBudget", "admin", 201),
     ("listBudgets", "viewer", 200),
     ("deleteBudget", "admin", 204),
+    ("listNotifyChannels", "viewer", 200),
+    ("startAddressBinding", "operator", 201),
+    ("listAddressBindings", "operator", 200),
+    ("getNotifyPreferences", "viewer", 200),
+    ("setNotifyPreferences", "operator", 200),
+    # Run after the loop, in the order a binding goes through them (notify_flow).
+    ("claimDeliveries", "notifier", 200),
+    ("recordDeliveryOutcome", "notifier", 200),
+    ("redeemBindingLink", "operator", 200),
+    ("submitNotificationAnswer", "notifier", 200),
+    ("acceptAddressBinding", "admin", 200),
+    ("removeAddressBinding", "operator", 204),
     ("getDefaultDefinition", "viewer", 200),
     ("checkDefinition", "operator", 200),
     ("adoptDefinitionVersion", "operator", 201),
@@ -953,12 +1032,80 @@ def listed_revision(api: Api, role: str, path: str) -> str:
     return f"{path}?revision={found[0]}" if found and found[0] else path
 
 
+SLACK_ADDRESS = "TCONTRACT/UCONTRACT"
+NOTIFY_FLOW = (
+    "claimDeliveries",
+    "recordDeliveryOutcome",
+    "redeemBindingLink",
+    "submitNotificationAnswer",
+    "acceptAddressBinding",
+    "removeAddressBinding",
+)
+
+
+def notify_call(
+    api: Api, op_id: str, role: str, path: str, body: Any = None, expect: int = 200
+) -> Response:
+    method, _, _ = SPEC_OPS[op_id]
+    rows = stored_rows(api) if method == "POST" else {}
+    with as_person(api, op_id):
+        r = api.call(method, f"/v1/workspaces/{WS}/notify" + path, role, body)
+        assert r.status == expect, (op_id, r.status, r.body)
+        check_response(op_id, r)
+        if op_id != "claimDeliveries":
+            # A claim replayed claims what is eligible then: here nothing, so it adds no row
+            # (its repeat is held by tests/test_notify_addresses.py, CASE 2).
+            check_replay(api, op_id, role, f"/v1/workspaces/{WS}/notify" + path, body, r, rows)
+    return r
+
+
+def notify_flow(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The operator's email binding the loop started: claimed, sent, redeemed and removed; an
+    admin's Slack binding confirmed by the notifier and accepted (step-up passed by hand)."""
+    from sortyard.api import notify
+
+    monkeypatch.setattr(notify, "step_up_ok", lambda *a, **k: None)
+    with as_person(api, "startAddressBinding"):
+        slack = api.ws(
+            "POST", "/notify/bindings", "admin", {"channel": "slack", "address": SLACK_ADDRESS}
+        )
+    assert slack.status == 201, slack.body
+    claimed = notify_call(api, "claimDeliveries", "notifier", "/deliveries/claim", {"limit": 5})
+    rows = {d["address"]["channel"]: d for d in claimed.body["items"]}
+    assert set(rows) == {"email", "slack"}, claimed.body
+    email = rows["email"]
+    notify_call(
+        api,
+        "recordDeliveryOutcome",
+        "notifier",
+        f"/deliveries/{email['id']}/outcome",
+        {"lease_id": email["lease_id"], "outcome": "sent", "delivery_ref": "m-1"},
+    )
+    notify_call(
+        api, "redeemBindingLink", "operator", f"/links/{email['notification']['id']}/redeem"
+    )
+    answer = {
+        **BODIES["submitNotificationAnswer"],
+        "notification_id": rows["slack"]["notification"]["id"],
+    }
+    notify_call(api, "submitNotificationAnswer", "notifier", "/answers", answer)
+    notify_call(api, "acceptAddressBinding", "admin", f"/bindings/{slack.body['id']}/accept")
+    notify_call(
+        api,
+        "removeAddressBinding",
+        "operator",
+        f"/bindings/{email['notification']['binding_id']}",
+        expect=204,
+    )
+
+
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")  # chart drain.enabled: startDrain runs
     install_fake_channel(monkeypatch)  # putConnection names an installed adapter
+    monkeypatch.setenv("SORTYARD_NOTIFY_CHANNELS", "email,slack")  # the chart's notify.channels
     flow = claude = ""
     for op_id, role, expect in SCENARIO:
         method, _, op = SPEC_OPS[op_id]
@@ -970,21 +1117,25 @@ def test_every_operation_succeeds_as_the_spec_says(
             continue
         if op_id == "cancelClaudeSignIn":
             continue
+        if op_id in NOTIFY_FLOW:
+            continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
         if op_id in ("removeCredential", "removePersonalCredential"):
             path = listed_revision(api, role, path)
         rows = stored_rows(api) if method == "POST" else {}
-        r = api.call(method, path, role, body)
-        assert r.status == expect, (op_id, r.status, r.body)
-        check_response(op_id, r)
-        check_replay(api, op_id, role, path, body, r, rows)
+        with as_person(api, op_id):
+            r = api.call(method, path, role, body)
+            assert r.status == expect, (op_id, r.status, r.body)
+            check_response(op_id, r)
+            check_replay(api, op_id, role, path, body, r, rows)
         if op_id == "rankBacklogEntry":
             check_create_replay_after_edits(api)
         if op_id == "startCodexSignIn":
             flow = r.body["flow_id"]
         if op_id == "startClaudeSignIn":
             claude = r.body["flow_id"]
+    notify_flow(api, monkeypatch)
     # The sign-in the loop started: polled while pending, then cancelled.
     for op_id in ("pollCodexSignIn", "cancelCodexSignIn"):
         method, _, _ = SPEC_OPS[op_id]
@@ -1092,7 +1243,8 @@ def test_in_role_calls_are_never_refused_by_the_matrix(api: Api) -> None:
         method, _, op = SPEC_OPS[op_id]
         for role in op["x-sortyard-roles"]:
             path, body = target(op_id, role)
-            r = api.call(method, path, role, body)
+            with as_person(api, op_id):
+                r = api.call(method, path, role, body)
             assert r.status not in (401, 403), (op_id, role, r.status, r.body)
             check_response(op_id, r)
 
@@ -1214,3 +1366,52 @@ def test_the_provider_config_entry_requires_its_kinds() -> None:
     assert "provider_kind" in views.BUNDLE.read_text()
     _, _, update = SPEC_OPS["updateProviderConfig"]
     assert "kinds" not in json.dumps(update["responses"]["200"])
+
+
+NOTIFY_OPERATIONS = {
+    "listNotifyChannels": ("GET", "/notify/channels", {"admin", "operator", "viewer"}),
+    "listAddressBindings": ("GET", "/notify/bindings", {"admin", "operator", "viewer"}),
+    "startAddressBinding": ("POST", "/notify/bindings", {"admin", "operator", "viewer"}),
+    "acceptAddressBinding": (
+        "POST",
+        "/notify/bindings/{binding_id}/accept",
+        {"admin", "operator", "viewer"},
+    ),
+    "removeAddressBinding": (
+        "DELETE",
+        "/notify/bindings/{binding_id}",
+        {"admin", "operator", "viewer"},
+    ),
+    "redeemBindingLink": (
+        "POST",
+        "/notify/links/{notification_id}/redeem",
+        {"admin", "operator", "viewer"},
+    ),
+    "getNotifyPreferences": (
+        "GET",
+        "/notify/preferences/{principal_id}",
+        {"admin", "operator", "viewer"},
+    ),
+    "setNotifyPreferences": (
+        "PUT",
+        "/notify/preferences/{principal_id}",
+        {"admin", "operator", "viewer"},
+    ),
+    "claimDeliveries": ("POST", "/notify/deliveries/claim", {"notifier"}),
+    "recordDeliveryOutcome": ("POST", "/notify/deliveries/{delivery_id}/outcome", {"notifier"}),
+    "submitNotificationAnswer": ("POST", "/notify/answers", {"notifier"}),
+}
+
+
+def test_the_notify_operations_are_in_the_spec_and_the_permission_table() -> None:
+    """CASE 15 (sy-notify-addresses-api-v2): every operation of the item is in spec/openapi.json
+    with its x-sortyard-roles and in permissions.OPERATIONS; notifier is a machine role. (Each
+    write's AuditLog entry is held by tests/test_notify_addresses.py.)"""
+    assert "notifier" in permissions.AGENT_ROLES
+    for op_id, (method, suffix, roles) in NOTIFY_OPERATIONS.items():
+        spec_method, path, op = SPEC_OPS[op_id]
+        assert spec_method == method and path == "/v1/workspaces/{workspace_id}" + suffix
+        assert set(op["x-sortyard-roles"]) == roles
+        assert "x-sortyard-status" not in op
+        table = permissions.OPERATIONS[op_id]
+        assert (table.method, table.path, set(table.roles)) == (method, path, roles)

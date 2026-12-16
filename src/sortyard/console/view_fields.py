@@ -223,18 +223,28 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         if not isinstance(pointer, str) or not pointer.startswith("/"):
             problems.append(f"{where}: {pointer!r}: not a data-model path")
             return None
+        shown = "/".join([pointer, *extra])
+        # A binding to an operation with no 200 JSON response (a write such as saveView, which
+        # views.errors names) puts nothing in the data model, so it shadows no shorter binding
+        # to a read: the value is checked against that read, and only a value under no read
+        # is reported against the unreadable binding.
+        unreadable: str | None = None
         for bound, op in sorted(by_path.items(), key=lambda kv: -len(kv[0])):
             if pointer == bound or pointer.startswith(bound + "/"):
+                try:
+                    response = response_schema(op)
+                except KeyError as e:
+                    unreadable = unreadable or f"{where}: {shown}: {op}: {e.args[0]}"
+                    continue
                 # The pointer's own segments below the binding, empty ones kept (RFC 6901).
                 rest = pointer[len(bound) :]
                 segments = (rest.split("/")[1:] if rest else []) + list(extra)
                 try:
-                    return declarations(response_schema(op), segments)
+                    return declarations(response, segments)
                 except KeyError as e:
-                    shown = "/".join([pointer, *extra])
                     problems.append(f"{where}: {shown}: {op}: {e.args[0]}")
                     return None
-        problems.append(f"{where}: {pointer}: under no binding")
+        problems.append(unreadable or f"{where}: {pointer}: under no binding")
         return None
 
     def check_list(

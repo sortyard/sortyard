@@ -92,6 +92,30 @@ spec:
             - name: SORTYARD_ADOPT_LEVEL
               value: {{ $adopt | toString | quote }}
             {{- end }}
+            {{- with (.Values.notify | default dict) }}
+            # Notification addresses (sortyard.api.notify, SY-DEC-042): the channels a principal
+            # may bind and choose, and the draining ones, which take no new binding (unset: none).
+            {{- with .channels }}
+            - name: SORTYARD_NOTIFY_CHANNELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .draining_channels }}
+            - name: SORTYARD_NOTIFY_DRAINING_CHANNELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .telegram_bot }}
+            - name: SORTYARD_NOTIFY_TELEGRAM_BOT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .webpush_push_services }}
+            - name: SORTYARD_NOTIFY_WEBPUSH_PUSH_SERVICES
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .webpush_vapid_public_key }}
+            - name: SORTYARD_NOTIFY_WEBPUSH_VAPID_PUBLIC_KEY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.drain.enabled }}
             # The operator drain may be started (sortyard.api.drain): on only once the release an
             # automatic rollback would go back to has the drain too.
