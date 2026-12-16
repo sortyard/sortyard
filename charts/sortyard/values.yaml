@@ -224,11 +224,14 @@ kernel:
   # sign-in without a second factor, recorded as such on the session), and the `claims`
   # request (JSON; Google: request `amr`). The Secret's keys are optional: while it is missing the
   # API starts with browser sign-in off. Operator tokens stay for machines and break-glass.
+  # `stepUpMaxAgeSeconds` is how fresh a step-up's second factor must be, in seconds
+  # (SY-DEC-042's notify.step_up_max_age; SORTYARD_NOTIFY_STEP_UP_MAX_AGE; empty: 300).
   auth:
     publicUrl: ""
     workspace: ""
     provider: ""
     label: ""
+    stepUpMaxAgeSeconds: ""
     oidc:
       issuer: ""
       clientId: ""
