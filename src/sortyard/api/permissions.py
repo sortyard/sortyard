@@ -140,6 +140,8 @@ _OPERATIONS = [
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
+    # The item's requests with their delivery marks (sy-asks-inbox): a read of records kept.
+    _op("listItemRequests", "GET", "/items/{item_id}/requests", "admin operator viewer"),
     # The operator drain (sy-operator-drain): no new worker Job until resume. Who may start and
     # resume it is the decision policy's (cause drain) as well; any reader sees whether it is quiet.
     _op("getDrain", "GET", "/drain", "admin operator viewer"),
