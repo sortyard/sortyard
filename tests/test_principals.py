@@ -819,7 +819,7 @@ def test_case_8_stepup_check_on_a_live_session(conn: psycopg.Connection[Any]) ->
     ):
         with refused("step_up_required"):
             stepup.check(stale, adapter, STEP_UP_AGE, now)
-    # A session row from before migration 0047: both null.
+    # A session row from before migration 0048: both null.
     old = p.start_session(conn, WS, assertion("mia"))
     conn.execute(
         "UPDATE sortyard.principal_session SET second_factor_at = NULL,"

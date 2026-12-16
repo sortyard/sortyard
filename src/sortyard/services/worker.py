@@ -38,13 +38,15 @@ GitHub token:
   (reading the workspace as data, with no token), and pushes from the bare clone, whose
   configuration the agent never touched. A head with no commit beyond where the agent started
   is `no-change`, except for a build that continued earlier work: that work is its build, and
-  it is `built` at the head it started from. Otherwise the branch `sortyard/<item id>` is
-  pushed with a lease on the head `clone` saw (nothing that moved since is replaced), the
-  remote is read back, and the result is `built` or `fixed` only when the remote branch is at
-  that head. A build or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has
-  its commits pushed the same way, and then reports a failed result naming the pushed head: it
-  is no outcome, so the state's limit and default apply as before, and the next build starts
-  from that head instead of the base (SY-DEC-037). For a review nothing is pushed: the agent's
+  it is `built` at the head it started from. Otherwise the brief's branch (the one the item
+  last pushed to, else `sy/<item id>@a<admission>`) is pushed with a lease on the head `clone`
+  saw (nothing that moved since is replaced), the remote is read back, and the result is
+  `built` or `fixed`, naming the branch, only when the remote branch is at that head. A build
+  or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has its commits pushed
+  the same way, and then reports
+  a failed result naming the pushed head: it is no outcome, so the state's limit and default
+  apply as before, and the next build starts from that head instead of the base
+  (SY-DEC-037). For a review nothing is pushed: the agent's
   answer must end with one line holding a JSON object,
   `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
@@ -2389,7 +2391,7 @@ def _fit(result: dict[str, Any]) -> str:
         return json.dumps(result, separators=(",", ":"))
     size = _size(result)
     # The evidence of what the worker did (its push, and that its agent ran) is kept.
-    kept = {key: result[key] for key in ("pushed", "ran", "used") if key in result}
+    kept = {key: result[key] for key in ("pushed", "branch", "ran", "used") if key in result}
     return json.dumps(
         {
             "outcome": FAILED,
@@ -2408,10 +2410,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return claude_signin.main(args[1:])
     step = args[:1]
     result: dict[str, Any]
+    to: object = None  # the brief's branch: a result naming a pushed head names it too
     try:
         if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
             raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text(encoding="utf-8"))
+        to = brief.get("branch") if isinstance(brief, dict) else None
         if step == ["witness"]:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
             if said is not None:
@@ -2454,6 +2458,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(error, "ran", False):
             result["ran"] = True  # failed, but its agent ran on the Job's credential
         result = _with_stats(result, getattr(error, "stats", None))
+    if isinstance(result.get("pushed"), str) and isinstance(to, str):
+        # The branch it pushed to, which the lane records with the push: the item keeps that
+        # branch (sortyard.kernel.store.PUSHED_BRANCH, sy-branch-reuse-after-merge).
+        result["branch"] = to
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
     text = _fit(result)

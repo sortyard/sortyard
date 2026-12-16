@@ -181,6 +181,12 @@ _OPERATIONS = [
     # Console views (owner intent I96): the workspace's stored views and the built-in ones.
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
+    _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
+    # Connections (the connector registry, ROADMAP-2026-12-11): read by every member role,
+    # written by admins (a project-confined admin within its project only).
+    _op("listConnections", "GET", "/connections", "admin operator viewer"),
+    _op("putConnection", "PUT", "/connections/{connection_id}", "admin"),
+    _op("deleteConnection", "DELETE", "/connections/{connection_id}", "admin"),
     # The definition registry (SY-DEC-040): the item state table and the decision policy of
     # the workspace or a project. Read by viewers; checked and adopted by operators; the
     # image's default has no write.

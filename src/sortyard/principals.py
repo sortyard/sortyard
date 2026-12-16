@@ -1142,7 +1142,7 @@ def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdenti
 class Session:
     """A session. `second_factor_at` and `second_factor_at_source` are when its second factor
     was presented and how that was known (`sortyard.auth.stepup`; null for a session from
-    before migration 0047 or under the I114 waiver: never fresh)."""
+    before migration 0048 or under the I114 waiver: never fresh)."""
 
     id: str
     member: Member

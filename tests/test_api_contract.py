@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import pathlib
 from collections.abc import Iterator
+from importlib import metadata
 from typing import Any
 
 import jsonschema  # type: ignore[import-untyped]
@@ -22,7 +23,8 @@ import pytest
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from sortyard.api import permissions
+from sortyard.api import connections, permissions
+from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
@@ -256,6 +258,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "kind": "state-table",
         "eval_id": "eval-1",
         "eval_run_id": "er-1",
+        "connection_id": "team-chat",
     }
     if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
         ids = {**ids, "version": "1"}
@@ -323,6 +326,16 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    # The workspace's own board: a fork of the built-in one, its spec as shipped.
+    "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
+    # A connection to the test channel adapter `fake` (installed for the scenario, below).
+    "putConnection": {
+        "direction": "out",
+        "connector": "fake",
+        "scope": "workspace",
+        "settings": {"ROOM": "ops"},
+        "secrets": ["bot"],
+    },
     "adoptDefinitionVersion": {
         "text": states.shipped_text().replace('limit = "10m"', 'limit = "30m"', 1),
         "project_id": "proj-a",
@@ -479,6 +492,10 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listCredentials", "viewer", 200),
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
+    ("saveView", "operator", 201),
+    ("putConnection", "admin", 201),
+    ("listConnections", "viewer", 200),
+    ("deleteConnection", "admin", 204),
     ("getDefaultDefinition", "viewer", 200),
     ("checkDefinition", "operator", 200),
     ("adoptDefinitionVersion", "operator", 201),
@@ -584,6 +601,23 @@ RETARGET = {
     "markTaskReady": ("/tasks/task-1/", "/tasks/task-backlog/"),
     "deleteLane": ("/lanes/lane-a", "/lanes/lane-new"),
 }
+
+
+def install_fake_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test notification channel adapter `fake` under SY-DEC-042's entry point group, as
+    tests/test_auth_adapter.py registers auth providers."""
+    real = metadata.entry_points
+
+    def entry_points(**kwargs: Any) -> Any:
+        if kwargs.get("group") == connections.OUT_GROUP:
+            return [
+                metadata.EntryPoint(
+                    "fake", "tests.test_api_connections:FakeChannel", connections.OUT_GROUP
+                )
+            ]
+        return real(**kwargs)
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
 
 
 def test_the_scenario_covers_every_routed_operation() -> None:
@@ -914,6 +948,7 @@ def test_every_operation_succeeds_as_the_spec_says(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")  # chart drain.enabled: startDrain runs
+    install_fake_channel(monkeypatch)  # putConnection names an installed adapter
     flow = claude = ""
     for op_id, role, expect in SCENARIO:
         method, _, op = SPEC_OPS[op_id]
@@ -1099,3 +1134,20 @@ def test_list_item_requests_is_in_the_spec_and_the_permission_table() -> None:
     table = permissions.OPERATIONS["listItemRequests"]
     assert table.method == "GET"
     assert set(table.roles) == {"admin", "operator", "viewer"}
+
+
+def test_the_connection_operations_are_in_the_spec_and_the_permission_table() -> None:
+    """CASE 7 (sy-connector-registry): listConnections for admin, operator and viewer;
+    putConnection and deleteConnection for admins; in the spec and the permission table alike."""
+    want = {
+        "listConnections": ("GET", "/connections", {"admin", "operator", "viewer"}),
+        "putConnection": ("PUT", "/connections/{connection_id}", {"admin"}),
+        "deleteConnection": ("DELETE", "/connections/{connection_id}", {"admin"}),
+    }
+    for op_id, (method, suffix, roles) in want.items():
+        spec_method, path, op = SPEC_OPS[op_id]
+        assert spec_method == method and path == "/v1/workspaces/{workspace_id}" + suffix
+        assert set(op["x-sortyard-roles"]) == roles
+        assert "x-sortyard-status" not in op
+        table = permissions.OPERATIONS[op_id]
+        assert (table.method, table.path, set(table.roles)) == (method, path, roles)

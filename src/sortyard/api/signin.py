@@ -28,7 +28,7 @@ none):
   ``step_up=1``, from a browser holding a live session, begins a re-authentication through the
   adapter (`Reauth`: a fresh second factor, no older than ``SORTYARD_NOTIFY_STEP_UP_MAX_AGE``
   seconds), the begun row recording the session it steps up and when it was asked
-  (migration 0047). Its callback accepts the assertion only as step-up evidence
+  (migration 0048). Its callback accepts the assertion only as step-up evidence
   (`sortyard.auth.session.accept_step_up`) and only for that session's own principal, and
   then records the new factor time and source on that same session: its token, and the
   browser's cookie, are unchanged and no new session is started. Refusals, each leaving the

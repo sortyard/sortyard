@@ -202,7 +202,6 @@ def test_case_6_the_migration_applies_and_reverses(
     empty_db: Database, tmp_path: pathlib.Path
 ) -> None:
     names = sorted(p.name for p in MIGRATIONS.glob("*.sql"))
-    # Applied after the latest migration before it (later ones, e.g. 0047, come after).
     assert MIGRATION in names
     upto = tmp_path / "migrations"
     upto.mkdir()

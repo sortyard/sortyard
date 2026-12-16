@@ -1453,6 +1453,26 @@ def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with
         assert table.state("fixing").next["unrunnable"] == "decision"
 
 
+def test_an_admission_whose_branch_is_unknown_makes_no_job_and_stops_for_a_person() -> None:
+    """An item whose admission pushed and whose own push records name no branch (written before
+    records named one): no branch is guessed, so no Job of any stage is made, no earlier Job
+    is swept and no token minted; the dispatch is answered `unrunnable` (a decision) with the
+    reason (sy-branch-reuse-after-merge)."""
+    from dataclasses import replace
+
+    from sortyard.lane.github import BRANCH_UNKNOWN
+
+    with world() as w:
+        looked = w.lookup
+        w.lookup = lambda tenant, item: replace(looked(tenant, item), unknown=True)  # type: ignore[method-assign]
+        table = verify_table()
+        for n, state in enumerate(("building", "fixing", "reviewing")):
+            reply = w.launcher().launch(call("ITEM-1", state, n + 1))
+            assert reply == {"outcome": "unrunnable", "detail": {"finding": BRANCH_UNKNOWN}}
+            assert table.state(state).next["unrunnable"] == "decision"
+        assert not w.cluster.names("job") and not w.tokens.minted and not w.job_secrets()
+
+
 def test_a_retried_dispatch_reuses_its_jobs_argv_and_secrets() -> None:
     """A retry that finds its Job made never renders from the template again, even when the
     configuration changed, and puts back a brief that was lost with the Job's own argv."""

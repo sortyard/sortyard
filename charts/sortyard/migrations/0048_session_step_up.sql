@@ -1,4 +1,4 @@
--- 0047 — a session records when its second factor was presented, and how that time was known
+-- 0048 — a session records when its second factor was presented, and how that time was known
 -- (sy-step-up-signin; SY-DEC-042 (4).5, build entry 10; src/sortyard/auth/stepup.py).
 --
 -- principal_session.second_factor_at: the time the assertion's second factor was presented
@@ -21,7 +21,7 @@
 --       DROP COLUMN IF EXISTS step_up_session_id;
 --   ALTER TABLE sortyard.principal_session DROP COLUMN IF EXISTS second_factor_at_source,
 --       DROP COLUMN IF EXISTS second_factor_at;
---   DELETE FROM sortyard.schema_migration WHERE version = '0047_session_step_up';
+--   DELETE FROM sortyard.schema_migration WHERE version = '0048_session_step_up';
 --   COMMIT;
 ALTER TABLE sortyard.principal_session
     ADD COLUMN second_factor_at timestamptz,

@@ -14,7 +14,6 @@ import asyncio
 import pathlib
 from typing import Any
 
-from sortyard.lane.github import branch_of
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.services import kernel
 from tests.pg import requires_postgres
@@ -61,12 +60,12 @@ def test_withdrawing_an_item_closes_its_pull_request_with_the_reason(
                 )
             finally:
                 await service.kill()
-            first, second = (w.repo.pull_of(branch_of(i)) for i in ITEMS)
+            first, second = (w.repo.pull_of(w.branch(i)) for i in ITEMS)
             assert first.open and second.open  # as each item left it
             # ITEM-2's pull request is closed by hand, and another opened on its branch.
             second.open = False
-            w.fake.push(w.repo, branch_of("ITEM-2"))
-            body = {"head": branch_of("ITEM-2"), "base": "main", "title": "by hand"}
+            w.fake.push(w.repo, w.branch("ITEM-2"))
+            body = {"head": w.branch("ITEM-2"), "base": "main", "title": "by hand"}
             status, _ = w.fake._pulls_create(w.repo, {}, {}, body)
             assert status == 201
             closer = kernel.assemble(w.settings()).closer
@@ -79,13 +78,13 @@ def test_withdrawing_an_item_closes_its_pull_request_with_the_reason(
                 await asyncio.to_thread(closer.run_pass)
             assert not first.open and not first.merged
             (said,) = first.comments  # not posted again by the retried close
-            assert REASON in said and "ITEM-1" in said and branch_of("ITEM-1") in said
+            assert REASON in said and "ITEM-1" in said and w.branch("ITEM-1") in said
             assert SECRET not in said  # masked by the one redaction before it is published
-            assert w.repo.refs.get(f"refs/heads/{branch_of('ITEM-1')}")  # the branch is kept
+            assert w.repo.refs.get(f"refs/heads/{w.branch('ITEM-1')}")  # the branch is kept
             # The pull request ITEM-2 left was closed already: nothing is posted, and the one
             # opened later on its branch is not touched.
             assert second.comments == []
-            newer = w.repo.pull_of(branch_of("ITEM-2"))
+            newer = w.repo.pull_of(w.branch("ITEM-2"))
             assert newer is not second and newer.open and newer.comments == []
             # The timeline still ends with each withdrawal.
             for item in ITEMS:

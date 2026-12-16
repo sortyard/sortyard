@@ -9,7 +9,7 @@ raises the API's problem:
   session holds: no re-authentication could satisfy it.
 - 401 `step_up_required` when the session's factor time is known only from the authentication
   time (`auth_time`), the token's issue time (`issued_at`), not at all (a session from before
-  migration 0047, or one under the I114 waiver), or lies outside the `max_age` interval
+  migration 0048, or one under the I114 waiver), or lies outside the `max_age` interval
   ending at `now` (older than it, or later than `now` by any amount: no skew). The person
   steps up through the browser (`POST /v1/auth/start` with `step_up=1`, `sortyard.api.signin`).
 

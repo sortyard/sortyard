@@ -21945,6 +21945,100 @@
             "$ref": "#/components/responses/NotFound"
           }
         }
+      },
+      "put": {
+        "operationId": "saveView",
+        "summary": "Save a console view",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Writes the workspace's view of that id (SY-DEC-023: checked before it is stored). The spec is refused (422, every reason named) when src/sortyard/console/views.py refuses it (a component outside the catalog, a binding to an operation a viewer may not call, ...) or when a value it shows is not a field of its bound read's 200 response schema. A new view is written at version 1; saving an existing stored view carries the version it read (`version`), else 409, and writes the next version. Each save appends one console_view_version row and writes one AuditLog entry and ledger Event. Saving under a built-in view's id stores the workspace's own version of it, which listViews and getView serve in its place: the first such save answers `forked_from` with the built-in's id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "title",
+                  "spec"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "x-sortyard-api-defined": true
+                  },
+                  "spec": {
+                    "type": "object",
+                    "description": "The view's spec: {route, a2ui, bindings} (ConsoleView.spec).",
+                    "x-sortyard-api-defined": true
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The version of the stored view this save replaces; required when one is stored.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored view's next version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The view's first stored version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
       }
     },
     "/v1/workspaces/{workspace_id}/members": {
@@ -24531,6 +24625,251 @@
           "status": "409"
         }
       }
+    },
+    "/v1/workspaces/{workspace_id}/connections": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listConnections",
+        "summary": "List the workspace's connections",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The workspace's connections (the connector registry), by id. A project-confined token lists its project's connections and none of the workspace-scoped ones.",
+        "responses": {
+          "200": {
+            "description": "The connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Connection"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/connections/{connection_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "connection_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "putConnection",
+        "summary": "Write a connection",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Writes the connection of that id. direction out only: in and tool are refused 422 with the reason (no connector group for inbound events or job tools yet). connector names an installed adapter of the out direction (entry point group sortyard.notify_channels, SY-DEC-042); an unknown name is 422 naming it and the installed names. settings is a flat object of string values; one holding a credential-shaped key or value is refused 422, naming the keys only. secrets is a list of secret names. A new connection is revision 1 and is owned by the writer's actor; writing a stored one carries the revision it read (`revision`), else 409, and writes the next, keeping its owner. A workspace-scoped connection is written by a workspace-wide admin only; a project-confined admin writes its own project's connections only (403 otherwise). Each write is one AuditLog entry and one ledger Event.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "direction",
+                  "connector",
+                  "scope"
+                ],
+                "properties": {
+                  "direction": {
+                    "type": "string",
+                    "enum": [
+                      "in",
+                      "out",
+                      "tool"
+                    ],
+                    "description": "in, out or tool; only out is accepted yet.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "connector": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The name of an installed adapter of the direction.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "workspace",
+                      "project"
+                    ],
+                    "x-sortyard-api-defined": true
+                  },
+                  "project_id": {
+                    "type": "string",
+                    "description": "The project of a project-scoped connection; absent for a workspace-scoped one.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "settings": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "The adapter's non-secret settings.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "secrets": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                    },
+                    "uniqueItems": true,
+                    "description": "The names of the secrets the adapter reads.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "x-sortyard-api-defined": true
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The revision of the stored connection this write replaces; required when one is stored.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stored connection's next revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connection"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The connection's first revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connection"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "deleteConnection",
+        "summary": "Delete a connection",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Removes the connection, with one AuditLog entry and one ledger Event. A workspace-scoped connection is deleted by a workspace-wide admin only; a project-confined admin deletes its own project's only.",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
     }
   },
   "components": {
@@ -25358,6 +25697,10 @@
             ],
             "format": "date-time",
             "description": "When it was last written; null for a built-in view."
+          },
+          "forked_from": {
+            "type": "string",
+            "description": "saveView only, on the first version of a stored view whose id is a built-in view's: that built-in view's id (the stored view now replaces it in listViews and getView)."
           }
         }
       },
@@ -26052,6 +26395,91 @@
                 ]
               }
             }
+          }
+        }
+      },
+      "Connection": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A connection of the connector registry (ROADMAP-2026-12-11 'Connectors'; sortyard.connection, migration 0047): an installed adapter, its direction, its owner and scope, its non-secret settings and the names of the secrets it reads. No credential value is ever part of one.",
+        "required": [
+          "id",
+          "direction",
+          "connector",
+          "owner",
+          "scope",
+          "project_id",
+          "settings",
+          "secrets",
+          "enabled",
+          "revision",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out",
+              "tool"
+            ]
+          },
+          "connector": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The installed adapter's name: for out, an entry point of the group sortyard.notify_channels (SY-DEC-042)."
+          },
+          "owner": {
+            "$ref": "common.schema.json#/$defs/actor",
+            "description": "The actor of the principal that created it (SY-DEC-028), kept on later writes."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "project"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The project of a project-scoped connection; null for a workspace-scoped one."
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The adapter's own non-secret settings, a flat object of string values."
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "uniqueItems": true,
+            "description": "The names of the secrets the adapter reads, by reference to the credential store; names only."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "updated_by": {
+            "$ref": "common.schema.json#/$defs/actor"
+          },
+          "updated_at": {
+            "$ref": "common.schema.json#/$defs/timestamp"
           }
         }
       }
