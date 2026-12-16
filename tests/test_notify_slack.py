@@ -39,7 +39,9 @@ SECRETS = {"bot_token": BOT_TOKEN.encode(), "signing_secret": SIGNING_SECRET}
 
 def _factory() -> object:
     (entry,) = [
-        e for e in importlib.metadata.entry_points(group="sortyard.notify_channels") if e.name == "slack"
+        e
+        for e in importlib.metadata.entry_points(group="sortyard.notify_channels")
+        if e.name == "slack"
     ]
     return entry.load()
 

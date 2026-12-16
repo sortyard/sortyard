@@ -116,7 +116,11 @@ class SlackChannel:
         return answer
 
     def _post(self, method: str, channel: str, ts: str | None, rendered: dict[str, Any]) -> Any:
-        params = {"channel": channel, "text": rendered["text"], "blocks": json.dumps(rendered["blocks"])}
+        params = {
+            "channel": channel,
+            "text": rendered["text"],
+            "blocks": json.dumps(rendered["blocks"]),
+        }
         if ts is not None:
             params["ts"] = ts
         return self._call(method, params)
