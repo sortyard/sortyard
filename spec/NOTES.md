@@ -229,6 +229,15 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   bindings}`, ConsoleView's `spec`, checked by `sortyard.console.views` and the field check before
   it is stored) and the stored version the writer read, required to save over a stored view (409
   otherwise). Views have no §3 schema: they are `sortyard.console_view` rows (migration 0007).
+- `direction`, `connector`, `scope`, `project_id`, `settings`, `secrets`, `enabled`, `revision`
+  (`putConnection`): a connection of the connector registry (ROADMAP-2026-12-11): its direction
+  (`in`, `out` or `tool`; only `out` is accepted yet), the installed adapter it uses (for `out`, an
+  entry point of `sortyard.notify_channels`, SY-DEC-042), its scope (`workspace`, or `project` with
+  its `project_id`), the adapter's non-secret settings (a flat object of strings; a
+  credential-shaped key or value is refused), the names of the secrets the adapter reads (names
+  only), whether it is enabled, and the stored revision the writer read, required to write over a
+  stored connection (409 otherwise). Connections have no §3 schema: they are
+  `sortyard.connection` rows (migration 0047).
 - `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
   `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
   subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are

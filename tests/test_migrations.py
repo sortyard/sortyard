@@ -49,7 +49,7 @@ FIRST = ["installation", "workspace"]
 # and the operator drain (migration 0036), and held eval run requests (migration 0042),
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
 # item the kernel's meter has counted (migration 0044), and the notification outbox
-# (migration 0045).
+# (migration 0045), and the connector registry's connections (migration 0047).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -96,6 +96,7 @@ INFRASTRUCTURE = {
     "drain",
     "eval_request",
     "notify_outbox",
+    "connection",
 }
 
 
@@ -788,3 +789,60 @@ def test_0042_adds_eval_request_after_the_latest(
             conn.execute(
                 held, [evaluation["workspace_id"], "er-2", evaluation["id"], "9.9.9", "it-1"]
             )
+
+
+@requires_postgres
+def test_0047_the_connection_migration_applies_and_reverses(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    """sy-connector-registry CASE 7: 0047 follows 0046, adds sortyard.connection (a connection
+    is the workspace's or one project's, never both), and the reverse its header names takes it
+    out again, so a later migrate applies it anew."""
+    names = [p.name for p in migration_files()]
+    at = names.index("0047_connection.sql")
+    assert names[at - 1].startswith("0046_")
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0047":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    seed(empty_db)
+    exists = "SELECT to_regclass('sortyard.connection') IS NOT NULL"
+    assert empty_db.value(exists) == "f"
+
+    shutil.copy(MIGRATIONS / "0047_connection.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0047_connection" in second.stdout
+    assert empty_db.value(exists) == "t"
+    workspace = schema("workspace")["examples"][0]["id"]
+    row = (
+        "INSERT INTO sortyard.connection (workspace_id, id, direction, connector, owner, scope,"
+        " project_id, settings, secrets, revision, updated_by)"
+        " VALUES (%s, %s, 'out', 'fake', %s, %s, %s, '{}', '[]', 1, %s)"
+    )
+    actor = '{"kind": "operator", "id": "op-1"}'
+    with psycopg.connect(dbname=empty_db.name, autocommit=True) as conn:
+        conn.execute(row, [workspace, "c-ws", actor, "workspace", None, actor])
+        conn.execute(row, [workspace, "c-proj", actor, "project", "proj-a", actor])
+        with pytest.raises(psycopg.errors.CheckViolation):  # workspace scope names no project
+            conn.execute(row, [workspace, "c-both", actor, "workspace", "proj-a", actor])
+        with pytest.raises(psycopg.errors.CheckViolation):  # project scope names its project
+            conn.execute(row, [workspace, "c-none", actor, "project", None, actor])
+        text = (MIGRATIONS / "0047_connection.sql").read_text()
+        reverse = [
+            line.removeprefix("--").strip()
+            for line in text.splitlines()
+            if line.startswith("--   ")
+        ]
+        assert reverse, "the migration names how it reverses"
+        for statement in reverse:
+            conn.execute(statement)
+    assert empty_db.value(exists) == "f"
+    again = empty_db.migrate(upto)
+    assert again.returncode == 0, again.stderr
+    assert "applying 0047_connection" in again.stdout
+    assert empty_db.value(exists) == "t"

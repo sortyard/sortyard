@@ -202,11 +202,11 @@ def test_case_6_the_migration_applies_and_reverses(
     empty_db: Database, tmp_path: pathlib.Path
 ) -> None:
     names = sorted(p.name for p in MIGRATIONS.glob("*.sql"))
-    assert MIGRATION in names and names[-1] == MIGRATION
+    assert MIGRATION in names
     upto = tmp_path / "migrations"
     upto.mkdir()
     shutil.copy(MIGRATIONS / "migrate.sh", upto)
-    for name in names[:-1]:
+    for name in names[: names.index(MIGRATION)]:
         shutil.copy(MIGRATIONS / name, upto)
     assert empty_db.migrate(upto).returncode == 0
     column = (

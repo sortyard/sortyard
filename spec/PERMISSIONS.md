@@ -237,6 +237,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listViews` | GET | `/v1/workspaces/{workspace_id}/views` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `saveView` | PUT | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `listConnections` | GET | `/v1/workspaces/{workspace_id}/connections` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `putConnection` | PUT | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
+| `deleteConnection` | DELETE | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
 | `getEffectiveDefinition` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `getDefaultDefinition` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/default` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `listDefinitionVersions` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
