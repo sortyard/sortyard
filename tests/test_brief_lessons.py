@@ -3,6 +3,8 @@ budget, as data and never instructions (R8), and never the Job's environment (R1
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 from collections.abc import Sequence
@@ -16,6 +18,8 @@ from sortyard.lane.worker import (
     CONFIGMAP,
     LESSONS_HEAD,
     LESSONS_UNAVAILABLE,
+    START_KEY,
+    WITNESS,
     Lessons,
     Work,
     WorkerConfig,
@@ -24,6 +28,7 @@ from sortyard.lane.worker import (
     job_name,
     manifest,
     probe_manifest,
+    use_record,
     with_lessons,
 )
 from sortyard.memory.fidemra import Lesson, MemoryUnavailable
@@ -39,7 +44,7 @@ CALL = call("ITEM-1", "building", 2)
 def lesson(name: str, published: str, width: int | None = None) -> Lesson:
     """A lesson named by a word of its own; `width`: its line in the block is that many
     characters, the newline before it included."""
-    made = Lesson(f"mem-{name}", "pitfall", f"Title {name}", f"{name} ", "Python", published)
+    made = Lesson(f"mem-{name}", "gotcha", f"Title {name}", f"{name} ", "Python", published)
     if width is None:
         return made
     fields = ("title", "kind", "lesson", "applicability")
@@ -94,7 +99,7 @@ def test_case_3_a_build_brief_carries_the_two_newest_whole_lessons_as_data() -> 
     assert [r["title"] for r in records] == ["Title newest", "Title middle"]  # newest first
     assert records[0] == {
         "title": "Title newest",
-        "kind": "pitfall",
+        "kind": "gotcha",
         "lesson": THREE[1].lesson,
         "applicability": "Python",
     }
@@ -244,7 +249,7 @@ def test_case_3_order_keeps_every_fractional_digit_of_the_publication_time() -> 
 
 
 def test_lesson_text_utf8_cannot_hold_leaves_the_ordinary_brief_and_the_brief_written() -> None:
-    sly = Lesson("m", "pitfall", "half \ud800 of it", "x", None, "2026-12-01T00:00:00Z")
+    sly = Lesson("m", "gotcha", "half \ud800 of it", "x", None, "2026-12-01T00:00:00Z")
     failing = config(Lookup([sly, *THREE]), {"build": 4000})
     ordinary = brief("build", WORK, CALL, WorkerConfig(agents=AGENTS))
     assert brief("build", WORK, CALL, failing) == ordinary
@@ -257,7 +262,62 @@ def test_lesson_text_utf8_cannot_hold_leaves_the_ordinary_brief_and_the_brief_wr
 
 
 def test_a_null_applicability_is_shown_as_null() -> None:
-    plain = Lesson("m", "pitfall", "Title", "Lesson", None, "2026-12-01T00:00:00Z")
+    plain = Lesson("m", "gotcha", "Title", "Lesson", None, "2026-12-01T00:00:00Z")
     made = brief("build", WORK, CALL, config(Lookup([plain]), {"build": 4000}))
     _, line = block_of(made["text"]).split("\n")
     assert json.loads(line)["applicability"] is None
+
+
+def sealed_use(job: dict[str, Any], slot: str) -> dict[str, str]:
+    """The witness's message for a use of `slot`, sealed under the Job's own start key: what a
+    worker would write had its agent started on that credential."""
+    key = json.loads(job["metadata"]["annotations"][CHOSEN])[START_KEY]
+    used = {"credential_id": slot, "credential_scope": "workspace", "job": job["metadata"]["name"]}
+    whole = json.dumps(used, sort_keys=True, separators=(",", ":"))
+    used["seal"] = hmac.new(key.encode(), whole.encode(), hashlib.sha256).hexdigest()
+    return {WITNESS: json.dumps({"used": used})}
+
+
+@pytest.mark.parametrize("source", ["ref", "secret", "destination"])
+def test_case_6_a_withheld_credential_is_not_named_and_its_sealed_use_is_refused(
+    source: str,
+) -> None:
+    """R1 and R2: a stored credential read from the token's Secret (a value object `ref`, or an
+    earlier release's shared `secret`), or copied into a Secret of its name (the Job's own
+    `<job>-credential`), is withheld whole: no mount, copy or reference, no `credential` on the
+    Job's annotation (which the brief's credential_use and the copy are made from), and a use
+    record sealed for it, under the attempt's own start key, is refused. The same Job with a
+    delivered credential has its use accepted."""
+    slot = "anthropic/api-key"
+    named = "job-1-credential" if source == "destination" else SECRET[0]
+    lessons = Lessons(Lookup(THREE), {"walwarden": "walwarden"}, {"build": 600}, (named, "token"))
+    configured = WorkerConfig(agents=AGENTS, lessons=lessons)
+    if source == "secret":
+        credential = {"secret": named, "key": "token", "file": "ANTHROPIC_API_KEY"}
+    else:
+        credential = {"ref": "value-7" if source == "destination" else named,
+                      "file": "ANTHROPIC_API_KEY", "seal": "s", "seal_key": "seal"}  # fmt: skip
+    chosen = {
+        "credential": {**credential, "slot": slot, "scope": "workspace"},
+        "resolved": slot,
+        "secrets": ["ANTHROPIC_API_KEY"],
+        START_KEY: "start-key-of-this-attempt",
+    }
+    job = manifest("job-1", LANE, configured, 3600, chosen=chosen)
+    kept = json.loads(job["metadata"]["annotations"][CHOSEN])
+    assert "credential" not in kept and kept["withheld"]["slot"] == slot
+    pod = json.dumps(job["spec"]["template"])
+    assert named not in pod and "job-1-credential" not in pod and "ANTHROPIC_API_KEY" not in pod
+    assert chosen_value(lambda ref: {"token": FIDEMRA_TOKEN.encode()}, job, configured) is None
+    assert use_record(sealed_use(job, slot), job, "job-1") is None
+    # The control: no lessons Secret configured, the same choice is delivered and its use stands.
+    given = manifest("job-1", LANE, WorkerConfig(agents=AGENTS), 3600, chosen=chosen)
+    assert json.loads(given["metadata"]["annotations"][CHOSEN])["credential"]["slot"] == slot
+    assert use_record(sealed_use(given, slot), given, "job-1") is not None
+
+
+def test_case_6_no_job_is_made_that_would_name_the_token_secret_under_its_own_name() -> None:
+    """R1: the Job's own token Secret (its name) is never the token's Secret either."""
+    lessons = Lessons(Lookup(THREE), {"walwarden": "walwarden"}, {"build": 600}, ("job-1", "t"))
+    with pytest.raises(LookupError):
+        manifest("job-1", LANE, WorkerConfig(agents=AGENTS, lessons=lessons), 3600, chosen={})

@@ -9,7 +9,8 @@ vendored fragment `tests/contracts/fidemra/fragment.json`.
 Anything short of a complete, contract-valid read raises `MemoryUnavailable` before any lesson
 is returned: an HTTP error (401, 503...), a dropped connection or a timeout, a body the
 contract does not allow (a missing field, a kind outside the enum, a timestamp that does not
-parse), a truncated page with no usable cursor, a redirect (the bearer is never sent anywhere
+parse, a null `nextCursor`, `sourceRefs` that are not 1 to 8 structured references), a
+truncated page with no usable cursor, a redirect (the bearer is never sent anywhere
 but the configured endpoint), a lookup that outlasts `LOOKUP_SECONDS` whole (a launch waits on
 it), or a cursor still left at the page cap (the
 pages run in `sourceUpdatedAt` order while a brief wants `publishedAt` order: an incomplete
@@ -46,7 +47,9 @@ LOOKUP_SECONDS = 20.0
 #: The most bytes of one page read (a page holds at most `PAGE_MAX` entries).
 BODY_MAX = 8 * 1024 * 1024
 #: The kinds the contract's `ApprovedTeamMemoryEntry.kind` allows.
-KINDS = frozenset({"pitfall", "practice", "decision", "convention"})
+KINDS = frozenset({"workflow", "correction", "debugging_pattern", "gotcha"})
+#: How many source references an entry carries (`sourceRefs`, each a structured reference).
+SOURCE_REFS = range(1, 9)
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 _TEXT = ("memoryId", "title", "lesson", "sourceId")
@@ -134,8 +137,11 @@ def _entry(raw: Any) -> Lesson:
         raise MemoryUnavailable("a lesson's kind is not one the contract allows")
     if raw.get("project") is not None:
         _text(raw["project"], "project")
-    if not isinstance(raw["sourceRefs"], list):
-        raise MemoryUnavailable("a lesson's sourceRefs are not a list")
+    refs = raw["sourceRefs"]
+    if not isinstance(refs, list) or len(refs) not in SOURCE_REFS:
+        raise MemoryUnavailable("a lesson's sourceRefs are not 1 to 8 references")
+    if not all(isinstance(ref, dict) and ref for ref in refs):
+        raise MemoryUnavailable("a lesson's source reference is not a structured reference")
     _timestamp(raw["sourceUpdatedAt"])
     return Lesson(
         memory_id=raw["memoryId"],
@@ -158,7 +164,8 @@ def _page(body: Any) -> tuple[list[Lesson], str | None, bool]:
     entries, cursor, truncated = body["entries"], body.get("nextCursor"), body["truncated"]
     if not isinstance(entries, list) or len(entries) > PAGE_MAX:
         raise MemoryUnavailable("the page's entries are not a list of a page's size")
-    if cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= CURSOR_MAX):
+    given = "nextCursor" in body  # left out on a terminal page; null is not a cursor
+    if given and (not isinstance(cursor, str) or not 1 <= len(cursor) <= CURSOR_MAX):
         raise MemoryUnavailable("the page's nextCursor is not a cursor")
     if not isinstance(truncated, bool):
         raise MemoryUnavailable("the page's truncated is not a boolean")

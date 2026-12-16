@@ -1127,6 +1127,25 @@ def reads_lessons_secret(config: WorkerConfig | None, entry: Mapping[str, Any]) 
     return held[0] in {str(n) for n in names if n}
 
 
+def delivered(
+    config: WorkerConfig, name: str, chosen: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    """`chosen` as the Job `name` is given it. A stored credential read from the lessons
+    token's Secret, or copied into a Secret of its name (`credential_secret`), is withheld
+    whole (R1): no value, seal, mount or copy, and (R2) no `credential` on the Job's choice
+    annotation, which alone the brief's `credential_use`, the copy (`chosen_value`) and the
+    acceptance of a use record (`use_record`) read: a use of it is never attested. `withheld`
+    keeps its kind, so the model variables stay off the Job."""
+    credential = dict((chosen or {}).get("credential") or {})
+    into = credential_secret(name) if credential.get("ref") else None
+    if not credential or not (
+        reads_lessons_secret(config, credential) or reads_lessons_secret(config, {"secret": into})
+    ):
+        return chosen
+    rest = {k: v for k, v in (chosen or {}).items() if k != "credential"}
+    return {**rest, "withheld": {k: credential.get(k) for k in ("slot", "file")}}
+
+
 def standing_in(variable: str) -> frozenset[str]:
     """The credential kinds a stored credential of which stands in for `variable`."""
     return frozenset(k for family, names in MODEL_CREDENTIALS if variable in names for k in family)
@@ -1528,6 +1547,7 @@ def manifest(
     holds neither, and alone gets the lane's declared secrets and its seconds (`LIMIT_ENV`:
     `agent_seconds` of the deadline).
     """
+    chosen = delivered(config, name, chosen)  # the annotation names only what the pod gets
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
     brief = {"name": "brief", "mountPath": BRIEF_DIR, "readOnly": True}
@@ -1563,9 +1583,8 @@ def manifest(
         ref = {"name": credential_secret(name), "key": credential.get("file")}
     else:
         ref = {"name": credential.get("secret"), "key": credential.get("key")}
-    resolved = credential  # R1: the lessons token is the kernel's alone; a credential read from
-    if reads_lessons_secret(config, credential):  # its Secret is never referred to, mounted or
-        credential = {}  # copied (`chosen_value`), and the model rule still holds for the rest
+    # A credential withheld (`delivered`) still keeps the model variables off (R1).
+    resolved = credential or dict((chosen or {}).get("withheld") or {})
     as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
     stored = [{"name": credential["file"], "valueFrom": {"secretKeyRef": ref}}] if as_env else []
     # The write it was chosen on, and the seal the Secret holds when the pod starts, read after
@@ -1680,6 +1699,12 @@ def manifest(
             *layer_volume,
         ],
     }
+    # R1, at the one place the pod is assembled: no Secret it names, under any name (the Job's
+    # own token Secret too), is the lessons token's; such a Job is not made.
+    named = [{"secret": n} for n in (name, *(ref["name"] for _ in credential_volume))]
+    for given in (*named, *(e for c in (clone, agent, push) for e in c["env"]), *env_from):
+        if reads_lessons_secret(config, given):
+            raise LookupError(f"no Job {name}: it would name the lessons token's Secret")
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

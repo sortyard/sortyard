@@ -37,18 +37,18 @@ def test_the_fragment_names_its_source_and_holds_the_one_read() -> None:
 
 def test_case_1_both_pages_are_read_with_the_bearer_team_and_project() -> None:
     first = [entry(1, "2026-12-01T10:00:00Z"), entry(2, "2026-12-02T10:00:00+00:00")]
-    second = [entry(3, "2026-11-30T09:00:00Z", kind="decision", applicability="")]
+    second = [entry(3, "2026-11-30T09:00:00Z", kind="workflow", applicability="")]
     fake = FakeFidemra()
     fake.serve(TEAM, PROJECT, first, second)
     with fake.running():
         lessons = port(fake).list_approved(TEAM, PROJECT, limit=2)
     fake.verify()
     assert lessons == [
-        Lesson("mem-1", "pitfall", "Lesson 1", "What lesson 1 teaches.", "Python services",
+        Lesson("mem-1", "gotcha", "Lesson 1", "What lesson 1 teaches.", "Python services",
                "2026-12-01T10:00:00Z"),
-        Lesson("mem-2", "pitfall", "Lesson 2", "What lesson 2 teaches.", "Python services",
+        Lesson("mem-2", "gotcha", "Lesson 2", "What lesson 2 teaches.", "Python services",
                "2026-12-02T10:00:00+00:00"),
-        Lesson("mem-3", "decision", "Lesson 3", "What lesson 3 teaches.", "",
+        Lesson("mem-3", "workflow", "Lesson 3", "What lesson 3 teaches.", "",
                "2026-11-30T09:00:00Z"),
     ]  # fmt: skip
     assert len(fake.requests) == 2
@@ -65,15 +65,14 @@ def test_case_1_both_pages_are_read_with_the_bearer_team_and_project() -> None:
     "broken",
     [
         {"entries": [{k: v for k, v in entry(1, "2026-12-01T10:00:00Z").items() if k != "lesson"}],
-         "nextCursor": None, "truncated": False},
-        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind="rumour")], "nextCursor": None,
          "truncated": False},
-        {"entries": [entry(1, "yesterday")], "nextCursor": None, "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind="rumour")], "truncated": False},
+        {"entries": [entry(1, "yesterday")], "truncated": False},
         {"entries": [entry(1, "2026-12-01T10:00:00Z")], "nextCursor": "c" * 1025,
          "truncated": False},
-        {"entries": "none", "nextCursor": None, "truncated": False},
-        {"entries": [], "nextCursor": None, "truncated": "no"},
-        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind=["pitfall"])], "truncated": False},
+        {"entries": "none", "truncated": False},
+        {"entries": [], "truncated": "no"},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind=["gotcha"])], "truncated": False},
         {"entries": [entry(1, "2026-12-01T10:00:00Z", kind={"a": 1})], "truncated": False},
         {"entries": [{k: v for k, v in entry(1, "2026-12-01T10:00:00Z").items()
                       if k != "sourceRefs"}], "truncated": False},
@@ -81,10 +80,18 @@ def test_case_1_both_pages_are_read_with_the_bearer_team_and_project() -> None:
                       if k != "sourceId"}], "truncated": False},
         {"entries": [entry(n, "2026-12-01T10:00:00Z") for n in range(51)], "truncated": False},
         {"entries": [entry(1, "2026-12-01 10:00:00Z")], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z")], "nextCursor": None, "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", sourceRefs=[])], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", sourceRefs=[{"id": n} for n in range(9)])],
+         "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", sourceRefs=["SRC-1"])], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", sourceRefs=[{}])], "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind="pitfall")], "truncated": False},
     ],
     ids=["no-lesson", "kind-enum", "timestamp", "cursor-too-long", "entries", "truncated",
          "kind-array", "kind-object", "no-sourceRefs", "no-sourceId", "over-a-page",
-         "not-rfc3339"],
+         "not-rfc3339", "null-nextCursor", "empty-sourceRefs", "nine-sourceRefs",
+         "sourceRef-not-structured", "sourceRef-empty", "kind-unpublished"],
 )  # fmt: skip
 def test_case_2_a_page_the_fragment_does_not_allow_is_refused(broken: dict[str, Any]) -> None:
     fake = FakeFidemra()
@@ -231,3 +238,22 @@ def test_the_whole_lookup_is_bounded_not_each_request() -> None:
             )
         assert time.monotonic() - started < 1.0
     assert LOOKUP_SECONDS < 60  # under an owner attempt's activity timeout
+
+
+@pytest.mark.parametrize("kind", ["workflow", "correction", "debugging_pattern", "gotcha"])
+def test_each_published_kind_is_read(kind: str) -> None:
+    fake = FakeFidemra()
+    refs = [{"type": "issue", "id": f"SRC-{n}"} for n in range(8)]  # the most an entry carries
+    fake.serve(TEAM, PROJECT, [entry(1, "2026-12-01T10:00:00Z", kind=kind, sourceRefs=refs)])
+    with fake.running():
+        (found,) = port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+    assert found.kind == kind
+
+
+def test_the_fragment_documents_the_published_query_parameters() -> None:
+    """query and asOf are the operation's too: the fake takes them, as the source documents."""
+    fake = FakeFidemra()
+    query = [("project", PROJECT), ("query", "retries"), ("asOf", "2026-12-01T10:00:00Z")]
+    assert fake.contract.request_errors(TEAM, query) == []
+    assert fake.contract.request_errors(TEAM, [("since", "x")]) != []

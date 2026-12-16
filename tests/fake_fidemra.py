@@ -69,7 +69,8 @@ class Contract:
                 except ValueError:
                     errors.append(f"{name} is not an integer")
                     continue
-            for error in Draft202012Validator(schema).iter_errors(typed):
+            checker = Draft202012Validator(schema, format_checker=FormatChecker())
+            for error in checker.iter_errors(typed):
                 errors.append(f"{name}: {error.message}")
         return errors
 
@@ -199,7 +200,7 @@ def entry(n: int, published: str, **overrides: Any) -> dict[str, Any]:
     """An approved lesson as Fidemra gives it."""
     return {
         "memoryId": f"mem-{n}",
-        "kind": "pitfall",
+        "kind": "gotcha",
         "title": f"Lesson {n}",
         "lesson": f"What lesson {n} teaches.",
         "applicability": "Python services",
@@ -207,6 +208,6 @@ def entry(n: int, published: str, **overrides: Any) -> dict[str, Any]:
         "publishedAt": published,
         "sourceUpdatedAt": published,
         "sourceId": f"source-{n}",
-        "sourceRefs": [],
+        "sourceRefs": [{"type": "issue", "id": f"SRC-{n}"}],
         **overrides,
     }
