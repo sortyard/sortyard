@@ -31,11 +31,13 @@ dev = [
     "build>=1.2",
     # Provision the acceptance build backend before running tests, without isolation.
     "setuptools==80.9.0",
-    "mypy>=1.10",
+    # mypy and ruff are pinned exactly: a new release reaches CI only through a pull request
+    # that bumps the pin and passes (sy-pin-ci-type-and-lint-tools).
+    "mypy==2.5.0",
     "pytest>=8",
     # The test job runs tests in parallel, one process per core (I103).
     "pytest-xdist>=3.6",
-    "ruff>=0.5",
+    "ruff==0.17.7",
     "types-PyYAML",
 ]
 
