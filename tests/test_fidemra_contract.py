@@ -1,0 +1,157 @@
+"""CASE 1-2 of sy-brief-fidemra-lessons: the Fidemra port against the strict fake held to the
+vendored fragment (`tests/contracts/fidemra`)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+from typing import Any
+
+import pytest
+
+from sortyard.memory.fidemra import PAGE_CAP, Fidemra, Lesson, MemoryUnavailable
+from tests.fake_fidemra import FRAGMENT, Answer, FakeFidemra, entry
+
+TEAM, PROJECT = "noncelogic", "sortyard"
+
+
+def port(fake: FakeFidemra, **options: Any) -> Fidemra:
+    return Fidemra(fake.url, lambda: fake.token, timeout=5.0, **options)
+
+
+def test_the_fragment_names_its_source_and_holds_the_one_read() -> None:
+    readme = (FRAGMENT.parent / "README.md").read_text()
+    assert "noncelogic/fidemra" in readme and "walwarden.v1.json" in readme
+    assert "4d3ca00d381269a2e6a5fd903333f6afc934ce7d" in readme
+    document = json.loads(FRAGMENT.read_text())
+    (path,) = document["paths"]
+    assert path == "/api/v1/teams/{teamSlug}/memory"
+    assert set(document["paths"][path]) == {"get"}  # read-only: nothing that writes
+    operation = document["paths"][path]["get"]
+    assert operation["operationId"] == "listApprovedTeamMemory"
+    assert operation["security"] == [{"bearer": ["memory:read"]}]
+    assert "ApprovedTeamMemoryPage" in document["components"]["schemas"]
+
+
+def test_case_1_both_pages_are_read_with_the_bearer_team_and_project() -> None:
+    first = [entry(1, "2026-12-01T10:00:00Z"), entry(2, "2026-12-02T10:00:00+00:00")]
+    second = [entry(3, "2026-11-30T09:00:00Z", kind="decision", applicability="")]
+    fake = FakeFidemra()
+    fake.serve(TEAM, PROJECT, first, second)
+    with fake.running():
+        lessons = port(fake).list_approved(TEAM, PROJECT, limit=2)
+    fake.verify()
+    assert lessons == [
+        Lesson("mem-1", "pitfall", "Lesson 1", "What lesson 1 teaches.", "Python services",
+               "2026-12-01T10:00:00Z"),
+        Lesson("mem-2", "pitfall", "Lesson 2", "What lesson 2 teaches.", "Python services",
+               "2026-12-02T10:00:00+00:00"),
+        Lesson("mem-3", "decision", "Lesson 3", "What lesson 3 teaches.", "",
+               "2026-11-30T09:00:00Z"),
+    ]  # fmt: skip
+    assert len(fake.requests) == 2
+    for seen in fake.requests:
+        assert seen["authorization"] == f"Bearer {fake.token}"
+        assert seen["path"] == f"/api/v1/teams/{TEAM}/memory"
+        assert dict(seen["query"])["project"] == PROJECT
+        assert dict(seen["query"])["limit"] == "2"
+    assert "cursor" not in dict(fake.requests[0]["query"])
+    assert dict(fake.requests[1]["query"])["cursor"] == "cursor-1"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"entries": [{k: v for k, v in entry(1, "2026-12-01T10:00:00Z").items() if k != "lesson"}],
+         "nextCursor": None, "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z", kind="rumour")], "nextCursor": None,
+         "truncated": False},
+        {"entries": [entry(1, "yesterday")], "nextCursor": None, "truncated": False},
+        {"entries": [entry(1, "2026-12-01T10:00:00Z")], "truncated": False},
+        {"entries": "none", "nextCursor": None, "truncated": False},
+        {"entries": [], "nextCursor": None, "truncated": "no"},
+    ],
+    ids=["no-lesson", "kind-enum", "timestamp", "no-cursor-field", "entries", "truncated"],
+)  # fmt: skip
+def test_case_2_a_page_the_fragment_does_not_allow_is_refused(broken: dict[str, Any]) -> None:
+    fake = FakeFidemra()
+    fake.answers.append(Answer(200, broken, invalid=True))
+    assert fake.contract.response_errors(200, broken) or "yesterday" in json.dumps(broken)
+    with fake.running(), pytest.raises(MemoryUnavailable):
+        port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 503])
+def test_case_2_an_http_error_is_unavailable(status: int) -> None:
+    fake = FakeFidemra()
+    fake.answers.append(Answer(status, {"error": "no"}))
+    with fake.running(), pytest.raises(MemoryUnavailable) as raised:
+        port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+    assert fake.token not in str(raised.value)
+
+
+def test_case_2_a_wrong_token_is_a_401_and_unavailable() -> None:
+    fake = FakeFidemra()
+    with fake.running(), pytest.raises(MemoryUnavailable):
+        Fidemra(fake.url, lambda: "not-the-token").list_approved(TEAM, PROJECT)
+    assert fake.violations == ["a request without the memory:read bearer"]
+
+
+def test_case_2_a_dropped_connection_or_nobody_there_is_unavailable() -> None:
+    fake = FakeFidemra()
+    fake.answers.append(Answer(drop=True))
+    with fake.running(), pytest.raises(MemoryUnavailable):
+        port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+    with pytest.raises(MemoryUnavailable):  # the fake has stopped: the connection is refused
+        port(fake).list_approved(TEAM, PROJECT)
+
+
+def test_an_incomplete_read_is_unavailable_and_returns_nothing() -> None:
+    """Design requirement: a cursor left at the page cap, or a truncated page with no cursor,
+    is an incomplete lookup, never a newest-first list."""
+    fake = FakeFidemra()
+    pages = [[entry(n, "2026-12-01T10:00:00Z")] for n in range(PAGE_CAP + 1)]
+    fake.serve(TEAM, PROJECT, *pages)
+    with fake.running(), pytest.raises(MemoryUnavailable):
+        port(fake).list_approved(TEAM, PROJECT)
+    assert len(fake.requests) == PAGE_CAP
+    fake.verify()
+    cut = FakeFidemra()
+    cut.serve(TEAM, PROJECT, [entry(1, "2026-12-01T10:00:00Z")], truncated=True)
+    with cut.running(), pytest.raises(MemoryUnavailable):
+        port(cut).list_approved(TEAM, PROJECT)
+    cut.verify()
+    whole = FakeFidemra()  # the cap itself, ending on a terminal page, is whole
+    whole.serve(TEAM, PROJECT, *pages[:PAGE_CAP])
+    with whole.running():
+        assert len(port(whole).list_approved(TEAM, PROJECT)) == PAGE_CAP
+
+
+def test_a_lesson_holding_the_bearer_fails_the_whole_read() -> None:
+    """R1: the provider refuses the lookup if any brief-bound field holds its token."""
+    fake = FakeFidemra()
+    leak = entry(2, "2026-11-01T10:00:00Z", applicability=f"use {FakeFidemra.token}")
+    fake.serve(TEAM, PROJECT, [entry(1, "2026-12-01T10:00:00Z"), leak])
+    with fake.running(), pytest.raises(MemoryUnavailable) as raised:
+        port(fake).list_approved(TEAM, PROJECT)
+    fake.verify()
+    assert fake.token not in str(raised.value)
+
+
+def test_the_port_is_outside_the_counted_kernel() -> None:
+    """The lane package never imports the memory package: the services layer injects it."""
+    root = pathlib.Path(__file__).resolve().parent.parent / "src" / "sortyard"
+    for path in (root / "lane").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = (
+                [a.name for a in node.names]
+                if isinstance(node, ast.Import)
+                else [node.module or ""]
+                if isinstance(node, ast.ImportFrom)
+                else []
+            )
+            assert not any(n.startswith("sortyard.memory") for n in names), path

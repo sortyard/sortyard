@@ -1,0 +1,101 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Walwarden API (Fidemra): the approved Team Memory read",
+    "version": "1"
+  },
+  "paths": {
+    "/api/v1/teams/{teamSlug}/memory": {
+      "get": {
+        "operationId": "listApprovedTeamMemory",
+        "security": [{"bearer": ["memory:read"]}],
+        "parameters": [
+          {
+            "name": "teamSlug",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"}
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$"}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string", "minLength": 1, "maxLength": 512}
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ApprovedTeamMemoryPage"}
+              }
+            }
+          },
+          "400": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"}
+    },
+    "schemas": {
+      "ApprovedTeamMemoryPage": {
+        "type": "object",
+        "required": ["entries", "nextCursor", "truncated"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/ApprovedTeamMemoryEntry"}
+          },
+          "nextCursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512},
+          "truncated": {"type": "boolean"}
+        }
+      },
+      "ApprovedTeamMemoryEntry": {
+        "type": "object",
+        "required": [
+          "memoryId",
+          "kind",
+          "title",
+          "lesson",
+          "applicability",
+          "publishedAt",
+          "sourceUpdatedAt"
+        ],
+        "properties": {
+          "memoryId": {"type": "string", "minLength": 1},
+          "kind": {"type": "string", "enum": ["pitfall", "practice", "decision", "convention"]},
+          "title": {"type": "string", "minLength": 1},
+          "lesson": {"type": "string", "minLength": 1},
+          "applicability": {"type": "string"},
+          "project": {"type": ["string", "null"]},
+          "publishedAt": {"type": "string", "format": "date-time"},
+          "sourceUpdatedAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {"error": {"type": "string"}}
+      }
+    }
+  }
+}

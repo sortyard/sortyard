@@ -302,6 +302,16 @@ kernel:
     secrets: {}
     # Lane service name -> the URL its preflight probe calls.
     services: {}
+    # Approved Fidemra Team Memory lessons in build, fix and review briefs
+    # (sy-brief-fidemra-lessons), read-only. Empty: no brief carries any. Set:
+    #   url: https://fidemra.example         # Fidemra's base URL, no credential in it
+    #   team: noncelogic                     # the team slug
+    #   projects: {sortyard: sortyard}       # lane -> project slug; a lane not named gets none
+    #   secret: {name: fidemra-memory, key: token}  # in the release namespace: the memory:read
+    #                                        # token, given to the kernel only, never to a Job
+    #   budgets: {build: 4000, fix: 2000}    # characters of lessons per mode (build, fix,
+    #                                        # review), positive whole numbers; none: no lessons
+    lessons: {}
   github:
     # The GitHub App the lanes' tokens are minted from. Required.
     appId: ""
