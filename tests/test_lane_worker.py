@@ -45,6 +45,7 @@ from sortyard.lane.jobs import (
     JOB_LABEL,
     MINTED,
     TOKEN_KEY,
+    JobsError,
     KubeJobs,
 )
 from sortyard.lane.worker import (
@@ -2455,6 +2456,79 @@ def test_a_failover_keeps_the_rounds_the_first_job_was_briefed_with(
             assert brief["history"] == history
             assert "earlier build and fix rounds" in brief["text"]
             assert "history" not in _kept(w.cluster.get("job", name))
+        assert w.cluster.violations == []
+
+
+def _three_credentials(w: World, store: Any) -> None:
+    w.stored["build"] = ("claude", "opus", None)
+    for slot, key in (("default", b"k1"), ("spare", b"k2"), ("third", b"k3")):
+        name = f"byok/anthropic/{slot}"
+        store.put(name, {"ANTHROPIC_API_KEY": key}, fence=rising(name))
+
+
+def _handed_on(w: World, stay: dict[str, Any], name: str) -> None:
+    """The Job `name` reports a capacity limit, and the stay is looked at until it hands on:
+    looked at as the observer reads an open stay (`Items.open_stays`), with no rounds."""
+    w.cluster.finish(name, result("capacity", reset=_iso(w.now + 7200)))
+    looked = {key: value for key, value in stay.items() if key != "history"}
+    for _ in range(3):  # a look that failed part way (a Kubernetes answer) is looked at again
+        try:
+            assert w.launcher().observe(looked) is None
+            return
+        except JobsError:
+            continue
+    raise AssertionError("never handed on")
+
+
+@requires_postgres
+@pytest.mark.parametrize("state", ["fixing", "building"])
+def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_written(
+    capacity_db: Any, state: str
+) -> None:
+    """CASE 1 (sy-item-layer-prior-attempts-v2, finding 0): the history Secret's create answers
+    503 once, at the first failover; that Job runs, and at its capacity report the second
+    replacement is briefed with all the item's rounds all the same."""
+    history = [
+        {"state": "building", "outcome": "built", "head": HEAD, "finding": "f"},
+        {"state": "fixing", "outcome": "stuck", "head": HEAD, "reason": "проверка ✓"},
+    ]
+    with stored_world(capacity_db) as (w, store):
+        _three_credentials(w, store)
+        detail = {"finding": "f", "head": HEAD} if state == "fixing" else {"restart": True}
+        stay = call("ITEM-1", state, 1, detail=detail, history=history)
+        stay |= {"limit_seconds": 3600.0, "deadline": datetime.fromtimestamp(w.now + 3600, UTC)}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        w.cluster.refuse_once[("POST", "secret", f"{first}-f1-history")] = 503
+        _handed_on(w, stay, first)
+        assert not w.cluster.refuse_once  # the Secret's create was answered 503
+        assert f"{first}-f1-history" not in w.cluster.names("secret")
+        _handed_on(w, stay, f"{first}-f1")
+        assert _slot_of(w, f"{first}-f2") == "byok/anthropic/third"
+        for name in (first, f"{first}-f1", f"{first}-f2"):
+            brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+            assert brief["history"] == history, name
+            assert "history" not in _kept(w.cluster.get("job", name))
+        assert w.cluster.violations == []
+
+
+@requires_postgres
+def test_a_failover_of_a_job_with_no_rounds_kept_anywhere_is_briefed_as_before(
+    capacity_db: Any,
+) -> None:
+    """CASE 2: a Job with neither a history Secret nor rounds in its brief (made before the
+    rounds were kept) hands on to a replacement briefed as before: with no rounds."""
+    with stored_world(capacity_db) as (w, store):
+        _three_credentials(w, store)
+        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD})
+        stay |= {"limit_seconds": 3600.0, "deadline": datetime.fromtimestamp(w.now + 3600, UTC)}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert f"{first}-history" not in w.cluster.names("secret")
+        _handed_on(w, stay, first)
+        brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
+        assert "history" not in brief
+        assert "earlier build and fix rounds" not in brief["text"]
         assert w.cluster.violations == []
 
 
