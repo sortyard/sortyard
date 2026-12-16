@@ -85,6 +85,12 @@ class Reauth:
     requested_at: dt.datetime
 
 
+#: How far ahead of our clock a factor's time (the issuer's) may lie and still be step-up
+#: evidence: the issuer's and our clocks may differ by this much. A time further ahead is
+#: never fresh; the issuer's time is kept as it is, never replaced by ours.
+FACTOR_SKEW = dt.timedelta(seconds=60)
+
+
 @dataclass(frozen=True)
 class SecondFactor:
     """Whether a second factor was used for this sign-in, and the evidence: `method` names

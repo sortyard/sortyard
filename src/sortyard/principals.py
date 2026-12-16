@@ -60,7 +60,7 @@ import psycopg
 from sortyard.api import store
 from sortyard.api.store import ApiError, Conn
 from sortyard.auth import session as auth_session
-from sortyard.auth.ports import AT_SOURCES, Assertion, AuthRefused
+from sortyard.auth.ports import AT_SOURCES, FACTOR_SKEW, Assertion, AuthRefused
 
 OWNER, ADMIN, MEMBER, VIEWER = "owner", "admin", "member", "viewer"
 ROLES = (OWNER, ADMIN, MEMBER, VIEWER)
@@ -1180,32 +1180,33 @@ def start_session(
     # A waived session records no source: it never passes a step-up check.
     at = factor.at if asserted else None
     source = factor.at_source if asserted and factor.at_source in AT_SOURCES else None
-    # A factor time ahead of the database's clock is recorded as now: the factor was presented
-    # by the time its token reached us, and a later time would stretch its freshness window.
-    # (LEAST ignores a null: no time stays none.)
+    # The issuer's factor time is kept as it is. One further ahead of the database's clock
+    # than FACTOR_SKEW is recorded without a source: future-dated evidence never makes a
+    # session pass a step-up check (it would become fresh later and stay so past its window).
     stored = conn.execute(
         "INSERT INTO sortyard.principal_session"
         " (id, workspace_id, principal_id, token_sha256, expires_at,"
         " second_factor_asserted, second_factor_waiver, second_factor_at,"
         " second_factor_at_source)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s,"
-        " CASE WHEN %s::timestamptz IS NULL THEN NULL ELSE LEAST(%s, clock_timestamp()) END, %s)"
-        " RETURNING second_factor_at",
-        [
-            session_id,
-            workspace_id,
-            principal_id,
-            _sha256(token),
-            expires,
-            asserted,
-            None if asserted else factor.waived,
-            at,
-            at,
-            source,
-        ],
+        " VALUES (%(id)s, %(workspace)s, %(principal)s, %(token)s, %(expires)s, %(asserted)s,"
+        " %(waiver)s, %(at)s, CASE WHEN %(at)s::timestamptz IS NULL"
+        "  OR %(at)s::timestamptz <= clock_timestamp() + %(skew)s THEN %(source)s END)"
+        " RETURNING second_factor_at, second_factor_at_source",
+        {
+            "id": session_id,
+            "workspace": workspace_id,
+            "principal": principal_id,
+            "token": _sha256(token),
+            "expires": expires,
+            "asserted": asserted,
+            "waiver": None if asserted else factor.waived,
+            "at": at,
+            "skew": FACTOR_SKEW,
+            "source": source,
+        },
     ).fetchone()
     assert stored is not None
-    return Session(session_id, found, expires, token, stored[0], source)
+    return Session(session_id, found, expires, token, stored[0], stored[1])
 
 
 # A session's factor evidence as read: none unless its second factor was asserted (a waived
@@ -1219,7 +1220,11 @@ _FACTOR_EVIDENCE = (
 
 
 def record_step_up(
-    conn: Conn, session_id: str, principal_id: str, assertion: Assertion
+    conn: Conn,
+    session_id: str,
+    principal_id: str,
+    assertion: Assertion,
+    max_age: dt.timedelta,
 ) -> Session | None:
     """A step-up re-authentication lands on the live session it stepped up: its second
     factor's time and source become the assertion's (its token unchanged), only when the
@@ -1227,32 +1232,37 @@ def record_step_up(
     and the assertion names its principal. None, and nothing written, otherwise. The caller
     has accepted the assertion as step-up evidence (`sortyard.auth.session.accept_step_up`).
 
-    The write keeps the newest factor evidence, in the one statement that holds the row's lock:
-    a callback landing after a later one leaves the later factor in place. A factor time ahead
-    of the database's clock is recorded as now (it cannot stretch the freshness window)."""
+    The factor's age is checked again once the session's row lock is held, against the
+    database's clock at the write: a factor older than `max_age` by then, or further ahead
+    than `FACTOR_SKEW`, is not written (None). The issuer's time is written as it is, and the
+    newest factor evidence is kept: a callback landing after a later one leaves it in place."""
     factor = assertion.second_factor
     who = assertion.principal
     if factor.asserted is not True or factor.at_source != "factor" or factor.at is None:
         return None
-    row = conn.execute(
-        "UPDATE sortyard.principal_session s SET"
-        " second_factor_at = CASE WHEN s.second_factor_at_source = 'factor'"
-        "  AND s.second_factor_at >= LEAST(%(at)s, clock_timestamp())"
-        "  THEN s.second_factor_at ELSE LEAST(%(at)s, clock_timestamp()) END,"
-        " second_factor_at_source = 'factor'"
-        " FROM sortyard.principal p"
-        " WHERE s.id = %(id)s AND s.principal_id = %(principal)s AND p.id = s.principal_id"
+    locked = conn.execute(
+        "SELECT s.id FROM sortyard.principal_session s JOIN sortyard.principal p"
+        " ON p.id = s.principal_id"
+        " WHERE s.id = %(id)s AND s.principal_id = %(principal)s"
         " AND p.issuer = %(issuer)s AND p.subject = %(subject)s"
         " AND s.second_factor_asserted AND s.second_factor_waiver IS NULL"
         " AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
+        " FOR UPDATE OF s",
+        {"id": session_id, "principal": principal_id, "issuer": who.issuer, "subject": who.subject},
+    ).fetchone()
+    if locked is None:
+        return None
+    # Under the lock, immediately before the write: still fresh by the database's clock.
+    row = conn.execute(
+        "UPDATE sortyard.principal_session s SET"
+        " second_factor_at = CASE WHEN s.second_factor_at_source = 'factor'"
+        "  AND s.second_factor_at >= %(at)s THEN s.second_factor_at ELSE %(at)s END,"
+        " second_factor_at_source = 'factor'"
+        " WHERE s.id = %(id)s"
+        " AND %(at)s::timestamptz >= clock_timestamp() - %(max_age)s"
+        " AND %(at)s::timestamptz <= clock_timestamp() + %(skew)s"
         " RETURNING s.id",
-        {
-            "at": factor.at,
-            "id": session_id,
-            "principal": principal_id,
-            "issuer": who.issuer,
-            "subject": who.subject,
-        },
+        {"at": factor.at, "id": session_id, "max_age": max_age, "skew": FACTOR_SKEW},
     ).fetchone()
     if row is None:
         return None

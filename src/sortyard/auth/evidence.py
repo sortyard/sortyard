@@ -415,16 +415,19 @@ def _amr(claims: Mapping[str, Any]) -> list[str] | None:
 
 
 _HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+# A `%` not starting a percent escape of two hex digits (`%GG`, `%4`, a trailing `%`).
+_BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
 def policy_reference(value: Any) -> bool:
     """Whether `value` is an https reference naming a host (an issuer policy, a document): a
-    DNS name of two labels or more, no user info, a readable port, no space anywhere.
+    DNS name of two labels or more, no user info, a readable port, no space anywhere and no
+    invalid percent escape (`%GG`).
     `https://`, `https:///docs`, `https://x y/`, `https://host:port/` or `https://[x/` name
     none, and are answered False (never a raw error)."""
     if not isinstance(value, str) or not value or not value.isprintable():
         return False
-    if any(c.isspace() for c in value):
+    if any(c.isspace() for c in value) or _BAD_ESCAPE.search(value):
         return False
     try:
         parts = urllib.parse.urlsplit(value)

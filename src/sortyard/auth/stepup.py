@@ -10,8 +10,8 @@ raises the API's problem:
 - 401 `step_up_required` when the session's factor time is known only from the authentication
   time (`auth_time`), the token's issue time (`issued_at`), not at all (a session from before
   migration 0047, or one under the I114 waiver), or lies outside the `max_age` interval
-  ending at `now` (older than it, or after `now`). The person steps up
-  through the browser (`POST /v1/auth/start` with `step_up=1`, `sortyard.api.signin`).
+  ending at `now` (older than it, or further after `now` than `FACTOR_SKEW`). The person
+  steps up through the browser (`POST /v1/auth/start` with `step_up=1`, `sortyard.api.signin`).
 
 `max_age` is SY-DEC-042's `notify.step_up_max_age`: `SORTYARD_NOTIFY_STEP_UP_MAX_AGE` seconds,
 300 by default (`max_age_from_env`). Operations that need a fresh factor call `check`.
@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from sortyard.api.store import ApiError
+from sortyard.auth.ports import FACTOR_SKEW
 
 MAX_AGE_ENV = "SORTYARD_NOTIFY_STEP_UP_MAX_AGE"
 DEFAULT_MAX_AGE = dt.timedelta(seconds=300)
@@ -43,8 +44,9 @@ def max_age_from_env(env: Mapping[str, str] = os.environ) -> dt.timedelta:
 
 def fresh(at: dt.datetime, max_age: dt.timedelta, now: dt.datetime) -> bool:
     """Whether a factor presented at `at` lies within the `max_age` interval ending at `now`
-    (a time after `now` does not: it would stay eligible past the window)."""
-    return now - max_age <= at <= now
+    (a time further ahead of `now` than `FACTOR_SKEW`, the clocks' allowed difference, does
+    not: it would stay eligible past the window)."""
+    return now - max_age <= at <= now + FACTOR_SKEW
 
 
 def available(provider: Any) -> bool:

@@ -463,18 +463,13 @@ def _step_up(
 ) -> Reply:
     """Finish a step-up: the assertion must evidence a fresh factor and name the stepped-up
     session's own principal; then that session records it. Any refusal leaves it as it was."""
+    # Its age at completion too (`accept_step_up` at now): a factor aged past the step-up age
+    # while the sign-in was pending, or dated ahead of now, would land on the session unfresh.
     try:
-        accept_step_up(assertion, Reauth(signin.step_up_max_age, requested_at))
+        accept_step_up(assertion, Reauth(signin.step_up_max_age, requested_at), signin.clock())
     except AuthRefused as refused:
         log.info("step-up refused: %s", refused)
         return _to_console(refused.code, unbind)
-    # Its age at completion too: a factor aged past the step-up age while the sign-in was
-    # pending would land on the session already stale. (A time ahead of now is recorded as
-    # now by `record_step_up`.)
-    at = assertion.second_factor.at
-    if at is None or signin.clock() - at > signin.step_up_max_age:
-        log.info("step-up refused: the factor is older than the step-up age")
-        return _to_console("step_up_refused", unbind)
     who = assertion.principal
     try:
         with connect() as conn:
@@ -487,8 +482,12 @@ def _step_up(
             ).fetchone()
             if row is None or row[0] != session.member.principal_id:
                 return _to_console("other_principal", unbind)
-            if principals.record_step_up(conn, session_id, row[0], assertion) is None:
-                # Gone meanwhile, or a session under the I114 waiver: never stepped up.
+            recorded = principals.record_step_up(
+                conn, session_id, row[0], assertion, signin.step_up_max_age
+            )
+            if recorded is None:
+                # Gone meanwhile, a session under the I114 waiver, or the factor aged past the
+                # step-up age by the time the session's lock was held: never stepped up.
                 still = principals.session_by_id(conn, session_id)
                 return _to_console("no_session" if still is None else "step_up_refused", unbind)
     except psycopg.Error as error:

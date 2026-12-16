@@ -1615,3 +1615,32 @@ def test_a_malformed_step_up_policy_reference_is_a_named_configuration_error() -
     ):
         with pytest.raises(AuthConfigError, match="policy"):
             EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": bad}})
+
+
+def test_a_step_up_policy_with_an_invalid_percent_escape_is_refused() -> None:
+    """One parser (`policy_reference`) judges every policy reference: the evidence rule's and
+    the token adapter's. An invalid percent escape is refused through the policy error."""
+    from sortyard.auth.evidence import policy_reference
+    from sortyard.auth.token import ConfigError, TokenConfig
+
+    for bad in (
+        "https://issuer.example/policies/%GG",
+        "https://issuer.example/policies/%4",
+        "https://issuer.example/policies/%",
+        "https://issuer%zz.example/step-up",
+    ):
+        assert policy_reference(bad) is False
+        with pytest.raises(AuthConfigError, match="policy"):
+            EvidenceRule.parse({**MFA, "step_up": {"acr": STEP_UP_ACR, "policy": bad}})
+        with pytest.raises(ConfigError, match="step_up_policy"):
+            TokenConfig(
+                issuer="https://auth.example.test",
+                audience="app",
+                jwks_url="https://auth.example.test/jwks",
+                algorithms=("RS256",),
+                second_factor_claim="factor",
+                second_factor_values=("otp",),
+                step_up_acr=STEP_UP_ACR,
+                step_up_policy=bad,
+            )
+    assert policy_reference("https://issuer.example/policies/step%2Dup")
