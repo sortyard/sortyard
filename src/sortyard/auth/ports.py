@@ -11,6 +11,13 @@ cannot assert one. The assertion must be about this sign-in, never an account fl
 exception is a deployer's explicit waiver in the evidence rule (owner intent I114): the
 assertion then says `asserted=False` with the waiver's reason in `waived`, and the session
 records that no second factor was asserted.
+
+Step-up (SY-DEC-042 (4).5): `begin` may be given a `Reauth`, asking the issuer for a fresh
+authentication with a second factor no older than `max_age`. The adapter says how it knows when
+the factor was presented (`SecondFactor.at_source`): `factor` only when its step-up rule
+evidences the factor itself at that time, `auth_time` when only the authentication time was
+read, `issued_at` when it fell back to the token's issue time. Only `factor` is step-up
+evidence (`sortyard.auth.session.accept_step_up`).
 """
 
 from __future__ import annotations
@@ -65,19 +72,36 @@ class Principal:
         return (self.issuer, self.subject)
 
 
+AtSource = Literal["factor", "auth_time", "issued_at"]
+AT_SOURCES: tuple[str, ...] = ("factor", "auth_time", "issued_at")
+
+
+@dataclass(frozen=True)
+class Reauth:
+    """A step-up re-authentication asked for: a second factor presented no longer than
+    `max_age` before the sign-in, and the moment it was asked for (`requested_at`)."""
+
+    max_age: dt.timedelta
+    requested_at: dt.datetime
+
+
 @dataclass(frozen=True)
 class SecondFactor:
     """Whether a second factor was used for this sign-in, and the evidence: `method` names
     what the provider reported (e.g. `pwd+otp`, `mfa`, an `acr` value), `at` when, `source`
     whether it came from a token claim or a provider API result. `waived` is set only when
     no second factor was evidenced and the deployer's evidence rule accepts the sign-in
-    without one (`asserted` is then false): the rule's stated reason, recorded on the session."""
+    without one (`asserted` is then false): the rule's stated reason, recorded on the session.
+    `at_source` says how `at` was known: `factor` (the adapter's step-up rule evidences the
+    factor was presented then), `auth_time` (the authentication time only), `issued_at` (the
+    token's issue time), or None (unknown)."""
 
     asserted: bool
     method: str | None
     at: dt.datetime | None
     source: Literal["claim", "api"]
     waived: str | None = None
+    at_source: AtSource | None = None
 
 
 @dataclass(frozen=True)
@@ -125,13 +149,13 @@ class Callback:
 
 @runtime_checkable
 class AuthProvider(Protocol):
-    """The port. `begin` starts a browser sign-in (adapters with none raise `NotInteractive`);
-    `complete` takes the callback of one, or a bearer token, and answers a verified
-    `Assertion` or raises `AuthRefused`."""
+    """The port. `begin` starts a browser sign-in (adapters with none raise `NotInteractive`),
+    a step-up re-authentication when given `reauth`; `complete` takes the callback of one, or a
+    bearer token, and answers a verified `Assertion` or raises `AuthRefused`."""
 
     @property
     def capabilities(self) -> Capabilities: ...
 
-    def begin(self, redirect_uri: str, state: str) -> AuthRequest: ...
+    def begin(self, redirect_uri: str, state: str, reauth: Reauth | None = None) -> AuthRequest: ...
 
     def complete(self, response: Callback | str) -> Assertion: ...

@@ -17,9 +17,10 @@ from sortyard.auth.ports import (
     Capabilities,
     NotInteractive,
     Principal,
+    Reauth,
     SecondFactor,
 )
-from sortyard.auth.session import accept, require_capable, sign_in
+from sortyard.auth.session import accept, accept_step_up, require_capable, sign_in
 
 __all__ = [
     "Assertion",
@@ -33,8 +34,10 @@ __all__ = [
     "Capabilities",
     "NotInteractive",
     "Principal",
+    "Reauth",
     "SecondFactor",
     "accept",
+    "accept_step_up",
     "open_provider",
     "require_capable",
     "resolve",

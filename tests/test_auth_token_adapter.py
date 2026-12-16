@@ -10,6 +10,7 @@ refused, and the same `sub` in two tenants is two principals.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import email.utils
 import hmac
 import json
@@ -24,7 +25,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from sortyard.auth import AuthRefused, NotInteractive, signature
+from sortyard import principals
+from sortyard.api.store import ApiError
+from sortyard.auth import AuthConfigError, AuthRefused, NotInteractive, Reauth, signature, stepup
 from sortyard.auth.token import (
     EXPIRED,
     FIREBASE_JWKS_URL,
@@ -2209,3 +2212,157 @@ def test_an_oidc_issuer_cannot_name_another_issuer_s_tenant() -> None:
         with pytest.raises(AuthConfigError, match="#"):
             OidcProvider(issuer=named, client_id="client", evidence=rule)
     assert OidcProvider(issuer=iss, client_id="client", evidence=rule).issuer == iss
+
+
+# Step-up (sy-step-up-signin; SY-DEC-042 (4).5): the token adapter's step-up rule.
+
+STEP_UP_ACR = "urn:example:step-up"
+STEP_UP_POLICY = "https://auth.example.test/policies/step-up"
+
+
+def step_up_adapter(issuer: Issuer, clock: Clock, **overrides: Any) -> TokenVerifyingProvider:
+    return adapter(
+        issuer, clock, step_up_acr=STEP_UP_ACR, step_up_policy=STEP_UP_POLICY, **overrides
+    )
+
+
+def test_case_6_the_token_adapter_refuses_iat_as_the_factor_time_and_a_bare_step_up() -> None:
+    settings: dict[str, Any] = {
+        "issuer": "https://auth.example.test",
+        "audience": "app",
+        "jwks_url": "https://auth.example.test/jwks",
+        "algorithms": ("RS256",),
+        "second_factor_claim": "factor",
+        "second_factor_values": ("otp",),
+    }
+    TokenConfig(**settings)
+    with pytest.raises(ConfigError, match="second_factor_at_claim: iat"):
+        TokenConfig(**settings, second_factor_at_claim="iat")
+    with pytest.raises(ConfigError, match="step_up_policy"):
+        TokenConfig(**settings, step_up_acr=STEP_UP_ACR)
+    with pytest.raises(ConfigError, match="step_up_policy"):
+        TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy="not a reference")
+    with pytest.raises(ConfigError, match="step_up_acr"):
+        TokenConfig(**settings, step_up_policy=STEP_UP_POLICY)
+    assert TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy=STEP_UP_POLICY).step_up
+    # Entra and Google offer no step-up rule in this slice.
+    with pytest.raises(ConfigError, match="not offered for entra"):
+        TokenConfig(
+            issuer=ENTRA,
+            audience="app",
+            jwks_url=FIREBASE_JWKS_URL,
+            algorithms=("RS256",),
+            second_factor_claim="amr",
+            second_factor_values=("mfa",),
+            step_up_acr=STEP_UP_ACR,
+            step_up_policy=STEP_UP_POLICY,
+        )
+    # From the settings, too.
+    env = {
+        "SORTYARD_AUTH_TOKEN_ISSUER": "https://auth.example.test",
+        "SORTYARD_AUTH_TOKEN_AUDIENCE": "app",
+        "SORTYARD_AUTH_TOKEN_JWKS_URL": "https://auth.example.test/jwks",
+        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "factor",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "otp",
+        "SORTYARD_AUTH_TOKEN_STEP_UP_ACR": STEP_UP_ACR,
+    }
+    with pytest.raises(ConfigError, match="step_up_policy"):
+        config_from_settings(env)
+    env["SORTYARD_AUTH_TOKEN_STEP_UP_POLICY"] = STEP_UP_POLICY
+    assert config_from_settings(env).step_up_acr == STEP_UP_ACR
+
+
+def session_of(assertion: Any) -> principals.Session:
+    factor = assertion.second_factor
+    return principals.Session(
+        "ses_x",
+        principals.Member("p", "ws", principals.VIEWER),
+        assertion.expires_at,
+        "",
+        factor.at,
+        factor.at_source,
+    )
+
+
+def test_case_7_the_token_adapter_s_step_up_rule(issuer: Issuer, clock: Clock) -> None:
+    provider = step_up_adapter(issuer, clock)
+    assert provider.step_up is True
+    reauth = Reauth(dt.timedelta(minutes=5), dt.datetime.fromtimestamp(NOW - 30, dt.UTC))
+    with pytest.raises(NotInteractive):
+        provider.begin("https://sortyard.example/callback", "state", reauth)
+    now = dt.datetime.fromtimestamp(NOW, dt.UTC)
+    max_age = dt.timedelta(minutes=5)
+    # A fresh auth_time and the step-up acr: the factor itself.
+    fresh = provider.complete(issuer.sign(claims(auth_time=NOW - 10, acr=STEP_UP_ACR)))
+    assert fresh.second_factor.at_source == "factor"
+    stepup.check(session_of(fresh), provider, max_age, now)
+    # Another acr, or none: the authentication time only.
+    for acr in (None, STEP_UP_ACR + ":not"):
+        seen = provider.complete(issuer.sign(claims(auth_time=NOW - 10, acr=acr)))
+        assert seen.second_factor.at_source == "auth_time"
+        with pytest.raises(ApiError) as required:
+            stepup.check(session_of(seen), provider, max_age, now)
+        assert (required.value.status, required.value.reason_code) == (401, "step_up_required")
+    # Reissued: a new iat over its old auth_time is not fresh.
+    reissued = provider.complete(
+        issuer.sign(claims(iat=NOW - 5, auth_time=NOW - 3600, acr=STEP_UP_ACR))
+    )
+    assert reissued.issued_at.timestamp() == NOW - 5
+    assert reissued.second_factor.at is not None
+    assert reissued.second_factor.at.timestamp() == NOW - 3600
+    with pytest.raises(ApiError) as stale:
+        stepup.check(session_of(reissued), provider, max_age, now)
+    assert (stale.value.status, stale.value.reason_code) == (401, "step_up_required")
+    # Without a step-up rule the same token is never `factor`, and no check can pass.
+    plain = adapter(issuer, clock)
+    same = plain.complete(issuer.sign(claims(auth_time=NOW - 10, acr=STEP_UP_ACR)))
+    assert same.second_factor.at_source == "auth_time"
+    with pytest.raises(ApiError) as unavailable:
+        stepup.check(session_of(fresh), plain, max_age, now)
+    assert (unavailable.value.status, unavailable.value.reason_code) == (
+        403,
+        "step_up_unavailable",
+    )
+
+
+def test_a_token_whose_claims_name_entra_is_no_step_up_but_signs_in(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = step_up_adapter(issuer, clock)
+    for named in ({"tid": "72f988bf-86f1-41af-91ab-2d7cd011db47"},):
+        signed = provider.complete(
+            issuer.sign(
+                {
+                    **claims(auth_time=NOW - 10, acr=STEP_UP_ACR),
+                    "amr": ["pwd", "mfa"],
+                    **named,
+                }
+            )
+        )
+        assert signed.second_factor.asserted is True
+        assert signed.second_factor.at_source == "auth_time", named
+
+
+def test_step_up_configuration_errors_are_auth_config_errors() -> None:
+    settings: dict[str, Any] = {
+        "issuer": "https://auth.example.test",
+        "audience": "app",
+        "jwks_url": "https://auth.example.test/jwks",
+        "algorithms": ("RS256",),
+        "second_factor_claim": "factor",
+        "second_factor_values": ("otp",),
+    }
+    with pytest.raises(AuthConfigError, match="step_up_policy"):
+        TokenConfig(**settings, step_up_acr=STEP_UP_ACR)
+    with pytest.raises(AuthConfigError, match="second_factor_at_claim: iat"):
+        TokenConfig(**settings, second_factor_at_claim="iat")
+    for bad in (
+        "https://x y.example/policy",
+        "https://auth.example.test:port/policy",
+        "https://[auth.example.test/policy",
+        "https://auth.example.test /policy",
+        "https:///policy",
+    ):
+        with pytest.raises(AuthConfigError, match="step_up_policy"):
+            TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy=bad)

@@ -27,7 +27,16 @@ from psycopg.types.json import Jsonb
 from sortyard import principals as p
 from sortyard.api import store
 from sortyard.api.store import ApiError
-from sortyard.auth.ports import Assertion, Principal, SecondFactor
+from sortyard.auth import session as auth_session
+from sortyard.auth import stepup
+from sortyard.auth.fake import FakeProvider
+from sortyard.auth.ports import (
+    Assertion,
+    AuthRefused,
+    Principal,
+    Reauth,
+    SecondFactor,
+)
 from sortyard.principals import ActingIdentity, Member, Resource, can
 from tests.pg import migrated_database, requires_postgres
 
@@ -738,3 +747,242 @@ def test_a_removal_begun_before_an_issuance_never_misses_it(
     assert p.authenticate_session(conn, session.token) is None
     stored = p.get_identity(conn, WS, twin.id)
     assert stored is not None and stored.revoked_at is not None
+
+
+# --- step-up (sy-step-up-signin; SY-DEC-042 (4).5) -----------------------------------------
+
+
+def stepping(subject: str, at: dt.datetime | None, source: str | None) -> Assertion:
+    found = assertion(subject)
+    return dataclasses.replace(
+        found,
+        second_factor=dataclasses.replace(found.second_factor, at=at, at_source=source),  # type: ignore[arg-type]
+    )
+
+
+@requires_postgres
+def test_case_10_a_session_records_its_factor_time_and_source(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    at = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    fresh = p.start_session(conn, WS, stepping("mia", at, "factor"))
+    assert (fresh.second_factor_at, fresh.second_factor_at_source) == (at, "factor")
+    live = p.live_session(conn, fresh.token)
+    assert live is not None
+    assert (live.second_factor_at, live.second_factor_at_source) == (at, "factor")
+    issued = p.start_session(conn, WS, stepping("mia", at, "issued_at"))
+    found = p.live_session(conn, issued.token)
+    assert found is not None and found.second_factor_at_source == "issued_at"
+    # A waived session (I114) records no source, and never passes a step-up check.
+    waived = dataclasses.replace(
+        assertion("mia", factor=False),
+        second_factor=SecondFactor(False, None, at, "claim", waived="I114", at_source="factor"),
+    )
+    bare = p.start_session(conn, WS, waived, waiver="I114")
+    row = conn.execute(
+        "SELECT second_factor_at, second_factor_at_source FROM sortyard.principal_session"
+        " WHERE id = %s",
+        [bare.id],
+    ).fetchone()
+    assert row == (None, None)
+    held = p.live_session(conn, bare.token)
+    assert held is not None and held.second_factor_at_source is None
+    with refused("step_up_required"):
+        stepup.check(held, FakeProvider(), STEP_UP_AGE, dt.datetime.now(dt.UTC))
+
+
+STEP_UP_AGE = dt.timedelta(seconds=300)
+
+
+@requires_postgres
+def test_case_8_stepup_check_on_a_live_session(conn: psycopg.Connection[Any]) -> None:
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    now = dt.datetime.now(dt.UTC)
+    adapter = FakeProvider()
+
+    def live(at: dt.datetime | None, source: str | None) -> p.Session:
+        started = p.start_session(conn, WS, stepping("mia", at, source))
+        found = p.live_session(conn, started.token)
+        assert found is not None
+        return found
+
+    fresh = live(now - dt.timedelta(seconds=30), "factor")
+    stepup.check(fresh, adapter, STEP_UP_AGE, now)
+    for stale in (
+        live(now - dt.timedelta(seconds=301), "factor"),
+        live(now - dt.timedelta(seconds=30), "auth_time"),
+        live(now - dt.timedelta(seconds=30), "issued_at"),
+        live(now - dt.timedelta(seconds=30), None),
+    ):
+        with refused("step_up_required"):
+            stepup.check(stale, adapter, STEP_UP_AGE, now)
+    # A session row from before migration 0048: both null.
+    old = p.start_session(conn, WS, assertion("mia"))
+    conn.execute(
+        "UPDATE sortyard.principal_session SET second_factor_at = NULL,"
+        " second_factor_at_source = NULL WHERE id = %s",
+        [old.id],
+    )
+    before = p.live_session(conn, old.token)
+    assert before is not None and before.second_factor_at is None
+    with refused("step_up_required"):
+        stepup.check(before, adapter, STEP_UP_AGE, now)
+    try:
+        stepup.check(before, adapter, STEP_UP_AGE, now)
+    except ApiError as error:
+        assert error.status == 401
+    # An adapter with no step-up rule: 403 whatever the session holds.
+    for session in (fresh, before):
+        try:
+            stepup.check(session, FakeProvider(step_up=False), STEP_UP_AGE, now)
+        except ApiError as error:
+            assert (error.status, error.reason_code) == (403, "step_up_unavailable")
+        else:
+            raise AssertionError("step-up passed with no step-up rule")
+
+
+def test_the_step_up_age_is_configured_in_seconds() -> None:
+    assert stepup.max_age_from_env({}) == STEP_UP_AGE
+    assert stepup.max_age_from_env({stepup.MAX_AGE_ENV: "120"}) == dt.timedelta(seconds=120)
+    for bad in ("0", "-5", "five", "1.5"):
+        with pytest.raises(ValueError):
+            stepup.max_age_from_env({stepup.MAX_AGE_ENV: bad})
+
+
+@requires_postgres
+def test_a_future_factor_keeps_the_issuer_s_time_and_is_never_fresh(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """future-factor-passes-freshness: the issuer's factor time is never replaced by the
+    database's clock, and one later than it by any amount (a second here; no skew) is never
+    step-up evidence: refused at acceptance (`accept_step_up`), at persistence (`start_session`
+    records no source, `record_step_up` writes nothing) and in `stepup.check`."""
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    now = dt.datetime.now(dt.UTC)
+    adapter = FakeProvider()
+    # stepup.check: a factor at now passes; one a second (or an hour) later does not.
+    near = p.Session("ses_x", owner, now, "", now, "factor")
+    stepup.check(near, adapter, STEP_UP_AGE, now)
+    for ahead in (now + dt.timedelta(seconds=1), now + dt.timedelta(hours=1)):
+        with refused("step_up_required"):
+            stepup.check(
+                dataclasses.replace(near, second_factor_at=ahead), adapter, STEP_UP_AGE, now
+            )
+    # accept_step_up refuses a factor a second ahead of its clock.
+    soon = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    with pytest.raises(AuthRefused) as caught:
+        auth_session.accept_step_up(
+            stepping("mia", soon, "factor"),
+            Reauth(STEP_UP_AGE, now),
+            soon - dt.timedelta(seconds=1),
+        )
+    assert caught.value.code == "step_up_refused"
+    # A sign-in keeps the issuer's time, but records no source: never fresh, later either.
+    soon = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    started = p.start_session(conn, WS, stepping("mia", soon, "factor"))
+    assert (started.second_factor_at, started.second_factor_at_source) == (soon, None)
+    live = p.live_session(conn, started.token)
+    assert live is not None and (live.second_factor_at, live.second_factor_at_source) == (
+        soon,
+        None,
+    )
+    for later in (now, soon, soon + dt.timedelta(seconds=1)):
+        with refused("step_up_required"):
+            stepup.check(live, adapter, STEP_UP_AGE, later)
+    # A step-up carrying a factor a second ahead of the database's clock writes nothing.
+    pid = started.member.principal_id
+    soon = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    assert (
+        p.record_step_up(conn, started.id, pid, stepping("mia", soon, "factor"), STEP_UP_AGE)
+        is None
+    )
+    after = p.live_session(conn, started.token)
+    assert after is not None and after.second_factor_at_source is None
+    # A factor already past is kept as the issuer gave it (not the database's clock).
+    past = dt.datetime.now(dt.UTC) - dt.timedelta(milliseconds=1500)
+    kept = p.start_session(conn, WS, stepping("mia", past, "factor"))
+    assert (kept.second_factor_at, kept.second_factor_at_source) == (past, "factor")
+    stepped_up = p.record_step_up(
+        conn, kept.id, kept.member.principal_id, stepping("mia", past, "factor"), STEP_UP_AGE
+    )
+    assert stepped_up is not None
+    assert (stepped_up.second_factor_at, stepped_up.second_factor_at_source) == (past, "factor")
+
+
+@requires_postgres
+def test_a_step_up_aged_out_by_the_write_is_not_recorded(conn: psycopg.Connection[Any]) -> None:
+    """The factor's age is checked again under the session's row lock, at the write: one
+    older than max_age by then is not written."""
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    now = dt.datetime.now(dt.UTC)
+    started = p.start_session(
+        conn, WS, stepping("mia", now - dt.timedelta(seconds=60), "auth_time")
+    )
+    pid = started.member.principal_id
+    # Fresh when the callback accepted it (accept_step_up at an earlier now), aged out since.
+    aged = now - dt.timedelta(seconds=2)
+    assert (
+        p.record_step_up(
+            conn, started.id, pid, stepping("mia", aged, "factor"), dt.timedelta(seconds=1)
+        )
+        is None
+    )
+    live = p.live_session(conn, started.token)
+    assert live is not None and live.second_factor_at_source == "auth_time"
+    recorded = p.record_step_up(conn, started.id, pid, stepping("mia", aged, "factor"), STEP_UP_AGE)
+    assert recorded is not None and recorded.second_factor_at == aged
+
+
+@requires_postgres
+def test_an_older_step_up_never_replaces_a_newer_factor(conn: psycopg.Connection[Any]) -> None:
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    now = dt.datetime.now(dt.UTC)
+    started = p.start_session(
+        conn, WS, stepping("mia", now - dt.timedelta(seconds=60), "auth_time")
+    )
+    pid = started.member.principal_id
+    newer, older = now - dt.timedelta(seconds=5), now - dt.timedelta(seconds=20)
+    first = p.record_step_up(conn, started.id, pid, stepping("mia", newer, "factor"), STEP_UP_AGE)
+    assert first is not None and first.second_factor_at == newer
+    late = p.record_step_up(conn, started.id, pid, stepping("mia", older, "factor"), STEP_UP_AGE)
+    assert late is not None
+    assert (late.second_factor_at, late.second_factor_at_source) == (newer, "factor")
+    live = p.live_session(conn, started.token)
+    assert live is not None and live.second_factor_at == newer
+
+
+@requires_postgres
+def test_a_waived_session_is_never_stepped_up(conn: psycopg.Connection[Any]) -> None:
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    now = dt.datetime.now(dt.UTC)
+    waived = dataclasses.replace(
+        assertion("mia", factor=False),
+        second_factor=SecondFactor(False, None, now, "claim", waived="I114"),
+    )
+    bare = p.start_session(conn, WS, waived, waiver="I114")
+    fresh = stepping("mia", now, "factor")
+    assert p.record_step_up(conn, bare.id, bare.member.principal_id, fresh, STEP_UP_AGE) is None
+    row = conn.execute(
+        "SELECT second_factor_asserted, second_factor_at, second_factor_at_source"
+        " FROM sortyard.principal_session WHERE id = %s",
+        [bare.id],
+    ).fetchone()
+    assert row == (False, None, None)
+    # Even a row written past this rule reads as holding no factor evidence.
+    conn.execute(
+        "UPDATE sortyard.principal_session SET second_factor_at = %s,"
+        " second_factor_at_source = 'factor' WHERE id = %s",
+        [now, bare.id],
+    )
+    for found in (p.live_session(conn, bare.token), p.session_by_id(conn, bare.id)):
+        assert found is not None
+        assert (found.second_factor_at, found.second_factor_at_source) == (None, None)
+        with refused("step_up_required"):
+            stepup.check(found, FakeProvider(), STEP_UP_AGE, now)

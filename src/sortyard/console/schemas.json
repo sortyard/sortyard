@@ -132,6 +132,7 @@
    "state",
    "task_id"
   ],
+  "listConnections": [],
   "listContextRecipeVersions": [
    "cursor",
    "limit"
@@ -4848,6 +4849,91 @@
       ],
       "type": "object"
      },
+     "Connection": {
+      "additionalProperties": false,
+      "description": "A connection of the connector registry (ROADMAP-2026-12-11 'Connectors'; sortyard.connection, migration 0047): an installed adapter, its direction, its owner and scope, its non-secret settings and the names of the secrets it reads. No credential value is ever part of one.",
+      "properties": {
+       "connector": {
+        "description": "The installed adapter's name: for out, an entry point of the group sortyard.notify_channels (SY-DEC-042).",
+        "minLength": 1,
+        "type": "string"
+       },
+       "direction": {
+        "enum": [
+         "in",
+         "out",
+         "tool"
+        ],
+        "type": "string"
+       },
+       "enabled": {
+        "type": "boolean"
+       },
+       "id": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+        "type": "string"
+       },
+       "owner": {
+        "$ref": "common.schema.json#/$defs/actor",
+        "description": "The actor of the principal that created it (SY-DEC-028), kept on later writes."
+       },
+       "project_id": {
+        "description": "The project of a project-scoped connection; null for a workspace-scoped one.",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "revision": {
+        "minimum": 1,
+        "type": "integer"
+       },
+       "scope": {
+        "enum": [
+         "workspace",
+         "project"
+        ],
+        "type": "string"
+       },
+       "secrets": {
+        "description": "The names of the secrets the adapter reads, by reference to the credential store; names only.",
+        "items": {
+         "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+         "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+       },
+       "settings": {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "description": "The adapter's own non-secret settings, a flat object of string values.",
+        "type": "object"
+       },
+       "updated_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "updated_by": {
+        "$ref": "common.schema.json#/$defs/actor"
+       }
+      },
+      "required": [
+       "id",
+       "direction",
+       "connector",
+       "owner",
+       "scope",
+       "project_id",
+       "settings",
+       "secrets",
+       "enabled",
+       "revision",
+       "updated_by",
+       "updated_at"
+      ],
+      "type": "object"
+     },
      "ConsoleView": {
       "additionalProperties": false,
       "description": "A console view (owner intent I96): an A2UI v1.0 surface the console renders at a route, with the API reads that fill its data model. Built-in views are packaged with Sortyard (`builtin: true`; version, created_by and updated_at null); stored views are the workspace's (sortyard.console_view). The spec's rules are src/sortyard/console/views.py's: the a2ui messages are A2UI v1.0 createSurface and updateComponents messages against Sortyard's catalog (console-catalog.schema.json), and every binding names a GET operation a viewer may call, with only that operation's parameters.",
@@ -6656,6 +6742,35 @@
          }
         },
         "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/connections": {
+     "get": {
+      "operationId": "listConnections",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/Connection"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "The connections"
        }
       }
      }
