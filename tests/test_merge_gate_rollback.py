@@ -22,10 +22,21 @@ from typing import Any
 from sortyard.engine import Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
-from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, start_item
+from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, send_request, start_item
 from sortyard.kernel.states import shipped
+from sortyard.lane.github import MergeAdapter
 from tests import item_pre_merge_gate
-from tests.test_item_workflow import SILENT, Fakes, Kernel, first, replayed_to_the_end, serving
+from tests.test_fix_diff_review import _GAP, HELD, _granted
+from tests.test_item_workflow import (
+    OPERATOR,
+    SILENT,
+    Fakes,
+    Kernel,
+    first,
+    replayed_to_the_end,
+    serving,
+)
+from tests.test_lane_github import call, world
 
 H, E = "a" * 40, "e" * 40
 
@@ -190,3 +201,79 @@ def test_a_refusal_after_findings_and_a_waive_with_the_routes_off_replays_and_ne
     states = _states(fakes, "WAIVED")
     at = states.index("checking-after-fix")
     assert states[at : at + 3] == ["checking-after-fix", "merging", "reviewing"], states
+
+
+def test_a_head_a_review_gave_findings_on_is_reviewed_whole_never_for_an_empty_diff() -> None:
+    """With the routes off, a head whose last verdict was findings reaches a merge stay naming
+    no approved head (the #449 trace). The merge adapter sends it to a review of the whole
+    change: a `since` of the head itself would ask for a review of nothing."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        found = pull.head  # the item's last verdict (findings) was on this very head
+        adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: found)
+        takes = ["conflict", "merged", "moved", "unreviewed"]
+        none: dict[str, Any] = {APPROVED: None}
+        reply = adapter(call("merging", head=pull.head, outcomes=takes, **none))
+        assert reply is not None and reply["outcome"] == "unreviewed", reply
+        assert "since" not in reply["detail"], reply
+        assert w.calls("pulls/merge") == 0
+
+
+def _recheck_on_the_held_head(item: str, routes: bool) -> tuple[Fakes, Recorded]:
+    """A person's granted recheck of a review held as unanswered-after-fix, and checks that
+    come back green on the held head; then a rollback to the code before the routes."""
+    fakes = Fakes(
+        script={
+            f"{item}/planning": [_GAP],
+            f"{item}/checking": [{"outcome": "green", "detail": {"head": HELD}}],
+            f"{item}/reviewing": [SILENT],
+        },
+        decisions=[_granted()],
+    )
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            kernel = Kernel(engine, None, fakes)  # type: ignore[arg-type]
+            async with serving(engine, fakes, current_item):
+                identifier = await start_item(
+                    engine, item, tenant="acme", table=shipped(), merge_gate=routes
+                )
+                await kernel.idle_in(identifier, "waiting")
+                await send_request(
+                    engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+                )
+                while not ({"reviewing", "escalated"} & set(_states(fakes, item))):
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.2)
+            async with serving(engine, fakes, item_pre_merge_gate):
+                if routes:
+                    return await engine.recorded(identifier)
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state="reviewing",
+                    outcome="approved",
+                    detail={"head": HELD},
+                )
+                return await replayed_to_the_end(engine, identifier)
+
+    return fakes, asyncio.run(asyncio.wait_for(scenario(), 120))
+
+
+def test_a_recheck_on_the_held_head_with_the_routes_off_is_reviewed_and_replays() -> None:
+    fakes, ended = _recheck_on_the_held_head("RECHECK", routes=False)
+    assert ended.defect is None, ended
+    states = _states(fakes, "RECHECK")
+    at = len(states) - 1 - states[::-1].index("checking")
+    assert states[at + 1] == "reviewing", states  # as the code before goes on: a review
+    review = fakes.calls_for("reviewing")[-1]["detail"]
+    assert review["head"] == HELD and "since" not in review, review  # a full one
+
+
+def test_a_recheck_on_the_held_head_with_the_routes_on_goes_to_the_no_progress_decision() -> None:
+    fakes, _ = _recheck_on_the_held_head("RECHECKED", routes=True)
+    states = _states(fakes, "RECHECKED")
+    at = len(states) - 1 - states[::-1].index("checking")
+    assert states[at + 1 : at + 3] == ["decision", "escalated"], states

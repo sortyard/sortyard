@@ -360,8 +360,9 @@ REVIEWER_OWNER = "reviewer"  # the owner of a state a review Job runs in
 APPROVED = "approved_head"
 UNAPPROVED = "unapproved-head"
 # Marks a workflow started with the merge gate's routes (`start_item`): only such a workflow is
-# sent to a review or a person by the gate, so a history from before it replays as it ran; any
-# level 9 merge stay names its approved head (None: none), which the merge adapter requires.
+# sent to a review or a person by the gate, or by a granted recheck on the held head to the
+# no-progress decision, so a history from before them replays as it ran; any level 9 merge stay
+# names its approved head (None: none), which the merge adapter requires.
 MERGE_GATE = "merge_gate"
 # The installation turns the gate's routes on (chart `mergeGate.routes`): until then no item is
 # started with MERGE_GATE. A routed item's history (a fix's head sent from its checks straight
@@ -758,10 +759,14 @@ def _rechecked(
     detail: dict[str, Any],
     move: dict[str, Any],
     deciders: list[State],
+    routes: bool,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Where a stay a granted recheck of an unanswered-after-fix question led to goes on
-    (policy.RECHECK_HELD, FULL_REVIEW on its detail). A check's outcome on the head the held
-    review saw is no progress (no new head): the no-progress decision, before any review or fix.
+    (policy.RECHECK_HELD, FULL_REVIEW on its detail). In a workflow started with the merge
+    gate's routes (`routes`, MERGE_GATE), a check's outcome on the head the held review saw is
+    no progress (no new head): the no-progress decision, before any review or fix. Without them
+    the item goes on to its review, a full one, as the release before the routes (5496dcb8)
+    schedules it, so a rollback replays it.
     Else the two values go on with every outcome that leads to another work stay (the checks, a
     wait, a fix of a red check and its way back to the checks, a review's `moved`) until a
     review's verdict (a full one) or a decision ends the recheck. A stay without them (every
@@ -771,7 +776,7 @@ def _rechecked(
         return after, detail, move
     checks = state.owner == CI_OWNER or state.name in rules.probe
     head = detail.get("head")
-    if checks and isinstance(head, str) and head == held:
+    if routes and checks and isinstance(head, str) and head == held:
         why = (
             f"no new head: a recheck was asked of a review held as {UNANSWERED_AFTER_FIX}, but"
             f" head {head} is the one that review saw; nothing new to review"
@@ -1370,7 +1375,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
                 after, detail, move = _rechecked(
-                    table, rules, state, outcome[0], stay_detail, after, detail, move, deciders
+                    table,
+                    rules,
+                    state,
+                    outcome[0],
+                    stay_detail,
+                    after,
+                    detail,
+                    move,
+                    deciders,
+                    routes,
                 )
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {

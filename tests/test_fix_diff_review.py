@@ -18,8 +18,10 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
+
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import rules_of, send_request
+from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
 from sortyard.kernel.states import State, StateTable, load, shipped, shipped_text
 from sortyard.report import exit_report
 from tests.api_harness import WS
@@ -754,10 +756,14 @@ def test_a_recheck_after_the_lead_pushed_a_new_head_reviews_it_whole_before_it_m
 
 @requires_postgres
 def test_a_recheck_with_no_new_head_goes_to_the_no_progress_decision(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 8: the same recheck with no new head since the held review goes to the no-progress
-    decision, as a person's again; no review and no fix is run on the held head."""
+    decision, as a person's again; no review and no fix is run on the held head. Only an item
+    started with the merge gate's routes (chart `mergeGate.routes`) takes that route: without
+    them it is reviewed whole, as the release before them schedules it
+    (tests/test_merge_gate_rollback.py)."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true")
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, actions=RECHECK_ACTIONS) as w:

@@ -1686,12 +1686,19 @@ class MergeAdapter(_Adapter):
             # A stay of a table before level 9 (its workflow writes no `approved_head` and sends
             # no outcomes): merged as the table was pinned to merge, the stay's head or it with
             # only the base merged on top, as the release before the gate did (estate-gitops#464:
-            # an item started on a version 8 table merges, never sent back to its fix).
+            # an item started on a version 8 table merges, never sent back to its fix). A level
+            # 9 stay the release before the gate opened, on a table whose merging takes no
+            # `unreviewed`, has the same shape and is merged as that release merges it; every
+            # stay a level 9 workflow opens from here on names `approved_head`.
             if not self._reviewed(token, repository, pull, reviewed):
                 return Observation("moved", seen)
         elif not bound or pull.head != authorized:
             if isinstance(takes, list) and UNREVIEWED in takes:
-                since = {"since": reviewed} if isinstance(reviewed, str) else {}
+                # Reviewed for its diff since the last verdict's commit; a head that commit is
+                # itself (a review gave it findings, or held it, and none approved it) is
+                # reviewed whole: a diff of a commit with itself shows nothing to review.
+                diff = isinstance(reviewed, str) and reviewed != pull.head
+                since = {"since": reviewed} if diff else {}
                 return Observation(UNREVIEWED, {**seen, **since})
             if bound:  # a table whose merging takes no `unreviewed`: back to its checks
                 return Observation("moved", seen)
