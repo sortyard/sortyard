@@ -8831,6 +8831,116 @@
       }
      }
     },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/requests": {
+     "get": {
+      "operationId": "listItemRequests",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "items": {
+             "items": {
+              "additionalProperties": false,
+              "properties": {
+               "answer": {
+                "type": "string"
+               },
+               "by": {
+                "type": "object"
+               },
+               "delivered": {
+                "additionalProperties": false,
+                "properties": {
+                 "at": {
+                  "format": "date-time",
+                  "type": "string"
+                 },
+                 "sequence": {
+                  "type": [
+                   "integer",
+                   "null"
+                  ]
+                 },
+                 "to": {
+                  "type": [
+                   "string",
+                   "null"
+                  ]
+                 }
+                },
+                "required": [
+                 "at",
+                 "sequence",
+                 "to"
+                ],
+                "type": [
+                 "object",
+                 "null"
+                ]
+               },
+               "id": {
+                "type": "string"
+               },
+               "picked_up": {
+                "additionalProperties": false,
+                "properties": {
+                 "at": {
+                  "format": "date-time",
+                  "type": "string"
+                 },
+                 "dispatch": {
+                  "type": "integer"
+                 }
+                },
+                "required": [
+                 "at",
+                 "dispatch"
+                ],
+                "type": [
+                 "object",
+                 "null"
+                ]
+               },
+               "reason": {
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
+               "sent_at": {
+                "format": "date-time",
+                "type": "string"
+               }
+              },
+              "required": [
+               "id",
+               "answer",
+               "reason",
+               "by",
+               "sent_at",
+               "delivered",
+               "picked_up"
+              ],
+              "type": "object"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
     "/v1/workspaces/{workspace_id}/items/{item_id}/runs": {
      "get": {
       "operationId": "listItemRuns",

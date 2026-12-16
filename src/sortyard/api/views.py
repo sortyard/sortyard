@@ -75,12 +75,12 @@ def get_view(req: Request) -> Reply:
 
 
 def _refusals(spec: Any) -> list[str]:
-    """Every reason the spec may not be stored: the rules `views.errors` holds, then, for a spec
-    that keeps them, every shown value that is not a field of its bound read's response."""
-    reasons = views.errors(spec)
-    if reasons:
-        return reasons
-    return [f"value not a field of its bound read: {p}" for p in view_fields.unbound_values(spec)]
+    """Every reason the spec may not be stored, all at once: the rules `views.errors` holds and
+    every shown value that is not a field of its bound read's response (`unbound_values` checks
+    whatever of a refused spec is well-formed enough to check, and skips the rest, which
+    `views.errors` names)."""
+    unbound = view_fields.unbound_values(spec)
+    return [*views.errors(spec), *(f"value not a field of its bound read: {p}" for p in unbound)]
 
 
 def _refused(reasons: list[str]) -> ApiError:
