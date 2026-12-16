@@ -15,7 +15,7 @@ cause, without a token, with a channel the loader refuses, or where the boot clo
   SORTYARD_NOTIFY_DRAINING_CHANNELS            the draining channels (comma-separated)
   SORTYARD_NOTIFY_SECRETS_DIR                  adapter secrets: <dir>/<channel>/<name>
   SORTYARD_NOTIFY_<NAME>_*                     an adapter's settings
-  SORTYARD_NOTIFY_LINK                         the link a notification shows (default: the
+  SORTYARD_NOTIFY_LINK                         the console a bind link is under (default: the
                                                API URL's /console/)
   SORTYARD_NOTIFY_PORT                         the HTTP port (default 8080)
   SORTYARD_NOTIFY_INTERVAL_SECONDS             seconds between claims when idle (default 2)
@@ -34,13 +34,13 @@ from collections.abc import Callable, Mapping, Sequence
 from types import FrameType
 
 from sortyard.notify import dispatcher as dispatching
-from sortyard.notify import inbound
+from sortyard.notify import inbound, loader
 from sortyard.notify.loader import Channels, NotifyConfigError, load_channels
 from sortyard.notify.ports import SecretReader
 
 log = logging.getLogger("sortyard.notify")
 
-REQUIRED = ("SORTYARD_API_URL", "SORTYARD_WORKSPACE", "SORTYARD_NOTIFY_TOKEN_FILE")
+REQUIRED = ("SORTYARD_API_URL", "SORTYARD_WORKSPACE", loader.TOKEN_FILE_ENV)
 
 
 class Refused(Exception):
@@ -91,7 +91,7 @@ def build(
     missing = [name for name in REQUIRED if not env.get(name)]
     if missing:
         raise Refused(f"missing required setting(s): {', '.join(missing)}")
-    token = _token(env["SORTYARD_NOTIFY_TOKEN_FILE"])
+    token = _token(env[loader.TOKEN_FILE_ENV])
     try:
         clock = dispatching.boot_clock
         clock()
@@ -100,11 +100,11 @@ def build(
             f"the boot clock (CLOCK_BOOTTIME) cannot be read: {type(error).__name__}: {error}"
         ) from None
     try:
-        channels = load_channels(env, _secret_reader(env.get("SORTYARD_NOTIFY_SECRETS_DIR")))
+        channels = load_channels(env, _secret_reader(env.get(loader.SECRETS_DIR_ENV)))
     except NotifyConfigError as error:
         raise Refused(f"the notify channels cannot be loaded: {error}") from None
     api = dispatching.NotifierApi(env["SORTYARD_API_URL"], env["SORTYARD_WORKSPACE"], lambda: token)
-    link = env.get("SORTYARD_NOTIFY_LINK") or env["SORTYARD_API_URL"].rstrip("/") + "/console/"
+    link = env.get(loader.LINK_ENV) or env["SORTYARD_API_URL"].rstrip("/") + "/console/"
     return dispatching.Dispatcher(api, channels, link=link, clock=clock), channels, api
 
 
@@ -116,8 +116,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     env = dict(os.environ)
     try:
         dispatcher, channels, api = build(env)
-        interval = float(env.get("SORTYARD_NOTIFY_INTERVAL_SECONDS") or 2)
-        port = int(env.get("SORTYARD_NOTIFY_PORT") or 8080)
+        interval = float(env.get(loader.INTERVAL_ENV) or 2)
+        port = int(env.get(loader.PORT_ENV) or 8080)
     except (Refused, ValueError) as error:
         print(f"sortyard-notify: refusing to start: {error}", file=sys.stderr)
         return 2

@@ -12,13 +12,15 @@ import json
 import os
 import pathlib
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, ClassVar
 
 import pytest
@@ -26,7 +28,7 @@ import pytest
 from sortyard.notify import dispatcher as dispatching
 from sortyard.notify import inbound
 from sortyard.notify.dispatcher import Dispatcher, NotifierApi
-from sortyard.notify.loader import Channels, load_channels
+from sortyard.notify.loader import Channels, NotifyConfigError, load_channels
 from sortyard.notify.ports import Address, DeliveryRef
 from sortyard.services import notify as service
 from tests.fake_kernel_api import FakeKernelApi, serving
@@ -107,6 +109,11 @@ def test_a_pending_bind_row_is_sent_once_and_recorded_sent(api: FakeKernelApi) -
     (sent,) = fake.log
     assert sent.op == "send" and sent.address == Address("fake", "alice", {"token": "t-1"})
     assert sent.notification_id == row.notification
+    # The console link names this notification (redeemBindingLink takes its id): no two bind
+    # notifications share one.
+    assert sent.shown.link == (
+        f"https://sortyard.test/console/workspaces/{WORKSPACE}/notify/links/{row.notification}"
+    )
     delivery = api.deliveries[row.delivery]
     assert delivery.state == "sent" and delivery.delivery_ref == sent.ref.ref
     assert [a.outcome for a in api.attempts_of(row.delivery)] == ["sent"]
@@ -273,13 +280,56 @@ def test_no_send_without_an_eligible_claimed_row_of_a_loaded_channel(api: FakeKe
     assert run.tick() == {}
     api.claim_nothing = False
     assert fake.log == []
-    # A row of a channel this dispatcher has not loaded (fake2): given back, never sent here.
+    # A row of a channel this dispatcher has not loaded (fake2): held, never sent here; no
+    # outcome is recorded, and it is claimed again once its lease lapses.
     other = api.bind("fake2", "carol")
-    assert run.tick() == {waiting.delivery: "sent", other.delivery: "released"}
+    assert run.tick() == {waiting.delivery: "sent", other.delivery: "held"}
     assert [r.address.value for r in fake.log] == ["bob"]
-    assert api.deliveries[other.delivery].state == "pending"
-    assert "not loaded" in (api.deliveries[other.delivery].last_error or "")
+    assert api.deliveries[other.delivery].state == "claimed"
+    assert len(api.seen("recordDeliveryOutcome")) == 1
+    api.advance(61)
+    assert run.tick() == {other.delivery: "held"}
+    assert [a.outcome for a in api.attempts_of(other.delivery)] == ["lease_lapsed", None]
+    assert [r.address.value for r in fake.log] == ["bob"]
     assert not Fake2.made
+
+
+def test_rows_of_an_unloaded_channel_do_not_starve_the_rows_behind_them(
+    api: FakeKernelApi,
+) -> None:
+    """Ten older fake2 rows fill a claim of ten; the loaded fake row behind them is still sent:
+    the held rows stay claimed, so the next claim reaches it."""
+    loaded = channels()
+    fake = loaded.enabled["fake"]
+    assert isinstance(fake, FakeChannel)
+    others = [api.bind("fake2", f"user{n}") for n in range(10)]
+    behind = pending(api, fake, "alice")
+    run = dispatcher(api, loaded, limit=10)
+    assert run.tick() == {row.delivery: "held" for row in others}
+    assert run.tick() == {behind.delivery: "sent"}
+    assert api.deliveries[behind.delivery].state == "sent"
+    assert [r.notification_id for r in fake.log] == [behind.notification]
+    # And `run` gets there by itself: a claim of held rows only is followed at once by the next.
+    api.advance(61)
+    later = pending(api, fake, "bob")
+    stop = threading.Event()
+    real_tick, ticks = run.tick, []
+
+    def tick() -> dict[str, str]:
+        done = real_tick()
+        ticks.append(done)
+        if later.delivery in done:
+            stop.set()
+        return done
+
+    run.tick = tick  # type: ignore[method-assign]
+    worker = threading.Thread(target=run.run, args=(stop, 30.0))
+    worker.start()
+    worker.join(10)
+    stop.set()
+    assert not worker.is_alive()
+    assert api.deliveries[later.delivery].state == "sent"
+    assert len(ticks) == 2
 
 
 # CASE 7
@@ -415,3 +465,228 @@ def test_the_installed_script_refuses_without_a_token_or_with_an_unknown_channel
     done = subprocess.run([script, "--once"], env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode != 0 and "'nosuch' names no notify channel" in done.stderr
     assert not api.seen("claimDeliveries")
+
+
+# The notifier's calls to the API: no redirect followed, every incomplete answer a transport
+# failure.
+
+
+class Raw:
+    """A TCP server answering every connection with the same raw bytes, keeping what it got."""
+
+    def __init__(self, answer: Callable[[bytes], bytes]) -> None:
+        self.answer = answer
+        self.got: list[bytes] = []
+        made = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.settimeout(5)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = self.request.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                made.got.append(data)
+                self.request.sendall(made.answer(data))
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_the_notifier_token_never_follows_a_redirect() -> None:
+    elsewhere = Raw(lambda _: b'HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{"items": []}')
+    for status in (301, 302, 303, 307, 308):
+        moved = (
+            f"HTTP/1.1 {status} Moved\r\nLocation: {elsewhere.url}/v1/x\r\n"
+            "Content-Length: 0\r\n\r\n"
+        ).encode()
+        redirector = Raw(lambda _, moved=moved: moved)  # type: ignore[misc]
+        try:
+            api = NotifierApi(redirector.url, WORKSPACE, lambda: "sy_notifier_secret")
+            with pytest.raises(dispatching.ApiError) as raised:
+                api.claim(1, 60)
+            assert raised.value.status == status
+            # Every call goes the same way: the outcome and the answer too.
+            assert api.record("dlv-1", "lease-1", "sent", delivery_ref="r")[0] == status
+            assert redirector.got and all(b"sy_notifier_secret" in got for got in redirector.got)
+        finally:
+            redirector.close()
+    assert elsewhere.got == []
+    elsewhere.close()
+
+
+def test_a_truncated_answer_from_the_api_is_a_transport_failure_and_the_loop_goes_on(
+    api: FakeKernelApi,
+) -> None:
+    for answer in (
+        b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"it',
+        b'HTTP/1.1 500 Oops\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"de',
+    ):
+        truncated = Raw(lambda _, answer=answer: answer)  # type: ignore[misc]
+        try:
+            notifier = NotifierApi(truncated.url, WORKSPACE, lambda: "t")
+            with pytest.raises(dispatching.ApiError):
+                notifier.claim(1, 60)
+            status, _ = notifier.record("dlv-1", "lease-1", "sent", delivery_ref="r")
+            assert status in (0, 500)
+        except dispatching.ApiError:
+            pass  # the record call's own truncated answer: the same transport failure
+        finally:
+            truncated.close()
+    # Dispatcher.run outlives a truncated claim and claims again.
+    truncated = Raw(lambda _: b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{")
+    try:
+        run = Dispatcher(
+            NotifierApi(truncated.url, WORKSPACE, lambda: "t"), channels(), link="https://c/"
+        )
+        stop = threading.Event()
+        worker = threading.Thread(target=run.run, args=(stop, 0.01))
+        worker.start()
+        deadline = time.monotonic() + 10
+        while len(truncated.got) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker.is_alive()
+        stop.set()
+        worker.join(10)
+        assert len(truncated.got) >= 3
+    finally:
+        truncated.close()
+
+
+# The service's own settings never reach an adapter.
+
+
+@pytest.mark.parametrize("name", ["token", "secrets", "interval", "bind", "outbox", "step"])
+def test_a_channel_name_whose_prefix_reads_a_service_setting_is_refused(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    install(monkeypatch, {"fake": Fake, name: Fake2})
+    env = {"SORTYARD_NOTIFY_CHANNELS": f"fake,{name}", "SORTYARD_NOTIFY_TOKEN_FILE": "/t"}
+    with pytest.raises(NotifyConfigError, match=f"{name!r}.*SORTYARD_NOTIFY_"):
+        load_channels(env, secrets)
+    assert not Fake2.made
+
+
+# The inbound endpoint: an answer not stored is never acknowledged; the body is read only for
+# an endpoint that exists, only whole, bounded and under a deadline.
+
+
+@pytest.fixture
+def endpoint(api: FakeKernelApi) -> Iterator[tuple[str, FakeChannel, Any]]:
+    loaded = channels()
+    fake = loaded.enabled["fake"]
+    assert isinstance(fake, FakeChannel)
+    token = {"value": "not-the-notifier-token"}
+    notifier = NotifierApi(api.url, WORKSPACE, lambda: token["value"])
+    made = inbound.server(loaded, notifier, "127.0.0.1", 0)
+    inbound.serve_in_background(made)
+    try:
+        yield f"http://127.0.0.1:{made.server_address[1]}", fake, token
+    finally:
+        made.shutdown()
+        made.server_close()
+
+
+def test_an_answer_the_api_did_not_store_is_not_acknowledged(
+    api: FakeKernelApi, endpoint: tuple[str, FakeChannel, Any]
+) -> None:
+    base, fake, token = endpoint
+    row = pending(api, fake, "alice")
+    press = fake.press(Address("fake", "alice"), row.notification, "confirm")
+    # The notifier's credential refused (401): 502, so the vendor sends it again.
+    assert post(base + "/notify/fake", press.body, dict(press.headers))[0] == 502
+    assert api.bindings[row.binding].state == "pending"
+    # Credentials recovered: the vendor's retry of the same interaction is stored.
+    token["value"] = api.token("notifier")
+    assert post(base + "/notify/fake", press.body, dict(press.headers))[0] == 200
+    assert api.bindings[row.binding].state == "proven"
+    # A refusal of the answer itself (already answered, here by another interaction) is final.
+    again = fake.press(Address("fake", "alice"), row.notification, "confirm")
+    assert again.body != press.body
+    assert post(base + "/notify/fake", again.body, dict(again.headers))[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("status", "problem", "answered"),
+    [
+        (401, {}, 502),
+        (403, {"reason_code": "not_a_member"}, 502),
+        (400, {}, 502),
+        (429, {}, 502),
+        (500, {}, 502),
+        (307, {}, 502),
+        (403, {"reason_code": "wrong_address"}, 200),
+        (404, {}, 200),
+        (409, {"reason_code": "used"}, 200),
+        (422, {}, 200),
+    ],
+)
+def test_only_a_final_refusal_of_the_answer_is_acknowledged(
+    status: int, problem: dict[str, str], answered: int
+) -> None:
+    class Api:
+        def submit_answer(self, _answer: Any) -> tuple[int, Any]:
+            return status, {"detail": "x", **problem}
+
+    loaded = channels()
+    fake = loaded.enabled["fake"]
+    assert isinstance(fake, FakeChannel)
+    press = fake.press(Address("fake", "alice"), "note-1", "confirm")
+    got, _ = inbound.handle(loaded, Api(), "fake", press.headers, press.body)  # type: ignore[arg-type]
+    assert got == answered
+
+
+def raw_post(base: str, head: bytes, body: bytes = b"", wait: float = 10) -> int:
+    port = int(base.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=wait) as sock:
+        sock.sendall(head + b"\r\n" + body)
+        data = b""
+        while b"\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    return int(data.split(b" ", 2)[1])
+
+
+def test_the_webhook_reads_a_bounded_body_only_for_an_endpoint_that_exists(
+    api: FakeKernelApi,
+    endpoint: tuple[str, FakeChannel, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, fake, _ = endpoint
+    row = pending(api, fake, "alice")
+    press = fake.press(Address("fake", "alice"), row.notification, "confirm")
+    signed = "".join(f"{k}: {v}\r\n" for k, v in press.headers.items() if k != "Content-Length")
+
+    def head(path: str, *lines: str) -> bytes:
+        return (f"POST {path} HTTP/1.1\r\nHost: x\r\n{signed}" + "".join(lines)).encode()
+
+    # No endpoint: 404 before a byte of the body is read (none is ever sent here).
+    assert raw_post(base, head("/notify/fake2", "Content-Length: 1000\r\n"), wait=5) == 404
+    assert raw_post(base, head("/notify/nothing", "Content-Length: 99999999\r\n"), wait=5) == 404
+    # Lengths that are not one bounded count of digits.
+    assert raw_post(base, head("/notify/fake")) == 411
+    assert raw_post(base, head("/notify/fake", "Transfer-Encoding: chunked\r\n")) == 411
+    for bad in ("-1", "+5", "1e3", " ", "0x10", "1, 1"):
+        assert raw_post(base, head("/notify/fake", f"Content-Length: {bad}\r\n")) == 400, bad
+    two = head("/notify/fake", "Content-Length: 5\r\n", "Content-Length: 5\r\n")
+    assert raw_post(base, two, b"12345") == 400
+    big = f"Content-Length: {inbound.MAX_BODY + 1}\r\n"
+    assert raw_post(base, head("/notify/fake", big)) == 413
+    # A body that stalls: cut off at the deadline, nothing handed on.
+    monkeypatch.setattr(inbound._Handler, "timeout", 0.5)
+    began = time.monotonic()
+    stalled = head("/notify/fake", f"Content-Length: {len(press.body)}\r\n")
+    assert raw_post(base, stalled, press.body[:5]) == 408
+    assert time.monotonic() - began < 5
+    assert not api.seen("submitNotificationAnswer")
+    assert api.bindings[row.binding].state == "pending"

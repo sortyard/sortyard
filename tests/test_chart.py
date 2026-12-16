@@ -2247,3 +2247,34 @@ def test_the_notify_service_is_rendered_only_when_enabled(
     install(monkeypatch, {"fake": FakeChannel, "fake2": FakeChannel2})
     _, channels, _ = notify.build(started)  # the token, the clock and both adapters load
     assert sorted(channels.enabled) == ["fake", "fake2"]
+
+
+def test_the_notify_secret_names_and_keys_render_as_strings() -> None:
+    """CASE 9: a Secret name, a token key and an adapter Secret that YAML would read as a
+    boolean or a number still render as strings (Kubernetes takes only strings there)."""
+    docs = render(
+        *NOTIFY_ON,
+        "--set-string",
+        "notify.tokenSecret.name=true",
+        "--set-string",
+        "notify.tokenSecret.key=123",
+        "--set-string",
+        "notify.secrets.fake=0755",
+    )
+    (deploy,) = [
+        d for d in by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-notify")
+    ]
+    pod = deploy["spec"]["template"]["spec"]
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    token = volumes["notify-token"]["secret"]
+    assert token["secretName"] == "true"
+    assert token["items"] == [{"key": "123", "path": "123"}]
+    assert volumes["notify-secrets-fake"]["secret"]["secretName"] == "0755"
+    for volume in pod["volumes"]:
+        assert isinstance(volume["name"], str)
+        if "secret" in volume:
+            assert isinstance(volume["secret"]["secretName"], str)
+    for mount in container_of(deploy, "notify")["volumeMounts"]:
+        assert isinstance(mount["name"], str) and isinstance(mount["mountPath"], str)
+    env = env_of(container_of(deploy, "notify"))
+    assert env["SORTYARD_NOTIFY_TOKEN_FILE"]["value"] == "/var/run/sortyard/notify-token/123"

@@ -12,7 +12,7 @@ notify.secrets names for its channel.
 {{- $selector := dict "root" . "component" "notify" }}
 {{- $workspace := required "notify.workspace is required when notify.enabled=true: the workspace the notifier token is for" $n.workspace }}
 {{- $token := required "notify.tokenSecret.name is required when notify.enabled=true: the Secret holding the notifier token" $n.tokenSecret.name }}
-{{- $tokenKey := $n.tokenSecret.key | default "token" }}
+{{- $tokenKey := $n.tokenSecret.key | default "token" | toString }}
 {{- if not $n.channels }}
 {{- fail "notify.channels is required when notify.enabled=true: at least one channel to deliver on" }}
 {{- end }}
@@ -90,8 +90,8 @@ spec:
               mountPath: /var/run/sortyard/notify-token
               readOnly: true
             {{- range $channel, $secret := $n.secrets }}
-            - name: {{ printf "notify-secrets-%s" $channel }}
-              mountPath: {{ printf "/var/run/sortyard/notify-secrets/%s" $channel }}
+            - name: {{ printf "notify-secrets-%s" $channel | quote }}
+              mountPath: {{ printf "/var/run/sortyard/notify-secrets/%s" $channel | quote }}
               readOnly: true
             {{- end }}
             - name: tmp
@@ -99,14 +99,14 @@ spec:
       volumes:
         - name: notify-token
           secret:
-            secretName: {{ $token }}
+            secretName: {{ $token | toString | quote }}
             items:
-              - key: {{ $tokenKey }}
-                path: {{ $tokenKey }}
+              - key: {{ $tokenKey | toString | quote }}
+                path: {{ $tokenKey | toString | quote }}
         {{- range $channel, $secret := $n.secrets }}
-        - name: {{ printf "notify-secrets-%s" $channel }}
+        - name: {{ printf "notify-secrets-%s" $channel | quote }}
           secret:
-            secretName: {{ $secret }}
+            secretName: {{ $secret | toString | quote }}
         {{- end }}
         - name: tmp
           emptyDir: {}

@@ -7,15 +7,24 @@ signature) and only a verified `Answer` is ever submitted (`submitNotificationAn
 
 - `SignatureRefused` is answered 401 and nothing is submitted;
 - `NotAnAnswer` (a verified request that is not a press) is answered 200, nothing submitted;
-- an `Answer` is submitted once; the API's 200 is answered 200, a refusal (4xx) is answered 200
-  (the vendor gains nothing by sending it again), and no answer from the API is 502, so the
-  vendor retries the same interaction, which the API answers with its stored result.
+- an `Answer` is submitted once; the API's 200 is answered 200, and so is a refusal of the
+  answer itself (404, 409, 422, and 403 `wrong_address`: sending it again changes nothing).
+  Anything else (no answer from the API, a truncated one, 5xx, a refused redirect, 401 or any
+  other 403 for the notifier's own credential, 400, 429) means the answer was not stored: it is
+  502, so the vendor retries the same interaction, which the API answers with its stored
+  result once it is stored.
+
+The channel's endpoint is resolved before a byte of the body is read (any other channel is 404
+unread). The body is read only with a valid `Content-Length` (digits, at most `MAX_BODY`; no
+`Transfer-Encoding`), whole, under a socket deadline (`READ_SECONDS`): else 411, 400, 413 or
+408, and nothing is handed to the adapter.
 
 `GET /healthz` answers 200.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -33,6 +42,11 @@ log = logging.getLogger("sortyard.notify.inbound")
 
 PATH = re.compile(r"/notify/([a-z][a-z0-9]*)")
 MAX_BODY = 1 << 20
+#: The socket deadline of every read and write of one connection.
+READ_SECONDS = 10.0
+#: The API's refusals of the answer itself: final, so acknowledged to the vendor.
+FINAL_REFUSALS = frozenset({404, 409, 422})
+FINAL_FORBIDDEN = frozenset({"wrong_address"})
 
 
 def inbound_adapter(channels: Channels, name: str) -> NotifyChannel | None:
@@ -67,16 +81,22 @@ def handle(
     except ApiError as error:
         log.warning("inbound %s: the answer was not submitted: %s", name, error)
         return 502, {"detail": "the answer could not be submitted"}
-    if status >= 500:
-        return 502, {"detail": "the answer could not be submitted"}
-    if status != 200:
+    if status == 200:
+        return 200, {"detail": "answer submitted"}
+    reason = (reply or {}).get("reason_code") if isinstance(reply, dict) else None
+    if status in FINAL_REFUSALS or (status == 403 and reason in FINAL_FORBIDDEN):
         log.warning("inbound %s: the API refused the answer (%s): %s", name, status, reply)
-    return 200, {"detail": "answer submitted" if status == 200 else "answer refused"}
+        return 200, {"detail": "answer refused"}
+    log.warning("inbound %s: the answer was not stored (%s): %s", name, status, reply)
+    return 502, {"detail": "the answer could not be submitted"}
 
 
 class _Handler(BaseHTTPRequestHandler):
     channels: Channels
     api: NotifierApi
+    # The socket deadline (StreamRequestHandler sets it on the connection): a client that
+    # stalls mid-headers or mid-body is cut off, not left holding a thread.
+    timeout = READ_SECONDS
 
     def _answer(self, status: int, payload: Mapping[str, Any]) -> None:
         data = json.dumps(payload).encode()
@@ -92,16 +112,48 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._answer(404, {"detail": "not found"})
 
+    def _refuse(self, status: int, detail: str) -> None:
+        # The body was not read: the connection is not reused.
+        self.close_connection = True
+        with contextlib.suppress(OSError):  # the client is gone or stalled
+            self._answer(status, {"detail": detail})
+
+    def _body(self) -> bytes | None:
+        """The whole body, read under the deadline, or None having answered why not."""
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._refuse(411, "a Content-Length is required")
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if not lengths:
+            self._refuse(411, "a Content-Length is required")
+            return None
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0].strip()):
+            self._refuse(400, "bad Content-Length")
+            return None
+        length = int(lengths[0].strip())
+        if length > MAX_BODY:
+            self._refuse(413, "the body is too large")
+            return None
+        try:
+            body = self.rfile.read(length)
+        except TimeoutError:
+            self._refuse(408, "the body did not arrive in time")
+            return None
+        if len(body) != length:
+            self._refuse(400, "the body is shorter than its Content-Length")
+            return None
+        return body
+
     def do_POST(self) -> None:
         matched = PATH.fullmatch(self.path.split("?", 1)[0])
-        length = int(self.headers.get("Content-Length") or 0)
-        if not matched or length > MAX_BODY:
-            self._answer(404 if not matched else 413, {"detail": "not found"})
+        name = matched.group(1) if matched else None
+        if name is None or inbound_adapter(self.channels, name) is None:
+            self._refuse(404, "no inbound endpoint for this channel")
             return
-        body = self.rfile.read(length)
-        status, payload = handle(
-            self.channels, self.api, matched.group(1), dict(self.headers.items()), body
-        )
+        body = self._body()
+        if body is None:
+            return
+        status, payload = handle(self.channels, self.api, name, dict(self.headers.items()), body)
         self._answer(status, payload)
 
     def log_message(self, format: str, *args: Any) -> None:

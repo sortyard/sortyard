@@ -12,8 +12,12 @@ and `Notification` to the loaded adapter's `send`, and records the outcome under
   The row is claimed again after its lease lapses and sent again with the same notification id.
 
 One worker per channel: the rows of one claim are handed to their channel's worker, and a row
-whose channel this dispatcher has not loaded (or loaded only as draining) is never sent by it;
-it is given back (`retryable`, naming why) for a dispatcher that has the channel. A row whose
+whose channel this dispatcher has not loaded (or loaded only as draining), or that is not a
+bind send, is never sent by it: it is held, with no outcome recorded, until its lease lapses,
+so the API (which hands out the oldest eligible rows first) hands the rows behind it to the
+next claim instead of the same unsendable rows again, and a dispatcher that has the channel
+claims it once the lease lapses. A claim whose rows were all held is followed by another at
+once, until a claim returns no row or a row this dispatcher sends. A row whose
 lease has run out by this dispatcher's own clock (the boot clock, which counts through a
 suspend) before its send is not sent. The dispatcher holds no state of its own beyond the
 leases in flight.
@@ -25,6 +29,7 @@ sy-notify-answer-api): the event-driven preparation and item rows are not here.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import logging
 import threading
@@ -66,12 +71,26 @@ class ApiError(Exception):
         self.status = status
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: an authenticated call is answered by the URL it was sent to or
+    not at all, so the notifier token never follows a redirect to another origin (or path)."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str):  # type: ignore[no-untyped-def]
+        return None
+
+
+#: The one opener every notifier call goes through: no redirects, no proxies from the
+#: environment (the token reaches the API's URL only).
+_OPENER = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+
+
 class NotifierApi:
     """The notifier's operations of the public API (spec/openapi.json), as the `notifier`."""
 
     def __init__(
         self, base_url: str, workspace: str, token: Callable[[], str], timeout: float = 20.0
     ) -> None:
+        self.workspace = workspace
         self._base = f"{base_url.rstrip('/')}/v1/workspaces/{urllib.parse.quote(workspace)}"
         self._token, self._timeout = token, timeout
 
@@ -86,17 +105,29 @@ class NotifierApi:
                 "Accept": "application/json",
             },
         )
+        # Every way the API's answer can fail to arrive whole (a refused connection, a
+        # timeout, a truncated body, a body that is not JSON) is one transport failure.
+        unanswered = (OSError, ValueError, http.client.HTTPException)
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as reply:
+            with _OPENER.open(request, timeout=self._timeout) as reply:
                 return reply.status, json.loads(reply.read() or b"null")
         except urllib.error.HTTPError as error:
             with error:
+                if 300 <= error.code < 400:
+                    # A redirect, refused (not followed): the token stays with this origin.
+                    return error.code, {"detail": "redirect refused"}
                 try:
-                    said = json.loads(error.read()).get("detail", error.reason)
-                except (ValueError, AttributeError):
-                    said = error.reason
-            return error.code, {"detail": str(said)[:300]}
-        except (OSError, ValueError) as error:
+                    problem = json.loads(error.read())
+                except unanswered:
+                    problem = None
+            if not isinstance(problem, dict):
+                problem = {}
+            said = problem.get("detail", error.reason)
+            reply = {"detail": str(said)[:300]}
+            if isinstance(problem.get("reason_code"), str):
+                reply["reason_code"] = problem["reason_code"]
+            return error.code, reply
+        except unanswered as error:
             raise ApiError(0, method, path, f"no answer ({type(error).__name__})") from None
 
     def claim(self, limit: int, lease_seconds: int) -> list[dict[str, Any]]:
@@ -173,9 +204,23 @@ def claimed_row(row: Mapping[str, Any], deadline: float) -> Claimed:
     )
 
 
-def bind_notification(claimed: Claimed, adapter: NotifyChannel, link: str) -> Notification:
+def redemption_link(console: str, workspace: str, notification_id: str) -> str:
+    """The console's page that redeems this one notification (`redeemBindingLink`, under the
+    session of the principal that started the binding): it names the workspace and the
+    notification, so no two notifications share a link."""
+    quote = urllib.parse.quote
+    return (
+        f"{console.rstrip('/')}/workspaces/{quote(workspace, safe='')}"
+        f"/notify/links/{quote(notification_id, safe='')}"
+    )
+
+
+def bind_notification(
+    claimed: Claimed, adapter: NotifyChannel, console: str, workspace: str
+) -> Notification:
     """The bind notification of a claimed row: one `confirm` answer, one-tap where the channel
-    can take a press back (buttons and inbound), else a console link."""
+    can take a press back (buttons and inbound), else on the console, at the link that redeems
+    this notification."""
     capabilities = adapter.capabilities
     one_tap = capabilities.buttons and capabilities.inbound
     return Notification(
@@ -184,7 +229,7 @@ def bind_notification(claimed: Claimed, adapter: NotifyChannel, link: str) -> No
         item=None,
         question="",
         answers=(AnswerOption("confirm", "Confirm", "one_tap" if one_tap else "console"),),
-        link=link,
+        link=redemption_link(console, workspace, claimed.notification_id),
         expires=claimed.expires,
     )
 
@@ -211,11 +256,12 @@ class Dispatcher:
         rows = self.api.claim(self.limit, self.lease_seconds)
         return [claimed_row(row, began + self.lease_seconds) for row in rows]
 
-    def _release(self, claimed: Claimed, why: str) -> str:
-        """Give a row this dispatcher will not send back to the API, for one that can."""
-        log.warning("delivery %s not sent here: %s", claimed.id, why)
-        self._record(claimed, "retryable", error=why)
-        return "released"
+    def _hold(self, claimed: Claimed, why: str) -> str:
+        """A row this dispatcher will not send: no outcome is recorded, so it stays claimed
+        until its lease lapses (the next claim reaches the rows behind it), then is claimed by
+        a dispatcher that has its channel."""
+        log.warning("delivery %s not sent here, held until its lease lapses: %s", claimed.id, why)
+        return "held"
 
     def _record(
         self, claimed: Claimed, outcome: str, *, ref: str | None = None, error: str | None = None
@@ -238,9 +284,9 @@ class Dispatcher:
         channel = claimed.address.channel
         adapter = self.channels.enabled.get(channel)
         if adapter is None:
-            return self._release(claimed, f"channel {channel!r} is not loaded by this notifier")
+            return self._hold(claimed, f"channel {channel!r} is not loaded by this notifier")
         if claimed.kind != "send" or claimed.notification_kind != "bind":
-            return self._release(
+            return self._hold(
                 claimed,
                 f"a {claimed.kind} delivery of a {claimed.notification_kind} notification is not "
                 "delivered by this notifier",
@@ -248,7 +294,7 @@ class Dispatcher:
         if self.clock() > claimed.deadline - LEASE_MARGIN_SECONDS:
             log.warning("delivery %s: its lease ran out before the send", claimed.id)
             return "lease_lapsed"
-        notification = bind_notification(claimed, adapter, self.link)
+        notification = bind_notification(claimed, adapter, self.link, self.api.workspace)
         try:
             ref = adapter.send(claimed.address, notification)
         except DeliveryFailed as failed:
@@ -301,5 +347,7 @@ class Dispatcher:
             except ApiError as error:
                 log.warning("claim failed: %s", error)
                 outcomes = {}
+            # A claim that returned rows (held ones included) is followed at once by the next,
+            # which reaches the rows behind them; only an empty claim waits.
             if not outcomes:
                 stop.wait(interval)
