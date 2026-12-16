@@ -117,8 +117,16 @@ class NotifierApi:
                     # A redirect, refused (not followed): the token stays with this origin.
                     return error.code, {"detail": "redirect refused"}
                 try:
-                    problem = json.loads(error.read())
-                except unanswered:
+                    said_bytes = error.read()
+                except (OSError, http.client.HTTPException) as cut:
+                    # A refusal's body cut short is no more an answer than a success's: the
+                    # status alone is not trusted to say what the API decided.
+                    raise ApiError(
+                        0, method, path, f"no whole answer ({type(cut).__name__})"
+                    ) from None
+                try:
+                    problem = json.loads(said_bytes)
+                except ValueError:
                     problem = None
             if not isinstance(problem, dict):
                 problem = {}
@@ -207,11 +215,13 @@ def claimed_row(row: Mapping[str, Any], deadline: float) -> Claimed:
 def redemption_link(console: str, workspace: str, notification_id: str) -> str:
     """The console's page that redeems this one notification (`redeemBindingLink`, under the
     session of the principal that started the binding): it names the workspace and the
-    notification, so no two notifications share a link."""
+    notification, so no two notifications share a link. The notification id is secret: it is
+    carried in the URL fragment, which a browser never sends, so it is in no request target
+    and no access log of opening the link (the console's page reads it from the fragment)."""
     quote = urllib.parse.quote
     return (
         f"{console.rstrip('/')}/workspaces/{quote(workspace, safe='')}"
-        f"/notify/links/{quote(notification_id, safe='')}"
+        f"/notify/links#{quote(notification_id, safe='')}"
     )
 
 

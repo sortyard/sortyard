@@ -16,8 +16,10 @@ signature) and only a verified `Answer` is ever submitted (`submitNotificationAn
 
 The channel's endpoint is resolved before a byte of the body is read (any other channel is 404
 unread). The body is read only with a valid `Content-Length` (digits, at most `MAX_BODY`; no
-`Transfer-Encoding`), whole, under a socket deadline (`READ_SECONDS`): else 411, 400, 413 or
-408, and nothing is handed to the adapter.
+`Transfer-Encoding`), whole: else 411, 400, 413 or 408, and nothing is handed to the adapter.
+Reading the request line, headers and body of a connection has one absolute deadline,
+`READ_SECONDS` from accept (not a timeout per socket read): a client that trickles bytes is cut
+off at it, a stalled body answered 408, stalled headers dropped unanswered.
 
 `GET /healthz` answers 200.
 """
@@ -26,10 +28,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import io
 import json
 import logging
 import re
+import socket
 import threading
+import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -42,8 +47,10 @@ log = logging.getLogger("sortyard.notify.inbound")
 
 PATH = re.compile(r"/notify/([a-z][a-z0-9]*)")
 MAX_BODY = 1 << 20
-#: The socket deadline of every read and write of one connection.
+#: The one deadline, from accept, of reading a connection's request line, headers and body.
 READ_SECONDS = 10.0
+#: The socket timeout of each write of an answer.
+WRITE_SECONDS = 10.0
 #: The API's refusals of the answer itself: final, so acknowledged to the vendor.
 FINAL_REFUSALS = frozenset({404, 409, 422})
 FINAL_FORBIDDEN = frozenset({"wrong_address"})
@@ -91,12 +98,43 @@ def handle(
     return 502, {"detail": "the answer could not be submitted"}
 
 
+class _DeadlineReader(io.RawIOBase):
+    """The connection's reads, every one under the same absolute deadline: each socket read
+    waits only for what is left of it, and none begins once it has passed, so partial progress
+    never buys a client more time."""
+
+    def __init__(self, sock: socket.socket, deadline: float, write_timeout: float) -> None:
+        super().__init__()
+        self._sock, self._deadline, self._write_timeout = sock, deadline, write_timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the request did not arrive in time")
+        self._sock.settimeout(left)
+        try:
+            return self._sock.recv_into(buffer)
+        finally:
+            self._sock.settimeout(self._write_timeout)
+
+
 class _Handler(BaseHTTPRequestHandler):
     channels: Channels
     api: NotifierApi
-    # The socket deadline (StreamRequestHandler sets it on the connection): a client that
-    # stalls mid-headers or mid-body is cut off, not left holding a thread.
-    timeout = READ_SECONDS
+    #: The socket timeout StreamRequestHandler sets on the connection: here only its writes'.
+    timeout = WRITE_SECONDS
+    #: Reading the request has this long from accept, in all (see `_DeadlineReader`).
+    read_seconds = READ_SECONDS
+
+    def setup(self) -> None:
+        deadline = time.monotonic() + self.read_seconds
+        super().setup()
+        # The buffered file StreamRequestHandler made is closed (it holds the socket open).
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_DeadlineReader(self.connection, deadline, self.timeout))
 
     def _answer(self, status: int, payload: Mapping[str, Any]) -> None:
         data = json.dumps(payload).encode()

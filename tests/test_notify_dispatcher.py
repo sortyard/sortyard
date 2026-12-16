@@ -8,6 +8,8 @@ installed script for the refusals that need no fake channel).
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
 import os
 import pathlib
@@ -19,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any, ClassVar
@@ -29,7 +32,7 @@ from sortyard.notify import dispatcher as dispatching
 from sortyard.notify import inbound
 from sortyard.notify.dispatcher import Dispatcher, NotifierApi
 from sortyard.notify.loader import Channels, NotifyConfigError, load_channels
-from sortyard.notify.ports import Address, DeliveryRef
+from sortyard.notify.ports import Address, Answer, DeliveryRef
 from sortyard.services import notify as service
 from tests.fake_kernel_api import FakeKernelApi, serving
 from tests.fake_notify_channel import SIGNATURE_HEADER, FakeChannel, FakeChannel2, install
@@ -110,9 +113,9 @@ def test_a_pending_bind_row_is_sent_once_and_recorded_sent(api: FakeKernelApi) -
     assert sent.op == "send" and sent.address == Address("fake", "alice", {"token": "t-1"})
     assert sent.notification_id == row.notification
     # The console link names this notification (redeemBindingLink takes its id): no two bind
-    # notifications share one.
+    # notifications share one. The id is in the fragment, never in a request target.
     assert sent.shown.link == (
-        f"https://sortyard.test/console/workspaces/{WORKSPACE}/notify/links/{row.notification}"
+        f"https://sortyard.test/console/workspaces/{WORKSPACE}/notify/links#{row.notification}"
     )
     delivery = api.deliveries[row.delivery]
     assert delivery.state == "sent" and delivery.delivery_ref == sent.ref.ref
@@ -535,10 +538,9 @@ def test_a_truncated_answer_from_the_api_is_a_transport_failure_and_the_loop_goe
             notifier = NotifierApi(truncated.url, WORKSPACE, lambda: "t")
             with pytest.raises(dispatching.ApiError):
                 notifier.claim(1, 60)
-            status, _ = notifier.record("dlv-1", "lease-1", "sent", delivery_ref="r")
-            assert status in (0, 500)
-        except dispatching.ApiError:
-            pass  # the record call's own truncated answer: the same transport failure
+            with pytest.raises(dispatching.ApiError) as raised:
+                notifier.record("dlv-1", "lease-1", "sent", delivery_ref="r")
+            assert raised.value.status == 0
         finally:
             truncated.close()
     # Dispatcher.run outlives a truncated claim and claims again.
@@ -683,10 +685,141 @@ def test_the_webhook_reads_a_bounded_body_only_for_an_endpoint_that_exists(
     big = f"Content-Length: {inbound.MAX_BODY + 1}\r\n"
     assert raw_post(base, head("/notify/fake", big)) == 413
     # A body that stalls: cut off at the deadline, nothing handed on.
-    monkeypatch.setattr(inbound._Handler, "timeout", 0.5)
+    monkeypatch.setattr(inbound._Handler, "read_seconds", 0.5)
     began = time.monotonic()
     stalled = head("/notify/fake", f"Content-Length: {len(press.body)}\r\n")
     assert raw_post(base, stalled, press.body[:5]) == 408
     assert time.monotonic() - began < 5
     assert not api.seen("submitNotificationAnswer")
     assert api.bindings[row.binding].state == "pending"
+
+
+def test_a_client_that_trickles_its_request_is_cut_off_at_one_deadline_from_accept(
+    api: FakeKernelApi,
+    endpoint: tuple[str, FakeChannel, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, fake, _ = endpoint
+    row = pending(api, fake, "alice")
+    press = fake.press(Address("fake", "alice"), row.notification, "confirm")
+    signed = "".join(f"{k}: {v}\r\n" for k, v in press.headers.items() if k != "Content-Length")
+    monkeypatch.setattr(inbound._Handler, "read_seconds", 1.0)
+    port = int(base.rsplit(":", 1)[1])
+    head = (
+        f"POST /notify/fake HTTP/1.1\r\nHost: x\r\n{signed}"
+        f"Content-Length: {len(press.body)}\r\n\r\n"
+    ).encode()
+
+    def trickle(data: bytes) -> tuple[bytes, float]:
+        """Send `data` a byte every 0.05 s (each read makes progress); what came back, when."""
+        began = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            try:
+                for byte in data:
+                    sock.sendall(bytes([byte]))
+                    time.sleep(0.05)
+                    if time.monotonic() - began > 6:
+                        break
+            except OSError:
+                pass  # cut off
+            got = b""
+            with contextlib.suppress(OSError):
+                while chunk := sock.recv(4096):
+                    got += chunk
+        return got, time.monotonic() - began
+
+    # Headers trickled: dropped at the deadline, unanswered.
+    got, took = trickle(head + press.body)
+    assert got == b"" and took < 4
+    # Headers whole, the body trickled: 408 at the deadline from accept, nothing handed on.
+    began = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(head)
+        answered = b""
+        with contextlib.suppress(OSError):
+            for byte in press.body * 100:
+                sock.sendall(bytes([byte]))
+                time.sleep(0.05)
+                if time.monotonic() - began > 6:
+                    break
+        with contextlib.suppress(OSError):
+            while chunk := sock.recv(4096):
+                answered += chunk
+    assert answered.startswith(b"HTTP/1.0 408") or answered.startswith(b"HTTP/1.1 408")
+    assert time.monotonic() - began < 4
+    assert not api.seen("submitNotificationAnswer")
+    assert api.bindings[row.binding].state == "pending"
+
+
+def test_opening_a_bind_link_puts_no_notification_id_in_the_request_target(
+    api: FakeKernelApi,
+) -> None:
+    lines: list[str] = []
+
+    class Console(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            lines.append(format % args)
+
+    console = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Console)
+    threading.Thread(target=console.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{console.server_address[1]}/console/"
+        loaded = channels()
+        fake = loaded.enabled["fake"]
+        assert isinstance(fake, FakeChannel)
+        row = pending(api, fake, "alice")
+        run = Dispatcher(client(api), loaded, link=url)
+        assert run.tick() == {row.delivery: "sent"}
+        (sent,) = fake.log
+        link = sent.shown.link
+        assert row.notification in urllib.parse.urlsplit(link).fragment
+        with urllib.request.urlopen(link, timeout=10) as reply:
+            assert reply.status == 200
+        # The access log of opening the link: the request line holds no id.
+        assert lines and all(row.notification not in line for line in lines)
+        assert any(f"/workspaces/{WORKSPACE}/notify/links " in line for line in lines)
+    finally:
+        console.shutdown()
+        console.server_close()
+
+
+def test_an_answer_whose_refusal_arrived_truncated_is_not_acknowledged(
+    api: FakeKernelApi,
+) -> None:
+    # A final refusal's status (404), its body cut short: not a whole answer, so not trusted
+    # to say the answer was refused; the vendor is answered 502 and sends it again.
+    for status in (404, 409, 422, 403):
+        cut = Raw(
+            lambda _, status=status: (  # type: ignore[misc]
+                f"HTTP/1.1 {status} No\r\nContent-Type: application/json\r\n"
+                'Content-Length: 100\r\n\r\n{"reason_code": "wrong_address"'
+            ).encode()
+        )
+        try:
+            loaded = channels()
+            fake = loaded.enabled["fake"]
+            assert isinstance(fake, FakeChannel)
+            notifier = NotifierApi(cut.url, WORKSPACE, lambda: "t")
+            with pytest.raises(dispatching.ApiError) as raised:
+                notifier.submit_answer(Answer("note-1", "confirm", Address("fake", "alice"), "i-1"))
+            assert raised.value.status == 0
+            press = fake.press(Address("fake", "alice"), "note-1", "confirm")
+            made = inbound.server(loaded, notifier, "127.0.0.1", 0)
+            inbound.serve_in_background(made)
+            try:
+                got = post(
+                    f"http://127.0.0.1:{made.server_address[1]}/notify/fake",
+                    press.body,
+                    dict(press.headers),
+                )
+                assert got[0] == 502
+            finally:
+                made.shutdown()
+                made.server_close()
+        finally:
+            cut.close()
