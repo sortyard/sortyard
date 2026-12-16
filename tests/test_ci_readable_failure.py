@@ -207,3 +207,59 @@ def test_case_3_a_long_readable_log_keeps_its_tail_and_the_summary_line_in_the_f
         assert red.outcome == "red", red.detail
         assert read(red)["tests"] == [ONE] and read(red)["summary_line"] == QUIET_TOTAL
         assert QUIET_TOTAL not in read(red)["entry"]["log"]
+
+
+# sy-ci-readable-failure-not-unavailable-finding-d939d4822b39a7f5: pytest's short summary read
+# whole, and its quiet total kept, on log shapes replayed through the lane's look.
+REPORT = (
+    "=========================== short test summary info ============================",
+    f"FAILED {ONE} - AssertionError: reports differ",
+    "  === actual report ===",
+    "  {'checks': []}",
+    f"FAILED {TWO} - KeyError: 'findings'",
+    f"================= {TOTAL} =================",
+    "##[error]Process completed with exit code 1.",
+)
+SUBTESTS_TOTAL = "2 failed, 2 subtests passed in 3.20s"
+
+
+def test_finding_case_1_an_indented_rule_continues_an_entry_and_both_tests_are_read() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*REPORT))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, TWO] and read(red)["summary_line"] == TOTAL
+
+
+def test_finding_case_2_a_quiet_total_with_subtest_counts_is_the_summary_line() -> None:
+    cleanup = [f"Post job cleanup: removing container sortyard-ci-{n:05d}" for n in range(30_000)]
+    quiet = (
+        "=========================== short test summary info ============================",
+        f"FAILED {ONE} - AssertionError",
+        f"FAILED {TWO} - KeyError: 'findings'",
+        SUBTESTS_TOTAL,
+        "##[error]Process completed with exit code 1.",
+    )
+    with world() as w:
+        red_world(
+            w, ["test"], output={"title": "T", "summary": "S"}, log=actions_log(*quiet, *cleanup)
+        )
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["summary_line"] == SUBTESTS_TOTAL
+        assert read(red)["tests"] == [ONE, TWO]
+        assert SUBTESTS_TOTAL not in read(red)["entry"]["log"]  # pushed out of the kept tail
+
+
+def test_finding_case_3_an_unindented_rule_still_ends_the_summary() -> None:
+    log = actions_log(
+        "=========================== short test summary info ============================",
+        f"FAILED {ONE} - AssertionError",
+        "=== 1 failed in 1.00s ===",
+        "FAILED not/a/test.py::after_the_summary - printed by a later step",
+    )
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=log)
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE] and read(red)["summary_line"] == "1 failed in 1.00s"
