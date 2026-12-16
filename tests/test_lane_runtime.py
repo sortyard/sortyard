@@ -1968,7 +1968,8 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
     provider's status page unread, a pushed branch with no pull request is still found. CASE 1:
     GitHub refuses to open one (403): the stay ends by its failure route naming the missing pull
     request. CASE 2: GitHub opens it: the stay waits. CASE 3: with the pull request there, the
-    look waits as before ('the CI provider's status was not read')."""
+    look waits as before ('the CI provider's status was not read'), though the head's required
+    check passed: read, the same look answers green."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -1994,6 +1995,7 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
     items = MagicMock()
     items.spec = lambda t, i: spec
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
+    status: dict[str, bool | None] = {"read": None}  # None: the status page cannot be read
     with github_world() as w:
         built = build(
             connect=MagicMock(),
@@ -2003,12 +2005,15 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
             config=MagicMock(),
             probes={"runner-pool": MagicMock()},
             choose=MagicMock(),
-            ci_outage=lambda: None,  # the status page cannot be read
+            ci_outage=lambda: status["read"],
         )
         limit = {**call("checking"), "cause": LIMIT_STATUS}
         look = built.looks[limit["owner"]]
         branch = "sy/ITEM-1@a7"
         head = w.fake.push(w.repo, branch)
+        # The head's required check passed: only the unread status keeps the look from green.
+        w.fake.protect(w.repo, "main", ["test"])
+        w.fake.check(w.repo, head, "test")
 
         # CASE 1: no pull request, and GitHub refuses to open one.
         w.fake.refuse_once("pulls/create", 403)
@@ -2028,3 +2033,9 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
         assert look(limit) is None
         assert w.calls("pulls/create") == creates
         assert [p.number for p in w.repo.pulls if p.branch == branch] == [pull.number]
+
+        # The same look with the status page read operational: the passing check is green.
+        status["read"] = False
+        green = look(limit)
+        assert green is not None and green["outcome"] == "green"
+        assert green["detail"]["head"] == head and green["detail"]["checks"] == ["test"]
