@@ -56,12 +56,12 @@ def test_the_table_passes_the_registrys_checks_at_level_9() -> None:
     into_review = {
         (s.name, o) for s in TABLE.states.values() for o, to in s.next.items() if to == "reviewing"
     }
-    # merging: an unreviewed diff (T2); fixing-checks: a fix of a red check, before the review,
-    # that answered no-change on a head gone green (sy-no-change-green-to-review).
+    # merging: an unreviewed diff (T2); fixing-checks and fixing: a fix of a red check that
+    # answered no-change on a head gone green (sy-no-change-green-to-review).
     assert into_review == {
         ("checking", "green"), ("merging", "unreviewed"), ("fixing-checks", "checks-green"),
+        ("fixing", "checks-green"),
     }  # fmt: skip
-    assert TABLE.states["fixing"].next["checks-green"] == "checking-after-fix"
     assert TABLE.states["checking-after-fix"].next["green"] == "merging"
     # I123: the evidence is CI; no work state reports unproven.
     assert not any("unproven" in s.next for s in TABLE.states.values())

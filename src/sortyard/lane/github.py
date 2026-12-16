@@ -1332,21 +1332,24 @@ class CiAdapter(_Adapter):
         self._count, self._durations = count, durations
         self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
 
-    def head_green(self, tenant: str, item: str, head: str) -> bool:
-        """Whether `head` is the item's pull request's head and its required checks (the lane's
-        named checks, else the base's required ones) have all passed on it: read only, no write
-        and no re-run (sy-no-change-green-to-review). A fix that answered no-change on a head
-        that went green since it was sent goes on to its review; anything else (red, pending,
-        cancelled, a pull request moved, merged or closed, no check named) is False."""
+    def head_green(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
+        """The green record of `head` when it is the item's pull request's head and its required
+        checks (the lane's named checks, else the base's required ones) have all passed on it:
+        the pull request's number, the head and the passed checks' names, as a green check's
+        outcome carries them (what a person-owned merge is matched against). Read only, no
+        write and no re-run (sy-no-change-green-to-review). Anything else (red, pending,
+        cancelled, a pull request moved, merged or closed, no check named) is None."""
         target = self._target_of(tenant, item)
         token = self._port.token(target.repository, HEAD_READS)
         pull = self._port.find_pull(token, target.repository, target.branch_of(item))
         if pull is None or not pull.open or pull.merged or pull.head != head:
-            return False
+            return None
         if pull.base != target.base:
-            return False
-        state, names, _ = self._checks(token, target, pull, cancelled=True)
-        return state == "green" and bool(names)
+            return None
+        state, names, named = self._checks(token, target, pull, cancelled=True)
+        if state != "green" or not names:
+            return None
+        return {"pull": pull.number, "head": pull.head, **named, "checks": names}
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:

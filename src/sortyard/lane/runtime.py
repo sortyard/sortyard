@@ -499,29 +499,34 @@ def build(
     def _green_or(stay: Payload, reply: Payload) -> Payload:
         """A fix's no-change on a head whose required checks have all passed since the fix was
         sent (sy-no-change-green-to-review): the stay ends checks-green, and the table takes the
-        item on with that head (before its review, to the review), no decision. Only a stay
-        whose table takes the outcome is answered so, and only a fix of a red check (no review
-        findings handed to it); a head still red, pending or moved, or checks that cannot be
-        read, keep the no-change, which goes to the decision as before."""
+        item on to its review with that head, no decision. Only a stay whose table takes the
+        outcome is answered so, and only a fix sent for failed checks: its stay carries the
+        failed checks' names (`failed`, as a red check's outcome gives them) and no review
+        findings. A fix sent for anything else (a merge conflict, a review's findings) keeps its
+        no-change, whatever the checks say, as does a head still red, pending or moved, or
+        checks that cannot be read: it goes to the decision as before. The outcome carries the
+        green record (pull request, head, passed checks) a green check's would."""
         detail = stay.get("detail")
-        offered = detail.get("outcomes") if isinstance(detail, Mapping) else None
-        handed = detail.get("findings") if isinstance(detail, Mapping) else None
+        detail = detail if isinstance(detail, Mapping) else {}
+        offered, handed = detail.get("outcomes"), detail.get("findings")
+        failed = detail.get("failed")
         head = (reply.get("detail") or {}).get("head")
         if (
             not isinstance(offered, list)
             or CHECKS_GREEN not in offered
             or (isinstance(handed, list) and handed)
+            or not (isinstance(failed, list) and failed)  # no failed check: not a red's fix
             or not isinstance(head, str)
         ):
             return reply
         try:
             green = ci.head_green(str(stay["tenant"]), str(stay["item"]), head)
         except (GitHubError, LookupError):
-            green = False  # unread: the no-change stands, and a person decides as before
-        if not green:
+            green = None  # unread: the no-change stands, and a person decides as before
+        if green is None:
             return reply
         said = {"reason": f"no-change on head {head}, whose required checks have passed"}
-        return {"outcome": CHECKS_GREEN, "detail": {**reply["detail"], **said}}
+        return {"outcome": CHECKS_GREEN, "detail": {**reply["detail"], **green, **said}}
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
         tenant, item = str(stay["tenant"]), str(stay["item"])
