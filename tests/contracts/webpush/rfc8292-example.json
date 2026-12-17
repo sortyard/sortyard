@@ -1,0 +1,7 @@
+{
+  "source": "RFC 8292 (Voluntary Application Server Identification (VAPID) for Web Push), section 2.4 (the example Authorization header with its JWT and key)",
+  "encoding": "base64url without padding",
+  "t": "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL3B1c2guZXhhbXBsZS5uZXQiLCJleHAiOjE0NTM1MjM3NjgsInN1YiI6Im1haWx0bzpwdXNoQGV4YW1wbGUuY29tIn0.i3CYb7t4xfxCDquptFOepC9GAu_HLGkMlMuCGSK2rpiUfnK9ojFwDXb1JrErtmysazNjjvW2L9OkSSHzvoD1oA",
+  "k": "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs",
+  "claims": {"aud": "https://push.example.net", "exp": 1453523768, "sub": "mailto:push@example.com"}
+}
