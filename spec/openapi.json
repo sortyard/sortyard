@@ -15418,7 +15418,7 @@
           "operator",
           "viewer"
         ],
-        "description": "The workspace's role bindings, ordered by id. A project-scoped caller sees only the bindings scoped to its own project."
+        "description": "The workspace's role bindings, ordered by id. A project-scoped operator or viewer sees only the bindings scoped to its own project. A project-scoped admin also sees the workspace-wide bindings that hold a live token in its project, so it can list and revoke them."
       },
       "post": {
         "operationId": "createRoleBinding",

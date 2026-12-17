@@ -1,7 +1,9 @@
 """Access management through the API: role bindings and their tokens (I98; sy-api-tokens-v2).
 
 - **listRoleBindings** (`/role-bindings`): the workspace's bindings, ordered by id, to any
-  person role. A project-scoped caller sees only the bindings scoped to its own project.
+  person role. A project-scoped operator or viewer sees only the bindings scoped to its own
+  project; a project-scoped admin also sees the workspace-wide bindings holding a live token in
+  its project.
 - **listRoleBindingTokens** (`/role-bindings/{role_binding_id}/tokens`): an admin's. The
   binding's live tokens (neither revoked nor expired): id, kind, role, issued, expires,
   break-glass and on whose behalf. Never the token or its SHA-256: tokens are stored only as
@@ -120,9 +122,13 @@ def _binding(req: Request) -> tuple[Doc, str | None]:
 
 @handles("listRoleBindings")
 def list_role_bindings(req: Request) -> Reply:
+    """Every binding for a workspace-wide caller. A project-scoped caller sees the bindings
+    scoped to its project; only a project-scoped admin, who lists and revokes its project's
+    tokens, also sees the workspace-wide bindings holding a live token in its project. A
+    project-scoped operator or viewer learns nothing of workspace-wide bindings or their tokens."""
     own = req.principal.project_id
     extra = None
-    if own is not None:
+    if own is not None and req.principal.role == "admin":
         extra = (
             "((doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s)"
             " OR (COALESCE(doc -> 'scope' ->> 'kind', 'workspace') <> 'project'"
@@ -131,6 +137,11 @@ def list_role_bindings(req: Request) -> Reply:
             "         AND t.role_binding_id = sortyard.role_binding.id"
             f"        AND {_LIVE} AND {_PROJECT} = %s)))",
             [own, own],
+        )
+    elif own is not None:
+        extra = (
+            "doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s",
+            [own],
         )
     return listing(req, "role_binding", {}, extra=extra)
 

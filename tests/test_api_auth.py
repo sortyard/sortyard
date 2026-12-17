@@ -313,14 +313,14 @@ def holds_no_secret(api: Api, body: Any, extra: tuple[str, ...] = ()) -> None:
         assert secret not in text
 
 
-def project_admin(api: Api, rbid: str, project_id: str) -> str:
-    """A break-glass admin token confined to one project."""
+def project_admin(api: Api, rbid: str, project_id: str, role: str = "admin") -> str:
+    """A break-glass token of a person role (admin by default) confined to one project."""
     oid = f"op-{rbid}"
     api.insert("operator", operator(oid))
     api.insert(
         "role_binding",
         {
-            **role_binding(rbid, "operator", oid, "admin"),
+            **role_binding(rbid, "operator", oid, role),
             "scope": {"kind": "project", "ref": project_id},
         },
     )
@@ -514,6 +514,52 @@ def test_case_3_tokens_are_an_admins_and_a_project_admin_reaches_only_its_projec
     assert revoke(api, "rb-bw", own_id, None, padmin).status == 200
     assert api.call("GET", "/v1/session", token=own.body["token"]).status == 401
     assert api.call("GET", "/v1/session", token=foreign).status == 200
+
+
+@requires_postgres
+def test_a_project_operator_or_viewer_learns_nothing_of_workspace_wide_bindings(
+    api: Api,
+) -> None:
+    """Only a project-scoped admin sees the workspace-wide bindings holding a live token in its
+    project; a project-scoped operator or viewer lists its own project's bindings alone."""
+    api.insert("role_binding", role_binding("rb-sa-ww", "agent", "sa-ww", "agent-service-account"))
+    assert api.issue("grooming-agent", "rb-sa-ww", project_id="proj-a").status == 201
+    api.insert(
+        "role_binding",
+        {
+            **role_binding("rb-sa-own-a", "agent", "sa-own-a", "agent-service-account"),
+            "scope": {"kind": "project", "ref": "proj-a"},
+        },
+    )
+    padmin = project_admin(api, "rb-p-admin", "proj-a")
+    pop = project_admin(api, "rb-p-operator", "proj-a", "operator")
+    pview = project_admin(api, "rb-p-viewer", "proj-a", "viewer")
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT id, doc -> 'scope' ->> 'kind', doc -> 'scope' ->> 'ref'"
+            " FROM sortyard.role_binding WHERE workspace_id = %s",
+            [WS],
+        ).fetchall()
+    wide = {r[0] for r in rows if r[1] != "project"}
+    own = {r[0] for r in rows if r[1] == "project" and r[2] == "proj-a"}
+    assert {"rb-sa-ww", "rb-admin"} <= wide
+    assert {"rb-sa-own-a", "rb-p-admin", "rb-p-operator", "rb-p-viewer"} <= own
+
+    def listed(token: str) -> set[str]:
+        got = api.call("GET", f"/v1/workspaces/{WS}/role-bindings", token=token)
+        assert got.status == 200, got.body
+        holds_no_secret(api, got.body)
+        return {b["id"] for b in got.body["items"]}
+
+    for token in (pop, pview):
+        ids = listed(token)
+        assert ids == own, ids
+        assert not ids & wide
+        assert tokens_of(api, "rb-sa-ww", None, token).status == 403
+    # The project admin still finds the workspace-wide binding holding its project's token.
+    ids = listed(padmin)
+    assert "rb-sa-ww" in ids and "rb-admin" not in ids, ids
+    assert own <= ids
 
 
 @requires_postgres
