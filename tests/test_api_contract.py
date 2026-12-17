@@ -22,6 +22,7 @@ from typing import Any
 
 import jsonschema  # type: ignore[import-untyped]
 import pytest
+from psycopg.types.json import Jsonb
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
@@ -201,6 +202,8 @@ def test_seed_documents_are_schema_valid() -> None:
 
 #: The admin's, the operator's and the viewer's signed-in sessions (the api fixture's).
 SESSIONS: dict[str, str] = {}
+#: The view request getViewRequest reads (sy-api-view-requests-v2).
+VIEW_REQUEST = "vr-" + "0" * 32
 #: The operations only a person's signed-in session reaches (sortyard.api.notify._person,
 #: sortyard.api.members._caller).
 PERSON_OPS = frozenset(
@@ -296,6 +299,14 @@ def api() -> Iterator[Api]:
                 "ran_at": "2026-12-14T00:00:00Z",
             },
         )
+        # A filed view request, for getViewRequest (sy-api-view-requests-v2).
+        with running.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.console_view_request"
+                " (workspace_id, id, prompt, state, requested_by)"
+                " VALUES (%s, %s, 'A board', 'pending', %s)",
+                [WS, VIEW_REQUEST, Jsonb({"kind": "operator", "id": "op-operator"})],
+            )
         yield running
 
 
@@ -329,6 +340,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "eval_run_id": "er-1",
         "connection_id": "team-chat",
         "budget_id": "monthly",
+        "request_id": VIEW_REQUEST,
     }
     if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
         ids = {**ids, "version": "1"}
@@ -413,6 +425,7 @@ BODIES: dict[str, Any] = {
     },
     # The workspace's own board: a fork of the built-in one, its spec as shipped.
     "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
+    "createViewRequest": {"prompt": "Our board, grouped by owner", "base_view_id": "board"},
     # A connection to the test channel adapter `fake` (installed for the scenario, below).
     "putConnection": {
         "direction": "out",
@@ -585,6 +598,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
     ("saveView", "operator", 201),
+    ("createViewRequest", "operator", 201),
+    ("listViewRequests", "viewer", 200),
+    ("getViewRequest", "viewer", 200),
     ("putConnection", "admin", 201),
     ("listConnections", "viewer", 200),
     ("deleteConnection", "admin", 204),

@@ -189,6 +189,11 @@ _OPERATIONS = [
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
     _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
+    # Requests for a view (sy-api-view-requests-v2): filed by those who save views, read by
+    # every member role; answered by the kernel's view agent through the store, not here.
+    _op("listViewRequests", "GET", "/view-requests", "admin operator viewer"),
+    _op("createViewRequest", "POST", "/view-requests", "admin operator"),
+    _op("getViewRequest", "GET", "/view-requests/{request_id}", "admin operator viewer"),
     # Connections (the connector registry, ROADMAP-2026-12-11): read by every member role,
     # written by admins (a project-confined admin within its project only).
     _op("listConnections", "GET", "/connections", "admin operator viewer"),

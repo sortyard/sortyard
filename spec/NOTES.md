@@ -229,6 +229,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   bindings}`, ConsoleView's `spec`, checked by `sortyard.console.views` and the field check before
   it is stored) and the stored version the writer read, required to save over a stored view (409
   otherwise). Views have no §3 schema: they are `sortyard.console_view` rows (migration 0007).
+- `prompt`, `base_view_id` (`createViewRequest`): a request for a console view, in words, and the
+  view (stored or built-in) it changes, absent or null for a new view. View requests have no §3
+  schema: they are `sortyard.console_view_request` rows (migration 0051), answered by the kernel's
+  view agent through `sortyard.api.view_requests.record_answer`, never by an API write.
 - `direction`, `connector`, `scope`, `project_id`, `settings`, `secrets`, `enabled`, `revision`
   (`putConnection`): a connection of the connector registry (ROADMAP-2026-12-11): its direction
   (`in`, `out` or `tool`; only `out` is accepted yet), the installed adapter it uses (for `out`, an
