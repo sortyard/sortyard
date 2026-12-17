@@ -1,1 +1,1 @@
-"""Notification channel adapters (SY-DEC-042 (1)): the only place a vendor protocol is spoken."""
+"""Notification channel adapters (SY-DEC-042): each an entry point of `sortyard.notify_channels`."""

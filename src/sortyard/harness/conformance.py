@@ -137,6 +137,19 @@ def _step(step: str, env: Mapping[str, str]) -> subprocess.CompletedProcess[byte
     )
 
 
+def _packed_at(heard: bytes | None) -> int | None:
+    """The size the push step says, on its evidence descriptor (never in its log or result), it
+    packed the stats against: the worker's `PACKED_KEY`, a whole number, else None."""
+    from sortyard.services.worker import PACKED_KEY
+
+    try:
+        said = json.loads(heard.decode()) if heard else None
+    except ValueError:
+        return None
+    at = said.get(PACKED_KEY) if isinstance(said, Mapping) else None
+    return at if isinstance(at, int) and not isinstance(at, bool) and at >= 0 else None
+
+
 def _drain(judge: socket.socket, heard: bytearray) -> None:
     """Read the judge's end of the evidence socket to its end, keeping at most EVIDENCE_LIMIT
     bytes: run in a thread while the agent step runs, so the step never blocks on a full
@@ -268,12 +281,20 @@ def run(
         evidence = None
     harness_head = _git("rev-parse", "HEAD", cwd=clone)
 
-    pushed = _step("push", trusted)
+    judge, worker = socket.socketpair()
+    try:  # push says on its own descriptor the size it packed the stats against
+        env = {**trusted, "SORTYARD_CONFORMANCE_FD": str(worker.fileno())}
+        push = [sys.executable, "-m", "sortyard.services.worker", "push"]
+        push_exit, said = _heard_while(push, env, judge, worker)
+    finally:
+        worker.close()
+        judge.close()
     result = _result(root)
     remote_after = remote_ref(bare)
     report.update(
         result=result,
-        push_exit=pushed.returncode,
+        push_exit=push_exit,
+        packed_at=_packed_at(said),
         start=start,
         harness_head=harness_head,
         remote_before=remote_before,
@@ -296,17 +317,28 @@ def _size(result: Mapping[str, Any]) -> int:
     return len(json.dumps(result, separators=(",", ":")).encode())
 
 
-def _packed(result: Mapping[str, Any], stats: Mapping[str, int]) -> dict[str, int] | None:
+def _packed(
+    result: Mapping[str, Any], stats: Mapping[str, int], at: int | None = None
+) -> dict[str, int] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    none. Measured on the result without its stats and the branch the worker adds after."""
+    none. Measured at `at`, the size the push step says it packed them against (`PACKED_KEY`,
+    on its evidence descriptor), since `_fit` may have shortened the result after; without it,
+    on the result without its stats and the branch the worker adds after."""
     from sortyard.services.worker import RESULT_BUDGET
 
     base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
+    if at is None:
+        at = _size(base)
+
+    def fits(kept: Mapping[str, int]) -> bool:
+        # `{...}` packed with `,"stats":{...}` before its closing brace.
+        return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
+
     for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
         if not kept:
             return None
-        if _size({**base, "stats": kept}) <= RESULT_BUDGET:
+        if fits(kept):
             return kept
     return None
 
@@ -396,7 +428,8 @@ def _judge(
     merged = {**accepted, **(own if isinstance(own, Mapping) else {})}
     stats = result.get("stats")
     carried = dict(stats) if isinstance(stats, Mapping) else None
-    packed = _packed(result, merged) if merged else None
+    at = seen.get("packed_at")
+    packed = _packed(result, merged, at if isinstance(at, int) else None) if merged else None
     if carried != packed:
         for name in sorted({*(packed or {}), *(carried or {})}):
             if (packed or {}).get(name) != (carried or {}).get(name):
