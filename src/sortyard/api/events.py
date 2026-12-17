@@ -124,7 +124,7 @@ def shown_as(workspace_id: str, actor: Doc) -> Callable[[Doc], Doc]:
     def shown(doc: Doc) -> Doc:
         stored = dict(doc)
         envelope = {key: value for key, value in stored.items() if key != "facts"}
-        out = _withheld(envelope, own, WITHHELD_ID)
+        out: Doc = _withheld(envelope, own, WITHHELD_ID)
         if "facts" in stored:
             facts = _served(stored).get("facts")
             out["facts"] = _withheld(facts, own, "a personal credential")
