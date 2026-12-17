@@ -922,6 +922,248 @@
     "label": "x",
     "route": "/items/{item_id}"
    }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "a/b",
+     "ended_at": "left_at"
+    },
+    "empty": "No stays"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "entries": [],
+    "empty": "Nothing"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "entries": [],
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": [],
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ],
+     "body": "x"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "__proto__",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner",
+       "key": "owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": "Owner"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Timeline",
+    "rows": {
+     "@path": "/runs/items"
+    },
+    "row": {
+     "title": "state",
+     "started_at": "entered_at",
+     "ended_at": "left_at",
+     "fields": [
+      {
+       "label": {
+        "@path": "/x"
+       },
+       "key": "owner"
+      }
+     ]
+    }
+   }
   }
  ]
 }

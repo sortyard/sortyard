@@ -6,7 +6,8 @@ one the schema declares directly or through any part of an "allOf". The check wa
 of the view's a2ui list that carries components (createSurface and updateComponents), not only
 the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
 data), and the row-relative selectors over a bound list (a Table's column keys and link fields, a
-Chart's x and y of each point, a Board's card fields: id, title, state and its group_by field).
+Chart's x and y of each point, a Board's card fields: id, title, state and its group_by field, a
+bound Timeline's row fields: title, started_at, ended_at and each field's key).
 Every view test uses this one walker, so no two walkers disagree.
 """
 
@@ -121,6 +122,19 @@ def is_list(parts: list[Node]) -> bool:
         if kind == "array" or (isinstance(kind, list) and "array" in kind):
             return True
     return False
+
+
+def is_scalar(parts: list[Node]) -> bool:
+    """Whether a value these declarations describe can be a scalar (a string, number or boolean):
+    no part says it is only a list or an object."""
+    for schema, _ in parts:
+        kind = schema.get("type")
+        kinds = kind if isinstance(kind, list) else [kind] if isinstance(kind, str) else []
+        if kinds and not set(kinds) - {"array", "object", "null"}:
+            return False
+        if not kinds and ("properties" in schema or "items" in schema):
+            return False
+    return True
 
 
 def declarations(node: Node, segments: list[str]) -> list[Node]:
@@ -248,8 +262,16 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         return None
 
     def check_list(
-        where: str, pointer: Any, selectors: list[tuple[str, Any]], nested: bool = False
+        where: str,
+        pointer: Any,
+        selectors: list[tuple[str, Any]],
+        nested: bool = False,
+        scalar: bool = False,
     ) -> None:
+        """Each selector a row field of the list at pointer. nested: a "/" key the row does not
+        hold names a nested field, read as the console's `own` reads it: each
+        step an own field of an object, never an index into a list. scalar: the field must be
+        one the console shows as a value (not a list or object, which it shows 'not recorded')."""
         rows = check(where, pointer)
         if rows is None:
             return
@@ -258,15 +280,26 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
             return
         for sel_where, sel in selectors:
             key = str(sel)
-            if nested and "/" in key:
-                # A Table reads a key the row does not hold that has "/" in it as a nested field
-                # ("counts/queue": the row's counts object's queue), as the console's Table does.
-                held = len(problems)
-                if check(sel_where, pointer, ["0", key]) is None:
-                    del problems[held:]
-                    check(sel_where, pointer, ["0", *key.split("/")])
-                continue
-            check(sel_where, pointer, ["0", key])
+            held = len(problems)
+            found = check(sel_where, pointer, ["0", key])
+            if found is None and nested and "/" in key:
+                # A key the row does not hold that has "/" in it is a nested field ("counts/queue":
+                # the row's counts object's queue), as the console's Table and Timeline read it.
+                del problems[held:]
+                steps = key.split("/")
+                for i in range(1, len(steps)):
+                    above = check(sel_where, pointer, ["0", *steps[:i]])
+                    if above is None or is_list(above):
+                        if above is not None:
+                            problems.append(
+                                f"{sel_where}: {key}: {'/'.join(steps[:i])} is a list; a "
+                                "nested row field is read through objects only"
+                            )
+                        break
+                else:
+                    found = check(sel_where, pointer, ["0", *steps])
+            if found is not None and scalar and not is_scalar(found):
+                problems.append(f"{sel_where}: {key}: is a list or object, not a shown value")
 
     for c in view_components(spec):
         cid = c.get("id", "?")
@@ -280,6 +313,22 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 if isinstance(entry, dict) and isinstance(entry.get(key), str)
             ]
             check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
+        elif c.get("component") == "Timeline" and isinstance(c.get("rows"), dict):
+            # A bound Timeline reads each entry's title, times and labelled fields from the row
+            # fields `row` names, a "/" key as a nested field, as a Table's column keys.
+            named = c.get("row")
+            row: dict[str, Any] = named if isinstance(named, dict) else {}
+            sels = [
+                (f"{cid}/row/{name}", row[name])
+                for name in ("title", "started_at", "ended_at")
+                if isinstance(row.get(name), str)
+            ]
+            sels += [
+                (f"{cid}/row/fields/{i}/key", entry["key"])
+                for i, entry in enumerate(_listed(row.get("fields")))
+                if isinstance(entry, dict) and isinstance(entry.get("key"), str)
+            ]
+            check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True, scalar=True)
         elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):
             sels = [
                 (f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if isinstance(c.get(axis), str)
