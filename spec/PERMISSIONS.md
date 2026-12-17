@@ -98,8 +98,8 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `createEvalRun` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/runs` | implemented | `run_eval` | ✓ | ✓ |  |  | ✓ |  |  |  |  |  |
 | `listThroughputWindows` | GET | `/v1/workspaces/{workspace_id}/throughput-windows` | design | `list_throughput_windows` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `getThroughputWindow` | GET | `/v1/workspaces/{workspace_id}/throughput-windows/{throughput_window_id}` | design | `get_throughput_window` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
-| `listEvents` | GET | `/v1/workspaces/{workspace_id}/events` | design | `list_events` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
-| `streamEvents` | GET | `/v1/workspaces/{workspace_id}/events/stream` | design | `stream_events` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
+| `listEvents` | GET | `/v1/workspaces/{workspace_id}/events` | implemented | `list_events` | ✓ | ✓ | ✓ |  | ✓ |  |  |  | ✓ |  |
+| `streamEvents` | GET | `/v1/workspaces/{workspace_id}/events/stream` | implemented | `stream_events` | ✓ | ✓ | ✓ |  | ✓ |  |  |  | ✓ |  |
 | `getEvent` | GET | `/v1/workspaces/{workspace_id}/events/{seq}` | design | `get_event` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `listDecisionLog` | GET | `/v1/workspaces/{workspace_id}/decision-log` | implemented | `read_decision_log` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `getDecisionLogEntry` | GET | `/v1/workspaces/{workspace_id}/decision-log/{decision_log_id}` | implemented | `get_decision_log_entry` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |

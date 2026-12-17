@@ -7133,12 +7133,11 @@
       ],
       "get": {
         "operationId": "listEvents",
-        "x-sortyard-status": "design",
         "summary": "Read the Event Ledger",
         "tags": [
           "Evidence"
         ],
-        "description": "Append-only: events are written by the system as side effects of operations; no operation appends directly.",
+        "description": "Append-only: events are written by the system as side effects of operations; no operation appends directly. Events of the caller's workspace in ascending `seq`; `next_cursor` continues after the last Event of the page. A project-confined token is refused (403 project_scope).",
         "parameters": [
           {
             "name": "object_kind",
@@ -7261,13 +7260,19 @@
             "serviceAccountToken": [
               "conductor"
             ]
+          },
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
           }
         ],
         "x-sortyard-roles": [
           "admin",
           "operator",
           "viewer",
-          "conductor"
+          "conductor",
+          "notifier"
         ],
         "x-sortyard-mcp-tool": "list_events"
       }
@@ -7280,7 +7285,6 @@
       ],
       "get": {
         "operationId": "streamEvents",
-        "x-sortyard-status": "design",
         "summary": "Stream ledger Events (server-sent events)",
         "tags": [
           "Evidence"
@@ -7341,6 +7345,17 @@
               "x-sortyard-api-defined": true
             },
             "description": "Only events after this ledger position."
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,19}$",
+              "x-sortyard-api-defined": true
+            },
+            "description": "The `id` of the last frame the client received: the stream resumes after it. Wins over `after_seq`."
           }
         ],
         "responses": {
@@ -7366,6 +7381,16 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The database allows prepared transactions (max_prepared_transactions is not 0), which a stream cannot follow without skipping an Event; or the database is unavailable. No stream is opened.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -7388,15 +7413,22 @@
             "serviceAccountToken": [
               "conductor"
             ]
+          },
+          {
+            "serviceAccountToken": [
+              "notifier"
+            ]
           }
         ],
         "x-sortyard-roles": [
           "admin",
           "operator",
           "viewer",
-          "conductor"
+          "conductor",
+          "notifier"
         ],
-        "x-sortyard-mcp-tool": "stream_events"
+        "x-sortyard-mcp-tool": "stream_events",
+        "description": "Server-sent events: one frame per Event of the caller's workspace, `id:` its ledger `seq` and `data:` the Event JSON (event.schema.json), filtered as listEvents is. The stream starts after the `Last-Event-ID` header when given (it wins over `after_seq`), else after `after_seq`, else at the ledger's end as committed when the stream opened; it then follows Events as they commit, never stepping past a ledger position a transaction may still commit, so a client resuming from the last id it received misses nothing and receives nothing twice. An idle stream sends a keep-alive comment line (`: keep-alive`) at a fixed interval. A project-confined token is refused (403 project_scope)."
       }
     },
     "/v1/workspaces/{workspace_id}/events/{seq}": {

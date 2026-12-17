@@ -382,6 +382,8 @@ def _binding_errors(i: int, binding: Any, params_of_route: set[str]) -> list[str
         return [*out, f"{where}/operation: {name} is a {operation.method}; a view only reads"]
     if "viewer" not in operation.roles:
         return [*out, f"{where}/operation: a viewer may not call {name}; a view reads as one"]
+    if name in permissions.STREAMING:
+        return [*out, f"{where}/operation: {name} answers a stream; a view reads one JSON reply"]
     params = binding.get("params", {})
     if not isinstance(params, dict):
         return [*out, f"{where}/params: an object of parameter values"]
