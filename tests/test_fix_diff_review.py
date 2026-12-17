@@ -1572,13 +1572,35 @@ def _main_gains(w: World, files: dict[str, str]) -> None:
             "merge-main-files:" + json.dumps({"tests/x.py": "x = 1\n" + _RETRY}),
             ["retry:tests/x.py"],
         ),
+        # CASE 1, main moving during the fix: another item's merge lands tests/x.py on main
+        # after the worker cloned; the fix fetches and merges it: still no entry for it.
+        (
+            {},
+            "main-moves-merge-files:{remote}|"
+            + json.dumps({"tests/x.py": _RETRY})
+            + "|"
+            + json.dumps({"fix.txt": "fixed\n"}),
+            [],
+        ),
+        # CASE 2 for paths Git writes otherwise in a diff's header: a spaced one (a tab after
+        # it), one with a byte beyond UTF-8 and one with a quote (C-quoted): reported as today.
+        (
+            {},
+            "commit-files:"
+            + json.dumps(
+                {"tests/my test.py": _RETRY, "tests/x\udcff.py": _RETRY, 'tests/"q".py': _RETRY}
+            ),
+            ['retry:tests/"q".py', "retry:tests/my test.py", "retry:tests/x\ufffd.py"],
+        ),
     ],
 )
 def test_the_fix_rounds_scope_scan_reports_only_what_the_branch_changes(
     tmp_path: pathlib.Path, on_main: dict[str, str], fix: str, told: list[str]
 ) -> None:
     """The review of a fix's diff is told of scope growth only in paths the branch changes
-    relative to its merge base with main; a match in a file merging main brought in is none."""
+    relative to its merge base with main; a match in a file merging main brought in is none,
+    even when main moved after the worker cloned it."""
+    fix = fix.replace("{remote}", (tmp_path / "walwarden/app.git").as_uri())
 
     async def scenario() -> None:
         actions = {"build": "commit:feature.txt", "fix": fix, "review": "review-growth-accept"}
