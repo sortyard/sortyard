@@ -400,6 +400,28 @@ notify:
   telegram_bot: ""
   webpush_push_services: []
   webpush_vapid_public_key: ""
+  # The notification service, `sortyard-notify` (SY-DEC-042 Build entry 3): it delivers the
+  # API's delivery rows through the adapters of `channels` (and loads `draining_channels` for
+  # content removal only), and takes verified answers back at POST /notify/<channel>. Off by
+  # default. `workspace`: the workspace its notifier token is for. `tokenSecret`: the Secret
+  # (and key) holding the notifier token, mounted as a file; no operator token reaches it.
+  # `secrets`: by channel, the Secret holding that adapter's named secrets, mounted as files
+  # (<SORTYARD_NOTIFY_SECRETS_DIR>/<channel>/<name>).
+  enabled: false
+  workspace: ""
+  tokenSecret:
+    name: ""
+    key: token
+  secrets: {}
+  #   fake: sortyard-notify-fake
+  port: 8080
+  intervalSeconds: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
 
 drain:
   # The operator drain (startDrain; sy-operator-drain). Off: startDrain answers 409

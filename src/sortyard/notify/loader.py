@@ -8,7 +8,8 @@ and a refusal raises `NotifyConfigError` naming it and the group's known names, 
 refuses to start:
 
 - a name that is not lower-case letters and digits (`fake2`), or whose settings prefix is the
-  start of one of the service's own variables (`draining`): so no channel's
+  start of one of the service's own variables (`draining`, `token`, `secrets`, `link`, `port`,
+  `interval`; `SERVICE_VARIABLES`): so no channel's
   `SORTYARD_NOTIFY_<NAME>_` prefix is the start of another channel's or the service's own
   variables, and every setting reaches exactly one adapter;
 - a name no entry point has, a name listed twice, or a name in both lists;
@@ -37,8 +38,27 @@ from sortyard.notify.ports import ChannelCapabilities, NotifyChannel, SecretRead
 GROUP = "sortyard.notify_channels"
 ENABLED_ENV = "SORTYARD_NOTIFY_CHANNELS"
 DRAINING_ENV = "SORTYARD_NOTIFY_DRAINING_CHANNELS"
-# The service's own variables: no channel's settings prefix may reach them.
-SERVICE_VARIABLES = (ENABLED_ENV, DRAINING_ENV)
+TOKEN_FILE_ENV = "SORTYARD_NOTIFY_TOKEN_FILE"
+SECRETS_DIR_ENV = "SORTYARD_NOTIFY_SECRETS_DIR"
+LINK_ENV = "SORTYARD_NOTIFY_LINK"
+PORT_ENV = "SORTYARD_NOTIFY_PORT"
+INTERVAL_ENV = "SORTYARD_NOTIFY_INTERVAL_SECONDS"
+# The service's own SORTYARD_NOTIFY_ variables (sortyard.services.notify reads these names and
+# no other of the prefix): no channel's settings prefix may reach them.
+SERVICE_VARIABLES = (
+    ENABLED_ENV,
+    DRAINING_ENV,
+    TOKEN_FILE_ENV,
+    SECRETS_DIR_ENV,
+    LINK_ENV,
+    PORT_ENV,
+    INTERVAL_ENV,
+    # The deployment's other variables of the prefix, read by the API (sortyard.api.notify,
+    # sortyard.auth.stepup) where the same environment may reach the loader.
+    "SORTYARD_NOTIFY_BIND_TTL",
+    "SORTYARD_NOTIFY_OUTBOX_DRAIN_SECONDS",
+    "SORTYARD_NOTIFY_STEP_UP_MAX_AGE",
+)
 METHODS = ("send", "receive", "edit")
 # A channel name: lower-case letters and digits, so no name's settings prefix is another's.
 NAME = re.compile(r"[a-z][a-z0-9]*")
