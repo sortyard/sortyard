@@ -101,22 +101,52 @@ def _plain(value: str, limit: int = LABEL_LIMIT) -> dict[str, Any]:
     return {"type": "plain_text", "text": value[:limit] or " ", "emoji": False}
 
 
-def _sections(text: str, room: int) -> list[dict[str, Any]]:
-    """`text` as plain_text sections of at most SECTION_LIMIT characters, at most `room` of them."""
-    chunks = [text[i : i + SECTION_LIMIT] for i in range(0, len(text), SECTION_LIMIT)] or [" "]
-    return [{"type": "section", "text": _plain(c, SECTION_LIMIT)} for c in chunks[: max(room, 1)]]
+def _sections(text: str) -> list[dict[str, Any]]:
+    """`text` as plain_text sections of at most SECTION_LIMIT characters each; none dropped."""
+    chunks = [text[i : i + SECTION_LIMIT] for i in range(0, len(text), SECTION_LIMIT)]
+    return [{"type": "section", "text": _plain(c, SECTION_LIMIT)} for c in chunks]
 
 
-def _rendered(text: str, buttons: list[dict[str, Any]]) -> dict[str, Any]:
-    """The message for `text` and `buttons` within Block Kit's limits: text split into sections,
-    buttons into actions blocks of at most ACTIONS_LIMIT; every button is kept."""
+def _truncated(text: str, room: int, link: str) -> str:
+    """`text` cut to fit `room` sections, with a visible note naming where the rest is; `text`
+    itself when it fits. Empty when not even the note fits."""
+    if len(text) <= room * SECTION_LIMIT:
+        return text
+    note = f"\n[truncated: the full text is at {link}]"
+    keep = room * SECTION_LIMIT - len(note)
+    if keep <= 0:
+        return ""
+    return text[:keep] + note
+
+
+def _rendered(
+    text: str,
+    buttons: list[dict[str, Any]],
+    *,
+    free: str = "",
+    after: str = "",
+    link: str = "",
+) -> dict[str, Any]:
+    """The message within Block Kit's limits: `text`, then the free text `free` (truncated with a
+    visible note and `link` when it cannot fit), then `after`, each split into sections; buttons
+    into actions blocks of at most ACTIONS_LIMIT. `text`, `after` and every button are never
+    dropped: a message that cannot hold them raises DeliveryFailed instead of being cut."""
     actions = [
         {"type": "actions", "elements": buttons[i : i + ACTIONS_LIMIT]}
         for i in range(0, len(buttons), ACTIONS_LIMIT)
     ]
-    if len(actions) >= BLOCKS_LIMIT:
-        raise DeliveryFailed("slack: more answers than one message can hold", False)
-    blocks = _sections(text, BLOCKS_LIMIT - len(actions)) + actions
+    head, tail = _sections(text), _sections(after)
+    room = BLOCKS_LIMIT - len(actions) - len(head) - len(tail)
+    if room < 0 or (not head and not tail and not free and room < 1):
+        raise DeliveryFailed("slack: the notification does not fit one Slack message", False)
+    shown_free = _truncated(free, room, link) if free else ""
+    if free and not shown_free:
+        raise DeliveryFailed("slack: the notification does not fit one Slack message", False)
+    body = head + _sections(shown_free) + tail
+    if not body:
+        body = [{"type": "section", "text": _plain(" ", SECTION_LIMIT)}]
+    blocks = body + actions
+    text = "\n".join(part for part in (text, shown_free, after) if part)
     # Escaping grows a character to at most six ("&gt;" fenced), so cutting before escaping keeps
     # the fallback within TEXT_LIMIT without splitting an entity or a fence.
     return {"text": _literal(text[: TEXT_LIMIT // 6]), "blocks": blocks}
@@ -260,14 +290,16 @@ class SlackChannel:
         lines = [item.title, heading]
         if item.state:
             lines.append(f"State: {item.state}")
-        if item.reason:
-            lines.append(item.reason)
-        if notification.question:
-            lines.append(notification.question)
         text = "\n".join(line for line in lines if line)
         buttons: list[dict[str, Any]] = []
         for index, option in enumerate(notification.answers):
-            value = json.dumps({"n": notification.id, "a": option.answer}, separators=(",", ":"))
+            # The shortest JSON Slack accepts: no spaces, non-ASCII kept as written (Slack counts
+            # characters; \\u escapes would only make a value that fits look too long).
+            value = json.dumps(
+                {"n": notification.id, "a": option.answer},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
             if option.mode == "one_tap" and len(value) <= VALUE_LIMIT:
                 buttons.append(
                     {
@@ -279,7 +311,13 @@ class SlackChannel:
                 )
             else:
                 buttons.extend(self._link_buttons(notification, [(index, option)]))
-        return _rendered(text, buttons)
+        return _rendered(
+            text,
+            buttons,
+            free=item.reason or "",
+            after=notification.question or "",
+            link=notification.link,
+        )
 
     @staticmethod
     def _closed(update: NotificationUpdate) -> dict[str, Any]:

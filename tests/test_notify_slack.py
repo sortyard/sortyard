@@ -353,6 +353,49 @@ def test_block_kit_limits_hold(slack: FakeSlack, adapter: NotifyChannel) -> None
     assert "T" * 3000 in text and QUESTION in text
 
 
+def test_a_long_reason_is_truncated_and_the_question_and_every_answer_kept(
+    slack: FakeSlack, adapter: NotifyChannel
+) -> None:
+    many = tuple(AnswerOption(f"a{i}", f"Answer {i}", "one_tap") for i in range(40))
+    long_item = dataclasses.replace(FULL, reason="R" * 147_000)
+    notification = dataclasses.replace(note(long_item, QUESTION), answers=many)
+    ref = adapter.send(ADDRESS, dataclasses.replace(SENT, answers=many))
+    adapter.edit(ref, notification)
+    assert slack.calls[-1].status == 200
+    shown = slack.shown(*where(ref))
+    assert len(shown["blocks"]) <= 50
+    buttons = slack.buttons(*where(ref))
+    assert [json.loads(b["value"])["a"] for b in buttons] == [f"a{i}" for i in range(40)]
+    sections = [b["text"]["text"] for b in shown["blocks"] if b["type"] == "section"]
+    assert all(len(t) <= 3000 for t in sections)
+    text = "\n".join(sections)
+    assert sections[-1] == QUESTION and FULL.title in text
+    assert "truncated" in text and LINK in text and text.count("R") > 100_000
+
+
+def test_a_fill_that_cannot_fit_fails_instead_of_dropping(
+    slack: FakeSlack, adapter: NotifyChannel
+) -> None:
+    many = tuple(AnswerOption(f"a{i}", f"Answer {i}", "one_tap") for i in range(40))
+    notification = dataclasses.replace(note(FULL, "Q" * 3000 * 48), answers=many)
+    ref = adapter.send(ADDRESS, dataclasses.replace(SENT, answers=many))
+    with pytest.raises(DeliveryFailed) as failed:
+        adapter.edit(ref, notification)
+    assert failed.value.retryable is False
+    assert [c.method for c in slack.calls] == ["conversations.open", "chat.postMessage"]
+
+
+def test_a_one_tap_value_is_sized_by_its_shortest_encoding(
+    slack: FakeSlack, adapter: NotifyChannel
+) -> None:
+    # 1,950 characters as written; 11,700 if each were sent as a \\u escape.
+    answer = AnswerOption("é" * 1950, "Oui", "one_tap")
+    ref = adapter.send(ADDRESS, dataclasses.replace(SENT, answers=(answer,)))
+    adapter.edit(ref, dataclasses.replace(note(FULL, QUESTION), answers=(answer,)))
+    (button,) = slack.buttons(*where(ref))
+    assert "url" not in button and json.loads(button["value"])["a"] == "é" * 1950
+
+
 @pytest.mark.parametrize(
     "value",
     [
