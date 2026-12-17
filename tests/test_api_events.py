@@ -765,11 +765,18 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
         with api.db() as conn:
             conn.execute(LOSSES[loss], [auth.hash_token(token)])
         resume.set()
-        # Now writable again: the reader drains everything the server will ever send, until
-        # the server closes the connection after the stream's handler returns.
+        # Now writable again: the reader drains everything the server sends until it closes
+        # the connection after the stream's handler returns. The first byte past the count at
+        # the loss fails the test there, whether or not the stream would ever end (a stream
+        # that kept sending keep-alives would otherwise hold this loop open for good).
         sock.settimeout(HANG_SECONDS)
         while chunk := sock.recv(1 << 20):
             got += chunk
+            with lock:
+                total = sent[0]
+            assert total == at_loss, (loss, "sent after the loss", total - at_loss)
+            head, sep, body = got.partition(b"\r\n\r\n")
+            assert not sep or len(body) <= at_loss, (loss, "read after the loss", len(body))
         assert ended.wait(HANG_SECONDS), "the stream never ended"
     finally:
         resume.set()  # never leave the server's thread parked
