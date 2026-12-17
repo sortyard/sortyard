@@ -22121,7 +22121,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Every request filed for a console view in this workspace (sortyard.console_view_request), the newest first: pending, answered with a draft spec, or failed with its reasons. Read by every member role; like a view, a request holds no project data.",
+        "description": "Every request filed for a console view in this workspace (sortyard.console_view_request), the newest first: pending, answered with a draft spec, or failed with its reasons. Read by every member role on a workspace-wide token: a prompt, draft or reason is free text that may quote any project's items, so a project-confined token is 403.",
         "security": [
           {
             "operatorSession": [
@@ -22181,7 +22181,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Files a request, in words (`prompt`), for a new view or for a change to an existing one (`base_view_id`: a stored or a built-in view's id). It is pending, attributed to the caller (`requested_by`), until the kernel's view agent records an answer: answered with a draft spec that passed the check saveView applies, or failed with every reason. An answer is never a saved view: a person saves it with saveView. An empty prompt, an unknown base view or an unknown property is 422; a project-confined token is 403. Writes one AuditLog entry and ledger Event.",
+        "description": "Files a request, in words (`prompt`), for a new view or for a change to an existing one (`base_view_id`: a stored or a built-in view's id). It is pending, attributed to the caller (`requested_by`), until the kernel's view agent records an answer: answered with a draft spec that passed the check saveView applies, or failed with every reason. An answer is never a saved view: a person saves it with saveView. An empty prompt, a prompt holding a NUL character, an unknown base view or an unknown property is 422; a project-confined token is 403. Writes one AuditLog entry and ledger Event.",
         "requestBody": {
           "required": true,
           "content": {
@@ -22279,7 +22279,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "The request as it stands: pending, answered (with its draft spec) or failed (with every reason its draft was refused).",
+        "description": "The request as it stands: pending, answered (with its draft spec) or failed (with every reason its draft was refused). A project-confined token is 403.",
         "security": [
           {
             "operatorSession": [

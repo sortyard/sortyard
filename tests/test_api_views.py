@@ -2774,27 +2774,47 @@ def test_view_request_case_2_viewers_read_filing_is_checked(request_api: Api) ->
     assert request_api.ws("GET", "/view-requests", "viewer").body["items"] == before
 
 
+def _saved_view_reads(api: Api) -> Any:
+    """What the saved-view API answers: the list and each stored view, read by a viewer."""
+    listed = api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    one = {
+        v["id"]: api.ws("GET", f"/views/{v['id']}", "viewer").body
+        for v in listed.body["items"]
+        if not v["builtin"]
+    }
+    return listed.body, one
+
+
 @requires_postgres
 def test_view_request_case_3_an_answer_is_checked_and_never_a_saved_view(
     request_api: Api,
 ) -> None:
     """Recording an answer (the store call the kernel uses): a spec that passes saveView's check
     leaves the request answered with it, one that fails leaves it failed with every reason;
-    neither creates nor changes a stored view."""
+    neither creates nor changes a stored view, the request's saved base view included."""
     from sortyard.api import view_requests
 
     saved = request_api.ws(
         "PUT", "/views/req-base", "operator", {"title": "Base", "spec": board_spec()}
     )
     assert saved.status == 201, saved.body
-    good_req = _file(request_api, "operator", {"prompt": "My items as a table"}).body
+    base_before = request_api.ws("GET", "/views/req-base", "viewer").body
+    good_req = _file(
+        request_api, "operator", {"prompt": "Show the id too", "base_view_id": "req-base"}
+    ).body
+    new_req = _file(request_api, "operator", {"prompt": "My items as a table"}).body
     bad_req = _file(
         request_api, "operator", {"prompt": "Add colour", "base_view_id": "req-base"}
     ).body
     stored = _stored_views(request_api)
 
-    good = board_spec("title", "state")
+    # A valid draft that differs from its saved base.
+    good = board_spec("id", "title", "state")
     assert views.errors(good) == [] and view_fields.unbound_values(good) == []
+    assert good != base_before["spec"]
+    other = board_spec("title")
+    assert views.errors(other) == [] and view_fields.unbound_values(other) == []
     # Broken twice: a value not a field of its bound read, and a component outside the catalog.
     bad = board_spec("title", "colour")
     components(bad).append({"id": "x", "component": "Marquee"})
@@ -2803,21 +2823,85 @@ def test_view_request_case_3_an_answer_is_checked_and_never_a_saved_view(
         *(f"value not a field of its bound read: {p}" for p in view_fields.unbound_values(bad)),
     ]
     assert len(expected) >= 2, expected
-    with request_api.db() as conn:
-        view_requests.record_answer(conn, WS, good_req["id"], good)
-        view_requests.record_answer(conn, WS, bad_req["id"], bad)
+
+    for request, draft in ((good_req, good), (new_req, other), (bad_req, bad)):
+        before = _saved_view_reads(request_api)
+        with request_api.db() as conn:
+            view_requests.record_answer(conn, WS, request["id"], draft)
+        # The saved-view API answers exactly as it did before the answer was recorded.
+        assert _saved_view_reads(request_api) == before, request["prompt"]
 
     answered = request_api.ws("GET", f"/view-requests/{good_req['id']}", "viewer")
     assert answered.status == 200, answered.body
     assert answered.body["state"] == "answered"
     assert answered.body["answer_spec"] == good and answered.body["reasons"] is None
     assert answered.body["answered_at"] is not None
+    fresh = request_api.ws("GET", f"/view-requests/{new_req['id']}", "viewer").body
+    assert (fresh["state"], fresh["answer_spec"]) == ("answered", other)
     failed = request_api.ws("GET", f"/view-requests/{bad_req['id']}", "viewer")
     assert failed.status == 200, failed.body
     assert failed.body["state"] == "failed"
     assert failed.body["reasons"] == expected and failed.body["answer_spec"] is None
-    # No stored view is created or changed by either answer.
+    # No stored view is created or changed by any answer; the base still reads as it did.
     assert _stored_views(request_api) == stored
-    assert request_api.ws("GET", "/views/req-base", "viewer").body["version"] == 1
+    assert request_api.ws("GET", "/views/req-base", "viewer").body == base_before
     listed = {v["id"] for v in request_api.ws("GET", "/views", "viewer").body["items"]}
-    assert good_req["id"] not in listed and bad_req["id"] not in listed
+    assert not {good_req["id"], new_req["id"], bad_req["id"]} & listed
+
+
+@requires_postgres
+def test_view_requests_are_workspace_wide_a_project_confined_viewer_reads_none(
+    request_api: Api,
+) -> None:
+    """A request's prompt, draft and reasons are free text that may quote any project's items:
+    a viewer confined to one project neither lists nor reads one (403 project_scope)."""
+    from sortyard.api import view_requests
+
+    filed = _file(request_api, "operator", {"prompt": "Items of proj-b: the secret one"}).body
+    with request_api.db() as conn:
+        view_requests.record_answer(conn, WS, filed["id"], board_spec("title", "colour"))
+    confined = _scoped_viewer(request_api, "proj-a")
+    for method, path, body in (
+        ("GET", "/view-requests", None),
+        ("GET", f"/view-requests/{filed['id']}", None),
+        ("GET", "/view-requests/vr-nope", None),
+    ):
+        r = request_api.ws(method, path, confined, body)
+        assert r.status == 403, (path, r.status, r.body)
+        assert r.body["reason_code"] == "project_scope", r.body
+        assert "secret" not in json.dumps(r.body)
+    # A workspace-wide viewer reads it.
+    assert request_api.ws("GET", f"/view-requests/{filed['id']}", "viewer").status == 200
+
+
+@requires_postgres
+def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_500(
+    request_api: Api,
+) -> None:
+    """Postgres stores no NUL: a prompt holding one is 422 and nothing is filed; a draft whose
+    refusal reasons quote one (an unbound column key) is recorded failed with every reason; a
+    draft holding one where the check does not look is failed with that reason."""
+    from sortyard.api import view_requests
+
+    before = request_api.ws("GET", "/view-requests", "viewer").body["items"]
+    for prompt in ("a\x00b", "\x00"):
+        r = _file(request_api, "operator", {"prompt": prompt})
+        assert r.status == 422, (r.status, r.body)
+    assert _file(request_api, "operator", {"prompt": "ok", "base_view_id": "a\x00"}).status == 422
+    assert request_api.ws("GET", "/view-requests", "viewer").body["items"] == before
+
+    unbound = board_spec("title", "col\x00our")
+    shown = board_spec("title")
+    components(shown)[0]["children"].append("t")
+    components(shown).append({"id": "t", "component": "Text", "text": "a\x00b"})
+    for draft in (unbound, shown):
+        req = _file(request_api, "operator", {"prompt": "A board"}).body
+        with request_api.db() as conn:
+            view_requests.record_answer(conn, WS, req["id"], draft)
+        got = request_api.ws("GET", f"/view-requests/{req['id']}", "viewer")
+        assert got.status == 200, got.body
+        assert got.body["state"] == "failed" and got.body["answer_spec"] is None, got.body
+        assert got.body["reasons"], got.body
+        assert not any("\x00" in x for x in got.body["reasons"])
+    unbound_reasons = request_api.ws("GET", "/view-requests", "viewer").body["items"][1]["reasons"]
+    assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons

@@ -5,8 +5,13 @@ agent uses to answer one.
 A person (admin or operator, as `saveView`) files a request in words (`prompt`), for a new view
 or for a change to an existing one (`base_view_id`: a stored or a built-in view's id, else 422).
 It reads back `pending`, attributed to the actor that filed it (`requested_by`). Every member
-role reads the workspace's requests, newest first; like views, a request holds no project data,
-so a project-confined token reads them too, but only a workspace-wide one files one.
+role reads the workspace's requests, newest first. A request is workspace-wide: its prompt, draft
+and reasons are free text that may quote any project's items, so a project-confined token neither
+files nor reads one (403 `project_scope`).
+
+Postgres stores no NUL in text or JSONB, so nothing written here holds one: a prompt with a NUL
+is 422, a draft with one is refused with that reason, and a reason that quotes one (an unbound
+key, say) is stored with the NUL written as `\\u0000`.
 
 `record_answer` takes a pending request's draft spec through the check `saveView` applies
 (`sortyard.api.views._refusals`): one that passes leaves the request `answered` with that spec;
@@ -76,6 +81,18 @@ def _view_exists(conn: Conn, workspace_id: str, view_id: str) -> bool:
     return row is not None
 
 
+def _has_nul(value: Any) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(_has_nul(k) or _has_nul(v) for k, v in value.items())
+    return isinstance(value, list) and any(_has_nul(v) for v in value)
+
+
+def _storable(reason: str) -> str:
+    return reason.replace("\x00", "\\u0000")
+
+
 @handles("createViewRequest")
 def create_view_request(req: Request) -> Reply:
     workspace_wide(req.principal, "a view request")
@@ -84,6 +101,8 @@ def create_view_request(req: Request) -> Reply:
     prompt, base = body["prompt"], body.get("base_view_id")
     if not isinstance(prompt, str) or not prompt.strip():
         raise unprocessable("prompt must be a non-empty string", "prompt")
+    if _has_nul(prompt):
+        raise unprocessable("prompt holds a NUL character, which cannot be stored", "prompt")
     if base is not None:
         if not isinstance(base, str) or views.VIEW_ID.fullmatch(base) is None:
             raise unprocessable(f"{base!r} is not a view id", "base_view_id")
@@ -115,6 +134,7 @@ def create_view_request(req: Request) -> Reply:
 
 @handles("listViewRequests")
 def list_view_requests(req: Request) -> Reply:
+    workspace_wide(req.principal, "view requests")
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_REQUESTS + " ORDER BY seq DESC", (req.workspace_id,)).fetchall()
     return Reply(200, {"items": [_doc(r) for r in rows]})
@@ -122,6 +142,7 @@ def list_view_requests(req: Request) -> Reply:
 
 @handles("getViewRequest")
 def get_view_request(req: Request) -> Reply:
+    workspace_wide(req.principal, "a view request")
     request_id = req.params["request_id"]
     with req.conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(_REQUESTS + " AND id = %s", (req.workspace_id, request_id)).fetchone()
@@ -149,7 +170,9 @@ def record_answer(
             raise conflict(
                 f"view request {request_id!r} is already {row['state']}", "view_request_state"
             )
-        reasons = _refusals(spec)
+        reasons = [_storable(r) for r in _refusals(spec)]
+        if _has_nul(spec):
+            reasons.append("a string holds a NUL character, which cannot be stored")
         state = "failed" if reasons else "answered"
         saved = cursor.execute(
             "UPDATE sortyard.console_view_request SET state = %s, answer_spec = %s,"
