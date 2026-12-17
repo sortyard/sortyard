@@ -315,7 +315,8 @@ bootstrap; first owner (SORTYARD-317, In Progress: the code is on main, see
 [component 13](../components/13-policy-and-identity.md); **Not verified** whether it is
 installed). The member operations over the API (sy-api-members-v2): listMembers,
 changeMemberRole and removeMember (`src/sortyard/api/members.py`), under the principals store's
-rules.
+rules; a change only by a person's own session (an operator or break-glass token is refused,
+`session_required`).
 
 **Not built or not served:**
 

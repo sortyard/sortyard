@@ -1323,7 +1323,23 @@ def live_session(conn: Conn, token: str) -> Session | None:
     Repeatable Read the read fails to serialize rather than trust the stale rows. Expiry is
     judged by the wall clock (clock_timestamp()) read once those locks are held, never by the
     transaction's start (now()) nor by a clock read before waiting on a lock: a check begun
-    before the deadline that waits past it finds the session expired."""
+    before the deadline that waits past it finds the session expired.
+
+    Locks are taken membership first, then session: the order a removal (`remove_member`) and
+    an issuance (`start_session`) take them in, so a check overlapping either waits on it, never
+    deadlocks with it. The session's membership is found unlocked, locked, then the session and
+    membership are read again locked, as stored now."""
+    found = conn.execute(
+        "SELECT workspace_id, principal_id FROM sortyard.principal_session WHERE token_sha256 = %s",
+        [_sha256(token)],
+    ).fetchone()
+    if found is None:
+        return None
+    conn.execute(
+        "SELECT 1 FROM sortyard.workspace_member"
+        " WHERE workspace_id = %s AND principal_id = %s FOR SHARE",
+        [found[0], found[1]],
+    )
     row = conn.execute(
         "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id,"
         f" {_FACTOR_EVIDENCE}"

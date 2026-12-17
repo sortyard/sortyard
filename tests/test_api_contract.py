@@ -201,7 +201,8 @@ def test_seed_documents_are_schema_valid() -> None:
 
 #: The admin's, the operator's and the viewer's signed-in sessions (the api fixture's).
 SESSIONS: dict[str, str] = {}
-#: The operations only a person's signed-in session reaches (sortyard.api.notify._person).
+#: The operations only a person's signed-in session reaches (sortyard.api.notify._person,
+#: sortyard.api.members._caller).
 PERSON_OPS = frozenset(
     {
         "listNotifyChannels",
@@ -212,6 +213,9 @@ PERSON_OPS = frozenset(
         "removeAddressBinding",
         "getNotifyPreferences",
         "setNotifyPreferences",
+        # sortyard.api.members._caller: a change of a member is a person's own session's.
+        "changeMemberRole",
+        "removeMember",
     }
 )
 

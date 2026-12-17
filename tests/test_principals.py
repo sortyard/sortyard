@@ -1154,3 +1154,82 @@ def test_case_3_a_refused_change_answers_its_reason_and_changes_nothing(
         assert r.status == 403, (who, r.body)
         assert members_api.call("DELETE", _members_path(target), token=token).status == 403
     assert state() == before
+
+
+@requires_postgres
+def test_a_removal_and_a_session_check_take_their_locks_in_one_order(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A session check overlapping the member's removal waits for it and then finds the
+    session gone; neither deadlocks the other (membership is locked before session by both)."""
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    session = p.start_session(conn, WS, assertion("mia"))
+    with second_connection(conn) as hold:
+        # The removal's first step: the target's membership locked (`_target`).
+        hold.execute(
+            "SELECT 1 FROM sortyard.workspace_member"
+            " WHERE workspace_id = %s AND principal_id = %s FOR UPDATE",
+            [WS, member.principal_id],
+        )
+        outcome: list[Any] = []
+
+        def check() -> None:
+            try:
+                outcome.append(p.live_session(conn, session.token))
+            except Exception as error:  # a deadlock, if any, is what this test catches
+                outcome.append(error)
+
+        thread = threading.Thread(target=check)
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive(), outcome
+        # The check now waits on the membership; the removal goes on to revoke the session.
+        p.remove_member(hold, owner, None, member.principal_id)
+        hold.commit()
+        thread.join(10)
+        assert not thread.is_alive()
+    assert outcome == [None]
+    assert p.live_session(conn, session.token) is None
+
+
+@requires_postgres
+def test_member_writes_take_a_persons_own_session_only(
+    members_api: Any, people: dict[str, tuple[str, str]]
+) -> None:
+    """A break-glass operator token is refused a change (403 `session_required`) even when the
+    id in its actor field is a workspace member's (here an admin's, `op-admin`); nothing
+    changes. It still lists the members."""
+    from tests.api_harness import WS as API_WS
+
+    with members_api.db() as c:
+        c.execute(
+            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+            ["op-admin", "https://idp.test/", "op-admin"],
+        )
+        p.add_member(c, API_WS, "op-admin", "admin", actor={"kind": "system", "id": "boot"})
+    target, target_token = _sign_in(members_api, "m-glass-target", "member")
+    before = len(_audit(members_api, target))
+    for method, body in (("PATCH", {"role": "viewer"}), ("DELETE", None)):
+        r = members_api.call(method, _members_path(target), body=body, role="admin")
+        assert (r.status, r.body.get("reason_code")) == (403, "session_required"), r.body
+    assert members_api.call("GET", _members_path(), role="admin").status == 200
+    assert members_api.call("GET", "/v1/session", token=target_token).body["role"] == "operator"
+    assert len(_audit(members_api, target)) == before
+
+
+@requires_postgres
+def test_an_unsupported_role_is_refused_422_as_the_contract_declares(
+    members_api: Any, people: dict[str, tuple[str, str]]
+) -> None:
+    import json
+    import pathlib
+
+    target, _ = _sign_in(members_api, "m-unsupported", "member")
+    r = members_api.call(
+        "PATCH", _members_path(target), body={"role": "boss"}, token=people["admin"][1]
+    )
+    assert r.status == 422, r.body
+    spec = json.loads((pathlib.Path(__file__).parents[1] / "spec/openapi.json").read_text())
+    patch = spec["paths"]["/v1/workspaces/{workspace_id}/members/{principal_id}"]["patch"]
+    assert str(r.status) in patch["responses"]

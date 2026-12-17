@@ -10,15 +10,17 @@
   The member's next request is served under the role as stored then (sessions read the role at
   each check), and a removed member's sessions are revoked with its membership (401).
 
-The caller is the workspace member its token names (a person's session, or an operator token
-on behalf of one); a caller that is no member is refused (403 `not_a_member`) by the store.
+A change's caller is a person's own signed-in session: an operator or break-glass token is
+refused (403 `session_required`), whatever its actor names; a caller that is no member is
+refused (403 `not_a_member`) by the store. Any person role, or an admin's break-glass token,
+lists the members.
 """
 
 from __future__ import annotations
 
 from sortyard import principals as p
 from sortyard.api.handlers import Reply, Request, closed, handles, object_body
-from sortyard.api.store import Doc, unprocessable
+from sortyard.api.store import Doc, forbidden, unprocessable
 
 
 def _doc(m: p.Member) -> Doc:
@@ -31,10 +33,30 @@ def _doc(m: p.Member) -> Doc:
 
 
 def _caller(req: Request) -> p.Member:
-    """The acting member as its token names it; the store reads it again, locked, as stored."""
-    actor = req.actor
-    pid = str(actor.get("id", "")) if actor.get("kind") == "operator" else ""
-    return p.Member(pid, req.workspace_id, "")
+    """The acting member of a change: a person's own live signed-in session, nothing else.
+
+    An operator or break-glass token is refused (403 `session_required`) whatever its actor
+    field names: a break-glass token's actor is a legacy RoleBinding id, never a principal, and
+    lending it the authority of a member whose id it happens to equal would also drop its
+    project restriction. The store reads the member again, locked, as stored."""
+    principal = req.principal
+    actor = principal.actor
+    session = (
+        p.session_by_id(req.conn, principal.token_id)
+        if principal.token_id.startswith(p.SESSION_ID_PREFIX)
+        else None
+    )
+    if (
+        actor.get("kind") != "operator"
+        or principal.break_glass
+        or session is None
+        or session.member.workspace_id != req.workspace_id
+        or session.member.principal_id != str(actor.get("id") or "")
+    ):
+        raise forbidden(
+            "only a person's signed-in session changes or removes a member", "session_required"
+        )
+    return p.Member(session.member.principal_id, req.workspace_id, "")
 
 
 @handles("listMembers")
