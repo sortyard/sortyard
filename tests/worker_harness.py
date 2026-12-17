@@ -230,6 +230,42 @@ elif action == "commit-retry-each-round" or action.startswith("commit-retry-roun
         git("add", str(code))
     git("commit", "-q", "-m", f"retry write_{n}")
     answer_the_brief()
+elif action.startswith("merge-main-files:"):
+    # merge-main-files:<json>: a fix that merges the base branch (main) as the clone saw it,
+    # then adds the files the json maps to their text (sy-scope-scan-branch-changes-only), and
+    # answers the findings.
+    git("merge", "-q", "--no-edit", "origin/main")
+    for name, text in json.loads(action.split(":", 1)[1]).items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    git("commit", "-q", "-m", "the fix's files")
+    answer_the_brief()
+elif action.startswith("main-moves-merge-files:"):
+    # main-moves-merge-files:<remote url>|<json>|<json>: while the fix runs, another item's
+    # merge lands on the remote's main with the first json's files; the fix fetches that main
+    # from the remote and merges it, then adds the second json's files and answers the findings
+    # (sy-scope-scan-branch-changes-only: the worker's clone saw main before it moved).
+    remote, landed, files = action.split(":", 1)[1].split("|", 2)
+    other = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"other-item-{os.getpid()}"
+    subprocess.run(["git", "clone", "-q", remote, str(other)], check=True, capture_output=True)
+    for name, text in json.loads(landed).items():
+        (other / name).parent.mkdir(parents=True, exist_ok=True)
+        (other / name).write_text(text)
+        subprocess.run(["git", "-C", str(other), "add", name], check=True, capture_output=True)
+    who = ["-c", "user.name=another item", "-c", "user.email=other@sortyard.invalid"]
+    for step in (["commit", "-q", "-m", "another item's merge"], ["push", "-q", "origin", "main"]):
+        subprocess.run(["git", "-C", str(other), *who, *step], check=True, capture_output=True)
+    git("fetch", "-q", remote, "main")
+    git("merge", "-q", "--no-edit", "FETCH_HEAD")
+    for name, text in json.loads(files).items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    git("commit", "-q", "-m", "the fix's files")
+    answer_the_brief()
 elif action.startswith("commit-files:"):
     # commit-files:<json>: a fix that adds the files the json maps to their text (what a fix's
     # diff may grow the item by), then answers the findings.
