@@ -411,6 +411,11 @@ def refusal_routed(table: StateTable, name: str) -> bool:
 
 
 FIX_DIFF_RULE = policies.FIX_DIFF_RULE  # the rule's name a held review's detail carries
+SCOPE_GROWTH_RULE = policies.SCOPE_GROWTH_RULE  # an approval held on unaccepted scope growth
+#: On the stay a person's closing answer at a scope-growth stop sends the item to: the head whose
+#: growth it accepted. The growth every fix round reported up to that stay is accepted
+#: (`Items.last_scope_growth` counts only the rounds after it).
+SCOPE_ACCEPTED = "scope_accepted"
 # A review whose whole result (every finding) could not be read back from the Job's kept log
 # (the lead, 12-08 10:52 AM ET): a person decides; it never merges on part of the list.
 RESULT_UNREADABLE = "result-unreadable"
@@ -743,6 +748,40 @@ def _admin_waived_held(
     )
 
 
+def _scope_growth_waived(
+    question: Payload, detail: Mapping[str, Any], answer: str, source: str
+) -> bool:
+    """Whether a decision's answer is a person's accepting answer (waive, accept-out-of-scope;
+    a defer there is as before) at a scope-growth stop (sy-scope-waive-carries-to-merge): a
+    request checked against the item's question (`via`), from a role a request may be sent
+    with, closing the review of a fix's diff that approved but was held because the scope
+    growth reported to it was not all accepted (rule scope-growth, `closed.held`), with that
+    review's head. It is the explicit acceptance the scope-growth rule asks for: the growth
+    reported up to the stop is accepted and the head the review approved is approved for
+    merging. The decision policy decides who may give it; a security or data-loss finding is
+    never held under this rule (its entries are all of kind other). An automatic answer carries
+    no such request."""
+    request = question.get("request")
+    if source != "policy" or not isinstance(request, Mapping):
+        return False
+    if _asked_detail(question).get("rule") != SCOPE_GROWTH_RULE:
+        return False
+    by = request.get("by")
+    closed = detail.get("closed")
+    head = detail.get("head")
+    return (
+        request.get("via") == policies.CHECKED
+        and isinstance(by, Mapping)
+        and by.get("role") in policies.ROLES
+        and answer in policies.SCOPE_ACCEPTING
+        and isinstance(closed, Mapping)
+        and closed.get("answer") == answer
+        and closed.get("held") is not None
+        and isinstance(head, str)
+        and HEAD.fullmatch(head) is not None
+    )
+
+
 def _unknown_options(table: StateTable, state: State) -> tuple[str, ...]:
     """The answers the decision a planner's unknown-need leads to lists for that cause, as
     getItem and requestItemChange read them from the pinned table (a cause it does not name is
@@ -1066,7 +1105,17 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # or data-loss one not settled comes back to a person. Only a table with a
                     # planning stage asks this, so an item on an older table replays unchanged.
                     detail["findings"] = list(handed)
-            if gated and _admin_waived_held(question, detail, answer, source):
+            if gated and _scope_growth_waived(question, detail, answer, source):
+                # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge),
+                # an admin's too (checked first, so the generic admin waiver below never takes
+                # it without the acceptance): the held review approved its head, and only the
+                # growth was left unaccepted. That head counts as approved for merging, and the
+                # growth reported up to here as accepted (marked on the stay it goes on to), so
+                # neither stops it again.
+                verdict_of[detail["head"]] = "approved"
+                last_verdict = detail["head"]
+                detail = {**detail, SCOPE_ACCEPTED: detail["head"]}
+            elif gated and _admin_waived_held(question, detail, answer, source):
                 # A checked admin waiver of a held review of a fix's diff (rule fix-diff-review):
                 # that review's verdict counts as an approval of its exact head, and only that.
                 verdict_of[detail["head"]] = "approved"
