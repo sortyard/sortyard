@@ -379,6 +379,9 @@ class FakeGitHub:
         self.truncate = False
         self.short_logs = False  # a download that ends before its Content-Length
         self.gone_logs: dict[int, int] = {}  # job id: the status its log is answered with
+        self.bare_attempts: set[int] = set()  # job ids whose replies leave out `run_attempt`
+        # Pages of a run attempt's job listing answered with a status in place of their jobs.
+        self.failed_job_pages: dict[int, int] = {}
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
         # The shape of the installation tokens minted from then on: "legacy" (`ghs_` and 36
@@ -560,10 +563,11 @@ class FakeGitHub:
         branch: str = "main",
         at: str | None = None,
         head: str | None = None,
+        attempt: int = 1,
     ) -> int:
         """A run of a workflow; with no conclusion it is still in progress. `at` is when it
         was created (default: one second after the one made before it); `head` the commit it
-        ran on (default: the branch's head)."""
+        ran on (default: the branch's head); `attempt` its latest attempt."""
         self._count += 1
         identifier = 50_000 + self._count
         run = {
@@ -576,6 +580,7 @@ class FakeGitHub:
             "at": at
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
             "status": "in_progress",  # until it has a conclusion (`_status`)
+            "attempt": attempt,
         }
         repo.actions.append(run)
         return identifier
@@ -1229,6 +1234,8 @@ class FakeGitHub:
         if not jobs and not any(str(r["id"]) == params["run_id"] for r in repo.actions):
             raise Refused(404, "Not Found")
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
+        if (failed := self.failed_job_pages.get(page)) is not None:
+            raise Refused(failed, "Server Error")
         return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
 
     def _job(self, repo: FakeRepo, sha: str, run: Mapping[str, Any]) -> dict[str, Any]:
@@ -1239,9 +1246,10 @@ class FakeGitHub:
             {"name": name, "number": at + 1, "status": "completed", "conclusion": conclusion}
             for at, (name, conclusion) in enumerate(run["steps"])
         ]
+        attempt = {} if run["id"] in self.bare_attempts else {"run_attempt": run["attempt"] or 1}
         return {
             **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": workflow_run},
-            "run_attempt": run.get("attempt") or 1,
+            **attempt,
             "name": run["name"],
             **{"run_url": f"{url}/runs/{workflow_run}", "url": f"{url}/jobs/{run['id']}"},
             "html_url": None,
@@ -1341,6 +1349,7 @@ class FakeGitHub:
             "path": workflow["path"],
             "display_title": "a change",
             "run_number": run["id"] - 50_000,
+            "run_attempt": run.get("attempt", 1),
             "event": run["event"],
             "status": _status(run),
             "conclusion": run["conclusion"],
