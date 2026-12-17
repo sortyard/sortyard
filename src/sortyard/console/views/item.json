@@ -36,9 +36,9 @@
                   {"label": "Cause", "key": "cause"},
                   {"label": "Dispatch", "key": "dispatch"},
                   {"label": "Attempt", "key": "attempt"},
-                  {"label": "Pull request", "key": "detail/pull_request", "kind": "pull_request"},
+                  {"label": "Pull request", "key": "detail/pull", "kind": "pull_request"},
                   {"label": "Checks", "key": "detail/checks", "kind": "list"},
-                  {"label": "Verdict", "key": "detail/verdict"}
+                  {"label": "Verdict", "key": "verdict"}
                 ]
               },
               "repository": {"@path": "/item/repository"},

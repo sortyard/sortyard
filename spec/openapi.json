@@ -17721,7 +17721,8 @@
                           "attempt",
                           "action",
                           "deadline",
-                          "detail"
+                          "detail",
+                          "verdict"
                         ],
                         "properties": {
                           "sequence": {
@@ -17808,13 +17809,17 @@
                             "format": "date-time"
                           },
                           "detail": {
-                            "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                            "description": "What the lane runtime recorded on the stay, as stored: `pull` (the pull request's number), `head`, `checks` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
                             "type": "object",
                             "properties": {
-                              "pull_request": {"description": "The number of the pull request the stay's work is on, where the lane recorded one.", "type": ["integer", "null"]},
-                              "checks": {"description": "The names of the checks the stay saw pass, where they are configured (see above).", "type": "array", "items": {"type": "string"}},
-                              "verdict": {"description": "A review stay's verdict, where the lane recorded one.", "type": ["string", "null"]}
+                              "pull": {"description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).", "type": "integer"},
+                              "checks": {"description": "The names of the checks the stay saw pass, where they are configured (see above).", "type": "array", "items": {"type": "string"}}
                             }
+                          },
+                          "verdict": {
+                            "description": "A reviewing stay's verdict as getItemFindings reads it from the stay that followed (`approved`, or `findings` where it sent findings to a fix or held them for a person); null for any other stay and for a review still running.",
+                            "type": ["string", "null"],
+                            "enum": ["approved", "findings", null]
                           }
                         }
                       }
