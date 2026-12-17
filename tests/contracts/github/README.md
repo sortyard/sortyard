@@ -40,3 +40,10 @@ parameters and the optional `exclude_pull_requests`, 200 with a `workflow-run`) 
 from the same description, for the evidence of a failed attempt (`CheckOutput.attempt`,
 sy-hiccups-infra-steps: the workflow run a job names, read directly); it is in `OPERATIONS`, so a
 refresh keeps it.
+
+`GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs`
+(`actions/list-jobs-for-workflow-run-attempt`: the path parameters, `per_page` and `page`, 200
+with `total_count` and `jobs`) was added by hand from the same description, for the read of a
+failed check's sibling jobs when its own log names no failing test (`CheckOutput.failed_output`,
+sy-ci-read-jobs-behind-aggregate-check: an aggregate job such as `API CI result`); it is in
+`OPERATIONS`, so a refresh keeps it.

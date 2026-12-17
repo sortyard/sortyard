@@ -387,6 +387,7 @@ def build(
         last_findings=getattr(items, "last_findings", None),
         fix_rounds=getattr(items, "fix_rounds", None),
         scope_growth=getattr(items, "last_scope_growth", None),
+        scope_accepted=getattr(items, "scope_accepted", None),
         redesign=getattr(items, "pending_redesign", None),
         mask=mask,
         traced=None if tracer is None and meter is None else JobTraces(connect),
