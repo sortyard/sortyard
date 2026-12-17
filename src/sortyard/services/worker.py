@@ -2320,7 +2320,8 @@ def _report(
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
         return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    grown = scope_growth(origin, before, head, brief.get("spec"))
+    base = _current_base(url, origin, brief.get("base"))
+    grown = scope_growth(origin, before, head, brief.get("spec"), base)
     return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
 
 
@@ -2398,7 +2399,7 @@ def _names(phrase: str, spec: str) -> bool:
 
 
 def scope_growth(
-    origin: pathlib.Path, before: str, head: str, spec: object
+    origin: pathlib.Path, before: str, head: str, spec: object, base: str | None = None
 ) -> list[dict[str, str]]:
     """What the fix's diff (`before`..`head`, read in the trusted bare clone, never the agent's
     workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
@@ -2407,13 +2408,20 @@ def scope_growth(
     What a kind the spec names matches in a line is the item's, so it is cut from the line
     before the other kinds read it (a named new table's CREATE TABLE is no migration either),
     and a path is growth only when what it adds is not all the item's.
+    With `base` (the base branch's ref), only paths the branch changes relative to its merge
+    base with it are read (sy-scope-scan-branch-changes-only): a file the fix's diff carries
+    only because the branch merged the base (a test main gained since) is never growth, and
+    never needs a person. When the merge base cannot be read, every path is read, as before.
     Empty when none, or when the diff cannot be read (the review then reads the diff as it
     always did)."""
     named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
+    # Read as bytes and split on newlines alone: a path or a line that is not UTF-8 is kept
+    # whole (surrogate escapes), never a decoding error after the fix was pushed.
     try:
-        diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
+        raw = _git_bytes("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
     except WorkerError:
         return []
+    changed = _branch_changes(origin, base, head) if base else None
     kinds = [k for k in GROWTH_KINDS if not _names(k[1], named)]
     named_by = [k[3] for k in GROWTH_KINDS if k not in kinds and k[3]]
     found: dict[tuple[str, str], dict[str, str]] = {}
@@ -2425,7 +2433,7 @@ def scope_growth(
 
     def note(kind: str, what: str) -> None:
         entry = found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
-        entry["added"] = entry["added"] or what.strip()[:200]
+        entry["added"] = entry["added"] or _shown(what.strip())[:200]
         shown.add((kind, path))
 
     def read_hunk() -> None:
@@ -2435,11 +2443,15 @@ def scope_growth(
                 note(kind, m.group(0).splitlines()[0])
         hunk.clear()
 
-    for line in diff.splitlines():
+    for line in (part.decode("utf-8", "surrogateescape") for part in raw.split(b"\n")):
         if line.startswith(("+++ ", "@@", "-", "diff ")):
             read_hunk()
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else ""
+            # The canonical path, as the branch's name list holds it: a quoted header unquoted,
+            # a spaced one's trailing tab cut.
+            path = _header_path(line[4:])
+            if changed is not None and path not in changed:
+                path = ""  # the branch does not change it: what the base brought, not growth
             for kind, _, by_path, _, _ in kinds:
                 if by_path and path and re.search(by_path, path, re.IGNORECASE):
                     found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
@@ -2464,8 +2476,9 @@ def scope_growth(
             found.pop(key, None)
     entries = list(found.values())
     listed = [
-        masked({"id": f"{e['kind']}:{e['path'][:150]}", **e, "path": e["path"][:150]})
+        masked({"id": f"{e['kind']}:{shown[:150]}", **e, "path": shown[:150]})
         for e in entries[:GROWTH_LIMIT]
+        for shown in [_shown(e["path"])]
     ]
     if len(entries) > GROWTH_LIMIT:
         rest = len(entries) - GROWTH_LIMIT
@@ -2479,6 +2492,65 @@ def scope_growth(
             }
         )
     return listed
+
+
+def _current_base(url: str, origin: pathlib.Path, base: object) -> str | None:
+    """The base branch's tip as the trusted remote holds it now, read after the push: the
+    bare clone's own ref is the one it cloned, and main may have moved since (a fix that
+    merged it then carries commits the clone's ref does not reach). The clone's ref when the
+    remote cannot be read; None when the brief names no base."""
+    if not isinstance(base, str) or not base:
+        return None
+    ref = f"refs/heads/{base}"
+    try:
+        git("fetch", "--quiet", "--no-tags", url, ref, cwd=origin, url=url)
+        return git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)
+    except WorkerError:
+        return ref
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _header_path(header: str) -> str:
+    """The path a diff's `+++ ` header names, canonical as `--name-only -z` gives it (bytes
+    beyond UTF-8 as surrogate escapes); empty for /dev/null. Git C-quotes a path holding a
+    quote, backslash, control or (with core.quotePath) non-ASCII byte, and puts a tab after an
+    unquoted one holding a space."""
+    if header.startswith('"') and header.endswith('"') and len(header) > 1:
+        out, text, i = bytearray(), header[1:-1], 0
+        while i < len(text):
+            if text[i] == "\\" and i + 1 < len(text):
+                if text[i + 1 : i + 4].isdigit() and len(text[i + 1 : i + 4]) == 3:
+                    out.append(int(text[i + 1 : i + 4], 8) & 0xFF)
+                    i += 4
+                    continue
+                out.append(_C_ESCAPES.get(text[i + 1], ord("\\")))
+                i += 2
+                continue
+            out += text[i].encode("utf-8", "surrogateescape")
+            i += 1
+        header = out.decode("utf-8", "surrogateescape")
+    else:
+        header = header.removesuffix("\t")
+    return header[2:] if header.startswith("b/") else ""
+
+
+def _shown(text: str) -> str:
+    """`text` as a reader is shown it: bytes beyond UTF-8 replaced, never an encoding error."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _branch_changes(origin: pathlib.Path, base: str, head: str) -> set[str] | None:
+    """The paths `head` changes relative to its merge base with `base`, read in the bare clone
+    as bytes (surrogate escapes beyond UTF-8, as `scope_growth` reads its diff); None when that
+    cannot be read (no such base ref, no common history)."""
+    try:
+        fork = git("merge-base", base, head, cwd=origin).strip()
+        names = _git_bytes("diff", "--no-color", "--name-only", "-z", f"{fork}..{head}", cwd=origin)
+    except WorkerError:
+        return None
+    return {name.decode("utf-8", "surrogateescape") for name in names.split(b"\0") if name}
 
 
 def _accepted_growth(answer: str) -> list[str] | None:
