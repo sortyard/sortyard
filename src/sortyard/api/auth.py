@@ -207,8 +207,16 @@ def admission_binding_problem(
 def on_behalf_of_party(on_behalf_of: str) -> Doc:
     """The ``on_behalf_of`` party a ``--on-behalf-of`` names: the accountable human, by the name
     the operator passes. It is not a session principal (an operator token is not a session), so
-    it is recorded as a named human the operator vouches for, keyed by that name."""
-    return {"kind": "human", "id": on_behalf_of}
+    it is recorded as a named human the operator vouches for, keyed by that name: any non-blank
+    text up to ``MAX_ON_BEHALF_OF`` characters, a full name with spaces or non-ASCII letters
+    included (the shape ``common.schema.json#/$defs/on_behalf_of`` publishes for kind human).
+    Every operator token (CLI or API) names its human through here."""
+    name = on_behalf_of.strip()
+    if not name:
+        raise ValueError("on_behalf_of must name the accountable human")
+    if len(name) > MAX_ON_BEHALF_OF:
+        raise ValueError(f"on_behalf_of is at most {MAX_ON_BEHALF_OF} characters")
+    return {"kind": "human", "id": name}
 
 
 def issue_operator_token(

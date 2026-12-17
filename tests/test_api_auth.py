@@ -15,15 +15,18 @@ Every request goes through the real API service over HTTP, on a real Postgres.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from typing import Any
 
+import jsonschema  # type: ignore[import-untyped]
 import psycopg
 import pytest
 
 from sortyard.api import auth
 from tests.api_harness import ITEM, WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
+from tests.test_api_contract import REGISTRY, check_response
 
 UNNAMED = {"kind": "project"}  # a project scope that names no project
 
@@ -427,3 +430,85 @@ def test_case_3_a_non_admin_is_refused_and_the_issue_is_audited_without_the_toke
     assert entry["after"]["break_glass"] is True
     assert token not in str(entry)
     assert auth.hash_token(token) not in str(entry)
+
+
+#: Full names as a caller passes them: spaces, an apostrophe, non-ASCII letters, and the
+#: longest name accepted (200 characters). Every one is the on_behalf_of.id of what the token does.
+FULL_NAMES = ("Jo Smith", "Zoë Ødegård-O'Brien", "Łukasz 김민준", "A" + " b" * 99 + "c")
+
+
+@requires_postgres
+@pytest.mark.parametrize("name", FULL_NAMES)
+def test_a_full_name_on_behalf_of_is_published_as_a_valid_event_and_audit_entry(
+    api: Api, name: str
+) -> None:
+    """The accountable human is named as a person writes their name. The token's actions are
+    read back through listEvents and streamEvents, and every Event and AuditLog entry naming
+    the human matches its published schema (event.schema.json, audit-log.schema.json)."""
+    assert len(FULL_NAMES[-1]) == auth.MAX_ON_BEHALF_OF
+    n = FULL_NAMES.index(name)
+    api.insert("operator", operator(f"op-named-{n}"))
+    api.insert(
+        "role_binding", role_binding(f"rb-named-{n}", "operator", f"op-named-{n}", "operator")
+    )
+    api.insert("decision", decision(f"dec-named-{n}", "proj-a"))
+    issued = issue_operator(api, f"rb-named-{n}", {"on_behalf_of": name})
+    assert issued.status == 201, issued.body
+    check_response("issueOperatorToken", issued)
+    party = {"kind": "human", "id": name}
+    assert issued.body["on_behalf_of"] == party
+    assert answer(api, f"dec-named-{n}", issued.body["token"]).status == 200
+
+    def valid(stem: str, doc: Any) -> None:
+        uri = f"https://sortyard.ai/spec/{stem}.schema.json"
+        jsonschema.Draft202012Validator({"$ref": uri}, registry=REGISTRY).validate(doc)
+
+    listed = api.call("GET", f"/v1/workspaces/{WS}/events?limit=500", "viewer")
+    assert listed.status == 200, listed.body
+    check_response("listEvents", listed)
+    named = [e for e in listed.body["items"] if e.get("on_behalf_of") == party]
+    assert named, listed.body
+    assert all(e["facts"].get("break_glass") is True for e in named)
+
+    streamed = api.call("GET", f"/v1/workspaces/{WS}/events/stream?after_seq=0", "notifier")
+    assert streamed.status == 200
+    check_response("streamEvents", streamed)
+    frames = [
+        json.loads(f.split("\n")[1].removeprefix("data: "))
+        for f in streamed.body.split("\n\n")
+        if f.startswith("id: ")
+    ]
+    in_stream = [e for e in frames if e.get("on_behalf_of") == party]
+    assert in_stream
+    for event in in_stream:
+        valid("event", event)
+
+    with api.db() as conn:
+        audited = [
+            r[0]
+            for r in conn.execute(
+                "SELECT doc FROM sortyard.audit_log WHERE doc -> 'on_behalf_of' ->> 'id' = %s",
+                [name],
+            ).fetchall()
+        ]
+    assert audited
+    for entry in audited:
+        valid("audit-log", entry)
+
+
+@requires_postgres
+@pytest.mark.parametrize("name", ["\t \n", "x" * (auth.MAX_ON_BEHALF_OF + 1)])
+def test_a_blank_or_overlong_name_is_refused_by_the_api_and_the_cli_alike(
+    api: Api, name: str
+) -> None:
+    """Every path that issues an operator token names its human under one rule: a blank or
+    overlong name is refused (422 through the API, an error from the CLI's issuer) and no
+    token is stored."""
+    rb = f"rb-long-{len(name)}"
+    api.insert("operator", operator(f"op-long-{len(name)}"))
+    api.insert("role_binding", role_binding(rb, "operator", f"op-long-{len(name)}", "operator"))
+    reply = issue_operator(api, rb, {"on_behalf_of": name})
+    assert reply.status == 422, reply.body
+    with api.db() as conn, pytest.raises(ValueError):
+        auth.issue_operator_token(conn, rb, on_behalf_of=name)
+    assert tokens_of(api, rb) == 0
