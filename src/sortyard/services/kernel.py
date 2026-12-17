@@ -39,6 +39,9 @@ optional credentials.
   SORTYARD_KUBE_CA_FILE                       file is required and the CA file is for https.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
+  SORTYARD_VIEW_AGENT_IMAGE                   the view agent (sortyard.services.view_agent):
+  SORTYARD_VIEW_AGENT_COMMAND                 its image and command (a JSON argv); unset, each
+  SORTYARD_VIEW_AGENT_DEADLINE_SECONDS        view request fails saying so (deadline: 600)
   OTEL_EXPORTER_OTLP_ENDPOINT                 an OTLP/HTTP collector (SigNoz): each item's
                                               trace goes to <it>/v1/traces (sortyard.telemetry;
                                               chart observability.otlpEndpoint), its metrics
@@ -120,7 +123,7 @@ from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.secrets.revision import Slots
 from sortyard.secrets.slots import KINDS
 from sortyard.secrets.store import CredentialStoreError
-from sortyard.services import sign_in_launcher
+from sortyard.services import sign_in_launcher, view_agent
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
@@ -309,6 +312,9 @@ class Settings:
     # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
     # never run on a credential the registry holds as personal or as another workspace's.
     credential_workspace: str | None = None
+    # The agent that answers view requests (SORTYARD_VIEW_AGENT_*: sortyard.services.view_agent);
+    # None: each pending request is failed saying so, and no Job is made.
+    view_agent: view_agent.Agent | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -339,6 +345,7 @@ class Settings:
             apps = apps_from(
                 env.get("SORTYARD_GITHUB_APPS", ""), lambda at: pathlib.Path(at).read_bytes()
             )
+            agent = view_agent.agent_from_env(env)
         except (CapabilityError, ValueError, OSError) as error:
             raise SettingsError(str(error)) from None
         if not lanes:
@@ -380,6 +387,7 @@ class Settings:
             otlp_proxy=proxy,
             otlp_metrics_endpoint=otlp_metrics_endpoint,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
+            view_agent=agent,
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:
@@ -584,11 +592,12 @@ async def serve(
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     collect_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     upkeep_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    view_sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> int:
     """Run the worker, the observer loop, the log collector's loop (paced by
-    `collect_sleep`) and the credential upkeep (paced by `upkeep_sleep`, never by the
-    observer's `sleep`, so a pass of one is never taken for the other's) until `stop` is set
-    (0) or one of them ends (1)."""
+    `collect_sleep`), the credential upkeep (paced by `upkeep_sleep`) and the view agent
+    (paced by `view_sleep`), never by the observer's `sleep`, so a pass of one is never taken
+    for the other's, until `stop` is set (0) or one of them ends (1)."""
     tracer = (
         telemetry.Tracer(
             SERVICE,
@@ -640,6 +649,13 @@ async def serve(
     )
     if launcher is not None:
         tasks.append(asyncio.create_task(launcher.run(settings.interval, sleep), name="sign-in"))
+    if isinstance(jobs, KubeJobs):  # each pending view request, answered by one Job (I96)
+        views = view_agent.ViewAgent(
+            jobs, functools.partial(psycopg.connect, settings.conninfo), settings.view_agent
+        )
+        tasks.append(
+            asyncio.create_task(views.run(settings.interval, view_sleep), name="view-agent")
+        )
     if isinstance(jobs, KubeJobs) and settings.credential_store == "kubernetes":
         tasks.append(
             asyncio.create_task(

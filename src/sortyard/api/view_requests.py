@@ -159,6 +159,35 @@ def record_answer(
     passes and `failed` with every reason when it does not. No stored view is created or
     changed. Returns the request as the API reads it. An unknown request raises 404; one that
     is no longer pending raises 409 (an answer is recorded once)."""
+    reasons = [_storable(r) for r in _refusals(spec)]
+    if _has_nul(spec):
+        reasons.append("a string holds a NUL character, which cannot be stored")
+    return _settle(conn, workspace_id, request_id, spec, reasons, actor)
+
+
+def record_failure(
+    conn: Conn,
+    workspace_id: str,
+    request_id: str,
+    reasons: list[str],
+    *,
+    actor: Doc | None = None,
+) -> Doc:
+    """Leave a pending view request `failed` with `reasons` (at least one), in the caller's
+    transaction: what the kernel's view agent records when no answer came (its Job failed or
+    passed its deadline, or no view agent is configured). 404 and 409 as `record_answer`."""
+    kept = [_storable(r) for r in reasons] or ["the view agent gave no answer"]
+    return _settle(conn, workspace_id, request_id, None, kept, actor)
+
+
+def _settle(
+    conn: Conn,
+    workspace_id: str,
+    request_id: str,
+    spec: Any,
+    reasons: list[str],
+    actor: Doc | None,
+) -> Doc:
     who = KERNEL if actor is None else actor
     with conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(
@@ -170,9 +199,6 @@ def record_answer(
             raise conflict(
                 f"view request {request_id!r} is already {row['state']}", "view_request_state"
             )
-        reasons = [_storable(r) for r in _refusals(spec)]
-        if _has_nul(spec):
-            reasons.append("a string holds a NUL character, which cannot be stored")
         state = "failed" if reasons else "answered"
         saved = cursor.execute(
             "UPDATE sortyard.console_view_request SET state = %s, answer_spec = %s,"
