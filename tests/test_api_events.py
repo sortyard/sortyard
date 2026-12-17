@@ -595,15 +595,16 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
     api: Api, monkeypatch: pytest.MonkeyPatch, loss: str
 ) -> None:
     """stream-outlives-authorization: a reader that stops reading blocks a frame's write; the
-    frame is written in chunks, each with a deadline, and the caller is checked again before
-    every chunk. Revoking the token, ending it or confining it to a project while the frame is
-    blocked mid-way ends the stream at the next check, once the chunk's deadline passes: the
-    stream never goes on to wait for another chunk, and the rest of the frame is never sent,
-    even once the reader drains its socket.
+    frame is written in chunks and the caller is checked again before every chunk, after the
+    wait for the socket and immediately before the send. Revoking the token, ending it or
+    confining it to a project while the frame is blocked mid-way ends the stream: once the
+    reader drains its socket, so the stream could send the next chunk, nothing past the cut
+    reaches it and the connection closes.
 
-    Synchronised by events alone: the stream is parked inside the chunk's wait until the loss
-    has committed; that wait then ends as a passed deadline does (nothing written), and the
-    bytes are counted once the stream's handler has returned. No clock decides it."""
+    Synchronised by events alone: the stream is parked inside the chunk's wait (the socket
+    full) until the loss has committed; then the wait goes on for real and ends when the
+    reader's draining makes the socket writable. What decides the test is what the reader
+    receives before the server closes the connection. No clock decides it."""
     monkeypatch.setattr(events, "WRITE_SECONDS", 3600.0)
     monkeypatch.setattr(events, "CHUNK_SECONDS", 3600.0)
     sent = bytearray()
@@ -629,24 +630,16 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
 
     monkeypatch.setattr(socket.socket, "send", counted)
     held, resume, ended = threading.Event(), threading.Event(), threading.Event()
-    waited_after_loss: list[bool] = []
     wait = api_service.writable
 
     def watched(sock: socket.socket, timeout: float) -> bool:
-        if not ours(sock):
-            return wait(sock, timeout)
-        if held.is_set():
-            # The chunk's deadline passed after the loss, yet the stream waits for another.
-            waited_after_loss.append(True)
-            return wait(sock, timeout)
-        if wait(sock, 0):
-            return True
-        # The socket takes no more bytes: the stream is parked inside this chunk's wait until
-        # the test has taken its authorization away; then the wait ends as its deadline would,
-        # with nothing written.
-        held.set()
-        resume.wait()
-        return False
+        if ours(sock) and not held.is_set() and not wait(sock, 0):
+            # The socket takes no more bytes: the stream is parked inside this chunk's wait
+            # until the test has taken its authorization away; then the wait goes on for real,
+            # until the reader drains the socket.
+            held.set()
+            resume.wait()
+        return wait(sock, timeout)
 
     monkeypatch.setattr(api_service, "writable", watched)
     stream = api_service.Handler._event_stream
@@ -687,9 +680,9 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
         with api.db() as conn:
             conn.execute(LOSSES[loss], [auth.hash_token(token)])
         resume.set()
-        # The reader drains everything the server sends until it closes the connection after
-        # the stream's handler returns; the first byte past the count at the loss fails the
-        # test there.
+        # The reader drains everything the server sends until it closes the connection; that
+        # makes the socket writable, so only the check after the wait keeps the next chunk
+        # from being sent. The first byte past the count at the loss fails the test there.
         sock.settimeout(HANG_SECONDS)
         while chunk := sock.recv(1 << 20):
             got += chunk
@@ -702,7 +695,6 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
     finally:
         resume.set()  # never leave the server's thread parked
         sock.close()
-    assert not waited_after_loss, (loss, "the stream went on to another chunk after the loss")
     with lock:
         total = len(sent)
     assert total == at_loss, (loss, total - at_loss)
