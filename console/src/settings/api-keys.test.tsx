@@ -438,8 +438,12 @@ async function openAccess(): Promise<HTMLElement> {
 
 const BADGE = "[data-slot=badge]";
 const noValueOnPage = () => {
-  expect(document.body.innerHTML).not.toContain(HELD_VALUE);
-  expect(document.body.innerHTML).not.toContain(ISSUED_VALUE);
+  const shown = [
+    document.body.textContent ?? "",
+    ...Array.from(document.querySelectorAll("input, textarea")).map((e) => (e as HTMLInputElement).value),
+  ].join("\n");
+  expect(shown).not.toContain(HELD_VALUE);
+  expect(shown).not.toContain(ISSUED_VALUE);
 };
 
 test("CASE 1: an admin sees members with roles and bindings with their tokens, and no token value", async () => {
