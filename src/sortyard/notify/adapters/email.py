@@ -22,7 +22,7 @@ import ssl
 from collections.abc import Mapping
 from email.message import EmailMessage
 from typing import ClassVar
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from sortyard.notify.ports import (
     CONTENT_FREE_TEXT,
@@ -116,16 +116,26 @@ class EmailConfigError(ValueError):
 
 
 def answer_link(link: str, answer: str) -> str:
-    """`link` with exactly one `answer=<answer>` in its query. Every other query field is kept
-    byte for byte (an opaque `%A3` stays `%A3`): only the fields named `answer` are dropped."""
-    parts = urlsplit(link)
-    kept = [
-        field
-        for field in parts.query.split("&")
-        if field and unquote(field.partition("=")[0].replace("+", " ")) != "answer"
-    ]
-    query = "&".join([*kept, "answer=" + quote(answer, safe="")])
-    return urlunsplit(parts._replace(query=query))
+    """`link` with exactly one `answer=<answer>` in its query. Only the answer field's value
+    changes: every other byte of the link (an opaque `%A3`, a `+`, empty `&&` segments, the
+    fragment) stays as given. The first field named `answer` takes the new value in place; any
+    further `answer` field is dropped; with none, `answer=<answer>` is appended."""
+    field_new = "answer=" + quote(answer, safe="")
+    rest, hash_, fragment = link.partition("#")
+    base, question, query = rest.partition("?")
+    fields = query.split("&") if question and query else []
+    out: list[str] = []
+    placed = False
+    for field in fields:
+        if unquote(field.partition("=")[0].replace("+", " ")) == "answer":
+            if not placed:
+                out.append(field_new)
+                placed = True
+            continue
+        out.append(field)
+    if not placed:
+        out.append(field_new)
+    return base + "?" + "&".join(out) + hash_ + fragment
 
 
 class EmailChannel:

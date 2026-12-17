@@ -13,10 +13,11 @@ The strict fake SMTP server (`fake_smtp.py`) the email channel adapter
   answered 501; the path ends at the first `>` outside a quoted string, so
   `"first last"@example.org` is a mailbox.
 - **RFC 5322** (Internet Message Format): a message is accepted only with a `Message-ID` that is
-  one `<left@right>` msg-id (3.6.4), a `Date` that is a date-time (3.3), a `From` equal to the
-  configured sender, a `List-Unsubscribe` that is one literal `<URL>`, http(s) with a host or
+  one `<left@right>` msg-id (3.6.4), a `Date` that is a date-time (3.3) on a real calendar date, a `From` equal to the
+  configured sender, a `List-Unsubscribe` that is one literal `<URL>`, http(s) with an authority that parses (a host, a numeric port) or
   mailto a mailbox (RFC 2369), no header line over 998 characters (2.1.1) and no encoded word
-  over 75 (RFC 2047 2); otherwise DATA is answered 554.
+  over 75 (RFC 2047 2); otherwise DATA is answered 554. A message
+  the checks cannot parse is answered 554 too; nothing raises out of DATA handling.
 
 The server runs in-process on the standard library (`socketserver`, `ssl`), with a throwaway
 test certificate made with `cryptography` for `localhost` and `127.0.0.1`. Tests set a reply to

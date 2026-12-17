@@ -348,6 +348,10 @@ def test_case_3_answer_links_keep_the_query_bytes_but_answer() -> None:
         "https://sortyard.example.org/console/bind?t=%A3%ff&x=a+b&answer=confirm#f"
     )
     assert answer_link("https://h.example/p", "a b") == "https://h.example/p?answer=a%20b"
+    assert (
+        answer_link("https://h.example/p?t=%A3&&x=a+b&answer=old", "confirm")
+        == "https://h.example/p?t=%A3&&x=a+b&answer=confirm"
+    )
 
 
 def test_case_3_an_opaque_query_value_reaches_the_message_unchanged(fake: FakeSMTP) -> None:
@@ -434,8 +438,12 @@ def test_case_7_preflight_failures_are_delivery_failed(fake: FakeSMTP, tmp_path)
         ("Message-ID", "<no-at-sign>"),
         ("Date", "yesterday"),
         ("Date", "Thu, 17 Dec 2026 25:00:00 +0000"),
+        ("Date", "Mon, 30 Feb 2026 07:00:00 +0000"),
+        ("Date", "31 Apr 2026 07:00 GMT"),
         ("List-Unsubscribe", "<bogus>"),
         ("List-Unsubscribe", "https://example.org/no-brackets"),
+        ("List-Unsubscribe", "<https://example.org:port/prefs>"),
+        ("List-Unsubscribe", "<https://[::1/prefs>"),
         ("Subject", "=?utf-8?q?" + "a" * 80 + "?="),
     ],
 )
@@ -481,3 +489,33 @@ def test_the_fake_accepts_a_quoted_local_part_with_spaces(fake: FakeSMTP, path: 
         assert client.docmd("RCPT", 'TO:<"open@example.org>')[0] == 501
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    ("date", "url"),
+    [
+        ("Mon, 30 Feb 2026 07:00:00 +0000", PREFERENCES),
+        ("Thu, 17 Dec 2026 07:00:00 +0000", "https://[::1/prefs"),
+        ("Thu, 17 Dec 2026 07:00:00 +0000", "https://example.org:99999999/prefs"),
+    ],
+)
+def test_the_fake_answers_554_in_data_and_keeps_the_session(
+    fake: FakeSMTP, date: str, url: str
+) -> None:
+    client = smtplib.SMTP("localhost", fake.port, timeout=5)
+    try:
+        client.ehlo()
+        client.starttls(context=ssl.create_default_context(cafile=fake.cafile))
+        client.ehlo()
+        client.login(fake.user, PASSWORD)
+        data = (
+            f"Message-ID: <n-1@example.org>\r\nDate: {date}\r\nFrom: {SENDER}\r\n"
+            f"List-Unsubscribe: <{url}>\r\nSubject: s\r\n\r\nbody\r\n"
+        )
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail("notify@example.org", [TO.value], data)
+        assert refused.value.smtp_code == 554
+        assert client.noop()[0] == 250
+    finally:
+        client.close()
+    assert not fake.messages

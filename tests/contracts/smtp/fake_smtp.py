@@ -60,7 +60,7 @@ MESSAGE_ID = re.compile(rf"<{DOT_ATOM}@(?:{DOT_ATOM}|\[[\x21-\x5a\x5e-\x7e]*\])>
 # RFC 5322 3.3 date-time (with the obsolete UT/GMT zones of 4.3).
 DATE = re.compile(
     r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), )?(?P<day>\d{1,2}) "
-    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} "
+    r"(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?P<year>\d{4}) "
     r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{4}|UT|GMT)"
 )
 ENCODED_WORD = re.compile(rb"=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=")
@@ -68,12 +68,28 @@ COMMAND_LINE = 512
 AUTH_LINE = 12288
 
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
 def _is_list_url(url: str) -> bool:
-    """An RFC 2369 list URL this contract accepts: http(s) with a host, or mailto an address."""
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme in ("http", "https"):
-        return bool(parts.hostname)
+    """An RFC 2369 list URL this contract accepts: http(s) with an authority that parses (a host,
+    and a numeric port if one is given), or mailto an address."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme in ("http", "https"):
+            parts.port  # noqa: B018 - raises ValueError for a port that does not parse
+            return bool(parts.hostname)
+    except ValueError:
+        return False
     return parts.scheme == "mailto" and is_mailbox(urllib.parse.unquote(parts.path))
+
+
+def _is_calendar_date(year: int, month: int, day: int) -> bool:
+    try:
+        dt.date(year, month, day)
+    except ValueError:
+        return False
+    return True
 
 
 def is_mailbox(path: str) -> bool:
@@ -259,7 +275,12 @@ class _Handler(socketserver.StreamRequestHandler):
                 if problem:
                     self._reply(f"554 {problem}")
                 else:
-                    message = email.message_from_bytes(data, policy=email.policy.default)
+                    try:
+                        message = email.message_from_bytes(data, policy=email.policy.default)
+                    except Exception as error:  # refused, never raised out of DATA
+                        self._reply(f"554 message does not parse ({type(error).__name__})")
+                        mail_from, rcpts = None, []
+                        continue
                     fake.messages.append(
                         Received(mail_from, rcpts, data, message, self.tls, authed)
                     )
@@ -355,7 +376,14 @@ class FakeSMTP:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def check(self, data: bytes) -> str:
-        """Why the message is refused, or "" (RFC 5322 headers this contract requires)."""
+        """Why the message is refused, or "" (RFC 5322 headers this contract requires). Never
+        raises: a message the checks cannot parse is refused, not an error out of DATA."""
+        try:
+            return self._check(data)
+        except Exception as error:  # any parse failure is a refusal
+            return f"message does not parse ({type(error).__name__})"
+
+    def _check(self, data: bytes) -> str:
         message = email.message_from_bytes(data, policy=email.policy.default)
         raw = email.message_from_bytes(data, policy=email.policy.compat32)
         for header in REQUIRED_HEADERS:
@@ -374,7 +402,7 @@ class FakeSMTP:
             return "Message-ID is not one <left@right> msg-id (RFC 5322 3.6.4)"
         date = DATE.fullmatch(value("Date"))
         if not date or not (
-            1 <= int(date["day"]) <= 31
+            _is_calendar_date(int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"]))
             and int(date["h"]) <= 23
             and int(date["m"]) <= 59
             and int(date["s"] or 0) <= 60
