@@ -189,6 +189,11 @@ _OPERATIONS = [
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
     _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
+    # Requests for a view (sy-api-view-requests-v2): filed by those who save views, read by
+    # every member role; answered by the kernel's view agent through the store, not here.
+    _op("listViewRequests", "GET", "/view-requests", "admin operator viewer"),
+    _op("createViewRequest", "POST", "/view-requests", "admin operator"),
+    _op("getViewRequest", "GET", "/view-requests/{request_id}", "admin operator viewer"),
     # Connections (the connector registry, ROADMAP-2026-12-11): read by every member role,
     # written by admins (a project-confined admin within its project only).
     _op("listConnections", "GET", "/connections", "admin operator viewer"),
@@ -304,6 +309,12 @@ _OPERATIONS = [
         "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
         "admin operator",
     ),
+    # The workspace's members (SY-DEC-028 (2).3): any person role lists them; a change of role
+    # or a removal is an admin's (an owner or admin session), under the rules
+    # sortyard.principals holds (never above the changer's role, never the last owner).
+    _op("listMembers", "GET", "/members", "admin operator viewer"),
+    _op("changeMemberRole", "PATCH", "/members/{principal_id}", "admin"),
+    _op("removeMember", "DELETE", "/members/{principal_id}", "admin"),
     # credential_pin and credential_kind (SY-DEC-028 (3)): a stage's is an admin's, as its
     # provider configuration is; an item's is whoever changes the item's work.
     _op("updateStageCredentialSetting", "PUT", "/credential-settings/{stage}", "admin"),

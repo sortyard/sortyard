@@ -32,6 +32,7 @@
  "getStageRunContextPacket": "/v1/workspaces/{workspace_id}/stage-runs/{stage_run_id}/context-packet",
  "getTask": "/v1/workspaces/{workspace_id}/tasks/{task_id}",
  "getView": "/v1/workspaces/{workspace_id}/views/{view_id}",
+ "getViewRequest": "/v1/workspaces/{workspace_id}/view-requests/{request_id}",
  "listAddressBindings": "/v1/workspaces/{workspace_id}/notify/bindings",
  "listBacklog": "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog",
  "listBudgets": "/v1/workspaces/{workspace_id}/budgets",
@@ -49,6 +50,7 @@
  "listItemRuns": "/v1/workspaces/{workspace_id}/items/{item_id}/runs",
  "listItems": "/v1/workspaces/{workspace_id}/projects/{project_id}/items",
  "listLanes": "/v1/workspaces/{workspace_id}/lanes",
+ "listMembers": "/v1/workspaces/{workspace_id}/members",
  "listNotifyChannels": "/v1/workspaces/{workspace_id}/notify/channels",
  "listPolicies": "/v1/workspaces/{workspace_id}/policies",
  "listPolicyVersions": "/v1/workspaces/{workspace_id}/policies/{policy_id}/versions",
@@ -61,5 +63,6 @@
  "listSubscriptions": "/v1/workspaces/{workspace_id}/subscriptions",
  "listTaskDecisionLog": "/v1/workspaces/{workspace_id}/tasks/{task_id}/decision-log",
  "listTasks": "/v1/workspaces/{workspace_id}/tasks",
+ "listViewRequests": "/v1/workspaces/{workspace_id}/view-requests",
  "listViews": "/v1/workspaces/{workspace_id}/views"
 }
