@@ -48,6 +48,14 @@ CLOSING = ("waive", "defer", "accept-out-of-scope")
 #: The rule a review of a fix's diff is held for a person under (I112/I117, 2026-12-08), as the
 #: held review's detail names it (`rule`): a closing answer to it accepts the head as reviewed.
 FIX_DIFF_RULE = "fix-diff-review"
+#: The rule a review of a fix's diff that approved is held under when the scope growth reported
+#: to it is not all accepted (sy-repeat-finding-redesign, CASE 2), as its detail names it. A
+#: person's closing answer to it is the explicit acceptance the rule asks for
+#: (sy-scope-waive-carries-to-merge): the growth reported up to it is accepted, and the head the
+#: review approved is approved for merging.
+SCOPE_GROWTH_RULE = "scope-growth"
+#: The rules a held review's closing answer closes by its stay (`closes_held`).
+HELD_RULES = (FIX_DIFF_RULE, SCOPE_GROWTH_RULE)
 #: A need the lane file does not declare, to be added to it (G3): the item waits on a gap item
 #: naming the lane-file change, for the lane's resolver. Nothing is adopted: dependency sets come
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.

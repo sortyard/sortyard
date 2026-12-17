@@ -3029,8 +3029,9 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
     carried into what is served or published."""
     held = question.get("detail")
     detail: Doc = held if isinstance(held, dict) else {}
-    if _held_detail(question):  # a held review of a fix's diff: its findings
-        return _held_review_findings(conn, tenant, item, detail)
+    rule = _held_rule(question)
+    if rule is not None:  # a held review of a fix's diff (or its scope growth): its findings
+        return _held_review_findings(conn, tenant, item, detail, rule)
     places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
     row = conn.execute(
         "SELECT detail, sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
@@ -3051,25 +3052,38 @@ def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[D
 
 def _held_detail(question: Doc) -> bool:
     """Whether the question is a review of a fix's diff the rule fix-diff-review held."""
+    return _held_rule(question) == policies.FIX_DIFF_RULE
+
+
+def _held_rule(question: Doc) -> str | None:
+    """The rule a held review of a fix's diff was held under, when the question is one: the
+    fix-diff-review rule, or the scope growth its approval did not accept
+    (sy-scope-waive-carries-to-merge). None otherwise."""
     detail = question.get("detail")
-    return isinstance(detail, dict) and detail.get("rule") == policies.FIX_DIFF_RULE
+    rule = detail.get("rule") if isinstance(detail, dict) else None
+    return rule if rule in policies.HELD_RULES else None
 
 
-def _held_stay(conn: Conn, tenant: str, item: str) -> int | None:
-    """The sequence of the item's last held review: the decision stay the review went to."""
+def _held_stay(
+    conn: Conn, tenant: str, item: str, rule: str = policies.FIX_DIFF_RULE
+) -> int | None:
+    """The sequence of the item's last review held under `rule`: the decision stay the review
+    went to."""
     row = conn.execute(
         "SELECT sequence FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
         " AND from_state = 'reviewing' AND detail->>'rule' = %s ORDER BY sequence DESC LIMIT 1",
-        (tenant, item, policies.FIX_DIFF_RULE),
+        (tenant, item, rule),
     ).fetchone()
     return int(row[0]) if row else None
 
 
-def _held_review_findings(conn: Conn, tenant: str, item: str, detail: Doc) -> list[Doc]:
-    """The findings a review of a fix's diff held for a person (rule fix-diff-review), each with
-    its place in the held review's findings, its kind and the stay that holds them (the
-    decision the review went to): what a closing answer closes."""
-    stay = _held_stay(conn, tenant, item)
+def _held_review_findings(
+    conn: Conn, tenant: str, item: str, detail: Doc, rule: str = policies.FIX_DIFF_RULE
+) -> list[Doc]:
+    """The findings a review of a fix's diff held for a person (under `rule`), each with its
+    place in the held review's findings, its kind and the stay that holds them (the decision
+    the review went to): what a closing answer closes."""
+    stay = _held_stay(conn, tenant, item, rule)
     held = detail.get("findings")
     found: list[Doc] = []
     for n, finding in enumerate(held if isinstance(held, list) else []):
@@ -3336,9 +3350,12 @@ def answer_checked(
         closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
-        if question is not None and _held_detail(question):  # the held review it closes
+        rule = _held_rule(question) if question is not None else None
+        if rule is not None:  # the held review it closes (a scope-growth hold's too)
             carried["closes_held"] = (
-                closes[0]["stay"] if closes else _held_stay(req.conn, req.workspace_id, item_id)
+                closes[0]["stay"]
+                if closes
+                else _held_stay(req.conn, req.workspace_id, item_id, rule)
             )
     elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
         # The findings left open go on with the person's words, never dropped: the fix answers

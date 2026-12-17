@@ -213,6 +213,24 @@ elif action.startswith("commit-growth:"):
     git("add", str(path), str(code))
     git("commit", "-q", "-m", "add " + str(path))
     answer_the_brief()
+elif action == "commit-growth-unlisted-then-retry":
+    # sy-scope-waive-carries-to-merge: the first fix round adds more migrations than the scan
+    # lists (an `unlisted` entry past them, which no review accepts); every later round adds a
+    # retry in a file of its own (new growth, one entry); then it answers the findings.
+    later = pathlib.Path("migrations").exists()
+    if not later:
+        for n in range(10):
+            path = pathlib.Path(f"migrations/{n:04d}_step.sql")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("SELECT 1;\n")
+            git("add", str(path))
+    else:
+        n = len(list(pathlib.Path(".").glob("again_*.py")))
+        code = pathlib.Path(f"again_{n}.py")
+        code.write_text("for attempt in range(3):  # bounded\n    pass\n")
+        git("add", str(code))
+    git("commit", "-q", "-m", "grow the item")
+    answer_the_brief()
 elif action == "commit-retry-each-round" or action.startswith("commit-retry-rounds:"):
     # A fix that adds a retry in a new function of the same file each round it runs
     # (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40, CASE 1): the same kind and path
