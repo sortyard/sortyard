@@ -27,7 +27,8 @@ It implements `sortyard.notify.ports.NotifyChannel` and holds its callers to the
   is given to replay one.
 - Every applied `send` and `edit` is recorded in `log`, in order, with the message as it is
   then shown; `fail_next` makes the next send or edit fail retryably, permanently, or
-  ambiguously (the message is recorded, then the failure raised).
+  ambiguously (the message is recorded, then `VendorTimeout` raised: not a `DeliveryFailed`, so
+  the caller cannot tell whether the vendor delivered).
 
 Registered for tests under the group `sortyard.notify_channels` by `install` (it patches
 `importlib.metadata.entry_points`, as tests/test_auth_adapter.py does for auth providers); it is
@@ -72,6 +73,10 @@ PRESS_FIELDS = ("notification_id", "answer", "user", "interaction")
 SIGNING_SECRET = "signing"
 AddressState = Literal["pending", "live", "failing", "revoked"]
 Failure = Literal["retryable", "permanent", "ambiguous"]
+
+
+class VendorTimeout(Exception):
+    """An ambiguous failure: the vendor call began and no answer came back."""
 
 
 class FakeChannelViolation(AssertionError):
@@ -171,7 +176,7 @@ class FakeChannel:
         self._failing(failure, "send")
         self.log.append(Record("send", ref, address, notification.id, shown))
         if failure == "ambiguous":
-            raise DeliveryFailed("send: no answer from the fake vendor", retryable=True)
+            raise VendorTimeout("send: no answer from the fake vendor")
         self.sent[ref] = (address, notification.id)
         return ref
 
@@ -204,7 +209,7 @@ class FakeChannel:
         self._failing(failure, "edit")
         self.log.append(Record("edit", ref, address, notification_id, shown, update))
         if failure == "ambiguous":
-            raise DeliveryFailed("edit: no answer from the fake vendor", retryable=True)
+            raise VendorTimeout("edit: no answer from the fake vendor")
 
     def receive(self, request: InboundRequest) -> Answer:
         if not self.capabilities.inbound:
