@@ -1,8 +1,10 @@
 """A strict fake of the kernel's item operations of the Sortyard API, served over real HTTP.
 
-It stands in for the API in tests of a client of it (`sortyard.services.red_main`). It serves
-the five item operations of `spec/openapi.json` (admitItem, getProjectQueue, getItem,
-getItemTimeline, requestItemChange) from items held in memory, and is held to that contract:
+It stands in for the API in tests of a client of it (`sortyard.services.red_main`,
+`sortyard-notify`). It serves the five item operations of `spec/openapi.json` (admitItem,
+getProjectQueue, getItem, getItemTimeline, requestItemChange) from items held in memory, and the
+three notifier operations (claimDeliveries, recordDeliveryOutcome, submitNotificationAnswer)
+over bind rows held in memory, and is held to that contract:
 
 - every request is matched to an operation of the spec; a call to a path or method the spec
   does not document, or to an operation this fake does not serve, is refused and kept in
@@ -18,10 +20,22 @@ content answers 200 and changes nothing, with other content 409, and an id that 
 is put on the item's timeline as a transition into the decision state and back, and the answer
 `withdraw` sent by an operator ends the item withdrawn (the shipped decision policy). What the
 kernel does to an item (`move`, `merge`) is the test's to arrange.
+
+The notifier's operations are those of sortyard.api.notify, on a clock of the fake's own (it
+moves only by `advance`): a test adds a pending binding with its bind notification and one
+pending send delivery (`bind`); a claim hands out pending rows, and rows whose lease has lapsed
+(closing the lapsed attempt `lease_lapsed`), each under a new lease with an attempt record, and
+closes a row `ineligible` at claim whose binding is no longer pending or whose channel is not in
+`notify_channels`, or `expired` past its notification's expiry; an outcome is recorded only
+under the lease that holds the row (else 409), and `permanent` marks a live binding failing;
+a confirm from the bound address proves a pending binding, and the same interaction again
+answers the stored result. `claim_nothing` makes a claim answer no row.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import itertools
 import json
 import pathlib
 import re
@@ -47,7 +61,18 @@ DEFAULTS = {
     kind: {"kind": kind, "scope": "default", "project_id": None, "version": None}
     for kind in ("state-table", "decision-policy", "dependency-set", "layer-stack")
 }
-SERVED = ("admitItem", "getProjectQueue", "getItem", "getItemTimeline", "requestItemChange")
+SERVED = (
+    "admitItem",
+    "getProjectQueue",
+    "getItem",
+    "getItemTimeline",
+    "requestItemChange",
+    "claimDeliveries",
+    "recordDeliveryOutcome",
+    "submitNotificationAnswer",
+)
+EPOCH = dt.datetime(2026, 11, 24, 20, tzinfo=dt.UTC)
+BIND_TTL = dt.timedelta(minutes=15)
 WHEN = "2026-11-24T20:00:00Z"
 PROBLEM = "application/problem+json"
 
@@ -160,6 +185,53 @@ class Seen:
     role: str
 
 
+@dataclass
+class FakeBinding:
+    id: str
+    channel: str
+    address: str
+    material: dict[str, str]
+    state: str = "pending"
+
+
+@dataclass
+class FakeNotification:
+    id: str
+    binding_id: str
+    expires_at: dt.datetime
+    used: bool = False
+    results: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class FakeDelivery:
+    id: str
+    notification_id: str
+    state: str = "pending"
+    attempts: int = 0
+    lease_id: str | None = None
+    lease_until: dt.datetime | None = None
+    delivery_ref: str | None = None
+    last_error: str | None = None
+
+
+@dataclass
+class FakeAttempt:
+    delivery_id: str
+    attempt: int
+    lease_id: str
+    outcome: str | None = None
+
+
+@dataclass(frozen=True)
+class BindRow:
+    """What `bind` made: the binding, its bind notification and its send delivery."""
+
+    binding: str
+    notification: str
+    delivery: str
+
+
 class FakeKernelApi:
     def __init__(self, workspace: str, lanes: Mapping[str, set[str]]) -> None:
         self.contract = Contract()
@@ -175,6 +247,15 @@ class FakeKernelApi:
         self.url = "http://fake.invalid"
         self._lock = threading.Lock()
         self._seq = 0
+        # The notifier's side.
+        self.notify_channels: set[str] = set()
+        self.bindings: dict[str, FakeBinding] = {}
+        self.notifications: dict[str, FakeNotification] = {}
+        self.deliveries: dict[str, FakeDelivery] = {}
+        self.attempts: list[FakeAttempt] = []
+        self.claim_nothing = False
+        self.now = EPOCH
+        self._ids = itertools.count(1)
 
     # What a test arranges.
 
@@ -198,6 +279,28 @@ class FakeKernelApi:
 
     def open_ids(self) -> list[str]:
         return [i for i, item in self.items.items() if item.state_kind != "terminal"]
+
+    def bind(
+        self, channel: str, address: str, material: Mapping[str, str] | None = None
+    ) -> BindRow:
+        """A pending binding with its bind notification and one pending send delivery."""
+        with self._lock:
+            n = next(self._ids)
+            binding = FakeBinding(f"bnd-{n}", channel, address, dict(material or {}))
+            note = FakeNotification(f"note-{n}", binding.id, self.now + BIND_TTL)
+            delivery = FakeDelivery(f"dlv-{n}", note.id)
+            self.bindings[binding.id] = binding
+            self.notifications[note.id] = note
+            self.deliveries[delivery.id] = delivery
+            return BindRow(binding.id, note.id, delivery.id)
+
+    def advance(self, seconds: float) -> None:
+        """The fake's clock moves on."""
+        with self._lock:
+            self.now += dt.timedelta(seconds=seconds)
+
+    def attempts_of(self, delivery: str) -> list[FakeAttempt]:
+        return [each for each in self.attempts if each.delivery_id == delivery]
 
     # The API.
 
@@ -424,6 +527,139 @@ class FakeKernelApi:
             "answer": body["answer"],
             "reason": body["reason"],
         }
+
+    # The notifier's operations.
+
+    def _iso(self, when: dt.datetime) -> str:
+        return when.isoformat().replace("+00:00", "Z")
+
+    def _close_attempt(self, delivery: FakeDelivery, outcome: str) -> None:
+        for each in self.attempts:
+            mine = each.delivery_id == delivery.id and each.lease_id == delivery.lease_id
+            if mine and each.outcome is None:
+                each.outcome = outcome
+
+    def _claim_deliveries(
+        self, params: Mapping[str, str], body: Any, role: str, project: str | None
+    ) -> tuple[int, Any]:
+        body = body or {}
+        limit, lease = body.get("limit", 10), body.get("lease_seconds", 60)
+        claimed: list[dict[str, Any]] = []
+        if self.claim_nothing:
+            return 200, {"items": claimed}
+        for delivery in self.deliveries.values():
+            if len(claimed) >= limit:
+                break
+            lapsed = (
+                delivery.state == "claimed"
+                and delivery.lease_until is not None
+                and delivery.lease_until <= self.now
+            )
+            if delivery.state != "pending" and not lapsed:
+                continue
+            if lapsed:
+                self._close_attempt(delivery, "lease_lapsed")
+            note = self.notifications[delivery.notification_id]
+            binding = self.bindings[note.binding_id]
+            if note.expires_at <= self.now:
+                delivery.state, delivery.lease_id, delivery.lease_until = "expired", None, None
+                continue
+            if (
+                note.used
+                or binding.state != "pending"
+                or binding.channel not in self.notify_channels
+            ):
+                delivery.state, delivery.lease_id, delivery.lease_until = "ineligible", None, None
+                continue
+            delivery.attempts += 1
+            delivery.state = "claimed"
+            delivery.lease_id = f"lease-{next(self._ids)}"
+            delivery.lease_until = self.now + dt.timedelta(seconds=lease)
+            self.attempts.append(FakeAttempt(delivery.id, delivery.attempts, delivery.lease_id))
+            claimed.append(
+                {
+                    "id": delivery.id,
+                    "kind": "send",
+                    "attempt": delivery.attempts,
+                    "lease_id": delivery.lease_id,
+                    "lease_until": self._iso(delivery.lease_until),
+                    "notification": {
+                        "id": note.id,
+                        "kind": "bind",
+                        "binding_id": binding.id,
+                        "expires_at": self._iso(note.expires_at),
+                    },
+                    "address": {
+                        "channel": binding.channel,
+                        "value": binding.address,
+                        "material": dict(binding.material),
+                    },
+                }
+            )
+        return 200, {"items": claimed}
+
+    def _record_delivery_outcome(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        delivery = self.deliveries.get(params["delivery_id"])
+        if delivery is None:
+            raise Refused(404, f"no delivery {params['delivery_id']!r}")
+        outcome, ref = body["outcome"], body.get("delivery_ref")
+        if outcome == "sent" and not ref:
+            raise Refused(422, "a sent outcome carries the delivery_ref")
+        held = (
+            delivery.state == "claimed"
+            and delivery.lease_id == body["lease_id"]
+            and delivery.lease_until is not None
+            and delivery.lease_until > self.now
+        )
+        if not held:
+            raise Refused(409, "this delivery is not held under that lease", "lease_not_held")
+        self._close_attempt(delivery, outcome)
+        delivery.state = {"sent": "sent", "retryable": "pending", "permanent": "failed"}[outcome]
+        delivery.lease_id = delivery.lease_until = None
+        if outcome == "sent":
+            delivery.delivery_ref, delivery.last_error = ref, None
+        else:
+            delivery.last_error = body.get("error")
+        binding = self.bindings[self.notifications[delivery.notification_id].binding_id]
+        if outcome == "permanent" and binding.state == "live":
+            binding.state = "failing"
+        return 200, {"id": delivery.id, "state": delivery.state, "delivery_ref": ref}
+
+    def _submit_notification_answer(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        note = self.notifications.get(body["notification_id"])
+        if note is None:
+            raise Refused(404, f"no notification {body['notification_id']!r}")
+        asked = {"answer": body["answer"], "address": body["address"]}
+        stored = note.results.get(body["interaction"])
+        if stored is not None:
+            if stored["asked"] != asked:
+                raise Refused(409, "this interaction was answered otherwise", "interaction_reused")
+            return 200, stored["result"]
+        if body["answer"] != "confirm":
+            raise Refused(422, "a bind notification's answer is confirm", "not_confirm")
+        binding = self.bindings[note.binding_id]
+        if note.used:
+            raise Refused(409, "this notification was already answered", "used")
+        if note.expires_at <= self.now:
+            raise Refused(409, "this notification has expired", "expired")
+        if binding.state != "pending":
+            raise Refused(409, f"the binding is {binding.state}, not pending", "not_pending")
+        address = body["address"]
+        if (address["channel"], address["value"]) != (binding.channel, binding.address):
+            raise Refused(403, "the answer came from another address", "wrong_address")
+        binding.state, note.used = "proven", True
+        result = {
+            "notification_id": note.id,
+            "interaction": body["interaction"],
+            "binding_id": binding.id,
+            "state": "proven",
+        }
+        note.results[body["interaction"]] = {"asked": asked, "result": result}
+        return 200, result
 
 
 class _Handler(BaseHTTPRequestHandler):
