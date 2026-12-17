@@ -2278,3 +2278,47 @@ def test_the_notify_secret_names_and_keys_render_as_strings() -> None:
         assert isinstance(mount["name"], str) and isinstance(mount["mountPath"], str)
     env = env_of(container_of(deploy, "notify"))
     assert env["SORTYARD_NOTIFY_TOKEN_FILE"]["value"] == "/var/run/sortyard/notify-token/123"
+
+
+def test_the_kernel_is_given_the_view_agent_the_chart_configures() -> None:
+    """kernel.viewAgent renders the view agent's image, argv (JSON) and deadline into the
+    kernel's environment (sortyard.services.view_agent.agent_from_env reads them); unset, the
+    kernel is given none, and each view request is failed saying so."""
+    from sortyard.services import view_agent
+
+    base = (
+        *ENGINE,
+        "--set",
+        "kernel.enabled=true",
+        "--set",
+        "kernel.github.appId=1",
+        "--set",
+        "kernel.github.appKeySecret=app",
+        "--set-json",
+        f"kernel.worker.agents={json.dumps(AGENTS)}",
+        "--set",
+        "kernel.lanes.one=version = 1",
+    )
+
+    def kernel_env(*more: str) -> dict[str, str]:
+        docs = render(*base, *more)
+        deploy = next(
+            d
+            for d in docs
+            if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("kernel")
+        )
+        container = deploy["spec"]["template"]["spec"]["containers"][0]
+        return {e["name"]: e.get("value", "") for e in container.get("env", ())}
+
+    assert view_agent.agent_from_env(kernel_env()) is None
+    env = kernel_env(
+        "--set",
+        "kernel.viewAgent.image=ghcr.io/sortyard/view-agent:1",
+        "--set-json",
+        'kernel.viewAgent.command=["view-agent", "--answer"]',
+        "--set",
+        "kernel.viewAgent.deadlineSeconds=300",
+    )
+    assert view_agent.agent_from_env(env) == view_agent.Agent(
+        "ghcr.io/sortyard/view-agent:1", ("view-agent", "--answer"), 300
+    )

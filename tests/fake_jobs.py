@@ -849,7 +849,9 @@ class FakeCluster:
                                 if made["name"] not in have
                             ),
                         ]
-                status["phase"] = "Failed" if bound else status.get("phase", "Pending")
+                # An unscheduled pod the Job controller deleted is marked Failed too, with no
+                # container status and no node, as the cluster's pod garbage collector does.
+                status["phase"] = "Failed"
                 self._remove("pod", pod["metadata"]["name"])
             else:
                 self.objects.pop(("pod", pod["metadata"]["name"]))

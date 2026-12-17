@@ -12,7 +12,6 @@ nothing.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import logging
 import pathlib
@@ -24,8 +23,9 @@ from typing import Any
 import psycopg
 import pytest
 from cryptography.hazmat.primitives import serialization
+from psycopg.rows import dict_row
 
-from sortyard.api import permissions, view_requests
+from sortyard.api import permissions
 from sortyard.console import views
 from sortyard.engine import Registry
 from sortyard.engine.testing import local_engine, time_skipping_engine
@@ -37,12 +37,11 @@ from sortyard.kernel.observer import Observer
 from sortyard.kernel.states import design_stage_text, load, shipped, spec_stage_text
 from sortyard.kernel.store import Items
 from sortyard.lane.github import RepositoryProbe
-from sortyard.lane.jobs import KubeJobs
 from sortyard.lane.runtime import build as runtime_build
 from sortyard.services import kernel, view_agent
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.github_apps import Apps
-from tests.api_harness import WS, Api, running_api
+from tests.api_harness import WS, Api
 from tests.fake_github import (
     APP_ID,
     KEY,
@@ -57,6 +56,7 @@ from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
+from tests.runtime_harness import world as runtime_world
 from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
@@ -554,10 +554,14 @@ def test_jobs_run_on_stored_credentials_only_with_the_kubernetes_store(
 
 
 # --- the view agent (sy-kernel-view-agent-v2, owner intent I96) ----------------------------
-# A person files a view request through the API; the kernel's view agent answers it with one
-# Job (on the fake cluster, contract-checked), and the answer is read back through the API.
+# A person files a view request through the API; the kernel service (`kernel.serve`, as its
+# console script runs it, configured from its environment) answers it with one Job on the fake
+# cluster (contract-checked), and the answer is read back through the API.
 
-VIEW_AGENT = view_agent.Agent("ghcr.io/sortyard/view-agent:test", ("view-agent", "--answer"))
+VIEW_ENV = {
+    "SORTYARD_VIEW_AGENT_IMAGE": "ghcr.io/sortyard/view-agent:test",
+    "SORTYARD_VIEW_AGENT_COMMAND": '["view-agent", "--answer"]',
+}
 CATALOG_ID = views.CATALOG_ID
 
 
@@ -588,17 +592,44 @@ def view_spec(component: str = "Table", operation: str = "listItems") -> dict[st
     }
 
 
-@pytest.fixture(scope="module")
-def view_api() -> Iterator[Api]:
-    yield from running_api()
+class ViewService:
+    """The kernel service (`kernel.serve`) on the world, its view agent's loop paced by the
+    test: `view_pass` lets it pass once more and waits for that pass to end. Every other loop
+    of the service waits for ever after its first pass."""
 
+    def __init__(self, world: Any, env: Mapping[str, str]) -> None:
+        self._passes = 0
+        self._go = asyncio.Event()
+        settings = kernel.Settings.from_env({**world.env, **env})
 
-def _agent(api: Api, agent: view_agent.Agent | None = VIEW_AGENT) -> view_agent.ViewAgent:
-    assert api.cluster is not None
-    client = KubeJobs(
-        api.cluster.url, api.cluster.namespace, token=functools.partial(str, api.cluster.token)
-    )
-    return view_agent.ViewAgent(client, functools.partial(psycopg.connect, api.conninfo), agent)
+        async def hold(interval: float) -> None:
+            await asyncio.Event().wait()
+
+        self._task = asyncio.create_task(
+            kernel.serve(
+                settings, sleep=hold, collect_sleep=hold, upkeep_sleep=hold, view_sleep=self._sleep
+            )
+        )
+
+    async def _sleep(self, interval: float) -> None:
+        self._passes += 1
+        self._go.clear()
+        await self._go.wait()
+
+    async def view_pass(self) -> None:
+        """The view agent's next pass, ended (the first is the one the service starts with)."""
+        wanted = self._passes + 1
+        if self._passes:
+            self._go.set()
+        until = asyncio.get_running_loop().time() + 30
+        while self._passes < wanted:
+            assert not self._task.done(), self._task
+            assert asyncio.get_running_loop().time() < until, "the view agent made no pass"
+            await asyncio.sleep(0.01)
+
+    async def stop(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
 
 
 def _ask(api: Api, prompt: str, base: str | None = None) -> str:
@@ -616,139 +647,281 @@ def _read(api: Api, request_id: str) -> dict[str, Any]:
     return dict(got.body)
 
 
-def _view_jobs(api: Api) -> list[str]:
-    assert api.cluster is not None
-    return [n for n in api.cluster.names("job") if n.startswith(view_agent.JOB_PREFIX)]
+def _view_jobs(cluster: Any) -> list[str]:
+    return [n for n in cluster.names("job") if n.startswith(view_agent.JOB_PREFIX)]
 
 
-def _settle_others(api: Api) -> None:
-    """Every request an earlier case left pending is failed, so each case sees its own."""
-    with psycopg.connect(api.conninfo) as conn:
-        for (request_id,) in conn.execute(
-            "SELECT id FROM sortyard.console_view_request WHERE state = 'pending'"
-        ).fetchall():
-            view_requests.record_failure(conn, WS, request_id, ["set aside by the test"])
+def _kept(api: Api, request_id: str) -> list[dict[str, Any]]:
+    """What the kernel kept of the request's Jobs before deleting them (R4)."""
+    with psycopg.connect(api.conninfo) as conn, conn.cursor(row_factory=dict_row) as cursor:
+        return cursor.execute(
+            "SELECT pod, unstarted, log, messages, workspace_id FROM sortyard.console_view_job"
+            " WHERE request_id = %s",
+            (request_id,),
+        ).fetchall()
 
 
-@requires_postgres
-def test_view_agent_case_1_one_unbound_job_per_pending_request(view_api: Api) -> None:
-    api, cluster = view_api, view_api.cluster
-    assert cluster is not None
-    _settle_others(api)
-    request_id = _ask(api, "A board of my items by state", base="board")
-    agent = _agent(api)
-    agent.pass_once()
-    name = view_agent.job_name(request_id)
-    assert _view_jobs(api) == [name]
-    # The brief: the prompt, the base view, the catalog and the bindable read operations.
-    held = json.loads(cluster.get("configmap", name)["data"]["brief.json"])
-    assert held["prompt"] == "A board of my items by state"
-    assert held["base_view"]["id"] == "board" and held["base_view"]["spec"]
-    assert held["catalog"]["id"] == CATALOG_ID
-    assert set(held["catalog"]["components"]) == set(views.catalog_components())
-    bindable = {op["operation"] for op in held["operations"]}
-    assert "listItems" in bindable and "getItem" in bindable
-    for name_ in bindable:
-        op = permissions.OPERATIONS[name_]
-        assert op.method == "GET" and "viewer" in op.roles
-    assert "listPersonalCredentials" not in bindable and "createViewRequest" not in bindable
-    # No API token, no GitHub token, no stored credential: no Secret named or mounted at all.
-    job = cluster.get("job", name)
-    pod = job["spec"]["template"]["spec"]
-    assert pod["automountServiceAccountToken"] is False
-    text = json.dumps(job)
-    assert "secretKeyRef" not in text and "secretRef" not in text and '"secret"' not in text
-    assert all(token not in text for token in api.tokens.values())
-    for container in pod["containers"]:
-        names = {e["name"] for e in container.get("env", ())}
-        assert names == {"SORTYARD_BRIEF", "SORTYARD_DEADLINE"}
-        assert not any("TOKEN" in n or "KEY" in n for n in names)
-        assert "envFrom" not in container
-    assert {v["name"] for v in pod["volumes"]} == {"brief", "tmp"}
-    assert not [n for n in cluster.names("secret") if n.startswith(view_agent.JOB_PREFIX)]
-    # A later pass launches no second Job for it.
-    agent.pass_once()
-    creates = [x for x in cluster.exchanges if x.method == "POST" and x.path.endswith("/jobs")]
-    assert _view_jobs(api) == [name]
-    assert sum(1 for x in creates if x.request["metadata"]["name"] == name) == 1
-    assert _read(api, request_id)["state"] == "pending"
-    assert cluster.violations == []
+def _viewing(
+    tmp_path: pathlib.Path,
+    env: Mapping[str, str] = VIEW_ENV,
+    before: Any = None,
+) -> Any:
+    """Run `scenario(world, service)` on a world whose kernel service has the view agent `env`
+    configures; `before(world)` runs first (with the service not yet started)."""
+
+    def run(scenario: Any) -> None:
+        async def go() -> None:
+            async with runtime_world(tmp_path) as world:
+                if before is not None:
+                    before(world)
+                service = ViewService(world, env)
+                try:
+                    await scenario(world, service)
+                finally:
+                    await service.stop()
+                assert world.cluster.violations == []
+
+        asyncio.run(go())
+
+    return run
 
 
 @requires_postgres
-@pytest.mark.parametrize(
-    ("answer", "says"),
-    [
-        (json.dumps(view_spec()), None),
-        ("a board, by state", "not JSON"),
-        (json.dumps(["not", "a", "spec"]), ""),
-        (json.dumps(view_spec(component="Marquee")), "not in Sortyard's catalog"),
-        (json.dumps(view_spec(operation="createViewRequest")), "a view only reads"),
-        (json.dumps(view_spec(operation="listPersonalCredentials")), "a viewer may not call"),
-    ],
-)
+def test_view_agent_case_1_one_unbound_job_per_pending_request(tmp_path: pathlib.Path) -> None:
+    """A pending request launches exactly one view Job whose brief holds the prompt, the base
+    view (the workspace's saved one, as getView serves it), the catalog and the bindable read
+    operations, and whose environment and mounts hold no API token, no GitHub token and no
+    stored credential; a later pass launches no second Job for it."""
+
+    def saved_board(world: Any) -> None:
+        saved = world.api.ws(
+            "PUT", "/views/board", "operator", {"title": "Our board", "spec": view_spec()}
+        )
+        assert saved.status in (200, 201), saved.body
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "A board of my items by state", base="board")
+        await service.view_pass()
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        assert _view_jobs(cluster) == [name]
+        # The brief: the prompt, the base view, the catalog and the bindable read operations.
+        text = cluster.get("configmap", name)["data"]["brief.json"]
+        held = json.loads(text)
+        assert held["prompt"] == "A board of my items by state"
+        served = api.ws("GET", "/views/board", "viewer").body
+        assert held["base_view"]["title"] == "Our board" == served["title"]
+        assert held["base_view"]["spec"] == served["spec"] == view_spec()
+        assert held["catalog"]["id"] == CATALOG_ID
+        assert set(held["catalog"]["components"]) == set(views.catalog_components())
+        bindable = {op["operation"] for op in held["operations"]}
+        assert "listItems" in bindable and "getItem" in bindable
+        for name_ in bindable:
+            op = permissions.OPERATIONS[name_]
+            assert op.method == "GET" and "viewer" in op.roles
+        assert "listPersonalCredentials" not in bindable and "createViewRequest" not in bindable
+        # One deadline (R6): the brief's last line, the Job's environment, the Job's own record.
+        job = cluster.get("job", name)
+        container = job["spec"]["template"]["spec"]["containers"][0]
+        deadline = {e["name"]: e["value"] for e in container["env"]}["SORTYARD_DEADLINE"]
+        assert text.rstrip("}\n ").splitlines()[-1].strip() == f'"deadline": "{deadline}"'
+        assert job["metadata"]["annotations"][view_agent.DEADLINE_ANNOTATION] == deadline
+        assert "date -u" in held["rule"]
+        # No API token, no GitHub token, no stored credential: no Secret named or mounted.
+        pod = job["spec"]["template"]["spec"]
+        assert pod["automountServiceAccountToken"] is False
+        dumped = json.dumps(job)
+        assert "secretKeyRef" not in dumped and "secretRef" not in dumped
+        assert '"secret"' not in dumped
+        assert all(token not in dumped for token in api.tokens.values())
+        assert all(token not in dumped for token in world.fake.minted())
+        for made in pod["containers"]:
+            names = {e["name"] for e in made.get("env", ())}
+            assert names == {"SORTYARD_BRIEF", "SORTYARD_DEADLINE"}
+            assert "envFrom" not in made
+        assert {v["name"] for v in pod["volumes"]} == {"brief", "tmp"}
+        assert not [n for n in cluster.names("secret") if n.startswith(view_agent.JOB_PREFIX)]
+        # Later passes launch no second Job for it.
+        await service.view_pass()
+        creates = [x for x in cluster.exchanges if x.method == "POST" and x.path.endswith("/jobs")]
+        assert _view_jobs(cluster) == [name]
+        assert sum(1 for x in creates if x.request["metadata"]["name"] == name) == 1
+        assert _read(api, request_id)["state"] == "pending"
+
+    _viewing(tmp_path, before=saved_board)(scenario)
+
+
+DEEP = "[" * 3000 + "]" * 3000
+
+
+@requires_postgres
 def test_view_agent_case_2_an_answer_is_recorded_only_if_it_passes_saveviews_check(
-    view_api: Api, answer: str, says: str | None
+    tmp_path: pathlib.Path,
 ) -> None:
-    api, cluster = view_api, view_api.cluster
-    assert cluster is not None
-    _settle_others(api)
-    request_id = _ask(api, "My items as a table")
-    agent = _agent(api)
-    agent.pass_once()
-    name = view_agent.job_name(request_id)
-    cluster.finish(name, answer, container=view_agent.CONTAINER)
-    agent.pass_once()
-    got = _read(api, request_id)
-    if says is None:
-        assert got["state"] == "answered", got
-        assert got["answer_spec"] == json.loads(answer) and got["reasons"] is None
-    else:
-        assert got["state"] == "failed", got
-        assert got["answer_spec"] is None and got["reasons"]
-        assert any(says in reason for reason in got["reasons"]), got["reasons"]
-    assert name not in cluster.names("job")  # collected, then removed
-    assert cluster.violations == []
+    """Each Job's answer goes through saveView's check: answered with the spec when it passes
+    (also an answer larger than a termination message holds, printed on its log), failed with
+    the reasons when not; one answer that cannot be checked holds up no other request."""
+    overview = views.builtin_views()["overview"]["spec"]
+    assert len(json.dumps(overview, separators=(",", ":"))) > view_agent.ANSWER_LIMIT
+    answers: list[tuple[str, str, str | None]] = [
+        # (how it is given: message or log, the answer, what a failure says, or None)
+        ("message", json.dumps(view_spec()), None),
+        ("log", json.dumps(overview, separators=(",", ":")), None),
+        ("message", DEEP, "nested too deeply"),
+        ("message", "a board, by state", "not JSON"),
+        ("message", json.dumps(["not", "a", "spec"]), ""),
+        ("message", json.dumps(view_spec(component="Marquee")), "not in Sortyard's catalog"),
+        ("message", json.dumps(view_spec(operation="createViewRequest")), "a view only reads"),
+        (
+            "message",
+            json.dumps(view_spec(operation="listPersonalCredentials")),
+            "a viewer may not call",
+        ),
+    ]
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        asked = [_ask(api, f"View {n}") for n in range(len(answers))]
+        await service.view_pass()
+        for request_id, (how, answer, _) in zip(asked, answers, strict=True):
+            name = view_agent.job_name(request_id)
+            cluster.write(name, view_agent.CONTAINER, "thinking about it\n")
+            if how == "log":
+                cluster.write(name, view_agent.CONTAINER, view_agent.ANSWER_MARK + answer + "\n")
+                cluster.finish(name, "", container=view_agent.CONTAINER)
+            else:
+                cluster.finish(name, answer, container=view_agent.CONTAINER)
+        await service.view_pass()
+        for request_id, (_, answer, says) in zip(asked, answers, strict=True):
+            got = _read(api, request_id)
+            if says is None:
+                assert got["state"] == "answered", got
+                assert got["answer_spec"] == json.loads(answer) and got["reasons"] is None
+            else:
+                assert got["state"] == "failed", got
+                assert got["answer_spec"] is None and got["reasons"]
+                assert any(says in reason for reason in got["reasons"]), got["reasons"]
+            name = view_agent.job_name(request_id)
+            assert name not in cluster.names("job")  # collected, then removed
+            # Its log was kept before the Job was deleted (R4).
+            kept = _kept(api, request_id)
+            assert len(kept) == 1 and kept[0]["unstarted"] is False, kept
+            assert "thinking about it" in kept[0]["log"][view_agent.CONTAINER]
+            assert kept[0]["workspace_id"] == WS
+
+    _viewing(tmp_path)(scenario)
 
 
 @requires_postgres
-@pytest.mark.parametrize("how", ["deadline", "exit"])
+@pytest.mark.parametrize("how", ["deadline", "unscheduled", "exit", "late"])
 def test_view_agent_case_3_a_failed_job_fails_the_request_and_is_removed(
-    view_api: Api, how: str
+    tmp_path: pathlib.Path, how: str
 ) -> None:
-    api, cluster = view_api, view_api.cluster
-    assert cluster is not None
-    _settle_others(api)
-    request_id = _ask(api, "Runs by day")
-    agent = _agent(api)
-    agent.pass_once()
-    name = view_agent.job_name(request_id)
-    if how == "deadline":
-        cluster.fail(name, "DeadlineExceeded")
-    else:
-        cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
-    agent.pass_once()
-    got = _read(api, request_id)
-    assert got["state"] == "failed" and got["answer_spec"] is None
-    want = "passed its deadline" if how == "deadline" else "failed"
-    assert any(want in reason for reason in got["reasons"]), got["reasons"]
-    assert name not in cluster.names("job") and name not in cluster.names("configmap")
-    assert cluster.violations == []
+    """A Job that fails, passes its deadline (started or never scheduled), or answers after
+    the deadline its brief gave, leaves the request failed with that reason; its log (or that
+    it never started) is kept, and the Job is removed."""
+    env = {**VIEW_ENV, "SORTYARD_VIEW_AGENT_DEADLINE_SECONDS": "1"} if how == "late" else VIEW_ENV
+    want = {
+        "deadline": "the view agent's Job passed its deadline (DeadlineExceeded)",
+        "unscheduled": "the view agent's Job never started (DeadlineExceeded)",
+        "exit": "the view agent's Job failed (BackoffLimitExceeded)",
+        "late": "the view agent's Job passed its deadline (",
+    }[how]
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        if how == "deadline":
+            cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])
+            cluster.write(name, view_agent.CONTAINER, "working\n")
+            cluster.fail(name, "DeadlineExceeded")
+        elif how == "unscheduled":
+            cluster.fail(name, "DeadlineExceeded")  # its pod never bound to a node
+        elif how == "exit":
+            cluster.write(name, view_agent.CONTAINER, "working\n")
+            cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        else:
+            cluster.write(name, view_agent.CONTAINER, "working\n")
+            await asyncio.sleep(1.5)
+            cluster.finish(name, json.dumps(view_spec()), container=view_agent.CONTAINER)
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "failed" and got["answer_spec"] is None, got
+        assert any(reason.startswith(want) for reason in got["reasons"]), got["reasons"]
+        assert name not in cluster.names("job") and name not in cluster.names("configmap")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1, kept
+        if how == "unscheduled":
+            assert kept[0]["unstarted"] is True and kept[0]["log"] == {}
+        else:
+            assert kept[0]["unstarted"] is False
+            assert "working" in kept[0]["log"][view_agent.CONTAINER]
+
+    _viewing(tmp_path, env)(scenario)
+
+
+@requires_postgres
+def test_view_agent_case_3_a_brief_that_cannot_be_published_fails_the_request_and_no_job_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The brief is published before its Job is made: a launch the cluster refuses, or a brief
+    larger than a ConfigMap holds, fails the request saying so, and no Job runs without one."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        cluster.refuse[("POST", "configmap")] = 403
+        refused = _ask(api, "Refused")
+        await service.view_pass()
+        del cluster.refuse[("POST", "configmap")]
+        got = _read(api, refused)
+        assert got["state"] == "failed", got
+        assert any("could not be launched" in r for r in got["reasons"]), got["reasons"]
+        assert _view_jobs(cluster) == []
+        # A base view too large for a brief (saved under its own id).
+        big = view_spec()
+        big["a2ui"][1]["updateComponents"]["components"][1]["columns"] = [
+            {"key": "title", "header": "T" * 2000 + str(n), "kind": "text"} for n in range(500)
+        ]
+        saved = api.ws("PUT", "/views/big", "operator", {"title": "Big", "spec": big})
+        assert saved.status in (200, 201), saved.body
+        too_big = _ask(api, "Change it", base="big")
+        await service.view_pass()
+        got = _read(api, too_big)
+        assert got["state"] == "failed", got
+        assert any("brief is" in r for r in got["reasons"]), got["reasons"]
+        assert _view_jobs(cluster) == []
+        # A launch that goes through: its brief is there before its Job.
+        fine = _ask(api, "Fine")
+        await service.view_pass()
+        name = view_agent.job_name(fine)
+        order = [
+            x.path.rsplit("/", 1)[-1]
+            for x in cluster.exchanges
+            if x.method == "POST" and x.request and x.request["metadata"]["name"] == name
+        ]
+        assert order == ["configmaps", "jobs"], order
+        assert cluster.unstartable(name) == []
+
+    _viewing(tmp_path)(scenario)
 
 
 @requires_postgres
 def test_view_agent_case_3_with_no_view_agent_configured_a_request_fails_saying_so(
-    view_api: Api,
+    tmp_path: pathlib.Path,
 ) -> None:
-    _settle_others(view_api)
-    before = _view_jobs(view_api)
-    request_id = _ask(view_api, "Anything")
-    _agent(view_api, None).pass_once()
-    got = _read(view_api, request_id)
-    assert got["state"] == "failed"
-    assert got["reasons"] == [view_agent.NOT_CONFIGURED]
-    assert _view_jobs(view_api) == before
-    assert view_agent.job_name(request_id) not in _view_jobs(view_api)
+    async def scenario(world: Any, service: ViewService) -> None:
+        request_id = _ask(world.api, "Anything")
+        await service.view_pass()
+        await service.view_pass()
+        got = _read(world.api, request_id)
+        assert got["state"] == "failed"
+        assert got["reasons"] == [view_agent.NOT_CONFIGURED]
+        assert _view_jobs(world.cluster) == []
+
+    _viewing(tmp_path, {})(scenario)
 
 
 def test_the_view_agent_is_configured_from_the_environment() -> None:

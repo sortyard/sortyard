@@ -257,7 +257,9 @@ def result_line(message: str) -> str:
 
 
 def _never_starts(pod: Mapping[str, Any]) -> bool:
-    """A pod bound to no node, in no phase past Pending, none of whose containers started."""
+    """A pod bound to no node, none of whose containers started: Pending, or Failed with no
+    container started (an unscheduled pod the Job's deadline or a deletion ended, which the
+    cluster marks Failed with no container status)."""
     held = pod.get("status") or {}
     began = any(
         (made.get("state") or {}).get("running") is not None
@@ -268,7 +270,7 @@ def _never_starts(pod: Mapping[str, Any]) -> bool:
         ]
     )
     bound = (pod.get("spec") or {}).get("nodeName")
-    return not bound and not began and held.get("phase") in (None, "Pending")
+    return not bound and not began and held.get("phase") in (None, "Pending", "Failed")
 
 
 def _pod_final(pod: Mapping[str, Any]) -> bool:

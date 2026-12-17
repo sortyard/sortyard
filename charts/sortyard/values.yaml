@@ -212,6 +212,14 @@ kernel:
   # staging Secret, nothing else.
   signIn:
     image: ""
+  # The view agent (src/sortyard/services/view_agent.py, owner intent I96): the image and
+  # command (an argv list) of the Job that answers each console view request, and its deadline
+  # in seconds. The Job is unbound: no Secret, no token, no stored credential. Empty image or
+  # command: off, and each pending view request is failed saying no view agent is configured.
+  viewAgent:
+    image: ""
+    command: []
+    deadlineSeconds: 600
   # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
   # SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session cookie. On when
   # publicUrl is set: the origin the browser reaches the API at (https; the redirect URI to

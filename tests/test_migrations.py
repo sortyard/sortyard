@@ -50,7 +50,8 @@ FIRST = ["installation", "workspace"]
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
 # item the kernel's meter has counted (migration 0044), and the notification outbox
 # (migration 0045), and the connector registry's connections (migration 0047), and budgets
-# (migration 0050), and requests for a console view (migration 0051).
+# (migration 0050), and requests for a console view (migration 0051), and what was
+# collected of each view agent Job (migration 0052).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -67,6 +68,7 @@ INFRASTRUCTURE = {
     "console_view",
     "console_view_version",
     "console_view_request",
+    "console_view_job",
     "provider_config",
     "sign_in_flow",
     "credential_slot",
