@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { InertText } from "../catalog/text";
+import { NotifyLink } from "../settings/Notifications";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
 import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
@@ -25,6 +26,8 @@ export function initialTheme(): "light" | "dark" {
 // what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
 // Table row link there keeps showing the Overview.
 const ITEM_ROUTE = "items";
+// `notify/<notification id>`: a bind link from a notification (redeemBindingLink).
+const NOTIFY_ROUTE = "notify";
 interface Route {
   segments: string[];
   path: string;
@@ -33,6 +36,8 @@ interface Route {
   screen?: string;
   /** The id in `items/<id>` (one encoded segment), else undefined. */
   item?: string;
+  /** The id in `notify/<id>`, else undefined. */
+  notify?: string;
 }
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
@@ -53,6 +58,7 @@ export function routeFromHash(): Route {
   const r: Route = { segments: s, path, bad: false };
   if (screen !== undefined) r.screen = screen;
   if (item !== undefined) r.item = item;
+  if (s.length === 2 && s[0] === NOTIFY_ROUTE && s[1] !== "") r.notify = s[1];
   return r;
 }
 // Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
@@ -63,7 +69,7 @@ function clearRoute(path?: string, screen?: string) {
 }
 // An item destination belongs to the Overview in the navigation.
 const viewOf = (r: Route) =>
-  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
+  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.notify !== undefined ? "settings" : r.segments[0]));
 
 export function Shell({
   session,
@@ -165,8 +171,10 @@ export function Shell({
   const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
   // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
   const canonical = route.segments[0] === "v" && route.segments.length >= 2 && route.segments[1] !== "";
-  const pending = !chosen && !route.bad && !viewsSettled && !canonical;
-  const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
+  // `notify/<id>` (a bind link from a notification) is built in: no saved view's route takes it.
+  const notifyRoute = !chosen && !route.bad && route.notify !== undefined;
+  const pending = !chosen && !route.bad && !viewsSettled && !canonical && !notifyRoute;
+  const target = route.bad || chosen || pending || notifyRoute ? null : viewTarget(route.segments, views);
   const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
   const noView = !pending && route.path !== "" && !fixed && !target;
   // A view's navigation entry carries the route parameters the shell knows (project_id: the
@@ -179,6 +187,7 @@ export function Shell({
   };
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
   const itemId = noView || target || chosen ? undefined : route.item;
+  const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -286,6 +295,8 @@ export function Shell({
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
               <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} />
+            ) : notifyId !== undefined ? (
+              <NotifyLink key={notifyId} session={session} notificationId={notifyId} />
             ) : itemId !== undefined ? (
               <div className="flex flex-col gap-2">
                 <h1 className="text-xl font-semibold">
