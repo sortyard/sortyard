@@ -37,6 +37,9 @@ from sortyard.notify.ports import InboundRequest
 CONTRACT = pathlib.Path(__file__).resolve().parent / "contracts" / "slack"
 FRAGMENT = json.loads((CONTRACT / "fragment.json").read_text())
 BLOCK_ACTIONS = json.loads((CONTRACT / "block_actions.schema.json").read_text())
+RATE_LIMITED = json.loads((CONTRACT / "rate_limited.schema.json").read_text())
+# Block Kit limits Slack enforces (docs.slack.dev/reference/block-kit/): the fake refuses past them.
+SECTION_LIMIT, ACTIONS_LIMIT, BLOCKS_LIMIT, LABEL_LIMIT, VALUE_LIMIT = 3000, 25, 50, 75, 2000
 
 BOT_TOKEN = "xoxb-test-0000000000-secret-bot-token"
 SIGNING_SECRET = b"test-signing-secret-0123456789"
@@ -68,10 +71,21 @@ def check_params(method: str, params: dict[str, str]) -> None:
 
 
 def check_response(method: str, status: int, body: dict[str, Any]) -> None:
-    code = "200" if body.get("ok") is True else "default"
-    if status != 200:
+    """Fails unless `body` is a documented response of `method` with `status`: a 200 against
+    the fragment's schemas, a 429 against Slack's documented rate-limit body; no other status."""
+    if status == 429:
+        jsonschema.Draft4Validator(RATE_LIMITED).validate(body)
         return
+    if status != 200:
+        raise FakeSlackViolation(f"{method}: HTTP {status} is not a documented response")
+    code = "200" if body.get("ok") is True else "default"
     jsonschema.Draft4Validator(response_schema(method, code)).validate(body)
+    if method == "conversations.open" and code == "200":
+        # The fragment's `channel` is an `items` list, which constrains no object: hold the
+        # channel to the documented direct-message shape explicitly.
+        dm = dict(response_schema(method, code)["properties"]["channel"]["items"][1])
+        dm["definitions"] = FRAGMENT["definitions"]
+        jsonschema.Draft4Validator(dm).validate(body["channel"])
 
 
 @dataclass
@@ -109,6 +123,8 @@ class FakeSlack:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                if status == 429:
+                    self.send_header("Retry-After", "30")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -136,7 +152,11 @@ class FakeSlack:
             self.calls.append(Call(method, {}, 400, {"violation": str(violation)}))
             return 400, {"ok": False, "error": "invalid_arguments"}
         authorization = lower.get("authorization", "")
-        status, body = self._answer(method, params, authorization)
+        try:
+            status, body = self._answer(method, params, authorization)
+        except FakeSlackViolation as violation:
+            self.calls.append(Call(method, params, 400, {"violation": str(violation)}))
+            return 400, {"ok": False, "error": "invalid_arguments"}
         check_response(method, status, body)
         self.calls.append(Call(method, params, status, body, authorization))
         return status, body
@@ -182,9 +202,15 @@ class FakeSlack:
         if not isinstance(blocks, list):
             raise FakeSlackViolation(f"{method}: blocks is not an array")
         seen: set[str] = set()
+        if len(blocks) > BLOCKS_LIMIT:
+            raise FakeSlackViolation(f"{method}: more than {BLOCKS_LIMIT} blocks")
         for block in blocks:
             if block.get("type") not in {"section", "actions"}:
                 raise FakeSlackViolation(f"{method}: unexpected block {block.get('type')!r}")
+            if block["type"] == "section" and len(block["text"]["text"]) > SECTION_LIMIT:
+                raise FakeSlackViolation(f"{method}: section text over {SECTION_LIMIT}")
+            if block["type"] == "actions" and len(block["elements"]) > ACTIONS_LIMIT:
+                raise FakeSlackViolation(f"{method}: more than {ACTIONS_LIMIT} actions")
             for element in block.get("elements", []) if block["type"] == "actions" else []:
                 if element.get("type") != "button":
                     raise FakeSlackViolation(f"{method}: not a button")
@@ -194,7 +220,9 @@ class FakeSlack:
                 seen.add(action_id)
                 if ("url" in element) == ("value" in element):
                     raise FakeSlackViolation(f"{method}: a button needs a url or a value")
-                if len(element.get("value", "")) > 2000:
+                if len(element["text"]["text"]) > LABEL_LIMIT:
+                    raise FakeSlackViolation(f"{method}: button label too long")
+                if len(element.get("value", "")) > VALUE_LIMIT:
                     raise FakeSlackViolation(f"{method}: button value too long")
         return {"text": text, "blocks": blocks}
 

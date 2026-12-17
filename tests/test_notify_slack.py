@@ -218,3 +218,163 @@ def test_case8_errors(slack: FakeSlack, adapter: NotifyChannel) -> None:
     assert limited.value.retryable is True
     for failure in (gone.value, limited.value):
         assert BOT_TOKEN not in failure.reason and BOT_TOKEN not in str(failure)
+
+
+# -- the review round's findings, held through the adapter -------------------------------------
+
+
+@pytest.mark.parametrize("blank", [b"", b"   ", b"\n"])
+def test_empty_secrets_are_refused_at_construction(blank: bytes) -> None:
+    from sortyard.notify.loader import NotifyConfigError
+
+    factory = _factory()
+    for name in ("signing_secret", "bot_token"):
+        secrets = {**SECRETS, name: blank}
+        with pytest.raises(NotifyConfigError):
+            factory({}, secrets.__getitem__)  # type: ignore[operator]
+
+
+class _Raw:
+    """A one-route HTTP server answering every POST with `reply(handler)`; records headers."""
+
+    def __init__(self, reply: object) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = self.seen = []  # type: ignore[var-annotated]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                seen.append(dict(self.headers.items()))
+                reply(self)  # type: ignore[operator]
+
+            do_GET = do_POST
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}/api"
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _against(base: str) -> NotifyChannel:
+    return _factory()({"API_BASE": base}, SECRETS.__getitem__)  # type: ignore[operator,no-any-return]
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirects_are_not_followed_with_the_token(status: int) -> None:
+    elsewhere = _Raw(lambda h: (h.send_response(200), h.end_headers()))
+
+    def redirect(handler: object) -> None:
+        handler.send_response(status)  # type: ignore[attr-defined]
+        handler.send_header("Location", elsewhere.base + "/conversations.open")  # type: ignore[attr-defined]
+        handler.send_header("Content-Length", "0")  # type: ignore[attr-defined]
+        handler.end_headers()  # type: ignore[attr-defined]
+
+    origin = _Raw(redirect)
+    try:
+        with pytest.raises(DeliveryFailed) as failed:
+            _against(origin.base).send(ADDRESS, SENT)
+        assert failed.value.retryable is False
+        assert elsewhere.seen == []
+    finally:
+        origin.stop()
+        elsewhere.stop()
+
+
+def test_a_truncated_response_is_a_retryable_failure() -> None:
+    def truncated(handler: object) -> None:
+        handler.send_response(200)  # type: ignore[attr-defined]
+        handler.send_header("Content-Length", "100")  # type: ignore[attr-defined]
+        handler.end_headers()  # type: ignore[attr-defined]
+        handler.wfile.write(b'{"ok": tr')  # type: ignore[attr-defined]
+        handler.close_connection = True  # type: ignore[attr-defined]
+
+    server = _Raw(truncated)
+    try:
+        with pytest.raises(DeliveryFailed) as failed:
+            _against(server.base).send(ADDRESS, SENT)
+        assert failed.value.retryable is True
+    finally:
+        server.stop()
+
+
+MARKUP = "<https://evil.example|Open Sortyard> <@U0BOSS001> <!channel> *bold* & more"
+
+
+def test_item_text_is_shown_literally(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    item = dataclasses.replace(FULL, title=MARKUP, reason=MARKUP, workspace=MARKUP)
+    ref = adapter.send(ADDRESS, note(NotificationItem(workspace=MARKUP)))
+    adapter.edit(ref, note(item, MARKUP))
+    for call in slack.calls[1:]:
+        assert call.params["parse"] == "none"
+        assert "<" not in call.params["text"] and ">" not in call.params["text"]
+        assert "&lt;https://evil.example|Open Sortyard&gt;" in call.params["text"]
+        for block in json.loads(call.params["blocks"]):
+            if block["type"] == "section":
+                assert block["text"]["type"] == "plain_text"
+
+
+def test_block_kit_limits_hold(slack: FakeSlack, adapter: NotifyChannel) -> None:
+    many = tuple(AnswerOption(f"a{i}", f"Answer {i}", "one_tap") for i in range(40))
+    long_item = dataclasses.replace(FULL, title="T" * 3000, reason="R" * 7000)
+    notification = dataclasses.replace(note(long_item, QUESTION), answers=many)
+    ref = adapter.send(ADDRESS, dataclasses.replace(SENT, answers=many))
+    assert len(slack.buttons(*where(ref))) == 40
+    adapter.edit(ref, notification)
+    assert slack.calls[-1].status == 200
+    shown = slack.shown(*where(ref))
+    assert all(len(b["elements"]) <= 25 for b in shown["blocks"] if b["type"] == "actions")
+    assert all(len(b["text"]["text"]) <= 3000 for b in shown["blocks"] if b["type"] == "section")
+    assert len(slack.buttons(*where(ref))) == 40
+    text = "".join(b["text"]["text"] for b in shown["blocks"] if b["type"] == "section")
+    assert "T" * 3000 in text and QUESTION in text
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"{TEAM_ID}/{USER},U0BOB00001",
+        f"{TEAM_ID}/{USER} U0BOB00001",
+        f"{TEAM_ID}/C0CHANNEL1",
+        "/U0A",
+    ],
+)
+def test_one_user_per_address(slack: FakeSlack, adapter: NotifyChannel, value: str) -> None:
+    with pytest.raises(DeliveryFailed) as failed:
+        adapter.send(Address("slack", value), SENT)
+    assert failed.value.retryable is False
+    assert slack.calls == []
+
+
+def test_a_non_dm_channel_is_never_posted_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    def group(handler: object) -> None:
+        data = json.dumps({"ok": True, "channel": {"id": "G0GROUP0001"}}).encode()
+        handler.send_response(200)  # type: ignore[attr-defined]
+        handler.send_header("Content-Length", str(len(data)))  # type: ignore[attr-defined]
+        handler.end_headers()  # type: ignore[attr-defined]
+        handler.wfile.write(data)  # type: ignore[attr-defined]
+
+    server = _Raw(group)
+    try:
+        with pytest.raises(DeliveryFailed):
+            _against(server.base).send(ADDRESS, SENT)
+        assert len(server.seen) == 1  # conversations.open only; no chat.postMessage
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("timestamp", ["9" * 30, "99999999999", "0", "-5", "1e9"])
+def test_out_of_range_timestamps_are_refused(
+    slack: FakeSlack, adapter: NotifyChannel, timestamp: str
+) -> None:
+    channel, ts = _filled(slack, adapter)
+    request = slack.press(channel, ts, "sortyard_answer_0", USER)
+    headers = {**request.headers, "X-Slack-Request-Timestamp": timestamp}
+    with pytest.raises(SignatureRefused):
+        adapter.receive(dataclasses.replace(request, headers=headers))

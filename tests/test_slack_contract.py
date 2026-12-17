@@ -17,7 +17,14 @@ import pytest
 
 from sortyard.notify.ports import Address, DeliveryFailed, NotificationUpdate, NotifyChannel
 from tests import test_notify_slack as flows
-from tests.fake_slack import BLOCK_ACTIONS, FRAGMENT, TEAM_ID, FakeSlack, response_schema
+from tests.fake_slack import (
+    BLOCK_ACTIONS,
+    FRAGMENT,
+    TEAM_ID,
+    FakeSlack,
+    check_response,
+    response_schema,
+)
 
 slack = flows.slack
 adapter = flows.adapter
@@ -35,6 +42,9 @@ def _run_flows(slack: FakeSlack, adapter: NotifyChannel) -> list[dict[str, objec
         adapter.edit(ref, flows.FILLED)
     with pytest.raises(DeliveryFailed):
         adapter.send(Address("slack", f"{TEAM_ID}/U0NOBODY01"), flows.SENT)
+    slack.fail_next("chat.update", status=429)
+    with pytest.raises(DeliveryFailed):
+        adapter.edit(ref, flows.FILLED)
     return [json.loads(urllib.parse.parse_qs(request.body.decode())["payload"][0])]
 
 
@@ -59,9 +69,13 @@ def test_case9_every_call_matches_the_description(slack: FakeSlack, adapter: Not
         assert call.authorization.startswith("Bearer ")
         if "blocks" in call.params:
             assert isinstance(json.loads(call.params["blocks"]), list)
-        assert call.status == 200
-        code = "200" if call.response.get("ok") is True else "default"
-        jsonschema.Draft4Validator(response_schema(call.method, code)).validate(call.response)
+        # Each response, the 429 included, is a documented one (check_response raises otherwise).
+        assert call.status in (200, 429), call
+        check_response(call.method, call.status, call.response)
+        if call.status == 200:
+            code = "200" if call.response.get("ok") is True else "default"
+            jsonschema.Draft4Validator(response_schema(call.method, code)).validate(call.response)
+    assert 429 in {c.status for c in slack.calls}
     for payload in payloads:
         jsonschema.Draft7Validator(BLOCK_ACTIONS).validate(payload)
 
@@ -83,3 +97,18 @@ def test_the_fake_refuses_undocumented_calls(slack: FakeSlack) -> None:
         "/api/chat.delete", {"Content-Type": "application/x-www-form-urlencoded"}, b"channel=D1"
     )
     assert status == 400
+
+
+def test_the_contract_holds_response_shapes_the_fragment_leaves_open() -> None:
+    # conversations.open's channel must be a direct-message channel with an id.
+    with pytest.raises(jsonschema.ValidationError):
+        check_response("conversations.open", 200, {"ok": True, "channel": {}})
+    with pytest.raises(jsonschema.ValidationError):
+        check_response("conversations.open", 200, {"ok": True, "channel": {"id": "G0GROUP0001"}})
+    check_response("conversations.open", 200, {"ok": True, "channel": {"id": "D0ALICE0001"}})
+    # A 429 is held to Slack's documented rate-limit body; other statuses are undocumented.
+    check_response("chat.update", 429, {"ok": False, "error": "ratelimited"})
+    with pytest.raises(jsonschema.ValidationError):
+        check_response("chat.update", 429, {"ok": False, "error": "something_else"})
+    with pytest.raises(AssertionError):
+        check_response("chat.update", 502, {"ok": False, "error": "ratelimited"})

@@ -15,13 +15,16 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
+from sortyard.notify.loader import NotifyConfigError
 from sortyard.notify.ports import (
     CLOSED_TEXT,
     CONTENT_FREE_TEXT,
@@ -52,6 +55,18 @@ GONE = frozenset(
 # Slack errors after which trying again may deliver.
 RETRIED = frozenset({"ratelimited", "rate_limited", "request_timeout", "fatal_error"})
 TIMEOUT_SECONDS = 15
+# Slack's identifier shapes: one user, one team, a one-to-one direct message channel.
+USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
+TEAM_ID = re.compile(r"[TE][A-Z0-9]{2,}")
+DM_CHANNEL_ID = re.compile(r"D[A-Z0-9]{8,}")
+# Block Kit limits: characters per section text, elements per actions block, blocks per message,
+# characters per button label and value, characters of the fallback text.
+SECTION_LIMIT = 3000
+ACTIONS_LIMIT = 25
+BLOCKS_LIMIT = 50
+LABEL_LIMIT = 75
+VALUE_LIMIT = 2000
+TEXT_LIMIT = 40000
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -61,12 +76,44 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
-def _text(value: str) -> dict[str, Any]:
-    return {"type": "mrkdwn", "text": value}
+def _literal(value: str) -> str:
+    """`value` escaped as Slack's control characters, so mrkdwn shows it as written: no link,
+    mention or formatting can come from it (the fallback `text`, sent with parse=none)."""
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _plain(value: str) -> dict[str, Any]:
-    return {"type": "plain_text", "text": value[:75] or " "}
+def _plain(value: str, limit: int = LABEL_LIMIT) -> dict[str, Any]:
+    """A plain_text object: Slack renders it literally (no mrkdwn, links or mentions)."""
+    return {"type": "plain_text", "text": value[:limit] or " ", "emoji": False}
+
+
+def _sections(text: str, room: int) -> list[dict[str, Any]]:
+    """`text` as plain_text sections of at most SECTION_LIMIT characters, at most `room` of them."""
+    chunks = [text[i : i + SECTION_LIMIT] for i in range(0, len(text), SECTION_LIMIT)] or [" "]
+    return [{"type": "section", "text": _plain(c, SECTION_LIMIT)} for c in chunks[: max(room, 1)]]
+
+
+def _rendered(text: str, buttons: list[dict[str, Any]]) -> dict[str, Any]:
+    """The message for `text` and `buttons` within Block Kit's limits: text split into sections,
+    buttons into actions blocks of at most ACTIONS_LIMIT; every button is kept."""
+    actions = [
+        {"type": "actions", "elements": buttons[i : i + ACTIONS_LIMIT]}
+        for i in range(0, len(buttons), ACTIONS_LIMIT)
+    ]
+    if len(actions) >= BLOCKS_LIMIT:
+        raise DeliveryFailed("slack: more answers than one message can hold", False)
+    blocks = _sections(text, BLOCKS_LIMIT - len(actions)) + actions
+    return {"text": _literal(text)[:TEXT_LIMIT], "blocks": blocks}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: the bot token is never sent anywhere but API_BASE."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class SlackChannel:
@@ -80,6 +127,10 @@ class SlackChannel:
         self._api_base = settings.get("API_BASE", DEFAULT_API_BASE).rstrip("/")
         self._token = secret("bot_token").decode().strip()
         self._signing_secret = secret("signing_secret").strip()
+        if not self._token:
+            raise NotifyConfigError("the Slack bot_token secret is empty")
+        if not self._signing_secret:
+            raise NotifyConfigError("the Slack signing_secret secret is empty")
 
     # -- outbound ----------------------------------------------------------------------------
 
@@ -95,12 +146,12 @@ class SlackChannel:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             retryable = error.code == 429 or error.code >= 500
             raise DeliveryFailed(f"slack {method}: HTTP {error.code}", retryable) from None
-        except (urllib.error.URLError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             raise DeliveryFailed(f"slack {method}: {type(error).__name__}", True) from None
         try:
             answer = json.loads(raw)
@@ -120,6 +171,7 @@ class SlackChannel:
             "channel": channel,
             "text": rendered["text"],
             "blocks": json.dumps(rendered["blocks"]),
+            "parse": "none",
         }
         if ts is not None:
             params["ts"] = ts
@@ -130,8 +182,8 @@ class SlackChannel:
         opened = self._call("conversations.open", {"users": user_id})
         channel = opened.get("channel")
         channel_id = channel.get("id") if isinstance(channel, dict) else None
-        if not isinstance(channel_id, str) or not channel_id:
-            raise DeliveryFailed("slack conversations.open: no channel id", True)
+        if not isinstance(channel_id, str) or not DM_CHANNEL_ID.fullmatch(channel_id):
+            raise DeliveryFailed("slack conversations.open: not a direct message channel", False)
         posted = self._post("chat.postMessage", channel_id, None, self._content_free(notification))
         ts = posted.get("ts")
         if not isinstance(ts, str) or not ts:
@@ -153,7 +205,7 @@ class SlackChannel:
     @staticmethod
     def _user_id(address: Address) -> str:
         team, _, user = address.value.partition("/")
-        if address.channel != NAME or not team or not user:
+        if address.channel != NAME or not TEAM_ID.fullmatch(team) or not USER_ID.fullmatch(user):
             raise DeliveryFailed("slack: address is not <team_id>/<user_id>", False)
         return user
 
@@ -174,7 +226,6 @@ class SlackChannel:
     def _content_free(self, notification: Notification) -> dict[str, Any]:
         workspace = notification.item.workspace if notification.item else ""
         text = f"{CONTENT_FREE_TEXT} ({workspace})" if workspace else CONTENT_FREE_TEXT
-        blocks: list[dict[str, Any]] = [{"type": "section", "text": _text(text)}]
         buttons = self._link_buttons(notification, list(enumerate(notification.answers)))
         if not buttons:
             buttons = [
@@ -185,13 +236,12 @@ class SlackChannel:
                     "url": notification.link,
                 }
             ]
-        blocks.append({"type": "actions", "elements": buttons})
-        return {"text": text, "blocks": blocks}
+        return _rendered(text, buttons)
 
     def _filled(self, notification: Notification) -> dict[str, Any]:
         item = notification.item or NotificationItem(workspace="")
         heading = " / ".join(part for part in (item.workspace, item.project) if part)
-        lines = [f"*{item.title}*" if item.title else "", heading]
+        lines = [item.title, heading]
         if item.state:
             lines.append(f"State: {item.state}")
         if item.reason:
@@ -201,28 +251,23 @@ class SlackChannel:
         text = "\n".join(line for line in lines if line)
         buttons: list[dict[str, Any]] = []
         for index, option in enumerate(notification.answers):
-            if option.mode == "one_tap":
+            value = json.dumps({"n": notification.id, "a": option.answer}, separators=(",", ":"))
+            if option.mode == "one_tap" and len(value) <= VALUE_LIMIT:
                 buttons.append(
                     {
                         "type": "button",
                         "action_id": f"{ANSWER_ACTION}{index}",
                         "text": _plain(option.label),
-                        "value": json.dumps(
-                            {"n": notification.id, "a": option.answer}, separators=(",", ":")
-                        ),
+                        "value": value,
                     }
                 )
             else:
                 buttons.extend(self._link_buttons(notification, [(index, option)]))
-        blocks: list[dict[str, Any]] = [{"type": "section", "text": _text(text)}]
-        if buttons:
-            blocks.append({"type": "actions", "elements": buttons})
-        return {"text": text, "blocks": blocks}
+        return _rendered(text, buttons)
 
     @staticmethod
     def _closed(update: NotificationUpdate) -> dict[str, Any]:
-        text = f"{CLOSED_TEXT}: {update.link}"
-        return {"text": text, "blocks": [{"type": "section", "text": _text(text)}]}
+        return _rendered(f"{CLOSED_TEXT}: {update.link}", [])
 
     # -- inbound -----------------------------------------------------------------------------
 
@@ -278,12 +323,16 @@ class SlackChannel:
             raise SignatureRefused("no X-Slack-Signature")
         if not timestamp or not timestamp.isascii() or not timestamp.isdigit():
             raise SignatureRefused("no valid X-Slack-Request-Timestamp")
-        sent = dt.datetime.fromtimestamp(int(timestamp), tz=dt.UTC)
         received = request.received_at
         if received.tzinfo is None:
             received = received.replace(tzinfo=dt.UTC)
-        if abs(received - sent) > MAX_SKEW:
+        # Compared as integers: a timestamp of any size is refused, never converted to a date.
+        if len(timestamp) > 12 or abs(int(received.timestamp()) - int(timestamp)) > (
+            MAX_SKEW.total_seconds()
+        ):
             raise SignatureRefused("timestamp outside five minutes")
+        if not self._signing_secret:
+            raise SignatureRefused("no signing secret")
         base = b"v0:" + timestamp.encode() + b":" + request.body
         expected = "v0=" + hmac.new(self._signing_secret, base, hashlib.sha256).hexdigest()
         if not signature.isascii() or not hmac.compare_digest(expected, signature):
