@@ -33,6 +33,7 @@ OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}"),
     ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"),
     ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}"),
+    ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs"),
     ("post", "/repos/{owner}/{repo}/actions/jobs/{job_id}/rerun"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/update-branch"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/merge"),
