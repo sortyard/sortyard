@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 import re
@@ -4074,7 +4075,8 @@ def admit(
 # --- the backlog (SY-DEC-021) ----------------------------------------------------------------
 #
 # Work written down before it is admitted: created, ranked and read here, so a deployment needs
-# no outside tracker (INTENTS I94). An entry's id is the id its item is admitted under. Rank
+# no outside tracker (INTENTS I94). An entry's id is the id its item is admitted under
+# (unless that id names an ended item: `admission.fresh_id`). Rank
 # orders a project's open entries only; once admitted, links order the item (HARNESS-V3 section
 # 3.2). Rank is a number per entry, written under the project's advisory lock: a new entry goes
 # to the bottom, a move takes the midpoint of its new neighbours, and when two neighbours are too
@@ -4098,10 +4100,15 @@ _BACKLOG_ROW = (
     "SELECT b.id, b.project_id, b.title, b.spec, b.lane, b.repository, b.base, b.risk_tier,"
     "       b.blocked_by, b.needs, b.milestone, b.rank, b.state, b.drop_reason, b.source,"
     "       b.created_at, b.updated_at,"
-    "       CASE WHEN b.state = 'admitted' THEN b.id END AS item_id,"
+    "       CASE WHEN b.state = 'admitted' THEN a.item_id END AS item_id,"
     "       i.state AS item_state, i.state_kind AS item_state_kind"
-    " FROM sortyard.backlog_entry AS b LEFT JOIN sortyard.item AS i"
-    "   ON (i.workspace_id, i.id) = (b.workspace_id, b.id) AND b.state = 'admitted'"
+    " FROM sortyard.backlog_entry AS b"
+    # The item an admitted entry names: the one given (%s, the admission writing it now), else
+    # the one its admit Event records (sy-feeder-admit-ended-id-under-new-id).
+    " CROSS JOIN LATERAL (SELECT COALESCE(%s::text,"
+    f" {admission.entry_item('b.workspace_id', 'b.id')}) AS item_id) AS a"
+    " LEFT JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (b.workspace_id, a.item_id) AND b.state = 'admitted'"
 )
 
 
@@ -4150,11 +4157,15 @@ def backlog_lock(req: Request, project_id: str) -> None:
     )
 
 
-def read_entry(req: Request, entry_id: str, *, lock: bool = False) -> Doc | None:
+def read_entry(
+    req: Request, entry_id: str, *, lock: bool = False, admitted_as: str | None = None
+) -> Doc | None:
+    """The entry `entry_id`; `admitted_as`, the id of the item it is being admitted as, before
+    the admit Event that records it is written."""
     query = _BACKLOG_ROW + " WHERE b.workspace_id = %s AND b.id = %s"
     query += " FOR UPDATE OF b" if lock else ""
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        row = cursor.execute(query, (req.workspace_id, entry_id)).fetchone()
+        row = cursor.execute(query, (admitted_as, req.workspace_id, entry_id)).fetchone()
     return None if row is None else entry_doc(row)
 
 
@@ -4238,8 +4249,17 @@ def place(
         renumbered = len(order)
 
 
-def save_entry(req: Request, before: Doc, changes: Doc, transition: str, **record: Any) -> Doc:
-    """Write `changes` to an entry and record the write; returns the entry as stored."""
+def save_entry(
+    req: Request,
+    before: Doc,
+    changes: Doc,
+    transition: str,
+    *,
+    admitted_as: str | None = None,
+    **record: Any,
+) -> Doc:
+    """Write `changes` to an entry and record the write; returns the entry as stored, naming
+    `admitted_as` as its item when given (an admission, whose Event is written after the read)."""
     assignments = sql.SQL(", ").join(
         sql.SQL("{} = %s").format(sql.Identifier(key)) for key in changes
     )
@@ -4251,7 +4271,8 @@ def save_entry(req: Request, before: Doc, changes: Doc, transition: str, **recor
         ).format(assignments),
         [*values, req.workspace_id, before["id"]],
     )
-    after = found(read_entry(req, before["id"]), "backlog entry", before["id"])
+    read = read_entry(req, before["id"], admitted_as=admitted_as)
+    after = found(read, "backlog entry", before["id"])
     store.record(
         req.conn,
         req.workspace_id,
@@ -4294,6 +4315,7 @@ def list_backlog(req: Request) -> Reply:
             " AND (%s::text IS NULL OR b.milestone = %s::text)"
             f" ORDER BY {order} LIMIT %s OFFSET %s",
             (
+                None,
                 req.workspace_id,
                 project_id,
                 state,
@@ -4456,8 +4478,9 @@ def drop_backlog_entry(req: Request) -> Reply:
     before = load_entry(req, lock=True)
     open_entry(before, "dropped")
     changes = {"state": "dropped", "drop_reason": reason}
-    record = {"reason": reason, "facts": {"reason": reason}}
-    return Reply(200, save_entry(req, before, changes, "drop", **record))
+    return Reply(
+        200, save_entry(req, before, changes, "drop", reason=reason, facts={"reason": reason})
+    )
 
 
 _ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs", "scope")
@@ -4465,7 +4488,8 @@ _ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs", "scope")
 
 @handles("admitBacklogEntry")
 def admit_backlog_entry(req: Request) -> Reply:
-    """Admit an open entry as the item of the same id, through admitItem's admission: the
+    """Admit an open entry as the item of the same id (or, when that id names an item that
+    ended without merging, of a fresh id: `admission.fresh_id`), through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
     The body may give the item's `scope` too (plan item X1). A refusal leaves the entry open.
     The item as admitted is kept on the entry's `admit` ledger Event, and an admitted entry
@@ -4490,11 +4514,24 @@ def admit_backlog_entry(req: Request) -> Reply:
         raise conflict("a dropped entry is not admitted", "state")
     if entry["state"] == "admitted":
         return Reply(200, {"item": admitted_item(req, entry["id"]), "entry": entry})
-    fields = ("id", "project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    fields = ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    # An entry whose id names an item that ended without merging starts a new item under a
+    # fresh id; the entry keeps its own, so what lists it in blocked_by waits on the new item.
+    item_id = admission.fresh_id(
+        req.conn, req.workspace_id, entry["id"], functools.partial(reserve_id, req, entry["id"])
+    )
+    # Each blocker an admitted entry names is the item it was admitted as.
+    blockers = [
+        row[0]
+        for row in req.conn.execute(
+            f"SELECT {admission.entry_item('%s', 'b.id')} FROM unnest(%s::text[]) AS b(id)",
+            (req.workspace_id, entry["blocked_by"]),
+        ).fetchall()
+    ]
     # The entry's declared needs, unless the body names others: an admission with no body (the
     # feeder's, a person's plain admit) starts the item the entry describes, needs included.
-    kept = {"blocked_by": entry["blocked_by"], "needs": entry["needs"]}
-    asked = {**{key: entry[key] for key in fields}, **kept, **body}
+    kept = {"blocked_by": blockers, "needs": entry["needs"]}
+    asked = {"id": item_id, **{key: entry[key] for key in fields}, **kept, **body}
     # The entry's milestone is its item's (sy-backlog-milestones): a label, not a record of the
     # legacy milestone table, so admission does not look it up there.
     asked["milestone_id"] = entry["milestone"]
@@ -4503,9 +4540,36 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": entry["id"], "item": item}
-    after = save_entry(req, entry, {"state": "admitted"}, "admit", facts=facts)
+    facts = {"item_id": item_id, "item": item}
+    after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
+
+
+def reserve_id(req: Request, entry_id: str, item_id: str) -> None:
+    """Record, committed on a connection of its own (as `keep_pin` commits the pin), that the
+    entry `entry_id` is admitted as the item `item_id` (`admission.fresh_id`): if its start is
+    taken and the answer lost, its retry knows the id, pin and workflow for its own, and no
+    other entry's admission takes the id meanwhile."""
+
+    def write(conn: Any) -> None:
+        store.record(
+            conn,
+            req.workspace_id,
+            req.actor,
+            "backlog_entry",
+            entry_id,
+            action="update",
+            transition=admission.RESERVE,
+            before=None,
+            after=None,
+            facts={"item_id": item_id},
+        )
+
+    if req.kernel is None or req.kernel.connect is None:
+        write(req.conn)
+        return
+    with req.kernel.connect() as conn:
+        write(conn)
 
 
 def admitted_item(req: Request, item_id: str) -> Doc:

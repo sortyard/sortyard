@@ -1536,3 +1536,91 @@ def test_a_table_restored_from_its_record_puts_requests_to_the_same_decision() -
     assert request_decision(table).name == REQUEST_DECISION  # type: ignore[union-attr]
     restored = from_record(_as_jsonb(to_record(table)))
     assert next(n for n, s in restored.states.items() if s.decision) == "decision"
+
+
+# --- the scope-growth scan reads only what the branch changes (sy-scope-scan-branch-changes-only)
+
+_RETRY = "def write():\n    for attempt in range(3):\n        pass\n"
+
+
+def _main_gains(w: World, files: dict[str, str]) -> None:
+    """main moves on after the item's build: a commit adding `files` lands on it (another
+    item's merge, as #432 brought tests/test_notify_webpush.py)."""
+    clone = w.root / "main-clone"
+    git("clone", "--quiet", w.bare.as_uri(), str(clone), cwd=w.root)
+    git("checkout", "--quiet", "main", cwd=clone)
+    for name, text in files.items():
+        (clone / name).parent.mkdir(parents=True, exist_ok=True)
+        (clone / name).write_text(text)
+        git("add", name, cwd=clone)
+    git("commit", "--quiet", "-m", "another item's merge", cwd=clone)
+    git("push", "--quiet", "origin", "main", cwd=clone)
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("on_main", "fix", "told"),
+    [
+        # CASE 1: the fix merges main, which brought tests/x.py with a retry in it; the branch
+        # does not otherwise change it: no entry for it.
+        ({"tests/x.py": _RETRY}, "merge-main-files:" + json.dumps({"fix.txt": "fixed\n"}), []),
+        # CASE 2: the branch itself adds tests/x.py with a retry: reported as today.
+        ({}, "commit-files:" + json.dumps({"tests/x.py": _RETRY}), ["retry:tests/x.py"]),
+        # CASE 3: main brought tests/x.py; the branch merges it and adds a retry to it: reported.
+        (
+            {"tests/x.py": "x = 1\n"},
+            "merge-main-files:" + json.dumps({"tests/x.py": "x = 1\n" + _RETRY}),
+            ["retry:tests/x.py"],
+        ),
+        # CASE 1, main moving during the fix: another item's merge lands tests/x.py on main
+        # after the worker cloned; the fix fetches and merges it: still no entry for it.
+        (
+            {},
+            "main-moves-merge-files:{remote}|"
+            + json.dumps({"tests/x.py": _RETRY})
+            + "|"
+            + json.dumps({"fix.txt": "fixed\n"}),
+            [],
+        ),
+        # CASE 2 for paths Git writes otherwise in a diff's header: a spaced one (a tab after
+        # it), one with a byte beyond UTF-8 and one with a quote (C-quoted): reported as today.
+        (
+            {},
+            "commit-files:"
+            + json.dumps(
+                {"tests/my test.py": _RETRY, "tests/x\udcff.py": _RETRY, 'tests/"q".py': _RETRY}
+            ),
+            ['retry:tests/"q".py', "retry:tests/my test.py", "retry:tests/x\ufffd.py"],
+        ),
+    ],
+)
+def test_the_fix_rounds_scope_scan_reports_only_what_the_branch_changes(
+    tmp_path: pathlib.Path, on_main: dict[str, str], fix: str, told: list[str]
+) -> None:
+    """The review of a fix's diff is told of scope growth only in paths the branch changes
+    relative to its merge base with main; a match in a file merging main brought in is none,
+    even when main moved after the worker cloned it."""
+    fix = fix.replace("{remote}", (tmp_path / "walwarden/app.git").as_uri())
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": fix, "review": "review-growth-accept"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            spec_ = spec("a stable widget")
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec_).status == 201
+            service = Service(w)
+            try:
+                built = lambda: any(b["mode"] == "build" for b in w.ran)  # noqa: E731
+                await drive(w, service, built, "ITEM-1 built")
+                if on_main:
+                    _main_gains(w, on_main)
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1")[-1] == "merged", w.path("ITEM-1")
+            fixes = [b for b in w.ran if b["mode"] == "fix"]
+            assert len(fixes) == 1, fixes
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            assert len(reviews) == 2 and "fix-diff-review" in reviews[1]["text"]
+            assert sorted(reviews[1].get("scope_growth") or []) == told
+
+    asyncio.run(scenario())
