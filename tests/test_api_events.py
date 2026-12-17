@@ -41,7 +41,6 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.secrets import slots
 from tests.api_harness import (
     ITEM,
-    OPERATOR_BINDINGS,
     OTHER_WS,
     WS,
     Api,
@@ -444,14 +443,32 @@ def personal(workspace: str, owner: str, name: str) -> str:
     return f"byos/claude/{slots.personal_name(workspace, owner, name)}"
 
 
+def register(api: Api, owner: str, name: str) -> str:
+    """`owner`'s personal credential `name` in WS, as the registry records one: its id."""
+    slot = personal(WS, owner, name)
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
+            [owner, "https://issuer.test", owner],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot)"
+            " VALUES (%s, %s, 'personal', %s, 'claude', 'subscription', %s, %s)",
+            [slot, WS, owner, name, slot],
+        )
+    return slot
+
+
 def test_a_personal_credential_id_is_its_owners_alone(api: Api, streams: list[Stream]) -> None:
     """A personal credential's id (in an add's object.id, a use's facts, or any text) is
     withheld from every caller but its owner, on both routes."""
     with api.db() as conn:
         admin = auth.authenticate(conn, api.tokens["admin"])
     assert admin is not None
-    theirs = personal(WS, "someone-else", "mine")
-    own = personal(WS, str(admin.actor["id"]), "mine")
+    theirs = register(api, "someone-else", "mine")
+    own = register(api, str(admin.actor["id"]), "mine")
     before = ledger_of(api)[-1]["seq"]
     for slot in (theirs, own):
         append(api, "credential", slot, "add", {})
@@ -590,9 +607,9 @@ def test_ownership_is_the_ids_owner_field_and_a_hidden_id_filters_like_an_unknow
     with api.db() as conn:
         admin = auth.authenticate(conn, api.tokens["admin"])
     assert admin is not None
-    own = personal(WS, str(admin.actor["id"]), "own")
+    own = register(api, str(admin.actor["id"]), "own")
     marker = own.split("/")[-1].split("-")[1]
-    theirs = personal(WS, "someone-else", f"p-{marker}-x")
+    theirs = register(api, "someone-else", f"p-{marker}-x")
     assert theirs.split("/")[-1].split("-")[1] != marker and f"p-{marker}-" in theirs
     before = ledger_of(api)[-1]["seq"]
     append(api, "credential", theirs, "add", {"note": f"pin {theirs}"})
@@ -616,52 +633,133 @@ def test_ownership_is_the_ids_owner_field_and_a_hidden_id_filters_like_an_unknow
     assert [e["object"]["id"] for e in list_all(api, f"object_id={own}")] == [own]
 
 
-def test_a_slow_reader_never_holds_a_write_past_the_tokens_expiry(api: Api) -> None:
-    """stream-outlives-authorization: a reader that stops reading leaves the stream's write
-    pending; the write's deadline is the token's expiry, so the stream ends then rather than
-    sending the rest when the reader resumes."""
+def viewer_token(api: Api, operator_id: str) -> str:
+    """A viewer token of a new operator `operator_id` of WS."""
+    api.insert(
+        "operator",
+        {
+            "id": operator_id,
+            "workspace_id": WS,
+            "subject": f"oidc|{operator_id}",
+            "display_name": operator_id,
+            "state": "active",
+        },
+    )
+    rb = role_binding(f"rb-{operator_id}", "operator", operator_id, "viewer")
+    api.insert("role_binding", rb)
+    with api.db() as conn:
+        return auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
+
+
+#: How a stream's caller loses its authorization while a frame is being written.
+LOSSES = {
+    "revoked": "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+    "expired": "UPDATE sortyard.api_token SET expires_at = now() WHERE token_sha256 = %s",
+    "confined": "UPDATE sortyard.api_token SET project_id = 'proj-a' WHERE token_sha256 = %s",
+}
+
+
+def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stream-outlives-authorization: a reader that stops reading blocks a frame's write; the
+    frame is written in chunks, each with a deadline of at most a second, and the caller is
+    checked again before every chunk. Revoking the token, ending it or confining it to a
+    project while the frame is blocked ends the stream at the next check (within about a
+    second, long before the frame's own deadline), and the rest of the frame is never sent."""
+    monkeypatch.setattr(events, "WRITE_SECONDS", 120.0)
+    assert events.CHUNK_SECONDS <= 1.0
     before = ledger_of(api)[-1]["seq"]
-    count, size = 200, 64 * 1024
+    count, size = 40, 1024 * 1024
     with api.db() as conn:
         for n in range(count):
             store.append_event(
                 conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": f"{n}:" + "x" * size}
             )
-        rb = OPERATOR_BINDINGS["viewer"]["id"]
-        token = auth.issue_operator_token(conn, rb, on_behalf_of="test-operator").token
     host, port = api.base.removeprefix("http://").split(":")
-    sock = socket.socket()
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    serving = {t for t in threading.enumerate() if "process_request" in t.name}
-    sock.connect((host, int(port)))
-    try:
-        sock.sendall(
-            f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
-            f"Authorization: Bearer {token}\r\n\r\n".encode()
-        )
-        sock.settimeout(60)
-        got = b""
-        while b"data: " not in got:  # the stream is writing; then it is never read
-            got += sock.recv(4096)
-        with api.db() as conn:
-            conn.execute(
-                "UPDATE sortyard.api_token SET expires_at = now() + interval '2 seconds'"
-                " WHERE token_sha256 = %s",
-                [auth.hash_token(token)],
+    for loss, sql in LOSSES.items():
+        token = viewer_token(api, f"op-slow-{loss}")
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        serving = {t for t in threading.enumerate() if "process_request" in t.name}
+        sock.connect((host, int(port)))
+        try:
+            sock.sendall(
+                f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
+                f"Authorization: Bearer {token}\r\n\r\n".encode()
             )
-        # Never reading: the stream ends at its write's deadline (the token's expiry), before
-        # the reader reads on; the thread that served it is gone.
-        until = time.monotonic() + 30.0
-        while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
-            assert time.monotonic() < until, "the stream's write outlived the token"
-            time.sleep(0.2)
-        sock.settimeout(20)
-        while chunk := sock.recv(1 << 20):
-            got += chunk
-    finally:
-        sock.close()
-    assert got.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
-    assert 0 < got.count(b"data: ") < count, "the stream wrote on past the token's expiry"
+            sock.settimeout(60)
+            got = b""
+            while b"data: " not in got:  # the stream is writing; then it is never read
+                got += sock.recv(4096)
+            time.sleep(1.5)  # the first frame (a megabyte) is blocked in its write
+            with api.db() as conn:
+                conn.execute(sql, [auth.hash_token(token)])
+            lost = time.monotonic()
+            # Never reading: the stream ends at the next check, not at the frame's deadline.
+            while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
+                assert time.monotonic() - lost < 5.0, f"{loss}: a chunk was sent after the check"
+                time.sleep(0.1)
+            sock.settimeout(20)
+            while chunk := sock.recv(1 << 20):
+                got += chunk
+        finally:
+            sock.close()
+        assert got.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
+        body = got.split(b"\r\n\r\n", 1)[1]
+        # The first frame was cut where its authorization was lost: the rest never sent.
+        assert body.count(b"data: ") == 1, loss
+        assert not body.endswith(b"\n\n") and len(body) < size, (loss, len(body))
+
+
+def test_ownership_is_the_full_principal_id_the_registry_records(
+    api: Api, streams: list[Stream]
+) -> None:
+    """personal-credential-identifiers-exposed: two principals whose personal credential ids
+    share the 8-hex owner prefix (a SHA-256 prefix collision) cannot see each other's ids on
+    either route, by full id or by store name alone, nor confirm one through object_id; each
+    sees its own. An id the registry does not record as the caller's (removed, or never
+    registered) is withheld from it too."""
+    prefixes: dict[str, str] = {}
+    for n in itertools.count():
+        pid = f"op-prefix-{n}"
+        prefix = personal(WS, pid, "x").split("/p-")[1][:8]
+        if prefix in prefixes:
+            first, second = prefixes[prefix], pid
+            break
+        prefixes[prefix] = pid
+    tokens = {pid: viewer_token(api, pid) for pid in (first, second)}
+    ids = {first: register(api, first, "shared-a"), second: register(api, second, "shared-b")}
+    unregistered = personal(WS, first, "gone")
+    assert ids[first].split("/p-")[1][:8] == ids[second].split("/p-")[1][:8]
+    before = ledger_of(api)[-1]["seq"]
+    for pid in (first, second):
+        slot = ids[pid]
+        append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
+    append(api, "credential", unregistered, "add", {})
+    for me, other in ((first, second), (second, first)):
+        api.tokens[me] = tokens[me]
+        listed = list_all(api, f"after_seq={before}", me)
+        s = Stream(api, f"after_seq={before}", role=me)
+        streams.append(s)
+        streamed = [d for _, d in s.events(3)]
+        for served in (listed, streamed):
+            mine, theirs = (served[0], served[1]) if me == first else (served[1], served[0])
+            assert mine["object"]["id"] == ids[me]
+            assert mine["facts"]["note"] == f"pin {ids[me].split('/')[-1]!r}"
+            assert theirs["object"]["id"] == events.WITHHELD_ID
+            assert theirs["facts"]["note"] == "pin a personal credential"
+            assert served[2]["object"]["id"] == events.WITHHELD_ID
+            text = json.dumps(served)
+            assert ids[other].split("/")[-1] not in text and "gone" not in text, me
+        for hidden in (ids[other], ids[other].split("/")[-1], unregistered):
+            assert list_all(api, f"after_seq={before}&object_id={hidden}", me) == [], hidden
+            filtered = Stream(api, f"after_seq={before}&object_id={hidden}", role=me)
+            streams.append(filtered)
+            filtered.no_event(0.5)
+        assert [
+            e["object"]["id"] for e in list_all(api, f"after_seq={before}&object_id={ids[me]}", me)
+        ] == [ids[me]]
 
 
 def test_a_stream_is_refused_where_postgres_allows_prepared_transactions(

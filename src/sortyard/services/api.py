@@ -504,11 +504,11 @@ class Handler(BaseHTTPRequestHandler):
         `data:` the Event JSON, following the ledger as Events commit, with a keep-alive comment
         when idle. Each read is its own autocommit statement on the stream's one connection;
         the stream ends when the client goes, the database fails, the service closes or its
-        caller may no longer read the ledger. The caller is checked again before every frame
-        (and at least every `events.RECHECK_SECONDS` while idle), and every write has a
-        deadline no later than the token's expiry (nor `events.WRITE_SECONDS` away): a write
-        that misses it ends the stream, so a slow reader never receives a frame past the
-        token's expiry or revocation."""
+        caller may no longer read the ledger. Every frame is written in chunks and the caller
+        is checked again before every chunk (and at least every `events.RECHECK_SECONDS` while
+        idle); each chunk's write has a deadline of at most `events.CHUNK_SECONDS` and never
+        past the token's expiry, so a slow reader is sent at most one chunk after its
+        authorization is lost, and nothing after the next check."""
         self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", events.EVENT_STREAM)
@@ -524,17 +524,31 @@ class Handler(BaseHTTPRequestHandler):
         sock = self.connection
 
         def send(conn: Any, frame: bytes) -> bool:
-            """Writes `frame` if the caller may still read it, within its deadline; False when
-            the stream must end (the caller may not, or the write missed its deadline)."""
-            expires = stream.authorized(conn) if stream.authorized is not None else math.inf
-            if expires is None:
-                return False
-            limit = min(expires - time.time(), events.WRITE_SECONDS)
-            if limit <= 0:
-                return False
-            sock.settimeout(limit)
-            self.wfile.write(frame)
-            self.wfile.flush()
+            """Writes `frame` in chunks of at most `events.CHUNK_BYTES`, reading the caller's
+            authorization (revocation, expiry, role, scope) again before every chunk; each
+            chunk's write has a deadline of at most `events.CHUNK_SECONDS`, never past the
+            token's expiry, and a chunk that misses it is tried again only after the next
+            check. False when the stream must end (the caller may no longer read, or the
+            frame missed `events.WRITE_SECONDS`): nothing more of the frame is sent."""
+            rest = memoryview(frame)
+            started = time.monotonic()
+            while rest:
+                expires = stream.authorized(conn) if stream.authorized is not None else math.inf
+                if expires is None:
+                    return False
+                limit = min(
+                    expires - time.time(),
+                    events.CHUNK_SECONDS,
+                    events.WRITE_SECONDS - (time.monotonic() - started),
+                )
+                if limit <= 0:
+                    return False
+                sock.settimeout(limit)
+                try:
+                    sent = sock.send(rest[: events.CHUNK_BYTES])
+                except TimeoutError:
+                    continue  # nothing of the chunk was sent: check again before retrying
+                rest = rest[sent:]
             return True
 
         try:

@@ -19,7 +19,8 @@ Every Event is served as an item read serves its timeline (`handlers._served`, a
 a check printed or a reviewer wrote (an escalation's copy of the stay's detail, a question's
 detail) is withheld, never read through the ledger (R7), and credential-shaped text is masked.
 A personal credential's id (SY-DEC-028 (3)) is its owner's alone: every one in an Event (a
-credential's add, remove or use, wherever it stands) is withheld unless the caller owns it.
+credential's add, remove or use, wherever it stands) is withheld unless the registry
+(`sortyard.model_credential`) records the caller's full principal id as its owner (`owned`).
 
 Ledger positions come from an identity column: they are not gapless (an aborted or
 conflicting append consumes one) and a lower seq can commit after a higher one. The follower
@@ -39,7 +40,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -57,9 +57,14 @@ KEEPALIVE_SECONDS = 15.0
 POLL_SECONDS = 0.25
 #: Seconds between two checks that the stream's caller may still read the ledger.
 RECHECK_SECONDS = 1.0
-#: Seconds a stream's write may take at most (and never past its token's expiry): a reader
-#: that takes longer ends its stream.
+#: Seconds a stream's frame may take to write at most (and never past its token's expiry): a
+#: reader that takes longer ends its stream.
 WRITE_SECONDS = 10.0
+#: A frame is written in chunks of at most this many bytes, each with a deadline of at most
+#: `CHUNK_SECONDS`; the caller's authorization is read again before every chunk, so a reader
+#: that stalls a frame is never sent more of it once its authorization is lost.
+CHUNK_BYTES = 4096
+CHUNK_SECONDS = 1.0
 #: Rows read per look at the ledger.
 BATCH = 500
 
@@ -84,9 +89,9 @@ def _position(raw: str, name: str) -> int:
     return int(raw)
 
 
-def _filters(req: Request, own: str | None) -> tuple[str, list[Any]]:
+def _filters(req: Request, own: Owned) -> tuple[str, list[Any]]:
     """The SQL the declared filters keep. A filter value that names a personal credential the
-    caller does not own (`own`, see `_owner`) keeps nothing, as an unknown id does: an Event
+    caller does not own (`own`, see `owned`) keeps nothing, as an unknown id does: an Event
     that would match it is served with that id withheld, so it is never a match, and whether
     the ledger holds such an id is not told by what a filter returns."""
     clauses, args = [], []
@@ -101,21 +106,49 @@ def _filters(req: Request, own: str | None) -> tuple[str, list[Any]]:
 
 
 #: A personal credential's id in a text, as `slots.withhold_personal` finds one
-#: (`slots._PERSONAL_IN_TEXT`), with its owner field: the 8 hex right after its store name's
-#: `p-`. Ownership is read from that field only, never from the rest of the id (a name may
-#: itself hold `p-<hex>-`).
-_PERSONAL = re.compile(r"'?\b(?:[a-z]+/[a-z0-9-]+/)?p-(?P<owner>[0-9a-f]{8})-[a-z0-9-]*'?")
-assert _PERSONAL.pattern.replace("(?P<owner>[0-9a-f]{8})", "[0-9a-f]{8}") == (
-    slots._PERSONAL_IN_TEXT.pattern
+#: (`slots._PERSONAL_IN_TEXT`): `<source>/<provider>/p-<8 hex>-<name>`, or its store name
+#: alone, quoted or not.
+_PERSONAL = slots._PERSONAL_IN_TEXT
+
+
+@dataclass(frozen=True)
+class Owned:
+    """The personal credential ids a caller owns, as the registry (`sortyard.model_credential`)
+    records them: the ids whose recorded owner is the caller's full principal id, in its
+    workspace (`ids`), and the store names (an id's last part, as a text may name one alone)
+    that no credential of anyone else carries (`names`). Ownership is never read from an id's
+    shape (its 8-hex owner field is a hash prefix two principals can share): an id the registry
+    does not record as the caller's, a removed one included, is withheld."""
+
+    ids: frozenset[str] = frozenset()
+    names: frozenset[str] = frozenset()
+
+    def __contains__(self, found: object) -> bool:
+        return found in self.ids or found in self.names
+
+
+#: The registry's personal credentials that are the caller's (%s: principal id, workspace) or
+#: carry a store name one of the caller's carries.
+_OWNED = (
+    "SELECT c.id, c.owner_id = %s AND c.workspace_id = %s FROM sortyard.model_credential AS c"
+    " WHERE c.scope = 'personal' AND substring(c.id from '[^/]*$') IN ("
+    "  SELECT substring(m.id from '[^/]*$') FROM sortyard.model_credential AS m"
+    "  WHERE m.scope = 'personal' AND m.owner_id = %s AND m.workspace_id = %s)"
 )
 
 
-def _owner(workspace_id: str, actor: Doc) -> str | None:
-    """The owner field `actor`'s personal credentials carry in `workspace_id`
-    (`slots.personal_name`), or None when it owns none (not an operator)."""
-    if actor.get("kind") == "operator" and actor.get("id"):
-        return hashlib.sha256(f"{workspace_id}\0{actor['id']}".encode()).hexdigest()[:8]
-    return None
+def owned(conn: Conn, workspace_id: str, actor: Doc) -> Owned:
+    """The personal credentials `actor` owns in `workspace_id`, read from the registry now
+    (none when it is no operator: only a person owns one)."""
+    principal = actor.get("id") if actor.get("kind") == "operator" else None
+    if not isinstance(principal, str) or not principal:
+        return Owned()
+    rows = conn.execute(_OWNED, [principal, workspace_id, principal, workspace_id]).fetchall()
+    mine = {str(r[0]) for r in rows if r[1]}
+    foreign = {str(r[0]).rpartition("/")[2] for r in rows if not r[1]}
+    return Owned(
+        frozenset(mine), frozenset(i.rpartition("/")[2] for i in mine) - frozenset(foreign)
+    )
 
 
 #: A withheld personal credential's id where the Event's envelope (its object's id) must stay
@@ -123,28 +156,26 @@ def _owner(workspace_id: str, actor: Doc) -> str | None:
 WITHHELD_ID = "withheld-personal-credential"
 
 
-def _withheld(value: Any, own: str | None, instead: str) -> Any:
+def _withheld(value: Any, own: Owned, instead: str) -> Any:
     """`value` with every personal credential's id in it replaced by `instead`, at any depth,
-    but the caller's own (`own`: the owner hash its personal names carry)."""
+    but the caller's own (`own`: exactly the ids the registry records as the caller's)."""
     if isinstance(value, dict):
         return {key: _withheld(inner, own, instead) for key, inner in value.items()}
     if isinstance(value, list):
         return [_withheld(inner, own, instead) for inner in value]
     if isinstance(value, str):
         return _PERSONAL.sub(
-            lambda m: m.group(0) if own is not None and m.group("owner") == own else instead,
-            value,
+            lambda m: m.group(0) if m.group(0).strip("'") in own else instead, value
         )
     return value
 
 
-def shown_as(workspace_id: str, actor: Doc) -> Callable[[Doc], Doc]:
+def shown_as(own: Owned) -> Callable[[Doc], Doc]:
     """How an Event is served to `actor`. Its facts are served as the item's timeline serves
     them (`_served`: what a check printed or a reviewer wrote withheld, R7; credential-shaped
     text masked); its envelope (ids, parties, object, transition, refs, seq) is the ledger's
     own, which holds ids only, so it stays valid against event.schema.json. Every personal
-    credential's id in either is withheld but the actor's own."""
-    own = _owner(workspace_id, actor)
+    credential's id in either is withheld but the actor's own (`own`, see `owned`)."""
 
     def shown(doc: Doc) -> Doc:
         stored = dict(doc)
@@ -188,14 +219,15 @@ def list_events(req: Request) -> Reply:
         after = _position(req.query["after_seq"], "after_seq")
     if "cursor" in req.query:
         after = max(after, _after_cursor(req.query["cursor"]))
-    where, args = _filters(req, _owner(req.workspace_id, req.actor))
+    own = owned(req.conn, req.workspace_id, req.actor)
+    where, args = _filters(req, own)
     rows = req.conn.execute(
         "SELECT e.seq, e.doc FROM sortyard.event AS e"
         f" WHERE e.workspace_id = %s AND e.seq > %s AND {where}"
         " ORDER BY e.seq LIMIT %s",
         [req.workspace_id, after, *args, limit + 1],
     ).fetchall()
-    shown = shown_as(req.workspace_id, req.actor)
+    shown = shown_as(own)
     items = [shown(doc) for _, doc in rows[:limit]]
     more = len(rows) > limit
     return Reply(
@@ -250,8 +282,9 @@ class EventStream:
     #: The SQL condition and its arguments the filters keep.
     where: str
     args: list[Any]
-    #: How an Event is served to the caller (`shown_as`).
-    shown: Callable[[Doc], Doc] = lambda doc: dict(doc)
+    #: The caller: which personal credentials it owns is read from the registry again at
+    #: every read of the ledger (`owned`), and each Event served as `shown_as` serves it.
+    actor: Doc = field(default_factory=dict)
     #: For a stream opened at the ledger's end: the Events below it still to come.
     late: Late | None = None
     #: Whether the caller may still read the ledger (set by sortyard.api.routing: the token
@@ -309,9 +342,8 @@ def stream_events(req: Request) -> Reply:
         assert row is not None
         after = int(row[0])
         late = Late(after, int(row[1]), frozenset(row[2]), running(req.conn))
-    where, args = _filters(req, _owner(req.workspace_id, req.actor))
-    shown = shown_as(req.workspace_id, req.actor)
-    return Reply(200, EventStream(req.workspace_id, after, where, args, shown, late))
+    where, args = _filters(req, owned(req.conn, req.workspace_id, req.actor))
+    return Reply(200, EventStream(req.workspace_id, after, where, args, dict(req.actor), late))
 
 
 @dataclass
@@ -327,13 +359,11 @@ class Follower:
     def __post_init__(self) -> None:
         self.late = self.stream.late
 
-    def _row(self, seq: Any, doc: Any) -> tuple[int, Doc]:
-        return int(seq), self.stream.shown(doc)
-
     def read(self, conn: Conn) -> tuple[list[tuple[int, Doc]], bool]:
         """The next Events of the stream, in `seq` order, and whether more may be read now.
         `conn` is in autocommit: every statement is its own transaction."""
         s = self.stream
+        shown = shown_as(owned(conn, s.workspace_id, s.actor))
         # In progress before this read's snapshot: a noted transaction absent here has ended,
         # so what it committed is in the read.
         before = running(conn)
@@ -351,7 +381,7 @@ class Follower:
                 + " ORDER BY e.seq",
                 [s.workspace_id, *s.args, late.upto, late.xmin],
             ).fetchall()
-            out.extend(self._row(seq, doc) for seq, doc in rows if seq not in late.seen)
+            out.extend((int(seq), shown(doc)) for seq, doc in rows if seq not in late.seen)
         rows = conn.execute(
             "SELECT e.seq, CASE WHEN e.workspace_id = %s AND "
             f"{s.where} THEN e.doc END FROM sortyard.event AS e"
@@ -374,6 +404,6 @@ class Follower:
                 # Every transaction that could hold it ended before this read: never coming.
                 self.gap = None
             if doc is not None:
-                out.append(self._row(seq, doc))
+                out.append((int(seq), shown(doc)))
             s.after = int(seq)
         return out, len(rows) == BATCH
