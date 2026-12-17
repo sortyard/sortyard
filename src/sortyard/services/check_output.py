@@ -547,6 +547,9 @@ class CheckOutput(HttpGitHub):
         self._jobs: dict[tuple[str, int], dict[str, Any]] = {}
         # What an aggregate job's read had behind it (`_job_read`), apart from the direct reads.
         self._aggregates: dict[tuple[str, int], tuple[str, Read]] = {}
+        # A failed check's own read (`_job_read`), apart from `_reads`: the jobs read behind an
+        # aggregate (each run seen again while one of them is not given) do not push it out.
+        self._owns: dict[tuple[str, int], tuple[str, Read]] = {}
         self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
 
     def attempt(self, repository: str, job: int, call: Payload) -> Attempt | None:
@@ -565,7 +568,11 @@ class CheckOutput(HttpGitHub):
             token = self._logs_token(repository, deadline, EVIDENCE_READS)  # access still had
             if (known := self._attempts.get(key)) is not None:
                 return known
-            if key in self._reads or self._kept(repository, int(job), deadline) is not None:
+            if (
+                key in self._reads
+                or key in self._owns
+                or self._kept(repository, int(job), deadline) is not None
+            ):
                 # A red look already read this run for its output: its evidence (which does not
                 # change once the job ends) did not prove a hiccup then, or was not read; it is
                 # red as before, and the run is not read again.
@@ -675,12 +682,20 @@ class CheckOutput(HttpGitHub):
         with its job's name (`_behind`, sy-ci-read-jobs-behind-aggregate-check). That result is
         kept apart from the direct reads (`_aggregates`, never the database), and only once the
         jobs behind it were read whole: the aggregate's own read is kept as any job's is, and
-        the jobs behind it not read are asked for again when the run is seen again."""
+        the jobs behind it not read are asked for again when the run is seen again. A check's
+        own read is kept apart too (`_owns`), whether or not the jobs behind it were read
+        whole, so however many of those are read (into `_reads`) it stays its evidence when
+        GitHub no longer gives its log; so does any check's own read."""
         logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
         if (known := self._aggregates.get((repository, job))) is not None:
             return known
-        done = self._direct(logs, repository, job, deadline)
-        if done[1] is None or done[1].get("failed_tests"):
+        done = self._owns.get((repository, job)) or self._direct(logs, repository, job, deadline)
+        if done[1] is None:
+            return done
+        self._owns[(repository, job)] = done
+        while len(self._owns) > READS:
+            self._owns.pop(next(iter(self._owns)))
+        if done[1].get("failed_tests"):
             return done
         found, whole = self._behind(logs, repository, job, deadline)
         if found:

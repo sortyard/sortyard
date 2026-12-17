@@ -22,7 +22,7 @@ import pytest
 from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RED_ON_BASE
 from sortyard.lane.github import CHECKS_FAILED, CiAdapter, readable
 from sortyard.lane.worker import FIX, Work, WorkerConfig, brief
-from sortyard.services.check_output import BEHIND
+from sortyard.services.check_output import BEHIND, READS
 from tests.fake_github import Fault
 from tests.test_item_workflow import stopped_or_merged
 from tests.test_lane_github import LANE, REPO, World, red_world
@@ -653,3 +653,39 @@ def test_aggregate_the_same_test_failing_in_another_job_on_the_base_is_not_red_o
             stay = {"outcomes": sorted(TABLE.states["checking-after-fix"].next)}
             seen = ci_on(w, Looks()).observe({**call, "cause": "outcome", "detail": stay})
             assert seen.outcome == outcome, (base_job, seen.detail)
+
+
+def test_aggregate_own_read_outlasts_the_jobs_read_behind_it_while_one_is_unreadable() -> None:
+    """While a job behind the aggregate has no log GitHub gives (404/410), each look reads the
+    jobs behind it again; however many of them there are (more than `READS`), the aggregate's
+    own log, and that of another required check beside it, read once, stay their evidence
+    though GitHub then drops them."""
+    for status in (404, 410):
+        with world() as w:
+            built = tuple(
+                (f"build-{n}", "failure", actions_log("error: boom", "##[error]exit 1"))
+                for n in range(READS + 6)
+            )
+            unit = ("unit", "failure", actions_log(*PYTEST))
+            head = aggregate_world(w, required=(AGGREGATE, "unit"), before=(unit,), after=built)
+            (api,) = [
+                r for r in w.repo.runs[head] if r["name"] == "api-tests" and r["attempt"] == 2
+            ]
+            w.fake.gone_logs[api["id"]] = status
+            ci = ci_on(w, Looks())
+            red = look(ci)
+            assert red.outcome == "red", (status, red.detail)
+            assert "api-tests: failure" in read(red, AGGREGATE)["entry"]["log"]
+            assert read(red, "unit")["tests"] == [ONE, TWO]
+            # GitHub drops the logs of both required checks; what was read of them stays.
+            own = [r for r in w.repo.runs[head] if r["name"] in (AGGREGATE, "unit")]
+            for run in own:
+                w.fake.gone_logs[run["id"]] = 410
+            red = look(ci)
+            assert red.outcome == "red", (status, red.detail)
+            assert "api-tests: failure" in read(red, AGGREGATE)["entry"]["log"]
+            assert read(red, "unit")["tests"] == [ONE, TWO]
+            # The aggregate's own log was not asked for again (`unit`, a failed job of the same
+            # run, is read behind the aggregate again: its log is one of those not given).
+            (result,) = [r for r in own if r["name"] == AGGREGATE]
+            assert len([s for s in w.fake.seen(DOWNLOAD) if f"/{result['id']}/" in s.path]) == 1
