@@ -908,13 +908,15 @@ def test_view_agent_case_2_the_answer_is_read_whole_from_the_jobs_standard_outpu
 
 
 @requires_postgres
+@pytest.mark.parametrize("broke", ["unreadable", "broken"])
 @pytest.mark.parametrize("how", ["answered", "exit"])
 def test_view_agent_a_job_whose_log_cannot_be_read_is_kept_until_it_is(
-    tmp_path: pathlib.Path, how: str
+    tmp_path: pathlib.Path, how: str, broke: str
 ) -> None:
-    """R4: a Job is deleted only once the log of every container of it that started was read;
-    one the cluster cannot give now (a 400) is never kept as empty, and the Job stays, to be
-    collected on a later pass."""
+    """R4: a Job is deleted only once the log of every container of it that started was read
+    to its end; one the cluster cannot give now (a 400), or whose read breaks off before its
+    end, is never kept as empty or as whole, and the Job stays, to be collected on a later
+    pass."""
 
     async def scenario(world: Any, service: ViewService) -> None:
         api, cluster = world.api, world.cluster
@@ -927,12 +929,13 @@ def test_view_agent_a_job_whose_log_cannot_be_read_is_kept_until_it_is(
             cluster.finish(name, json.dumps(view_spec()), container=view_agent.CONTAINER)
         else:
             cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
-        cluster.unreadable.add((pod, view_agent.CONTAINER))
+        failing = cluster.unreadable if broke == "unreadable" else cluster.broken
+        failing.add((pod, view_agent.CONTAINER))
         await service.view_pass()
         await service.view_pass()
         assert name in cluster.names("job") and _kept(api, request_id) == []
         assert _read(api, request_id)["state"] == ("pending" if how == "answered" else "failed")
-        cluster.unreadable.discard((pod, view_agent.CONTAINER))
+        failing.discard((pod, view_agent.CONTAINER))
         await service.view_pass()
         got = _read(api, request_id)
         assert got["state"] == ("answered" if how == "answered" else "failed"), got
@@ -971,15 +974,16 @@ def test_view_agent_evidence_already_kept_is_never_overwritten(tmp_path: pathlib
 
 
 @requires_postgres
-@pytest.mark.parametrize("how", ["answered", "exit"])
+@pytest.mark.parametrize("how", ["answered", "exit", "deadline"])
 def test_view_agent_a_log_past_the_cap_is_kept_to_it_with_the_marker_before_delete(
     tmp_path: pathlib.Path, how: str
 ) -> None:
     """R4 under the cap a dispatch's log has (`LOG_CAP`, with its `LOG_TRUNCATED` marker): a
-    container that printed more than LOG_CAP leaves its log kept up to the cap, ending in the
-    marker line and marked truncated, before its Job is deleted, whether it answered or
-    failed; what came after is not kept by design. The answer, printed past the cap, is still
-    read whole from its standard output."""
+    container that printed more than LOG_CAP has its log read to its end (never asked for a
+    prefix, `limitBytes`), and kept up to the cap, ending in the marker line and marked
+    truncated, before its Job is deleted, whether it answered, failed or passed its deadline;
+    what came after is not kept by design. The answer, printed past the cap, is still read
+    whole from its standard output."""
     line = "x" * 1023 + "\n"
     lines = store.LOG_CAP // len(line) + 512  # well past the cap, timestamps aside
 
@@ -995,11 +999,17 @@ def test_view_agent_a_log_past_the_cap_is_kept_to_it_with_the_marker_before_dele
             answer = json.dumps(view_spec())
             cluster.write(name, view_agent.CONTAINER, view_agent.ANSWER_MARK + answer + "\n")
             cluster.finish(name, "", container=view_agent.CONTAINER)
-        else:
+        elif how == "exit":
             cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        else:  # still running when its deadline killed it
+            cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])
+            cluster.fail(name, "DeadlineExceeded")
         cluster.refuse_once[("PATCH", "pod", pod)] = 503  # the delete waits a pass
         await service.view_pass()
         assert name in cluster.names("job")  # not yet deleted, and already kept
+        reads = [e for e in cluster.exchanges if e.path.endswith(f"/pods/{pod}/log")]
+        assert reads and all(e.status == 200 for e in reads), reads
+        assert all("limitBytes" not in e.query for e in reads), [e.query for e in reads]
         kept = _kept(api, request_id)
         assert len(kept) == 1 and kept[0]["truncated"] is True, kept
         text = kept[0]["log"][view_agent.CONTAINER]
@@ -1013,6 +1023,34 @@ def test_view_agent_a_log_past_the_cap_is_kept_to_it_with_the_marker_before_dele
         await service.view_pass()
         assert name not in cluster.names("job")
         assert _kept(api, request_id) == kept
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_the_cap_holds_for_the_log_as_kept_after_nul_is_replaced(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The cap applies to the log as kept: NUL is kept as U+FFFD (three bytes), so a container
+    printing LOG_CAP NUL bytes keeps no more than LOG_CAP and the marker line, marked
+    truncated, before its Job is released."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        for _ in range(4):
+            cluster.write(name, view_agent.CONTAINER, "\x00" * (store.LOG_CAP // 4) + "\n")
+        cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is True, [k["truncated"] for k in kept]
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert "\x00" not in text and "\ufffd" in text
+        assert text.endswith(store.LOG_TRUNCATED + "\n")
+        assert len(text.encode()) <= store.LOG_CAP + len(store.LOG_TRUNCATED) + 1
 
     _viewing(tmp_path)(scenario)
 

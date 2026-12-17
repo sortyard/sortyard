@@ -53,6 +53,10 @@ _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _PREFIX = "#/definitions/"
 
 
+class _BrokenOff(str):
+    """A pod's log whose answer is cut off part way (`FakeCluster.broken`)."""
+
+
 class Contract:
     """The vendored fragment: which operations exist and what each kind looks like."""
 
@@ -149,6 +153,9 @@ class FakeCluster:
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
     # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
     unreadable: set[tuple[str, str]] = field(default_factory=set)
+    # (pod, container) whose log read breaks off part way: the answer is announced whole
+    # (its Content-Length) and the connection is closed after half of it.
+    broken: set[tuple[str, str]] = field(default_factory=set)
     # When each Job (by name) started: its `activeDeadlineSeconds` counts from it.
     started: dict[str, float] = field(default_factory=dict)
     url: str = ""
@@ -174,6 +181,11 @@ class FakeCluster:
                 self.send_header("Content-Type", "text/plain" if text else "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
+                if isinstance(body, _BrokenOff):  # the read breaks before its end
+                    self.wfile.write(payload[: len(payload) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.wfile.write(payload)
 
             do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = _serve
@@ -549,6 +561,8 @@ class FakeCluster:
         limit = query.get("limitBytes")
         if limit is not None:
             text = text.encode()[: int(limit)].decode(errors="ignore")
+        if (pod_name, container) in self.broken:
+            return 200, _BrokenOff(text)
         return 200, text
 
     @staticmethod

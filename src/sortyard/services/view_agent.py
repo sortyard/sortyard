@@ -20,12 +20,13 @@ Postgres and, for each:
   fails it and kills its pod, held until collected); it is collected and removed once ended;
 - with its Job ended, collects what each of its pods left (R4): every container's log and
   termination message, kept in `sortyard.console_view_job` before anything is deleted (each
-  container's log up to `LOG_CAP`, the cap a dispatch's log has: past it, the kept part ends in
-  the `LOG_TRUNCATED` marker line and the pod's row is marked `truncated`; what came after is
-  not kept by design, as for a dispatch, sortyard.lane.joblog); a pod
-  that never started (the one exception) is kept there as `unstarted`, with nothing to
-  collect. Each pod is kept once, only when the log of every container of it that started was
-  read; one whose log cannot be read keeps the Job for a later pass, and a pod already kept is
+  container's log read to its end, sanitized, and kept up to `LOG_CAP`, the cap a dispatch's
+  log has: past it, the kept part ends in the `LOG_TRUNCATED` marker line and the pod's row is
+  marked `truncated`; what came after is not kept by design, as for a dispatch,
+  sortyard.lane.joblog); a pod that never started (the one exception) is kept there as
+  `unstarted`, with nothing to collect. Each pod is kept once, only when the log of every
+  container of it that started was read to its end; one whose log cannot be read, or whose
+  read breaks before its end, keeps the Job for a later pass, and a pod already kept is
   never written again. The answer is the last `ANSWER_MARK` line of the `view` container's
   whole standard output (read on its own, not cut at LOG_CAP, lines split on `\n` alone),
   or its termination message when it printed none: a view spec, as JSON. A Job that succeeded by its
@@ -53,6 +54,8 @@ limits are out of scope.
 from __future__ import annotations
 
 import asyncio
+import codecs
+import http.client
 import json
 import logging
 import time
@@ -472,17 +475,63 @@ class ViewAgent:
 
     def _log(self, pod: str, container: str) -> tuple[str, bool]:
         """A started container's log as kept (each line led by its time), and whether it was
-        cut: the rule a dispatch's log has (`LOG_CAP`, sortyard.kernel.store). Up to `LOG_CAP`
-        bytes are kept whole lines; a log longer than that keeps its whole lines within the
-        cap, then the `LOG_TRUNCATED` marker line, and what came after is not kept by design.
-        One byte past the cap is asked for, so a log of exactly `LOG_CAP` bytes is not taken
-        as cut. Any answer but the log (a 400 of a log rotated away or a node gone, a pod
-        gone) is a `JobsError`: never read as an empty log."""
+        cut, under the rule a dispatch's log has (`LOG_CAP`, sortyard.kernel.store;
+        sortyard.lane.joblog). The log is read to its end, as it streams (no `limitBytes`), so
+        a Job is released only once all it printed was read. It is sanitized as it is read
+        (invalid UTF-8 and NUL become U+FFFD, text Postgres keeps), and the cap applies to
+        what is kept after that: up to `LOG_CAP` bytes are kept whole; a longer log keeps its
+        whole lines within the cap, then the `LOG_TRUNCATED` marker line, and the rest is
+        counted and not kept, by design. Any answer but the whole log (a 400 of a log rotated
+        away or a node gone, a pod gone, a read that breaks before its end) is a `JobsError`:
+        never read as an empty or a complete log."""
+        query = urllib.parse.urlencode({"container": container, "timestamps": "true"})
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        kept = bytearray()
+        dropped = 0
+
+        def keep(text: str) -> None:
+            nonlocal dropped
+            clean = text.replace("\x00", "\ufffd").encode()
+            room = max(LOG_CAP + 1 - len(kept), 0)  # one past the cap: a cut is known
+            kept.extend(clean[:room])
+            dropped += len(clean) - min(room, len(clean))
+
+        for chunk in self._stream(f"pods/{pod}/log?{query}"):
+            keep(decoder.decode(chunk))
+        keep(decoder.decode(b"", final=True))
+        text, cut = _capped(bytes(kept))
+        if cut:
+            log.info(
+                "view pod %s container %s: log past LOG_CAP, %d bytes after it not kept",
+                pod,
+                container,
+                dropped + len(kept) - LOG_CAP,
+            )
+        return text, cut
+
+    def _stream(self, path: str) -> Iterator[bytes]:
+        """A pod log (`pods/{pod}/log?...`, under the core API) read to its end in chunks.
+        Any failure, before or during the read, is a `JobsError`."""
         client = self._client
-        query = {"container": container, "timestamps": "true", "limitBytes": str(LOG_CAP + 1)}
-        path = f"{client._core}/pods/{pod}/log?{urllib.parse.urlencode(query)}"
-        raw = client._raw("GET", path, accept=LOG_ACCEPT) or b""
-        return _capped(raw)
+        where = f"{client._core}/{path}"
+        shown = where.split("?")[0]
+        request = urllib.request.Request(
+            client.base_url + where,
+            method="GET",
+            headers={"Accept": LOG_ACCEPT, "Authorization": f"Bearer {client.token()}"},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=client._timeout, context=client.context
+            ) as response:
+                yield from _chunks(response)
+                if getattr(response, "length", None):  # announced, not all of it came
+                    raise http.client.IncompleteRead(b"", response.length)
+        except urllib.error.HTTPError as error:
+            with error:
+                raise JobsError(f"GET {shown} answered {error.code}") from None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise JobsError(f"GET {shown} failed: {type(error).__name__}") from None
 
     def _answer(self, name: str, status: JobStatus) -> str | None:
         """The answer the `view` container printed: the last `ANSWER_MARK` line of its whole
@@ -491,24 +540,8 @@ class ViewAgent:
         pod = next((p.name for p in status.pods if p.phase == "Succeeded"), None)
         if pod is None:
             return None
-        client = self._client
         query = urllib.parse.urlencode({"container": CONTAINER})
-        path = f"{client._core}/pods/{pod}/log?{query}"
-        request = urllib.request.Request(
-            client.base_url + path,
-            method="GET",
-            headers={"Accept": LOG_ACCEPT, "Authorization": f"Bearer {client.token()}"},
-        )
-        try:
-            with urllib.request.urlopen(
-                request, timeout=client._timeout, context=client.context
-            ) as response:
-                return answer_line(_chunks(response))
-        except urllib.error.HTTPError as error:
-            with error:
-                raise JobsError(f"GET {path.split('?')[0]} answered {error.code}") from None
-        except (OSError, ValueError) as error:
-            raise JobsError(f"GET {path.split('?')[0]} failed: {type(error).__name__}") from None
+        return answer_line(self._stream(f"pods/{pod}/log?{query}"))
 
     def _past_cutoff(self, job: Mapping[str, Any]) -> bool:
         """Whether a Job still active has passed the cutoff its request was given (R6): now is
@@ -684,9 +717,9 @@ def _chunks(response: Any, size: int = 64 * 1024) -> Iterator[bytes]:
 
 
 def _capped(raw: bytes) -> tuple[str, bool]:
-    """A log as kept under `LOG_CAP`, and whether it was cut: one past the cap keeps its whole
-    lines within it (a line the cap falls inside is not kept, as a dispatch's log drops it)
-    and ends in the `LOG_TRUNCATED` marker line."""
+    """A sanitized log as kept under `LOG_CAP`, and whether it was cut: one past the cap keeps
+    its whole lines within it (a line the cap falls inside is not kept, as a dispatch's log
+    drops it) and ends in the `LOG_TRUNCATED` marker line."""
     if len(raw) <= LOG_CAP:
         return raw.decode(errors="replace"), False
     head = raw[:LOG_CAP]
