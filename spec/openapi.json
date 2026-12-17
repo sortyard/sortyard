@@ -22109,6 +22109,222 @@
         ]
       }
     },
+    "/v1/workspaces/{workspace_id}/view-requests": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listViewRequests",
+        "summary": "The workspace's view requests, newest first",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every request filed for a console view in this workspace (sortyard.console_view_request), the newest first: pending, answered with a draft spec, or failed with its reasons. Read by every member role; like a view, a request holds no project data.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConsoleViewRequest"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createViewRequest",
+        "summary": "Ask for a new console view, or a change to one",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Files a request, in words (`prompt`), for a new view or for a change to an existing one (`base_view_id`: a stored or a built-in view's id). It is pending, attributed to the caller (`requested_by`), until the kernel's view agent records an answer: answered with a draft spec that passed the check saveView applies, or failed with every reason. An answer is never a saved view: a person saves it with saveView. An empty prompt, an unknown base view or an unknown property is 422; a project-confined token is 403. Writes one AuditLog entry and ledger Event.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "prompt"
+                ],
+                "properties": {
+                  "prompt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "What the view should show, in words.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "base_view_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The view (stored or built-in) the request changes; absent or null for a new view.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The request, pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleViewRequest"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/view-requests/{request_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "request_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getViewRequest",
+        "summary": "One view request",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The request as it stands: pending, answered (with its draft spec) or failed (with every reason its draft was refused).",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleViewRequest"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/workspaces/{workspace_id}/members": {
       "parameters": [
         {
@@ -26980,6 +27196,92 @@
           "forked_from": {
             "type": "string",
             "description": "saveView only, on the first version of a stored view whose id is a built-in view's: that built-in view's id (the stored view now replaces it in listViews and getView)."
+          }
+        }
+      },
+      "ConsoleViewRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A request for a console view (owner intent I96; sortyard.console_view_request): a prompt, and the view it changes if any. pending until the kernel's view agent answers it; answered carries the draft spec, which passed the check saveView applies; failed carries every reason the draft was refused. An answer never creates or changes a stored view.",
+        "required": [
+          "id",
+          "prompt",
+          "base_view_id",
+          "state",
+          "answer_spec",
+          "reasons",
+          "requested_by",
+          "created_at",
+          "answered_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^vr-[0-9a-f]{32}$"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "base_view_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The view the request changes; null for a new view."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "answered",
+              "failed"
+            ]
+          },
+          "answer_spec": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "answered only: the draft view spec ({route, a2ui, bindings}, ConsoleView.spec)."
+          },
+          "reasons": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "failed only: every reason the draft spec was refused."
+          },
+          "requested_by": {
+            "type": "object",
+            "description": "The actor that filed it, as the audit log records actors.",
+            "required": [
+              "kind",
+              "id"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "answered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the answer was recorded; null while pending."
           }
         }
       },

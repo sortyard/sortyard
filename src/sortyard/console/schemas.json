@@ -93,6 +93,7 @@
   "getTask": [],
   "getThroughputWindow": [],
   "getView": [],
+  "getViewRequest": [],
   "getWorkspace": [],
   "listActingIdentities": [],
   "listAddressBindings": [],
@@ -350,6 +351,7 @@
    "granularity",
    "limit"
   ],
+  "listViewRequests": [],
   "listViews": [],
   "listWorkspaces": [
    "cursor",
@@ -5217,6 +5219,92 @@
        "builtin",
        "created_by",
        "updated_at"
+      ],
+      "type": "object"
+     },
+     "ConsoleViewRequest": {
+      "additionalProperties": false,
+      "description": "A request for a console view (owner intent I96; sortyard.console_view_request): a prompt, and the view it changes if any. pending until the kernel's view agent answers it; answered carries the draft spec, which passed the check saveView applies; failed carries every reason the draft was refused. An answer never creates or changes a stored view.",
+      "properties": {
+       "answer_spec": {
+        "description": "answered only: the draft view spec ({route, a2ui, bindings}, ConsoleView.spec).",
+        "type": [
+         "object",
+         "null"
+        ]
+       },
+       "answered_at": {
+        "description": "When the answer was recorded; null while pending.",
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "base_view_id": {
+        "description": "The view the request changes; null for a new view.",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "created_at": {
+        "format": "date-time",
+        "type": "string"
+       },
+       "id": {
+        "pattern": "^vr-[0-9a-f]{32}$",
+        "type": "string"
+       },
+       "prompt": {
+        "minLength": 1,
+        "type": "string"
+       },
+       "reasons": {
+        "description": "failed only: every reason the draft spec was refused.",
+        "items": {
+         "type": "string"
+        },
+        "type": [
+         "array",
+         "null"
+        ]
+       },
+       "requested_by": {
+        "description": "The actor that filed it, as the audit log records actors.",
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "kind",
+         "id"
+        ],
+        "type": "object"
+       },
+       "state": {
+        "enum": [
+         "pending",
+         "answered",
+         "failed"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "prompt",
+       "base_view_id",
+       "state",
+       "answer_spec",
+       "reasons",
+       "requested_by",
+       "created_at",
+       "answered_at"
       ],
       "type": "object"
      },
@@ -12041,6 +12129,52 @@
          "application/json": {
           "schema": {
            "$ref": "throughput-window.schema.json"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/view-requests": {
+     "get": {
+      "operationId": "listViewRequests",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/ConsoleViewRequest"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/view-requests/{request_id}": {
+     "get": {
+      "operationId": "getViewRequest",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/ConsoleViewRequest"
           }
          }
         },

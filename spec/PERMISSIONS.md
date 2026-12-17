@@ -237,6 +237,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listViews` | GET | `/v1/workspaces/{workspace_id}/views` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `saveView` | PUT | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
+| `listViewRequests` | GET | `/v1/workspaces/{workspace_id}/view-requests` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
+| `createViewRequest` | POST | `/v1/workspaces/{workspace_id}/view-requests` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
+| `getViewRequest` | GET | `/v1/workspaces/{workspace_id}/view-requests/{request_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listConnections` | GET | `/v1/workspaces/{workspace_id}/connections` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `putConnection` | PUT | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `deleteConnection` | DELETE | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
