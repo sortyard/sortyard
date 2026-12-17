@@ -43,9 +43,14 @@ SECURITIES = ("starttls", "tls")
 REQUIRED = ("HOST", "PORT", "SECURITY", "USER", "FROM", "PREFERENCES_URL")
 # 7-bit safe on the wire whatever the relay advertises (RFC 6152: no 8BITMIME needed): a body
 # that is not ASCII goes quoted-printable or base64, a header that is not ASCII as encoded words.
-# Lines fold only past RFC 5322's 998, so the List-Unsubscribe URL stays literal (RFC 2369).
-POLICY = email.policy.SMTP.clone(cte_type="7bit", max_line_length=998)
-MAX_URL = 900
+# Two line policies: an encoded body line is at most 76 characters (RFC 2045 6.7 and 6.8), while
+# headers fold only past RFC 5322's 998, so the List-Unsubscribe URL stays literal (RFC 2369).
+HEADER_LINE = 998
+POLICY = email.policy.SMTP.clone(cte_type="7bit", max_line_length=HEADER_LINE)
+BODY_POLICY = POLICY.clone(max_line_length=76)
+UNSUBSCRIBE = "List-Unsubscribe"
+# The longest URL whose literal "List-Unsubscribe: <URL>" line fits RFC 5322's 998 characters.
+MAX_URL = HEADER_LINE - len(f"{UNSUBSCRIBE}: <>")
 
 
 def _is_header_url(url: str) -> bool:
@@ -104,7 +109,7 @@ class EmailChannel:
         if not _is_header_url(self.preferences_url):
             raise EmailConfigError(
                 f"email channel PREFERENCES_URL must be an http(s) ASCII URL of at most {MAX_URL}"
-                " characters"
+                " characters (its List-Unsubscribe line fits 998)"
             )
         self.cafile = settings.get("CAFILE") or None
         self._secret = secret
@@ -128,8 +133,12 @@ class EmailChannel:
         message["Subject"] = (
             f"{CONTENT_FREE_TEXT} ({workspace})" if workspace else CONTENT_FREE_TEXT
         )
-        message["List-Unsubscribe"] = f"<{self.preferences_url}>"
+        message[UNSUBSCRIBE] = f"<{self.preferences_url}>"
+        # The body is encoded under the 76-column policy; the headers are then generated under
+        # the 998 one (smtplib serialises with the message's policy).
+        message.policy = BODY_POLICY
         message.set_content("\n".join(lines) + "\n")
+        message.policy = POLICY
         return message
 
     def _failed(self, reason: str, retryable: bool, password: str) -> DeliveryFailed:

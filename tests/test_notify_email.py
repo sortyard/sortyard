@@ -273,6 +273,19 @@ def test_case_3_a_link_with_an_answer_gets_exactly_one(fake: FakeSMTP) -> None:
         ("MAIL FROM:notify@example.org", 501),
         ("RCPT WRONG:<owner@example.com>", 501),
         ("RCPT owner@example.com", 501),
+        ("MAIL FROM:<not-a-mailbox>", 501),
+        ("MAIL FROM:<@example.org>", 501),
+        ("MAIL FROM:<notify@>", 501),
+        ("MAIL FROM:<>", 501),
+        ("RCPT TO:<owner>", 501),
+        ("RCPT TO:<owner@exa mple.com>", 501),
+        ("RCPT TO:<owner@@example.com>", 501),
+        ("RCPT TO:<owner..x@example.com>", 501),
+        ("RCPT TO:<owner@-example.com>", 501),
+        ("RCPT TO:<>", 501),
+        ("RCPT TO:<owner@example.com>", 250),
+        ('RCPT TO:<"owner.x"@example.com>', 250),
+        ("RCPT TO:<owner@[127.0.0.1]>", 250),
     ],
 )
 def test_the_fake_refuses_a_malformed_envelope(fake: FakeSMTP, command: str, code: int) -> None:
@@ -290,3 +303,37 @@ def test_the_fake_refuses_a_malformed_envelope(fake: FakeSMTP, command: str, cod
     finally:
         client.close()
     assert not fake.messages
+
+
+def test_case_4_unicode_body_lines_are_encoded_at_most_76_characters() -> None:
+    long_workspace = "Café ☕ " + "Ünïcödé-wörkspace " * 12
+    for workspace in ("Café ☕", long_workspace):
+        with FakeSMTP(password=PASSWORD, sender=SENDER) as server:
+            server.eightbitmime = False
+            EmailChannel(settings(server), secret).send(
+                TO, notification(item=NotificationItem(workspace=workspace))
+            )
+            (received,) = server.messages
+            assert received.data.isascii()
+            head, _, encoded = received.data.partition(b"\r\n\r\n")
+            assert re.search(
+                rb"^Content-Transfer-Encoding: (quoted-printable|base64)\r?$",
+                head,
+                re.IGNORECASE | re.MULTILINE,
+            )
+            assert all(len(line) <= 76 for line in encoded.split(b"\r\n"))
+            assert f"Workspace: {workspace}" in body(server)
+            assert f"<{PREFERENCES}>" in head.decode()
+
+
+def test_case_1_a_950_character_preferences_url_is_accepted_and_literal(fake: FakeSMTP) -> None:
+    url = PREFERENCES + "?pad=" + "x" * (950 - len(PREFERENCES) - len("?pad="))
+    assert len(url) == 950
+    EmailChannel({**settings(fake), "PREFERENCES_URL": url}, secret).send(TO, notification())
+    (received,) = fake.messages
+    assert f"\r\nList-Unsubscribe: <{url}>\r\n".encode() in received.data
+    line_fits = PREFERENCES + "?pad=" + "x" * (978 - len(PREFERENCES) - len("?pad="))
+    assert len(f"List-Unsubscribe: <{line_fits}>") == 998
+    EmailChannel({**settings(fake), "PREFERENCES_URL": line_fits}, secret)
+    with pytest.raises(ValueError):
+        EmailChannel({**settings(fake), "PREFERENCES_URL": line_fits + "x"}, secret)

@@ -5,7 +5,7 @@ certificate made with `cryptography` (`cafile` is the file a client trusts). It 
 STARTTLS (security `starttls`: required before AUTH) or implicit TLS (security `tls`), AUTH
 PLAIN and LOGIN (required before MAIL), MAIL, RCPT, DATA, RSET, NOOP and QUIT. A message is
 refused (554) without a Message-ID, a Date, a From equal to `sender`, or a List-Unsubscribe.
-A MAIL or RCPT without its `FROM:<...>` or `TO:<...>` gets 501, and 8-bit data without
+A MAIL or RCPT whose path is not one `<local@domain>` mailbox gets 501, and 8-bit data without
 BODY=8BITMIME is refused (RFC 6152); `eightbitmime` False stops advertising it. `ehlo_reply`,
 `rcpt_reply` and `auth_reply` override those replies; `drop_in_data` closes the connection
 mid-DATA. Accepted messages are in `messages`.
@@ -35,9 +35,25 @@ from cryptography.x509.oid import NameOID
 
 REQUIRED_HEADERS = ("Message-ID", "Date", "From", "List-Unsubscribe")
 # RFC 5321 4.1.1.2-3: "MAIL FROM:<path> [params]" and "RCPT TO:<path> [params]".
-MAIL_SYNTAX = re.compile(r"FROM:<([^<>\s]*)>((?: [A-Za-z0-9-]+(?:=\S+)?)*)", re.IGNORECASE)
-RCPT_SYNTAX = re.compile(r"TO:<([^<>\s]+)>((?: [A-Za-z0-9-]+(?:=\S+)?)*)", re.IGNORECASE)
+# The path is one <Mailbox> (4.1.2): Local-part (Dot-string or Quoted-string, ASCII: no SMTPUTF8
+# is offered) "@" Domain (dotted labels or an address literal); anything else is a 501.
+ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+LOCAL_PART = rf'(?:{ATOM}(?:\.{ATOM})*|"(?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")'
+LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+DOMAIN = rf"(?:{LABEL}(?:\.{LABEL})*|\[[\x21-\x5a\x5e-\x7e]+\])"
+MAILBOX = re.compile(rf"(?P<local>{LOCAL_PART})@(?P<domain>{DOMAIN})")
+PARAMS = r"((?: [A-Za-z0-9-]+(?:=\S+)?)*)"
+MAIL_SYNTAX = re.compile(r"FROM:<([^<>\s]*)>" + PARAMS, re.IGNORECASE)
+RCPT_SYNTAX = re.compile(r"TO:<([^<>\s]*)>" + PARAMS, re.IGNORECASE)
 LIST_UNSUBSCRIBE = re.compile(rb"^List-Unsubscribe: <[^<>\s]+>\r?$", re.IGNORECASE | re.MULTILINE)
+
+
+def is_mailbox(path: str) -> bool:
+    """`path` is one RFC 5321 Mailbox (local-part at most 64 octets, domain at most 255)."""
+    match = MAILBOX.fullmatch(path)
+    return (
+        match is not None and len(match.group("local")) <= 64 and len(match.group("domain")) <= 255
+    )
 
 
 @dataclass
@@ -168,7 +184,7 @@ class _Handler(socketserver.StreamRequestHandler):
                     self._reply("530 authentication required")
                     continue
                 mail = MAIL_SYNTAX.fullmatch(arg)
-                if mail is None:
+                if mail is None or not is_mailbox(mail.group(1)):
                     self._reply("501 5.5.4 syntax: MAIL FROM:<address>")
                     continue
                 params = mail.group(2).upper().split()
@@ -186,7 +202,7 @@ class _Handler(socketserver.StreamRequestHandler):
                     self._reply(fake.rcpt_reply)
                     continue
                 rcpt = RCPT_SYNTAX.fullmatch(arg)
-                if rcpt is None:
+                if rcpt is None or not is_mailbox(rcpt.group(1)):
                     self._reply("501 5.5.4 syntax: RCPT TO:<address>")
                     continue
                 rcpts.append(rcpt.group(1))
