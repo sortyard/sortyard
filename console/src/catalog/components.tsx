@@ -526,7 +526,8 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
         {status.label}
       </Badge>
       <TraceTitle className="font-semibold text-slate-900 dark:text-slate-100">
-        <InertText value={entry.title} />
+        {/* A bound row that does not hold its title field gives a null title: not recorded. */}
+        {entry.title === null || entry.title === undefined ? NOT_RECORDED : <InertText value={entry.title} />}
       </TraceTitle>
       {took !== null ? <TraceDescription className="text-slate-600 dark:text-slate-300">{took}</TraceDescription> : null}
     </TraceLine>
@@ -594,7 +595,7 @@ function rowEntry(row: Row, names: Resolved): Resolved {
   };
   const ended = read(names.ended_at);
   return {
-    title: read(names.title) ?? "",
+    title: read(names.title),
     status: ended === null ? "running" : "done",
     started_at: read(names.started_at),
     ended_at: ended,

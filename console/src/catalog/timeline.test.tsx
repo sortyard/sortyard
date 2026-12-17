@@ -280,6 +280,15 @@ test("CASE 2: a row with no end is running, one with an end done; a missing name
   expect(container.textContent).not.toMatch(/error|failed/i);
 });
 
+test("CASE 2: a row that does not hold its named title, or holds it as a list or object, shows the title as not recorded", () => {
+  const { container } = showBound(
+    { rows: { "@path": "/stays" }, row: STAY_ROW },
+    { stays: [{ entered_at: "2026-01-01T00:00:00Z" }, { state: "", entered_at: "a" }, { state: ["x"] }, { state: { a: 1 } }, { state: "named" }] },
+  );
+  expect(titles(container)).toEqual(["not recorded", "not recorded", "not recorded", "not recorded", "named"]);
+  expect(container.textContent).not.toMatch(/error|failed/i);
+});
+
 test.each([
   ["an empty list", { stays: [] }],
   ["an absent list", {}],

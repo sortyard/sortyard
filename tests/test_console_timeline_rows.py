@@ -139,3 +139,51 @@ def test_save_view_refuses_an_unbound_timeline_row_field_and_stores_a_bound_one(
     assert good.status == 201, good.body
     got = save_api.ws("GET", "/views/chain-good", "viewer")
     assert got.status == 200 and got.body["spec"] == doc, got.body
+
+
+def queue_spec(row: dict[str, Any]) -> dict[str, Any]:
+    """A view that draws the project queue (getProjectQueue) on a bound Timeline."""
+    doc = chain_spec(row=row)
+    doc["route"] = "/queue/{project_id}"
+    doc["a2ui"][1]["updateComponents"]["components"][1]["rows"] = {"@path": "/queue/items"}
+    params = {"project_id": "{project_id}"}
+    doc["bindings"] = [{"path": "/queue", "operation": "getProjectQueue", "params": params}]
+    return doc
+
+
+LIST, LIST_INDEX = "blocked_by", "blocked_by/0"
+QUEUE_ROW: dict[str, Any] = {
+    "title": "title",
+    "started_at": "entered_at",
+    "ended_at": "reason",
+    "fields": [{"label": "Owner", "key": "owner"}],
+}
+
+
+def test_a_bound_timeline_on_the_queue_with_scalar_row_fields_is_accepted() -> None:
+    doc = queue_spec(copy.deepcopy(QUEUE_ROW))
+    assert views.errors(doc) == []
+    assert view_fields.unbound_values(doc) == []
+
+
+@pytest.mark.parametrize(
+    ("spec", "where", "change"),
+    [
+        # The console reads a nested row field through objects only, never a list's index:
+        # a populated blocked_by would still show 'not recorded'.
+        (queue_spec, "stays/row/fields/0/key", lambda row: row["fields"][0].update(key=LIST_INDEX)),
+        (queue_spec, "stays/row/title", lambda row: row.update(title=LIST_INDEX)),
+        # A list or object field is shown 'not recorded' whatever it holds.
+        (queue_spec, "stays/row/fields/0/key", lambda row: row["fields"][0].update(key=LIST)),
+        (chain_spec, "stays/row/fields/0/key", lambda row: row["fields"][0].update(key="detail")),
+    ],
+)
+def test_a_bound_timeline_naming_a_row_field_the_console_cannot_show_is_refused(
+    spec: Any, where: str, change: Any
+) -> None:
+    row = copy.deepcopy(QUEUE_ROW if spec is queue_spec else ROW)
+    change(row)
+    doc = spec(row) if spec is queue_spec else chain_spec(row=row)
+    assert views.errors(doc) == []
+    problems = view_fields.unbound_values(doc)
+    assert problems and all(p.startswith(where + ":") for p in problems), problems
