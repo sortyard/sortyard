@@ -34,6 +34,7 @@ export const TONES = $defs.Tone.enum;
 const CHART_KINDS = $defs.Chart.properties.kind.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
 const STATUSES: string[] = $defs.Timeline.properties.entries.items.properties.status.enum;
+const FIELD_KINDS: string[] = $defs.Timeline.properties.row.properties.fields.items.properties.kind.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
 const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
@@ -95,10 +96,11 @@ const VALID: Record<string, z.ZodTypeAny> = {
         title: KEY,
         started_at: KEY,
         ended_at: KEY,
-        fields: z.array(z.object({ label: z.string(), key: KEY }).strict()).optional(),
+        fields: z.array(z.object({ label: z.string(), key: KEY, kind: z.enum(FIELD_KINDS as [string, ...string[]]).optional() }).strict()).optional(),
       })
       .strict()
       .optional(),
+    repository: Text.optional(),
     empty: Text.optional(),
   }).refine((t: Record<string, unknown>) => (t.entries !== undefined ? t.rows === undefined && t.row === undefined : t.rows !== undefined && t.row !== undefined)),
   Chart: strict({
@@ -270,13 +272,14 @@ export const TextComponent = define("Text", { text: Text }, (p) => (
   </p>
 ));
 
-export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optional() }, (p) => (
+// A value bound to a list of scalars (an item's blocked_by) is shown joined by ", ", "none" when empty.
+export const Stat = define("Stat", { label: Text, value: z.union([Text, z.array(z.unknown())]), delta: Text.optional() }, (p) => (
   <div className="flex flex-col gap-0.5">
     <span className="text-xs text-slate-500 dark:text-slate-400">
       <InertText value={p.label} />
     </span>
     <span className="break-words text-2xl font-semibold">
-      <InertText value={p.value} />
+      <InertText value={Array.isArray(p.value) ? listText(p.value) || "none" : p.value} />
     </span>
     {literal(p.delta) !== "" ? (
       <span className="break-words text-xs text-slate-600 dark:text-slate-300">
@@ -489,15 +492,17 @@ function TimelineField({ field }: { field: Resolved }) {
   // `value` is Text or Url: an http/https address is the Url form and links; anything else is Text,
   // inert. `url` is a Url and is shown in place of the value when recorded. Either way the shown
   // string is a text node, and a link's href is only ever an http/https URL (safeHttpUrl).
+  // A bound pull_request field carries its own link text (`text`, "#12") beside the address it made.
   const isUrl = literal(field.url) !== "";
   const shown = isUrl ? field.url : field.value;
   const href = safeHttpUrl(shown);
+  const label = isUrl && literal(field.text) !== "" ? field.text : shown;
   let value: ReactNode;
   if (literal(shown) === "") value = NOT_RECORDED;
   else if (href !== null) {
     value = (
       <a href={href} className="text-sky-700 underline dark:text-sky-300" target="_blank" rel="noopener noreferrer">
-        <InertText value={shown} />
+        <InertText value={label} />
       </a>
     );
   } else value = <InertText value={shown} />;
@@ -588,10 +593,23 @@ const ENTRY_BIND = z.object({
 // A bound Timeline's entry from one row: each named row field read as Table reads a column's key
 // (a "/" key the row does not hold is a nested field); a field the row does not hold, or holds as
 // anything but a scalar, is absent ('not recorded'). Done when the end is recorded, else running.
-function rowEntry(row: Row, names: Resolved): Resolved {
+function rowEntry(row: Row, names: Resolved, repository: unknown): Resolved {
   const read = (key: unknown): string | null => {
     const v = typeof key === "string" ? literal(scalar(own(row, key))) : "";
     return v === "" ? null : v;
+  };
+  // A field's value by its kind: a list of scalars joined ('none' when empty, 'not recorded' when
+  // the row holds no list), or a pull request number with the address of that pull request.
+  const value = (f: Resolved): Resolved => {
+    if (f.kind === "list") {
+      const v = typeof f.key === "string" ? own(row, f.key) : undefined;
+      return { label: f.label, value: Array.isArray(v) ? listText(v) || "none" : null };
+    }
+    const v = read(f.key);
+    if (f.kind !== "pull_request" || v === null) return { label: f.label, value: v };
+    const repo = literal(repository);
+    const linked = /^[1-9][0-9]*$/.test(v) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo);
+    return { label: f.label, value: `#${v}`, url: linked ? `https://github.com/${repo}/pull/${v}` : null, text: `#${v}` };
   };
   const ended = read(names.ended_at);
   return {
@@ -599,7 +617,7 @@ function rowEntry(row: Row, names: Resolved): Resolved {
     status: ended === null ? "running" : "done",
     started_at: read(names.started_at),
     ended_at: ended,
-    fields: (Array.isArray(names.fields) ? names.fields : []).map(asObject).map((f) => ({ label: f.label, value: read(f.key) })),
+    fields: (Array.isArray(names.fields) ? names.fields : []).map(asObject).map(value),
   };
 }
 
@@ -611,6 +629,7 @@ export const Timeline = define(
     rows: z.union([z.array(z.unknown()), Text]).catch([]).optional(),
     // The row field names, read as sent (the schema checks them in isValidComponent).
     row: z.unknown().optional(),
+    repository: Text.optional(),
     empty: Text.optional(),
   },
   (p) => {
@@ -619,18 +638,33 @@ export const Timeline = define(
     const entries = bound
       ? (Array.isArray(p.rows) ? p.rows : [])
           .filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r))
-          .map((r: Row) => rowEntry(r, p.row as Resolved))
+          .map((r: Row) => rowEntry(r, p.row as Resolved, p.repository))
       : Array.isArray(p.entries)
         ? p.entries.map(asObject)
         : [];
+    // The repository the pull request fields link into is named, as text, above the entries.
+    const repository =
+      literal(p.repository) !== "" ? (
+        <p className="text-xs text-slate-600 dark:text-slate-300">
+          Repository: <InertText value={p.repository} />
+        </p>
+      ) : null;
     if (entries.length === 0)
-      return <p className="text-sm text-slate-500 dark:text-slate-400">{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "No entries"}</p>;
+      return (
+        <>
+          {repository}
+          <p className="text-sm text-slate-500 dark:text-slate-400">{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "No entries"}</p>
+        </>
+      );
     return (
-      <Trace>
-        {entries.map((e, i) => (
-          <TimelineEntry key={i} entry={e} />
-        ))}
-      </Trace>
+      <>
+        {repository}
+        <Trace>
+          {entries.map((e, i) => (
+            <TimelineEntry key={i} entry={e} />
+          ))}
+        </Trace>
+      </>
     );
   },
 );

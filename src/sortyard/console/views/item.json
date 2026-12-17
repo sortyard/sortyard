@@ -1,0 +1,85 @@
+{
+  "id": "item",
+  "title": "Item",
+  "spec": {
+    "route": "/items/{item_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "item", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "item",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "header", "links", "chain_title", "chain", "rounds_title", "rounds", "evals_title", "evals"]},
+            {"id": "title", "component": "Heading", "text": {"@path": "/item/title"}, "level": 1},
+            {"id": "header", "component": "Row", "children": ["item_id", "project", "state", "owner", "reason"]},
+            {"id": "item_id", "component": "Stat", "label": "Item", "value": {"@path": "/item/id"}},
+            {"id": "project", "component": "Stat", "label": "Project", "value": {"@path": "/item/project_id"}},
+            {"id": "state", "component": "Stat", "label": "State", "value": {"@path": "/item/state"}},
+            {"id": "owner", "component": "Stat", "label": "Owner", "value": {"@path": "/item/owner"}},
+            {"id": "reason", "component": "Stat", "label": "Reason", "value": {"@path": "/item/reason"}},
+            {"id": "links", "component": "Row", "children": ["blocked_by", "blocks"]},
+            {"id": "blocked_by", "component": "Stat", "label": "Blocked by", "value": {"@path": "/item/blocked_by"}},
+            {"id": "blocks", "component": "Stat", "label": "Blocks", "value": {"@path": "/item/blocks"}},
+            {"id": "chain_title", "component": "Heading", "text": "Chain", "level": 2},
+            {
+              "id": "chain",
+              "component": "Timeline",
+              "rows": {"@path": "/runs/items"},
+              "row": {
+                "title": "state",
+                "started_at": "entered_at",
+                "ended_at": "left_at",
+                "fields": [
+                  {"label": "Stay", "key": "sequence"},
+                  {"label": "Owner", "key": "owner"},
+                  {"label": "Cause", "key": "cause"},
+                  {"label": "Dispatch", "key": "dispatch"},
+                  {"label": "Attempt", "key": "attempt"},
+                  {"label": "Pull request", "key": "detail/pull", "kind": "pull_request"},
+                  {"label": "Checks", "key": "detail/checks", "kind": "list"},
+                  {"label": "Verdict", "key": "verdict"}
+                ]
+              },
+              "repository": {"@path": "/item/repository"},
+              "empty": "No stays recorded for this item"
+            },
+            {"id": "rounds_title", "component": "Heading", "text": "Review rounds", "level": 2},
+            {
+              "id": "rounds",
+              "component": "Table",
+              "rows": {"@path": "/findings/rounds"},
+              "columns": [
+                {"key": "round", "header": "Round", "kind": "count"},
+                {"key": "kind", "header": "Kind", "kind": "text"},
+                {"key": "verdict", "header": "Verdict", "kind": "text"},
+                {"key": "open", "header": "Open findings", "kind": "count"},
+                {"key": "at", "header": "Ended", "kind": "text"}
+              ],
+              "empty": "No review rounds for this item"
+            },
+            {"id": "evals_title", "component": "Heading", "text": "Eval runs", "level": 2},
+            {
+              "id": "evals",
+              "component": "Table",
+              "rows": {"@path": "/evals/items"},
+              "columns": [
+                {"key": "eval/id", "header": "Eval", "kind": "text"},
+                {"key": "eval/version", "header": "Version", "kind": "text"},
+                {"key": "verdict", "header": "Verdict", "kind": "text"},
+                {"key": "ran_at", "header": "Ran", "kind": "text"}
+              ],
+              "empty": "No eval runs for this item"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {"path": "/item", "operation": "getItem", "params": {"item_id": "{item_id}"}, "refresh_seconds": 30},
+      {"path": "/runs", "operation": "listItemRuns", "params": {"item_id": "{item_id}"}, "refresh_seconds": 30},
+      {"path": "/findings", "operation": "getItemFindings", "params": {"item_id": "{item_id}"}, "refresh_seconds": 60},
+      {"path": "/evals", "operation": "listEvalRuns", "params": {"subject_ref": "{item_id}"}, "refresh_seconds": 60}
+    ]
+  }
+}
