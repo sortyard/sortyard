@@ -18619,7 +18619,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted; `needs` counted only when not empty), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one. A filer token (an operator-account role that files and reads, nothing else) creates entries here and calls no other write.",
+        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id (or a fresh one when that id names an ended item: admitBacklogEntry). The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted; `needs` counted only when not empty), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one. A filer token (an operator-account role that files and reads, nothing else) creates entries here and calls no other write.",
         "requestBody": {
           "required": true,
           "content": {
@@ -19248,11 +19248,11 @@
       ],
       "post": {
         "operationId": "admitBacklogEntry",
-        "summary": "Admit an open backlog entry as the item of the same id",
+        "summary": "Admit an open backlog entry as an item: of the same id, or a fresh one when that id names an ended item",
         "tags": [
           "Work"
         ],
-        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. With no `needs` in the body the item lists the entry's own `needs`, so an admission with no body (the feeder's, a person's) starts the item the entry describes. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). An override is a non-empty string (`needs`: a list of strings); null is refused (422), not taken as the default. The item as admitted is kept on the entry's `admit` ledger Event (`facts.item`): admitting an admitted entry again answers 200 with exactly that item: a valid body is not applied again (a malformed one is still refused, 422). An open entry whose item was admitted before with the same content (through admitItem) is admitted too, and answers 201: the entry changed. A dropped entry is refused (409, `state`).",
+        "description": "Admits the entry through admitItem's admission, as the item of the same id (or of a fresh id, below: the answer's `item.id` and `entry.item_id` name the item admitted, so a client opens it by `item_id`): its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. With no `needs` in the body the item lists the entry's own `needs`, so an admission with no body (the feeder's, a person's) starts the item the entry describes. An open entry whose id names an item that ended without merging (withdrawn, say) is admitted as a new item under a fresh id derived from its own (`<id>-v2`, or the next `-vN` no item or entry has); the entry keeps its id. The fresh id is reserved for the entry before the item's workflow starts and is not one another admission holds, pinned or reserved; a retry of an admission whose answer was lost takes the id its entry reserved. Each id in its blocked_by that names an admitted entry stands for the item that entry was admitted as. On success the item's workflow is started, the entry is `admitted` and its `item_id` is the item's id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). An override is a non-empty string (`needs`: a list of strings); null is refused (422), not taken as the default. The item as admitted is kept on the entry's `admit` ledger Event (`facts.item`): admitting an admitted entry again answers 200 with exactly that item: a valid body is not applied again (a malformed one is still refused, 422). An open entry whose item was admitted before with the same content (through admitItem) is admitted too, and answers 201: the entry changed. A dropped entry is refused (409, `state`).",
         "requestBody": {
           "required": false,
           "content": {
@@ -26556,7 +26556,7 @@
       },
       "BacklogEntry": {
         "type": "object",
-        "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under.",
+        "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under, unless that id names an item that ended without merging: then the item has a fresh id (`<id>-vN`), and `item_id` names it, so open the admitted item by `item_id`, never by the entry's id.",
         "additionalProperties": false,
         "required": [
           "id",
@@ -26677,7 +26677,7 @@
               "string",
               "null"
             ],
-            "description": "The item the entry was admitted as (its own id); null until admitted."
+            "description": "The id of the item the entry was admitted as: its own id, or the fresh one it was admitted under when its id named an ended item (`<id>-vN`); null until admitted. Open the admitted item by this id."
           },
           "item_state": {
             "type": [

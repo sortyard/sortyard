@@ -347,3 +347,198 @@ def test_a_feeder_whose_binding_cannot_admit_says_so_and_exits(
     monkeypatch.setattr(feeder, "build", lambda env: (_fed(api, "rb-never"), 60.0))
     assert feeder.main(["--once"]) == 2
     assert "rb-never" in capsys.readouterr().err
+
+
+def withdrawn_item(api: Api, iid: str) -> None:
+    """An item `iid` admitted through admitItem, then withdrawn: an ended, unmerged item."""
+    body = {
+        "id": iid,
+        "project_id": "proj-b",
+        "title": f"Item {iid}",
+        "lane": LANE.name,
+        "repository": "example/app",
+        "spec": SPEC,
+    }
+    admitted = api.ws("POST", "/items", "operator", body)
+    assert admitted.status == 201, admitted.body
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    now = datetime.now(UTC)
+    enter(ledger, iid, 1, "admitted", now)
+    enter(ledger, iid, 2, "withdrawn", now)
+
+
+def item_ids(api: Api) -> set[str]:
+    with api.db() as conn:
+        rows = conn.execute("SELECT id FROM sortyard.item WHERE workspace_id = %s", [WS])
+        return {row[0] for row in rows.fetchall()}
+
+
+@requires_postgres
+def test_case_1_2_an_entry_naming_a_withdrawn_item_is_admitted_under_a_fresh_id(api: Api) -> None:
+    """sy-feeder-admit-ended-id-under-new-id: CASE 1, an open entry X whose id names a withdrawn
+    item is admitted as a new item whose id differs from X and every other item's; CASE 2, an
+    entry Y blocked by [X] waits while that new item is open and readies when it merges."""
+    withdrawn_item(api, "fd-redo")
+    withdrawn_item(api, "fd-redo-v2")  # the first fresh id is taken too: the next is used
+    before = item_ids(api)
+    entry(api, "fd-redo", 1.0)
+    entry(api, "fd-after", 2.0, blocked_by=["fd-redo"])
+    fed = make(api)
+    done = fed.run_once()
+    assert [(a.entry, a.status) for a in done] == [("fd-redo", 201)], done
+    assert states(api, "fd-redo", "fd-after") == {"fd-redo": "admitted", "fd-after": "open"}
+    new = item_ids(api) - before
+    assert len(new) == 1, new
+    (fresh,) = new
+    assert fresh != "fd-redo" and fresh not in before
+    assert fresh.startswith("fd-redo")
+    seen = api.ws("GET", "/backlog/fd-redo", "operator")
+    assert seen.status == 200 and seen.body["item_id"] == fresh, seen.body
+    # CASE 2: the new item is open, so Y stays blocked (one slot is still free).
+    assert fed.run_once() == []
+    assert states(api, "fd-after") == {"fd-after": "open"}
+    merge(api, fresh)
+    assert [(a.entry, a.status) for a in fed.run_once()] == [("fd-after", 201)]
+    with api.db() as conn:
+        links = conn.execute(
+            "SELECT blocked_by FROM sortyard.item_link WHERE workspace_id = %s"
+            " AND item_id = 'fd-after'",
+            [WS],
+        ).fetchall()
+    assert links == [(fresh,)], "Y's item waits on the new item, not the withdrawn one"
+
+
+@requires_postgres
+def test_case_3_an_entry_naming_no_item_is_admitted_under_its_own_id(api: Api) -> None:
+    entry(api, "fd-own", 1.0)
+    assert [(a.entry, a.status) for a in make(api).run_once()] == [("fd-own", 201)]
+    assert "fd-own" in item_ids(api)
+    seen = api.ws("GET", "/backlog/fd-own", "operator")
+    assert seen.status == 200 and seen.body["item_id"] == "fd-own", seen.body
+
+
+class LosingStarts(FakeStarts):
+    """Starts as the engine does; `lose` makes the next start's answer lost (a timeout)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lose = False
+
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: Any) -> None:
+        super().__call__(tenant, item, risk_tier, table)
+        if self.lose:
+            self.lose = False
+            raise TimeoutError("the answer was lost")
+
+
+@pytest.fixture
+def losing() -> Iterator[tuple[Api, LosingStarts]]:
+    """The API with a kernel that commits pins on a connection of its own, as deployed."""
+    starts = LosingStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, starts, connect)):
+        where["dsn"] = api.conninfo
+        yield api, starts
+
+
+def admit_entry(api: Api, eid: str) -> Any:
+    return api.ws("POST", f"/backlog/{eid}/admit", "operator")
+
+
+@requires_postgres
+def test_case_1_the_admission_answers_and_audits_the_new_item(api: Api) -> None:
+    """CASE 1 through admitBacklogEntry: the first answer (201) and the audit entry's after
+    name the new item and its state, never the withdrawn one; a retry answers the same."""
+    withdrawn_item(api, "fd-say")
+    entry(api, "fd-say", 1.0)
+    reply = admit_entry(api, "fd-say")
+    assert reply.status == 201, reply.body
+    fresh = reply.body["item"]["id"]
+    assert fresh == "fd-say-v2"
+    assert reply.body["entry"]["id"] == "fd-say"
+    assert reply.body["entry"]["item_id"] == fresh, reply.body["entry"]
+    with api.db() as conn:
+        found = conn.execute(
+            "SELECT state FROM sortyard.item WHERE workspace_id = %s AND id = %s", [WS, fresh]
+        ).fetchone()
+        audited = conn.execute(
+            "SELECT doc -> 'after' FROM sortyard.audit_log"
+            " WHERE doc -> 'object' ->> 'kind' = 'backlog_entry'"
+            " AND doc -> 'object' ->> 'id' = 'fd-say' AND doc -> 'after' ->> 'state' = 'admitted'",
+        ).fetchone()
+    assert found is not None and audited is not None
+    ((item_state,), (after,)) = (found, audited)
+    assert item_state != "withdrawn"
+    assert reply.body["entry"]["item_state"] == item_state
+    assert after["item_id"] == fresh and after["item_state"] == item_state, after
+    again = admit_entry(api, "fd-say")
+    assert again.status == 200 and again.body["entry"]["item_id"] == fresh
+
+
+@requires_postgres
+def test_case_1_a_fresh_id_another_admission_holds_is_not_taken(api: Api) -> None:
+    """An admission of `<X>-v2` under way (holding admission's lock) is not raced: X is
+    admitted as `<X>-v3`."""
+    withdrawn_item(api, "fd-race")
+    entry(api, "fd-race", 1.0)
+    with psycopg.connect(api.conninfo) as other:
+        other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"admit:{WS}:fd-race-v2"])
+        reply = admit_entry(api, "fd-race")
+        other.rollback()
+    assert reply.status == 201, reply.body
+    assert reply.body["item"]["id"] == "fd-race-v3"
+    assert reply.body["entry"]["item_id"] == "fd-race-v3"
+
+
+@requires_postgres
+def test_case_1_a_fresh_id_another_admission_left_pinned_is_not_taken(
+    losing: tuple[Api, LosingStarts],
+) -> None:
+    """An admitItem of `<X>-v2` whose start timed out left its pin and workflow, no item: the
+    id is that admission's, so X is admitted as `<X>-v3`."""
+    api, starts = losing
+    withdrawn_item(api, "fd-pin")
+    starts.lose = True
+    lost = api.ws(
+        "POST",
+        "/items",
+        "operator",
+        {
+            "id": "fd-pin-v2",
+            "project_id": "proj-b",
+            "title": "Another",
+            "lane": LANE.name,
+            "repository": "example/app",
+            "spec": SPEC,
+        },
+    )
+    assert lost.status == 503, lost.body
+    assert "fd-pin-v2" not in item_ids(api)
+    entry(api, "fd-pin", 1.0)
+    reply = admit_entry(api, "fd-pin")
+    assert reply.status == 201, reply.body
+    assert reply.body["item"]["id"] == "fd-pin-v3"
+
+
+@requires_postgres
+def test_case_1_a_retry_after_a_lost_start_admits_the_id_it_reserved(
+    losing: tuple[Api, LosingStarts],
+) -> None:
+    """The entry's own admission whose start timed out: its retry takes the id it reserved,
+    whose workflow is already started, not a further one."""
+    api, starts = losing
+    withdrawn_item(api, "fd-lost")
+    entry(api, "fd-lost", 1.0)
+    starts.lose = True
+    assert admit_entry(api, "fd-lost").status == 503
+    assert states(api, "fd-lost") == {"fd-lost": "open"}
+    reply = admit_entry(api, "fd-lost")
+    assert reply.status == 201, reply.body
+    assert reply.body["item"]["id"] == "fd-lost-v2"
+    assert reply.body["entry"]["item_id"] == "fd-lost-v2"
+    assert [s[1] for s in starts.started].count("fd-lost-v2") == 1
+    assert not any(s[1] == "fd-lost-v3" for s in starts.started)

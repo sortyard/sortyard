@@ -32,7 +32,7 @@ import functools
 import json
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib import resources
 from typing import Any
@@ -115,6 +115,111 @@ def _replaced(merged: str) -> str:
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE (i.workspace_id, i.id) = (%s, %s)"
     )
+
+
+def entry_item(workspace: str, entry: str) -> str:
+    """The SQL for the id of the item the backlog entry `entry` (an SQL expression) was admitted
+    as, in workspace `workspace` (one too), else `entry` itself: the item id its latest `admit`
+    ledger Event records (sy-feeder-admit-ended-id-under-new-id). An entry admitted under a
+    fresh id (`fresh_id`) keeps its own, so a `blocked_by` naming it waits on that item."""
+    return (
+        "COALESCE((SELECT ev.doc -> 'facts' ->> 'item_id' FROM sortyard.event AS ev"
+        f" WHERE ev.object_kind = 'backlog_entry' AND ev.object_id = {entry}"
+        f" AND ev.transition = 'admit' AND ev.workspace_id = {workspace}"
+        f" ORDER BY ev.seq DESC LIMIT 1), {entry})"
+    )
+
+
+#: The longest id (sortyard.api.store.ID_PATTERN).
+_ID_MAX = 200
+
+
+#: The ledger transition that reserves the fresh id a backlog entry is admitted as (`fresh_id`).
+RESERVE = "reserve"
+
+#: Is an id taken: by an item, a backlog entry, the pin an unfinished admission of it left
+#: (whose workflow may have started), or another entry's reservation (`fresh_id`).
+_TAKEN = (
+    "SELECT EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %(ws)s AND id = %(id)s)"
+    " OR EXISTS (SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %(ws)s AND id = %(id)s)"
+    " OR EXISTS (SELECT 1 FROM sortyard.item_pin WHERE workspace_id = %(ws)s AND item_id = %(id)s)"
+    " OR EXISTS (SELECT 1 FROM sortyard.event AS ev WHERE ev.workspace_id = %(ws)s"
+    "            AND ev.object_kind = 'backlog_entry' AND ev.object_id <> %(entry)s"
+    "            AND ev.transition IN ('admit', 'reserve')"
+    "            AND ev.doc -> 'facts' ->> 'item_id' = %(id)s)"
+)
+
+#: The id this entry reserved last (a retry of an admission whose answer was lost).
+_RESERVED = (
+    "SELECT ev.doc -> 'facts' ->> 'item_id' FROM sortyard.event AS ev"
+    " WHERE ev.workspace_id = %s AND ev.object_kind = 'backlog_entry' AND ev.object_id = %s"
+    " AND ev.transition = 'reserve' ORDER BY ev.seq DESC LIMIT 1"
+)
+
+
+def _claimed(conn: Conn, tenant: str, candidate: str) -> bool:
+    """Take, without waiting, the locks an admission of `candidate` holds (admitItem's id claim
+    and admission's own): False when another admission holds either now."""
+    row = conn.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtext(%s))"
+        " AND pg_try_advisory_xact_lock(hashtext(%s))",
+        (f"id:{tenant}:{candidate}", f"admit:{tenant}:{candidate}"),
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]) -> str:
+    """The id a backlog entry named `entry` is admitted as: `entry` itself, unless an item of
+    that id ended without merging (which admission refuses: ended-item); then a fresh one. The
+    entry keeps its own id (sy-feeder-admit-ended-id-under-new-id).
+
+    The fresh id is the one this entry reserved before, when nothing else has taken it since (a
+    retry of an admission whose start timed out finds its own pin and workflow); else the first
+    `<entry>-vN`, N from 2, that is not taken (`_TAKEN`) and that no other admission holds. It is
+    claimed under admission's locks for the rest of the transaction, checked again under them,
+    and `reserve`d (committed) before the item's workflow can start."""
+    merged = merged_of("s", pins_ready(conn))
+    ended = conn.execute(
+        f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({merged})"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE (i.workspace_id, i.id) = (%s, %s)",
+        (merged_states(), tenant, entry),
+    ).fetchone()
+    if ended is None or not ended[0]:
+        return entry
+
+    def taken(candidate: str) -> bool:
+        row = conn.execute(_TAKEN, {"ws": tenant, "id": candidate, "entry": entry}).fetchone()
+        return bool(row and row[0])
+
+    own = conn.execute(_RESERVED, (tenant, entry)).fetchone()
+    if own is not None and own[0] is not None:
+        mine = str(own[0])
+        # Its pin (and workflow) are this entry's own: only an item or entry of the id, or
+        # another entry's reservation, is someone else's.
+        others = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %(ws)s"
+            "               AND id = %(id)s)"
+            " OR EXISTS (SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %(ws)s"
+            "            AND id = %(id)s)"
+            " OR EXISTS (SELECT 1 FROM sortyard.event AS ev WHERE ev.workspace_id = %(ws)s"
+            "            AND ev.object_kind = 'backlog_entry' AND ev.object_id <> %(entry)s"
+            "            AND ev.transition IN ('admit', 'reserve')"
+            "            AND ev.doc -> 'facts' ->> 'item_id' = %(id)s)",
+            {"ws": tenant, "id": mine, "entry": entry},
+        ).fetchone()
+        if not (others and others[0]) and _claimed(conn, tenant, mine):
+            return mine
+    n = 2
+    while True:
+        suffix = f"-v{n}"
+        candidate = entry[: _ID_MAX - len(suffix)] + suffix
+        n += 1
+        if taken(candidate) or not _claimed(conn, tenant, candidate) or taken(candidate):
+            continue
+        reserve(candidate)
+        return candidate
 
 
 _REF_BAD = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
