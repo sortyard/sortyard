@@ -19,12 +19,15 @@ Postgres and, for each:
   and the Job is stopped (its Kubernetes deadline set to what has passed, so its controller
   fails it and kills its pod, held until collected); it is collected and removed once ended;
 - with its Job ended, collects what each of its pods left (R4): every container's log and
-  termination message, kept in `sortyard.console_view_job` before anything is deleted; a pod
+  termination message, kept in `sortyard.console_view_job` before anything is deleted (each
+  container's log up to `LOG_CAP`, the cap a dispatch's log has: past it, the kept part ends in
+  the `LOG_TRUNCATED` marker line and the pod's row is marked `truncated`; what came after is
+  not kept by design, as for a dispatch, sortyard.lane.joblog); a pod
   that never started (the one exception) is kept there as `unstarted`, with nothing to
   collect. Each pod is kept once, only when the log of every container of it that started was
   read; one whose log cannot be read keeps the Job for a later pass, and a pod already kept is
   never written again. The answer is the last `ANSWER_MARK` line of the `view` container's
-  whole standard output (read on its own, not cut at LOG_LIMIT, lines split on `\n` alone),
+  whole standard output (read on its own, not cut at LOG_CAP, lines split on `\n` alone),
   or its termination message when it printed none: a view spec, as JSON. A Job that succeeded by its
   deadline has its answer taken through saveView's check (`view_requests.record_answer`):
   answered with the spec when it passes, failed with every reason when not (an answer too
@@ -66,6 +69,8 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import permissions, view_requests
 from sortyard.console import views
+from sortyard.kernel.store import LOG_CAP as LOG_CAP  # the cap a dispatch's log has
+from sortyard.kernel.store import LOG_TRUNCATED
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
@@ -89,7 +94,6 @@ WORKSPACE_ANNOTATION = "sortyard.io/view-workspace"
 REQUEST_ANNOTATION = "sortyard.io/view-request"
 DEADLINE_ANNOTATION = "sortyard.io/view-deadline"
 ANSWER_MARK = "SORTYARD-VIEW-ANSWER "  # a log line that is the answer, after this mark
-LOG_LIMIT = 4 * 1024 * 1024  # bytes of each container's log collected
 BRIEF_LIMIT = 900 * 1024  # bytes of a brief: a ConfigMap holds at most 1 MiB
 BRIEF_DIR = "/var/run/sortyard/brief"
 BRIEF_ENV = "SORTYARD_BRIEF"
@@ -386,7 +390,7 @@ class ViewAgent:
                 reasons = [late]
             else:
                 # Its whole standard output, read on its own (not the kept log, which is cut at
-                # LOG_LIMIT); a read that fails leaves the request pending for the next pass.
+                # LOG_CAP); a read that fails leaves the request pending for the next pass.
                 found = self._answer(name, status)
                 text = status.messages.get(CONTAINER, "") if found is None else found
                 spec, reasons = answer_of(text)
@@ -435,17 +439,19 @@ class ViewAgent:
             if pod_name in done:
                 continue
             try:
-                logs = {each: self._log(pod_name, each) for each in started}
+                read = {each: self._log(pod_name, each) for each in started}
             except JobsError as error:
                 log.warning("view Job %s: pod %r log not read, kept: %s", name, pod_name, error)
                 complete = False
                 continue
+            logs = {each: text for each, (text, _) in read.items()}
+            truncated = any(cut for _, cut in read.values())
             unstarted = not started  # the one exception R4 allows, recorded as such
             with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO sortyard.console_view_job (job, job_uid, pod, workspace_id,"
-                    " request_id, unstarted, log, messages) VALUES (%s, %s, %s, %s, %s, %s,"
-                    " %s, %s) ON CONFLICT (job_uid, pod) DO NOTHING",
+                    " request_id, unstarted, truncated, log, messages) VALUES (%s, %s, %s, %s,"
+                    " %s, %s, %s, %s, %s) ON CONFLICT (job_uid, pod) DO NOTHING",
                     (
                         name,
                         uid,
@@ -453,6 +459,7 @@ class ViewAgent:
                         workspace,
                         request_id,
                         unstarted,
+                        truncated,
                         Jsonb(_storable(logs)),
                         Jsonb(_storable(messages)),
                     ),
@@ -463,19 +470,23 @@ class ViewAgent:
                 )
         return complete
 
-    def _log(self, pod: str, container: str) -> str:
-        """A started container's log as kept (each line led by its time, the first LOG_LIMIT
-        bytes). Any answer but the log (a 400 of a log rotated away or a node gone, a pod
+    def _log(self, pod: str, container: str) -> tuple[str, bool]:
+        """A started container's log as kept (each line led by its time), and whether it was
+        cut: the rule a dispatch's log has (`LOG_CAP`, sortyard.kernel.store). Up to `LOG_CAP`
+        bytes are kept whole lines; a log longer than that keeps its whole lines within the
+        cap, then the `LOG_TRUNCATED` marker line, and what came after is not kept by design.
+        One byte past the cap is asked for, so a log of exactly `LOG_CAP` bytes is not taken
+        as cut. Any answer but the log (a 400 of a log rotated away or a node gone, a pod
         gone) is a `JobsError`: never read as an empty log."""
         client = self._client
-        query = {"container": container, "timestamps": "true", "limitBytes": str(LOG_LIMIT)}
+        query = {"container": container, "timestamps": "true", "limitBytes": str(LOG_CAP + 1)}
         path = f"{client._core}/pods/{pod}/log?{urllib.parse.urlencode(query)}"
-        raw = client._raw("GET", path, accept=LOG_ACCEPT)
-        return (raw or b"").decode(errors="replace")
+        raw = client._raw("GET", path, accept=LOG_ACCEPT) or b""
+        return _capped(raw)
 
     def _answer(self, name: str, status: JobStatus) -> str | None:
         """The answer the `view` container printed: the last `ANSWER_MARK` line of its whole
-        standard output, read as it streams (no LOG_LIMIT), of the pod the answer is read from
+        standard output, read as it streams (no LOG_CAP), of the pod the answer is read from
         (the one that succeeded). None when it printed none."""
         pod = next((p.name for p in status.pods if p.phase == "Succeeded"), None)
         if pod is None:
@@ -670,6 +681,17 @@ def _notes(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
 def _chunks(response: Any, size: int = 64 * 1024) -> Iterator[bytes]:
     while chunk := response.read(size):
         yield chunk
+
+
+def _capped(raw: bytes) -> tuple[str, bool]:
+    """A log as kept under `LOG_CAP`, and whether it was cut: one past the cap keeps its whole
+    lines within it (a line the cap falls inside is not kept, as a dispatch's log drops it)
+    and ends in the `LOG_TRUNCATED` marker line."""
+    if len(raw) <= LOG_CAP:
+        return raw.decode(errors="replace"), False
+    head = raw[:LOG_CAP]
+    kept = head[: head.rfind(b"\n") + 1]
+    return kept.decode(errors="replace") + LOG_TRUNCATED + "\n", True
 
 
 def _storable(held: Mapping[str, str]) -> dict[str, str]:

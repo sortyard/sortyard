@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import pathlib
+import time
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
@@ -29,7 +30,7 @@ from sortyard.api import permissions
 from sortyard.console import views
 from sortyard.engine import Registry
 from sortyard.engine.testing import local_engine, time_skipping_engine
-from sortyard.kernel import policy
+from sortyard.kernel import policy, store
 from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
@@ -52,6 +53,7 @@ from tests.fake_github import (
     FakeGitHub,
     serving,
 )
+from tests.fake_jobs import rfc3339
 from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
@@ -655,7 +657,8 @@ def _kept(api: Api, request_id: str) -> list[dict[str, Any]]:
     """What the kernel kept of the request's Jobs before deleting them (R4)."""
     with psycopg.connect(api.conninfo) as conn, conn.cursor(row_factory=dict_row) as cursor:
         return cursor.execute(
-            "SELECT pod, unstarted, log, messages, workspace_id FROM sortyard.console_view_job"
+            "SELECT pod, unstarted, truncated, log, messages, workspace_id"
+            " FROM sortyard.console_view_job"
             " WHERE request_id = %s",
             (request_id,),
         ).fetchall()
@@ -868,9 +871,9 @@ def test_view_agent_case_2_the_answer_is_read_whole_from_the_jobs_standard_outpu
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The answer is the last answer line of the `view` container's whole standard output:
-    one longer than the log kept of it (LOG_LIMIT) is taken whole, and a line is ended by the
+    one longer than the log kept of it (LOG_CAP) is taken whole, and a line is ended by the
     protocol's newline alone (a U+2028 or U+0085 inside the JSON is part of it)."""
-    monkeypatch.setattr(view_agent, "LOG_LIMIT", 1024)
+    monkeypatch.setattr(view_agent, "LOG_CAP", 1024)
     overview = views.builtin_views()["overview"]["spec"]
     broken = view_spec()
     broken["a2ui"][1]["updateComponents"]["components"][1]["columns"][0]["header"] = (
@@ -880,7 +883,7 @@ def test_view_agent_case_2_the_answer_is_read_whole_from_the_jobs_standard_outpu
         json.dumps(overview, separators=(",", ":")),
         json.dumps(broken, ensure_ascii=False),
     ]
-    assert len(answers[0]) > 4 * view_agent.LOG_LIMIT
+    assert len(answers[0]) > 4 * view_agent.LOG_CAP
 
     async def scenario(world: Any, service: ViewService) -> None:
         api, cluster = world.api, world.cluster
@@ -963,6 +966,81 @@ def test_view_agent_evidence_already_kept_is_never_overwritten(tmp_path: pathlib
         await service.view_pass()
         assert name not in cluster.names("job")
         assert _kept(api, request_id) == first
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+@pytest.mark.parametrize("how", ["answered", "exit"])
+def test_view_agent_a_log_past_the_cap_is_kept_to_it_with_the_marker_before_delete(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """R4 under the cap a dispatch's log has (`LOG_CAP`, with its `LOG_TRUNCATED` marker): a
+    container that printed more than LOG_CAP leaves its log kept up to the cap, ending in the
+    marker line and marked truncated, before its Job is deleted, whether it answered or
+    failed; what came after is not kept by design. The answer, printed past the cap, is still
+    read whole from its standard output."""
+    line = "x" * 1023 + "\n"
+    lines = store.LOG_CAP // len(line) + 512  # well past the cap, timestamps aside
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        pod = cluster._pod_of(name)["metadata"]["name"]
+        cluster.write(name, view_agent.CONTAINER, "first line\n" + line * lines)
+        cluster.write(name, view_agent.CONTAINER, "the last line\n")
+        if how == "answered":
+            answer = json.dumps(view_spec())
+            cluster.write(name, view_agent.CONTAINER, view_agent.ANSWER_MARK + answer + "\n")
+            cluster.finish(name, "", container=view_agent.CONTAINER)
+        else:
+            cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        cluster.refuse_once[("PATCH", "pod", pod)] = 503  # the delete waits a pass
+        await service.view_pass()
+        assert name in cluster.names("job")  # not yet deleted, and already kept
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is True, kept
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert text.endswith(store.LOG_TRUNCATED + "\n")
+        assert "first line" in text and "the last line" not in text
+        assert len(text.encode()) <= store.LOG_CAP + len(store.LOG_TRUNCATED) + 1
+        got = _read(api, request_id)
+        assert got["state"] == ("answered" if how == "answered" else "failed"), got
+        if how == "answered":
+            assert got["answer_spec"] == view_spec()
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        assert _kept(api, request_id) == kept
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_a_log_within_the_cap_is_kept_whole_and_not_marked(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A log of exactly LOG_CAP bytes is kept whole: it is not cut, and carries no marker."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        pod = cluster._pod_of(name)["metadata"]["name"]
+        at = float(int(time.time()))  # a whole second: its stamp's length is known
+        prefix = len(rfc3339(at)) + 1
+        body = "b" * (store.LOG_CAP - prefix - 1) + "\n"
+        cluster.printed[(pod, view_agent.CONTAINER)] = [(at, body)]
+        whole = cluster._log(pod, {"container": view_agent.CONTAINER, "timestamps": "true"})[1]
+        assert len(whole.encode()) == store.LOG_CAP, len(whole.encode())
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is False
+        assert kept[0]["log"][view_agent.CONTAINER] == whole
 
     _viewing(tmp_path)(scenario)
 
