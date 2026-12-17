@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Session } from "../shell/session";
+import { Access } from "./Access";
 import { ApiKeys } from "./ApiKeys";
 import { Notifications } from "./Notifications";
 import { Providers } from "./Providers";
@@ -13,6 +14,7 @@ const PAGES = [
   { id: "api-keys", label: "API keys" },
   { id: "workflows", label: "Workflows" },
   { id: "notifications", label: "Notifications" },
+  { id: "access", label: "Access" },
 ] as const;
 type PageId = (typeof PAGES)[number]["id"];
 
@@ -38,6 +40,7 @@ export function Settings({ session }: { session: Session }) {
       {page === "api-keys" && <ApiKeys session={session} />}
       {page === "workflows" && <Workflows session={session} />}
       {page === "notifications" && <Notifications session={session} />}
+      {page === "access" && <Access session={session} />}
     </div>
   );
 }

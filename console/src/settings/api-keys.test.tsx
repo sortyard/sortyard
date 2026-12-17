@@ -325,3 +325,245 @@ test("a key out of quota says so, with when it is back, and one with quota says 
   const spare = c.getByRole("listitem", { name: "spare" });
   expect(within(spare).queryByText(/out of quota/)).toBeNull();
 });
+
+// ---- Settings › Access (sy-console-access-v2), CASES 1-4 through App. ----
+// A contract-level fake of listMembers, changeMemberRole, removeMember, listRoleBindings,
+// listRoleBindingTokens, revokeToken, issueOperatorToken and issueServiceAccountToken as
+// spec/openapi.json describes them. It holds every token's value, which only an issue's answer
+// carries, so the test can check no value reaches the page except in the shown-once dialog.
+const WS = "/v1/workspaces/ws-1";
+const HELD_VALUE = "sy_op_HELD-token-value-never-listed";
+const ISSUED_VALUE = "sy_op_ISSUED-shown-once-value";
+type Tok = { id: string; kind: string; role: string; issued_at: string; expires_at: string; break_glass: boolean; on_behalf_of: { kind: string; id: string } | null; value: string; revoked: boolean };
+let members: { workspace_id: string; principal_id: string; role: string; project_scope: string | null }[];
+let tokens: Record<string, Tok[]>;
+let calls: string[];
+let refuse: Record<string, { status: number; reason: string; detail: string }>;
+
+const BINDINGS = [
+  { id: "rb-admin", workspace_id: "ws-1", principal: { kind: "operator", id: "op-admin" }, role: "admin", scope: { kind: "workspace" } },
+  { id: "rb-agent", workspace_id: "ws-1", principal: { kind: "agent", id: "sa-conductor" }, role: "agent-service-account", scope: { kind: "workspace" } },
+];
+
+function seedAccess() {
+  members = [
+    { workspace_id: "ws-1", principal_id: "pr-alice", role: "owner", project_scope: null },
+    { workspace_id: "ws-1", principal_id: "pr-bob", role: "member", project_scope: null },
+    { workspace_id: "ws-1", principal_id: "pr-carol", role: "viewer", project_scope: "proj-a" },
+  ];
+  tokens = {
+    "rb-admin": [
+      { id: "tok-1", kind: "operator", role: "admin", issued_at: "2026-12-17T08:00:00Z", expires_at: "2026-12-17T20:00:00Z", break_glass: true, on_behalf_of: { kind: "human", id: "Alice" }, value: HELD_VALUE, revoked: false },
+    ],
+    "rb-agent": [],
+  };
+  calls = [];
+  refuse = {};
+}
+
+const listed = (t: Tok) => {
+  const { value: _v, revoked: _r, ...rest } = t;
+  return rest;
+};
+
+function accessApi(role: string) {
+  const fn = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role, project_id: null, expires_at: "x" });
+    if (url.endsWith("/item-projects")) return Response.json({ items: [] });
+    if (url.endsWith("/provider-config")) return Response.json({ items: [] });
+    if (method !== "GET") calls.push(`${method} ${url}${init?.body ? ` ${init.body}` : ""}`);
+    const r = refuse[`${method} ${url}`];
+    if (r) return Response.json({ title: "Refused", status: r.status, detail: r.detail, reason_code: r.reason }, { status: r.status });
+    const forbidden = () => Response.json({ title: "Forbidden", status: 403, detail: "admin only" }, { status: 403 });
+    if (url === `${WS}/members` && method === "GET") return Response.json({ items: members });
+    let m = url.match(/^\/v1\/workspaces\/ws-1\/members\/([\w-]+)$/);
+    if (m) {
+      if (role !== "admin") return forbidden();
+      const i = members.findIndex((x) => x.principal_id === m![1]);
+      if (i < 0) return Response.json({ title: "Not Found", status: 404 }, { status: 404 });
+      if (method === "DELETE") {
+        members.splice(i, 1);
+        return new Response(null, { status: 204 });
+      }
+      members[i] = { ...members[i], role: JSON.parse(String(init?.body)).role };
+      return Response.json(members[i]);
+    }
+    if (url === `${WS}/role-bindings` && method === "GET") return Response.json({ items: BINDINGS, next_cursor: null });
+    m = url.match(/^\/v1\/workspaces\/ws-1\/role-bindings\/([\w-]+)\/(tokens|operator-tokens)(?:\/([\w-]+))?$/);
+    if (m) {
+      if (role !== "admin") return forbidden();
+      const [, rb, path, tid] = m;
+      const live = tokens[rb];
+      if (method === "GET" && path === "tokens" && !tid) return Response.json({ items: live.filter((t) => !t.revoked).map(listed) });
+      if (method === "DELETE" && tid) {
+        const t = live.find((x) => x.id === tid);
+        if (!t) return Response.json({ title: "Not Found", status: 404 }, { status: 404 });
+        t.revoked = true;
+        return Response.json({ ...listed(t), revoked_at: "2026-12-17T12:00:00Z" });
+      }
+      if (method === "POST") {
+        const body = JSON.parse(String(init?.body));
+        const t: Tok = {
+          id: `tok-${Object.values(tokens).flat().length + 1}`,
+          kind: path === "operator-tokens" ? "operator" : "service-account",
+          role: path === "operator-tokens" ? "admin" : body.agent_role,
+          issued_at: "2026-12-17T12:00:00Z",
+          expires_at: "2026-12-18T00:00:00Z",
+          break_glass: path === "operator-tokens",
+          on_behalf_of: path === "operator-tokens" ? { kind: "human", id: body.on_behalf_of } : null,
+          value: ISSUED_VALUE,
+          revoked: false,
+        };
+        live.push(t);
+        return path === "operator-tokens"
+          ? Response.json({ token: t.value, token_id: t.id, role: "admin", role_binding_id: rb, on_behalf_of: t.on_behalf_of, break_glass: true, expires_at: t.expires_at }, { status: 201 })
+          : Response.json({ token: t.value, agent_role: body.agent_role, expires_at: t.expires_at }, { status: 201 });
+      }
+    }
+    return new Response("{}", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
+async function openAccess(): Promise<HTMLElement> {
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Access" }));
+  const page = await screen.findByRole("region", { name: /op-admin · admin/ });
+  await screen.findByRole("listitem", { name: "pr-alice" });
+  return page;
+}
+
+const BADGE = "[data-slot=badge]";
+const noValueOnPage = () => {
+  expect(document.body.innerHTML).not.toContain(HELD_VALUE);
+  expect(document.body.innerHTML).not.toContain(ISSUED_VALUE);
+};
+
+test("CASE 1: an admin sees members with roles and bindings with their tokens, and no token value", async () => {
+  seedAccess();
+  accessApi("admin");
+  const card = await openAccess();
+  const members = screen.getByRole("region", { name: "Members" });
+  expect(within(within(members).getByRole("listitem", { name: "pr-alice" })).getByText("owner", { selector: BADGE })).toBeTruthy();
+  expect(within(within(members).getByRole("listitem", { name: "pr-bob" })).getByText("member", { selector: BADGE })).toBeTruthy();
+  expect(within(within(members).getByRole("listitem", { name: "pr-carol" })).getByText("project proj-a")).toBeTruthy();
+  const tok = await within(card).findByRole("listitem", { name: "Token tok-1" });
+  expect(within(tok).getByText("break-glass")).toBeTruthy();
+  expect(within(tok).getByText(/for Alice/)).toBeTruthy();
+  expect(await screen.findByText("No live tokens.")).toBeTruthy();
+  expect(screen.getByRole("region", { name: /sa-conductor · agent-service-account/ })).toBeTruthy();
+  noValueOnPage();
+});
+
+test("CASE 2: role change, removal and revoke each ask first; cancel calls nothing; a refusal shows its reason", async () => {
+  seedAccess();
+  accessApi("admin");
+  const card = await openAccess();
+  const bob = () => screen.getByRole("listitem", { name: "pr-bob" });
+
+  // Change a role: cancel sends nothing, then confirm sends the PATCH.
+  fireEvent.change(within(bob()).getByLabelText("Role for pr-bob"), { target: { value: "viewer" } });
+  fireEvent.click(within(bob()).getByRole("button", { name: "Change role of pr-bob" }));
+  expect(within(bob()).getByRole("alertdialog").textContent).toContain("Change pr-bob from member to viewer?");
+  fireEvent.click(within(bob()).getByRole("button", { name: "Cancel" }));
+  expect(calls).toEqual([]);
+  fireEvent.change(within(bob()).getByLabelText("Role for pr-bob"), { target: { value: "viewer" } });
+  fireEvent.click(within(bob()).getByRole("button", { name: "Change role of pr-bob" }));
+  fireEvent.click(within(bob()).getByRole("button", { name: "Yes, make pr-bob viewer" }));
+  expect((await screen.findByRole("status")).textContent).toContain("pr-bob is now viewer.");
+  expect(calls).toEqual([`PATCH ${WS}/members/pr-bob {"role":"viewer"}`]);
+  await waitFor(() => expect(within(bob()).getByText("viewer", { selector: BADGE })).toBeTruthy());
+
+  // Remove: cancel, then confirm.
+  calls = [];
+  fireEvent.click(within(bob()).getByRole("button", { name: "Remove pr-bob" }));
+  fireEvent.click(within(bob()).getByRole("button", { name: "Cancel" }));
+  expect(calls).toEqual([]);
+  fireEvent.click(within(bob()).getByRole("button", { name: "Remove pr-bob" }));
+  fireEvent.click(within(bob()).getByRole("button", { name: "Yes, remove pr-bob" }));
+  await waitFor(() => expect(screen.queryByRole("listitem", { name: "pr-bob" })).toBeNull());
+  expect(calls).toEqual([`DELETE ${WS}/members/pr-bob`]);
+
+  // A refusal is shown with its reason, and changes nothing.
+  calls = [];
+  refuse[`DELETE ${WS}/members/pr-alice`] = { status: 409, reason: "last_owner", detail: "the last owner cannot be removed" };
+  const alice = screen.getByRole("listitem", { name: "pr-alice" });
+  fireEvent.click(within(alice).getByRole("button", { name: "Remove pr-alice" }));
+  fireEvent.click(within(alice).getByRole("button", { name: "Yes, remove pr-alice" }));
+  const refused = await screen.findByRole("alert");
+  expect(refused.textContent).toContain("the last owner cannot be removed");
+  expect(refused.textContent).toContain("last_owner");
+  expect(screen.getByRole("listitem", { name: "pr-alice" })).toBeTruthy();
+
+  // Revoke: cancel, then confirm; the token leaves the list.
+  calls = [];
+  const tok = await within(card).findByRole("listitem", { name: "Token tok-1" });
+  fireEvent.click(within(tok).getByRole("button", { name: "Revoke tok-1" }));
+  fireEvent.click(within(tok).getByRole("button", { name: "Cancel" }));
+  expect(calls).toEqual([]);
+  fireEvent.click(within(tok).getByRole("button", { name: "Revoke tok-1" }));
+  fireEvent.click(within(tok).getByRole("button", { name: "Yes, revoke tok-1" }));
+  await waitFor(() => expect(within(card).queryByRole("listitem", { name: "Token tok-1" })).toBeNull());
+  expect(calls).toEqual([`DELETE ${WS}/role-bindings/rb-admin/tokens/tok-1`]);
+  expect((await screen.findByRole("status")).textContent).toContain("Token tok-1 was revoked.");
+  noValueOnPage();
+});
+
+test("CASE 3: an issued token's value is shown once with a copy control, and gone after the dialog closes", async () => {
+  seedAccess();
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  accessApi("admin");
+  const card = await openAccess();
+  await within(card).findByRole("listitem", { name: "Token tok-1" });
+  fireEvent.click(within(card).getByRole("button", { name: "Issue token for op-admin" }));
+  fireEvent.change(within(card).getByLabelText("On behalf of"), { target: { value: "Dana" } });
+  fireEvent.click(within(card).getByRole("button", { name: "Issue" }));
+  const dialog = await within(card).findByRole("dialog", { name: "New token" });
+  expect((within(dialog).getByLabelText("Token value") as HTMLInputElement).value).toBe(ISSUED_VALUE);
+  expect(calls).toEqual([`POST ${WS}/role-bindings/rb-admin/operator-tokens {"on_behalf_of":"Dana"}`]);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Copy token" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(ISSUED_VALUE));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  // The new token is listed by its id, never its value, and nothing shows the value again.
+  const listedTok = await within(card).findByRole("listitem", { name: "Token tok-2" });
+  expect(within(listedTok).getByText(/for Dana/)).toBeTruthy();
+  noValueOnPage();
+  for (const input of Array.from(document.querySelectorAll("input")))
+    expect((input as HTMLInputElement).value).not.toContain(ISSUED_VALUE);
+
+  // A service-account binding issues by agent role, under the same rule.
+  const agent = screen.getByRole("region", { name: /sa-conductor/ });
+  fireEvent.click(within(agent).getByRole("button", { name: "Issue token for sa-conductor" }));
+  fireEvent.change(within(agent).getByLabelText("Agent role"), { target: { value: "sensor" } });
+  fireEvent.click(within(agent).getByRole("button", { name: "Issue" }));
+  const again = await within(agent).findByRole("dialog", { name: "New token" });
+  expect(calls.at(-1)).toBe(`POST ${WS}/role-bindings/rb-agent/tokens {"agent_role":"sensor"}`);
+  fireEvent.click(within(again).getByRole("button", { name: "Done" }));
+  await within(agent).findByRole("listitem", { name: "Token tok-3" });
+  noValueOnPage();
+});
+
+for (const role of ["operator", "viewer"])
+  test(`CASE 4: a${role === "operator" ? "n" : ""} ${role} session sees the lists with no action controls`, async () => {
+    seedAccess();
+    accessApi(role);
+    const card = await openAccess();
+    const members = screen.getByRole("region", { name: "Members" });
+    expect(within(members).getAllByRole("listitem").map((li) => li.getAttribute("aria-label"))).toEqual([
+      "pr-alice",
+      "pr-bob",
+      "pr-carol",
+    ]);
+    expect(within(members).queryAllByRole("button")).toEqual([]);
+    expect(within(members).queryAllByRole("combobox")).toEqual([]);
+    for (const region of screen.getAllByRole("region", { name: /·/ })) expect(within(region).queryAllByRole("button")).toEqual([]);
+    expect(within(card).getByText("Tokens are listed to admins only.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Issue|Revoke|Remove|Change role/ })).toBeNull();
+    expect(calls).toEqual([]);
+    noValueOnPage();
+  });
