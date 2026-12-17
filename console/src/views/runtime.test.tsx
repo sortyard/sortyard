@@ -16,6 +16,8 @@ import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
 import ITEM from "../../../src/sortyard/console/views/item.json";
 import ITEM_FIXTURE from "./item-view.fixture.json";
+import EVALS from "../../../src/sortyard/console/views/evals.json";
+import EVALS_FIXTURE from "./evals-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -1867,5 +1869,77 @@ describe("the built-in item view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(ITEM.spec)).toEqual([]);
+  });
+});
+
+// The built-in evals view (src/sortyard/console/views/evals.json, sy-console-view-evals-v2): the
+// workspace's eval runs from listEvalRuns at /evals. The fake API answers with
+// evals-view.fixture.json, held to listEvalRuns' 200 contract by tests/test_api_views.py.
+describe("the built-in evals view", () => {
+  const EVALS_VIEW = { ...EVALS, builtin: true };
+  const RUNS = (EVALS_FIXTURE as unknown as { listEvalRuns: { items: unknown[] } }).listEvalRuns.items;
+  function mockEvals(items: unknown[]) {
+    return mockApi(EVALS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/evals") return Response.json(EVALS_VIEW);
+      if (u.startsWith("/v1/workspaces/ws-1/eval-runs")) return Response.json({ items, next_cursor: null });
+      return undefined;
+    });
+  }
+  const cells = () =>
+    within(screen.getByRole("table"))
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+
+  test("CASE 1: /evals shows one row per run, each subject linking to its item", async () => {
+    const fn = mockEvals(RUNS);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    const table = within(screen.getByRole("table"));
+    for (const h of ["Eval", "Version", "Subject", "Verdict", "Score", "Absent reason", "Ran"]) expect(table.getByText(h)).toBeTruthy();
+    expect(cells()).toEqual([
+      ["eval-review-green", "1.2.0", "ITEM-7", "pass", "0.92", "", "2026-12-17T10:00:00Z"],
+      ["eval-deploy-green", "2.0.0", "ITEM-8", "absent", "", "no deploy observed", "2026-12-17T09:00:00Z"],
+      ["eval-review-green", "1.2.0", "ITEM-9", "fail", "", "", "2026-12-17T08:00:00Z"],
+    ]);
+    expect(table.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/ITEM-7", "#/items/ITEM-8", "#/items/ITEM-9"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: a run with verdict absent shows its absent reason; a run without a score shows it empty", async () => {
+    mockEvals(RUNS);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    const bySubject = Object.fromEntries(cells().map((r) => [r[2], r]));
+    expect(bySubject["ITEM-8"]).toEqual(["eval-deploy-green", "2.0.0", "ITEM-8", "absent", "", "no deploy observed", "2026-12-17T09:00:00Z"]);
+    expect(bySubject["ITEM-9"][4]).toBe("");
+    expect(bySubject["ITEM-7"][4]).toBe("0.92");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: no runs shows the empty note, not an error", async () => {
+    mockEvals([]);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    expect(await screen.findByText("No eval runs in this workspace")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 3: it keeps the console's rules and has its own navigation entry", async () => {
+    expect(viewErrors(EVALS.spec)).toEqual([]);
+    mockEvals(RUNS);
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const entry = await screen.findByRole("button", { name: "Evals" });
+    expect((entry as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    expect(window.location.pathname).toBe("/console/v/evals");
   });
 });

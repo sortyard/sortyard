@@ -2905,3 +2905,142 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
         assert not any("\x00" in x for x in got.body["reasons"])
     unbound_reasons = request_api.ws("GET", "/view-requests", "viewer").body["items"][1]["reasons"]
     assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons
+
+
+# --- the built-in evals view (sy-console-view-evals-v2, owner intent I96) ---------------------
+#
+# /evals lists the workspace's eval runs from listEvalRuns. The fake API it is shown against is
+# console/src/views/evals-view.fixture.json (the console's rendering of it is the "built-in evals
+# view" block of console/src/views/runtime.test.tsx), held here to listEvalRuns' 200 contract.
+
+EVALS_FIXTURE = ROOT / "console" / "src" / "views" / "evals-view.fixture.json"
+EVALS_VITEST = "src/views/runtime.test.tsx"
+EVALS_BLOCK = "the built-in evals view"
+
+
+def _held_to_list_eval_runs(answer: dict[str, Any]) -> None:
+    """The fake answer the console is shown is one listEvalRuns may give: its 200 contract."""
+    from tests.fake_kernel_api import Contract
+
+    contract = Contract()
+    errors = contract.response_errors(
+        contract.operation("listEvalRuns"), 200, "application/json", answer
+    )
+    assert errors == [], errors
+
+
+@functools.cache
+def _console_evals_report(report_dir: str) -> dict[str, str]:
+    """The console itself (its App, at /console/evals) rendered against the fake listEvalRuns
+    answers: the evals block of runtime.test.tsx run by Vitest, each test's title and status.
+    Where the console is not installed it skips, and fails under SORTYARD_REQUIRE_CONSOLE=1."""
+    import os
+    import subprocess
+
+    console = ROOT / "console"
+    if not (console / "node_modules").is_dir():
+        why = "the console is not installed: run `npm ci` in console/"
+        if os.environ.get("SORTYARD_REQUIRE_CONSOLE") == "1":
+            pytest.fail(f"{why}; SORTYARD_REQUIRE_CONSOLE=1 requires it")
+        pytest.skip(why)
+    report = pathlib.Path(report_dir) / "evals-vitest.json"
+    argv = ["npx", "vitest", "run", EVALS_VITEST, "-t", EVALS_BLOCK]
+    argv += ["--reporter=json", f"--outputFile.json={report}"]
+    done = subprocess.run(argv, cwd=console, capture_output=True, text=True, timeout=600)
+    assert report.is_file(), done.stdout + done.stderr
+    results = json.loads(report.read_text())
+    shown = {
+        t["title"]: t["status"]
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("ancestorTitles", [None])[0] == EVALS_BLOCK
+    }
+    failed = [
+        f"{t['title']}: {' '.join(t.get('failureMessages', []))[:2000]}"
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("status") == "failed"
+    ]
+    loading = [s.get("message") for s in results.get("testResults", []) if s.get("message")]
+    assert not failed and not loading, (failed, loading)
+    return shown
+
+
+def _the_console_shows(tmp_path_factory: pytest.TempPathFactory, *titles: str) -> None:
+    shown = _console_evals_report(str(tmp_path_factory.getbasetemp()))
+    for title in titles:
+        assert shown.get(title) == "passed", (title, shown)
+
+
+def test_evals_case_1_one_row_per_run_with_its_fields_and_the_subject_links_to_its_item(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 1: the console at /console/evals, its API a contract-level fake of listEvalRuns,
+    shows one row per run once the answer arrives: eval and version, subject (a link to
+    /items/<subject>), verdict, score, absent reason, when it ran."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    _held_to_list_eval_runs(answer)
+    assert len(answer["items"]) == 3
+    _the_console_shows(
+        tmp_path_factory, "CASE 1: /evals shows one row per run, each subject linking to its item"
+    )
+
+
+def test_evals_case_2_absent_reason_shown_missing_score_empty_and_no_runs_an_empty_note(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 2: in the console, a run whose verdict is absent shows its absent reason; a run
+    without a score shows the score empty; no runs at all shows the empty note, not an error."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    _held_to_list_eval_runs(answer)
+    absent = [r for r in answer["items"] if r["verdict"] == "absent"]
+    assert absent and all(r.get("absent_reason") for r in absent)
+    assert any("score" not in r for r in answer["items"])
+    _held_to_list_eval_runs({"items": [], "next_cursor": None})
+    _the_console_shows(
+        tmp_path_factory,
+        "CASE 2: a run with verdict absent shows its absent reason; "
+        "a run without a score shows it empty",
+        "CASE 2: no runs shows the empty note, not an error",
+    )
+
+
+@requires_postgres
+def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(
+    api: Api, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """CASE 3: the evals view keeps the built-in view rules (every binding a GET a viewer may
+    call, every shown value a field of listEvalRuns' response), and a viewer's listViews names it
+    with a title and a route that needs no parameter, so the navigation opens it at /evals."""
+    assert not any(e.startswith("evals.json") for e in views.builtin_errors())
+    listed = api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    entry = next(v for v in listed.body["items"] if v["id"] == "evals")
+    assert (entry["builtin"], entry["title"]) == (True, "Evals")
+    spec_ = entry["spec"]
+    assert spec_["route"] == "/evals" and views.route_params(spec_["route"]) == []
+    assert views.errors(spec_) == []
+    got = api.ws("GET", "/views/evals", "viewer")
+    assert got.status == 200 and got.body == entry
+    assert [b["operation"] for b in spec_["bindings"]] == ["listEvalRuns"]
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    view_fields.check_bound_fields(spec_)
+    assert view_fields.unbound_values(spec_) == []
+    # A field listEvalRuns does not serve is caught, at the top of a run and nested in its eval.
+    for key in ("model", "eval/name"):
+        broken = copy.deepcopy(spec_)
+        for comp in every_component(broken):
+            if comp["id"] == "runs":
+                comp["columns"].append({"key": key, "header": "Model", "kind": "text"})
+        assert view_fields.unbound_values(broken) != [], key
+    # The bound read answers a viewer as the view binds it (an empty workspace: no runs).
+    for path, request in _bound_reads(got.body, {}):
+        reply = api.call("GET", request, token=api.tokens["viewer"])
+        assert reply.status == 200, (request, reply.body)
+        assert reply.body["items"] == [] and path == "/runs"
+    # The console's navigation carries its entry, and the entry opens the view with its runs.
+    _the_console_shows(
+        tmp_path_factory, "CASE 3: it keeps the console's rules and has its own navigation entry"
+    )

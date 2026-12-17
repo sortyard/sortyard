@@ -1,0 +1,36 @@
+{
+  "listEvalRuns": {
+    "items": [
+      {
+        "id": "er-pass",
+        "workspace_id": "ws-1",
+        "eval": {"id": "eval-review-green", "version": "1.2.0"},
+        "subject_ref": "ITEM-7",
+        "verdict": "pass",
+        "score": 0.92,
+        "evidence": [{"kind": "check", "ref": "check:ci/test"}],
+        "ran_at": "2026-12-17T10:00:00Z"
+      },
+      {
+        "id": "er-absent",
+        "workspace_id": "ws-1",
+        "eval": {"id": "eval-deploy-green", "version": "2.0.0"},
+        "subject_ref": "ITEM-8",
+        "verdict": "absent",
+        "evidence": [],
+        "absent_reason": "no deploy observed",
+        "ran_at": "2026-12-17T09:00:00Z"
+      },
+      {
+        "id": "er-fail",
+        "workspace_id": "ws-1",
+        "eval": {"id": "eval-review-green", "version": "1.2.0"},
+        "subject_ref": "ITEM-9",
+        "verdict": "fail",
+        "evidence": [{"kind": "observation", "ref": "event:evt-12"}],
+        "ran_at": "2026-12-17T08:00:00Z"
+      }
+    ],
+    "next_cursor": null
+  }
+}

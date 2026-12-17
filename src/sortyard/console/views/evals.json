@@ -1,0 +1,40 @@
+{
+  "id": "evals",
+  "title": "Evals",
+  "spec": {
+    "route": "/evals",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "evals", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "evals",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "runs"]},
+            {"id": "title", "component": "Heading", "text": "Eval runs", "level": 1},
+            {
+              "id": "runs",
+              "component": "Table",
+              "rows": {"@path": "/runs/items"},
+              "columns": [
+                {"key": "eval/id", "header": "Eval", "kind": "text"},
+                {"key": "eval/version", "header": "Version", "kind": "text"},
+                {"key": "subject_ref", "header": "Subject", "kind": "link"},
+                {"key": "verdict", "header": "Verdict", "kind": "state"},
+                {"key": "score", "header": "Score", "kind": "text"},
+                {"key": "absent_reason", "header": "Absent reason", "kind": "text"},
+                {"key": "ran_at", "header": "Ran", "kind": "text"}
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [{"name": "item_id", "field": "subject_ref"}],
+              "empty": "No eval runs in this workspace"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {"path": "/runs", "operation": "listEvalRuns", "refresh_seconds": 60}
+    ]
+  }
+}
