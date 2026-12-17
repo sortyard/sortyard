@@ -751,15 +751,16 @@ def _admin_waived_held(
 def _scope_growth_waived(
     question: Payload, detail: Mapping[str, Any], answer: str, source: str
 ) -> bool:
-    """Whether a decision's answer is a person's closing answer (waive, defer,
-    accept-out-of-scope) at a scope-growth stop (sy-scope-waive-carries-to-merge): a request
-    checked against the item's question (`via`), from a role a request may be sent with, closing
-    the review of a fix's diff that approved but was held because the scope growth reported to
-    it was not all accepted (rule scope-growth, `closed.held`), with that review's head. It is
-    the explicit acceptance the scope-growth rule asks for: the growth reported up to the stop
-    is accepted and the head the review approved is approved for merging. The decision policy
-    decides who may give it; a security or data-loss finding is never held under this rule (its
-    entries are all of kind other). An automatic answer carries no such request."""
+    """Whether a decision's answer is a person's accepting answer (waive, accept-out-of-scope;
+    a defer there is as before) at a scope-growth stop (sy-scope-waive-carries-to-merge): a
+    request checked against the item's question (`via`), from a role a request may be sent
+    with, closing the review of a fix's diff that approved but was held because the scope
+    growth reported to it was not all accepted (rule scope-growth, `closed.held`), with that
+    review's head. It is the explicit acceptance the scope-growth rule asks for: the growth
+    reported up to the stop is accepted and the head the review approved is approved for
+    merging. The decision policy decides who may give it; a security or data-loss finding is
+    never held under this rule (its entries are all of kind other). An automatic answer carries
+    no such request."""
     request = question.get("request")
     if source != "policy" or not isinstance(request, Mapping):
         return False
@@ -772,7 +773,7 @@ def _scope_growth_waived(
         request.get("via") == policies.CHECKED
         and isinstance(by, Mapping)
         and by.get("role") in policies.ROLES
-        and answer in policies.CLOSING
+        and answer in policies.SCOPE_ACCEPTING
         and isinstance(closed, Mapping)
         and closed.get("answer") == answer
         and closed.get("held") is not None
@@ -1104,19 +1105,21 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # or data-loss one not settled comes back to a person. Only a table with a
                     # planning stage asks this, so an item on an older table replays unchanged.
                     detail["findings"] = list(handed)
-            if gated and _admin_waived_held(question, detail, answer, source):
+            if gated and _scope_growth_waived(question, detail, answer, source):
+                # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge),
+                # an admin's too (checked first, so the generic admin waiver below never takes
+                # it without the acceptance): the held review approved its head, and only the
+                # growth was left unaccepted. That head counts as approved for merging, and the
+                # growth reported up to here as accepted (marked on the stay it goes on to), so
+                # neither stops it again.
+                verdict_of[detail["head"]] = "approved"
+                last_verdict = detail["head"]
+                detail = {**detail, SCOPE_ACCEPTED: detail["head"]}
+            elif gated and _admin_waived_held(question, detail, answer, source):
                 # A checked admin waiver of a held review of a fix's diff (rule fix-diff-review):
                 # that review's verdict counts as an approval of its exact head, and only that.
                 verdict_of[detail["head"]] = "approved"
                 last_verdict = detail["head"]
-            elif gated and _scope_growth_waived(question, detail, answer, source):
-                # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge): the
-                # held review approved its head, and only the growth was left unaccepted. That
-                # head counts as approved for merging, and the growth reported up to here as
-                # accepted (marked on the stay it goes on to), so neither stops it again.
-                verdict_of[detail["head"]] = "approved"
-                last_verdict = detail["head"]
-                detail = {**detail, SCOPE_ACCEPTED: detail["head"]}
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
                 settled += [n for n in _asked_needs(question) if n not in settled]
             worked.clear()  # any decision, a person's too, is a new start for the same work

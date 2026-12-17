@@ -3022,14 +3022,16 @@ def pinned_table(table_record: Any) -> StateTable | None:
 STUCK = "stuck"
 
 
-def closed_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Doc]:
+def closed_findings(
+    conn: Conn, tenant: str, item: str, question: Doc, answer: str | None = None
+) -> list[Doc]:
     """The findings an unresolved question leaves open: those its fix (the stay it came from)
     was handed and did not settle (`unresolved`, their places in that stay's findings), each
     with its place, its kind and that stay. Never a key or a text: what a reviewer wrote is not
     carried into what is served or published."""
     held = question.get("detail")
     detail: Doc = held if isinstance(held, dict) else {}
-    rule = _held_rule(question)
+    rule = _held_rule(question, answer)
     if rule is not None:  # a held review of a fix's diff (or its scope growth): its findings
         return _held_review_findings(conn, tenant, item, detail, rule)
     places = [n for n in detail.get("unresolved") or [] if isinstance(n, int)]
@@ -3055,12 +3057,16 @@ def _held_detail(question: Doc) -> bool:
     return _held_rule(question) == policies.FIX_DIFF_RULE
 
 
-def _held_rule(question: Doc) -> str | None:
+def _held_rule(question: Doc, answer: str | None = None) -> str | None:
     """The rule a held review of a fix's diff was held under, when the question is one: the
-    fix-diff-review rule, or the scope growth its approval did not accept
-    (sy-scope-waive-carries-to-merge). None otherwise."""
+    fix-diff-review rule, or the scope growth its approval did not accept, which only an
+    accepting answer (`policies.SCOPE_ACCEPTING`: waive, accept-out-of-scope) closes
+    (sy-scope-waive-carries-to-merge); a defer there closes nothing, as before. None
+    otherwise."""
     detail = question.get("detail")
     rule = detail.get("rule") if isinstance(detail, dict) else None
+    if rule == policies.SCOPE_GROWTH_RULE and answer not in policies.SCOPE_ACCEPTING:
+        return None
     return rule if rule in policies.HELD_RULES else None
 
 
@@ -3287,7 +3293,9 @@ def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str)
     if answer not in policies.CLOSING or req.principal.role == "admin":
         return
     question = open_question(row["detail"])
-    closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+    closes = (
+        closed_findings(req.conn, req.workspace_id, item_id, question, answer) if question else []
+    )
     kind = gravest(closes)
     if kind in policies.GRAVE:
         raise ApiError(
@@ -3347,10 +3355,14 @@ def answer_checked(
     carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
     closes: list[Doc] = []
     if answer in policies.CLOSING:  # no open question closes nothing: no grave kind
-        closes = closed_findings(req.conn, req.workspace_id, item_id, question) if question else []
+        closes = (
+            closed_findings(req.conn, req.workspace_id, item_id, question, answer)
+            if question
+            else []
+        )
         carried["kind"] = gravest(closes)
         carried["closes"] = [f["index"] for f in closes]
-        rule = _held_rule(question) if question is not None else None
+        rule = _held_rule(question, answer) if question is not None else None
         if rule is not None:  # the held review it closes (a scope-growth hold's too)
             carried["closes_held"] = (
                 closes[0]["stay"]

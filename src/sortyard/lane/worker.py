@@ -2442,6 +2442,7 @@ class Launcher:
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
         fix_rounds: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_growth: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        scope_accepted: Callable[[str, str], bool] | None = None,
         redesign: Callable[[str, str], dict[str, Any] | None] | None = None,
         mask: Callable[[Any], Any] | None = None,
         resolved: ResolvedRun | None = None,
@@ -2536,6 +2537,10 @@ class Launcher:
         # push found (sy-repeat-finding-redesign).
         self._fix_rounds = fix_rounds
         self._scope_growth = scope_growth
+        # Whether the item's last verdict is a person's acceptance at a scope-growth stop
+        # (sy-scope-waive-carries-to-merge): no findings went to a fix since, but a later fix's
+        # growth is still told to the review of its diff and judged.
+        self._scope_accepted = scope_accepted
         self._redesign = redesign
         self._mask = mask  # the one redaction (sortyard.redaction.masked): findings as data
         self._config, self._clock, self._choose = config, clock, choose
@@ -2855,7 +2860,8 @@ class Launcher:
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 earlier = self._last_findings(tenant, item) if self._last_findings else []
                 call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
-                grown = self._scope_growth(tenant, item) if self._scope_growth and earlier else []
+                judged = bool(earlier) or self._accepted_scope(tenant, item)
+                grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
         layer = chosen[PROJECT_AGENT_KEY]
@@ -3312,9 +3318,18 @@ class Launcher:
                     again = repeat_finding(reply, rounds, takes, bounded, self._mask)
                     grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
+                elif self._accepted_scope(tenant, item):
+                    # After a person's acceptance at a scope-growth stop: the growth of the fixes
+                    # since it, judged as any fix's (sy-scope-waive-carries-to-merge, CASE 2).
+                    grown = self._scope_growth(tenant, item) if self._scope_growth else []
+                    reply = growth_accepted(reply, grown, accepted, takes)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _accepted_scope(self, tenant: str, item: str) -> bool:
+        """Whether the item's last verdict is a person's acceptance at a scope-growth stop."""
+        return self._scope_accepted is not None and self._scope_accepted(tenant, item)
 
     def _audit(
         self, tenant: str, item: str, stage: str, dispatch: int, name: str, status: JobStatus

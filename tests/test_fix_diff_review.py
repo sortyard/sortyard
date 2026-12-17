@@ -1702,13 +1702,31 @@ def test_a_persons_waive_of_a_scope_growth_stop_merges_on_green_checks(
     asyncio.run(scenario())
 
 
+def _red_waived_head(w: World) -> str:
+    """The waived head fails its checks this time (a flaky run, say): a fix of them. The head."""
+    (pull,) = [p for p in w.repo.pulls if p.open]
+    failed = {"title": "1 failed", "summary": "test_widget failed"}
+    log = b"FAILED tests/test_widget.py::test_counts\n"
+    w.fake.check(w.repo, pull.head, CHECK, "failure", output=failed, log=log)
+    w.red_once.add("ITEM-1")
+    return str(pull.head)
+
+
+def _told_after_waive(review: dict[str, Any], head: str) -> None:
+    """The review of the fix after the waive reviews the diff since the waived head, and is
+    handed none of the waived hold's entries as findings the fix was to answer."""
+    assert f"git diff {head}" in review["text"] or head in review["text"], review["text"][:3000]
+    assert '"scope-growth:' not in review["text"], review["text"][:3000]
+
+
 @requires_postgres
+@pytest.mark.parametrize("role", ["operator", "admin"])
 def test_a_fix_round_after_a_scope_waive_is_told_only_its_own_growth(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, role: str
 ) -> None:
-    """CASE 2: after the waive, the head fails its checks; the fix of them adds new growth,
-    which is reported to the review of its diff (and only it: the waived entries are accepted)
-    and judged as today: accepted, the item merges."""
+    """CASE 2: after the waive (an operator's or an admin's), the head fails its checks; the
+    fix of them adds new growth, which is reported to the review of its diff (and only it: the
+    waived entries are accepted) and judged as today: accepted, the item merges."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, actions=GROWTH_ACTIONS) as w:
@@ -1716,13 +1734,8 @@ def test_a_fix_round_after_a_scope_waive_is_told_only_its_own_growth(
             try:
                 waived = await _held_on_growth(w, service)
                 held = len(w.path("ITEM-1"))
-                # The waived head fails its checks this time (a flaky run, say): a fix of them.
-                (pull,) = [p for p in w.repo.pulls if p.open]
-                failed = {"title": "1 failed", "summary": "test_widget failed"}
-                log = b"FAILED tests/test_widget.py::test_counts\n"
-                w.fake.check(w.repo, pull.head, CHECK, "failure", output=failed, log=log)
-                w.red_once.add("ITEM-1")
-                _answer(w, "waive")
+                head = _red_waived_head(w)
+                _answer(w, "waive", role)
                 await drive(w, service, _ended_after(w, held), "merged")
             finally:
                 await service.kill()
@@ -1735,8 +1748,75 @@ def test_a_fix_round_after_a_scope_waive_is_told_only_its_own_growth(
             told = reviews[-1]["scope_growth"]
             assert [i.split(":", 1)[0] for i in told] == ["retry"], told
             assert not set(told) & set(waived), (told, waived)
+            _told_after_waive(reviews[-1], head)
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_growth_after_a_scope_waive_left_unaccepted_stops_the_item_for_it_alone(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: the waive accepts only the growth reported up to it. The fix after it adds a
+    retry the review of its diff leaves unaccepted: the item stops again, for that retry
+    alone, never for the waived entries."""
+
+    async def scenario() -> None:
+        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-but-retry"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                waived = await _held_on_growth(w, service)
+                held = len(w.path("ITEM-1"))
+                head = _red_waived_head(w)
+                _answer(w, "waive")
+                await drive(w, service, _ended_after(w, held), "the retry's stop")
+            finally:
+                await service.kill()
+            after = w.path("ITEM-1")[held:]
+            assert after[-1] == "escalated" and after.count("fixing") == 1, after
+            assert "merged" not in after, after
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            assert len(reviews) == 3, len(reviews)
+            told = reviews[-1]["scope_growth"]
+            assert [i.split(":", 1)[0] for i in told] == ["retry"], (told, waived)
+            _told_after_waive(reviews[-1], head)
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+            # The stop names the retry's entry, and none of the waived ones.
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            holds = [r for r in runs if r["state"] == "decision" and r["from_state"] == "reviewing"]
+            assert len(holds) == 2, holds
+            last = holds[-1]["detail"]
+            assert last["rule"] == "scope-growth" and last["scope_growth"]["unaccepted"] == told, (
+                last
+            )
+
+    asyncio.run(scenario())
+
+
+def test_only_waive_and_accept_out_of_scope_accept_a_scope_growth_stops_growth() -> None:
+    """A defer at a scope-growth stop is as before, on a pinned table that offers it there (the
+    shipped one does not): it closes none of the stop's entries, so it admits no follow-up item
+    and names no held review, and the workflow takes no acceptance from it. A waive or an
+    accept-out-of-scope, from an operator or an admin, accepts the growth and the head."""
+    from sortyard.api.handlers import _held_rule
+    from sortyard.kernel.item import _scope_growth_waived
+
+    head = "a" * 40
+    question = {"detail": {"rule": "scope-growth", "head": head}}
+    assert _held_rule(question, "defer") is None
+    for answer in ("waive", "accept-out-of-scope"):
+        assert _held_rule(question, answer) == "scope-growth"
+    fix_diff = {"detail": {"rule": policies.FIX_DIFF_RULE}}
+    assert _held_rule(fix_diff, "defer") == policies.FIX_DIFF_RULE  # unchanged
+    for role in ("operator", "admin"):
+        for answer in ("waive", "accept-out-of-scope", "defer"):
+            request = {"via": policies.CHECKED, "by": {"role": role}}
+            asked = {"request": request, "detail": question["detail"]}
+            detail = {"closed": {"answer": answer, "held": 7}, "head": head}
+            taken = _scope_growth_waived(asked, detail, answer, "policy")
+            assert taken is (answer != "defer"), (role, answer)
 
 
 @requires_postgres

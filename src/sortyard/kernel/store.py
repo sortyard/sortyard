@@ -333,6 +333,12 @@ def legacy_branch(item: str) -> str:
     return f"sortyard/{item}"
 
 
+#: A stay a person's accepting answer at a scope-growth stop sent the item to, marked with the
+#: head it accepted (`item.SCOPE_ACCEPTED`, sy-scope-waive-carries-to-merge), as an SQL condition
+#: on the run aliased `{a}`: the one place every read of that acceptance goes through.
+_SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -475,7 +481,9 @@ class Items:
         recorded that transition. A review of a fix's diff the rule fix-diff-review held for a
         person counts once a person's closing answer (waive) that names that hold (its stay, as
         `closed.held`) ended it: the person accepted that head, so the merge does not
-        send it back to a review that would hold it again. None when no review gave a verdict."""
+        send it back to a review that would hold it again. So does a person's accepting answer
+        at a scope-growth stop (sy-scope-waive-carries-to-merge): the head it accepted, as the
+        stay it went on to marks it (`scope_accepted`). None when no review gave a verdict."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT head FROM ("
@@ -493,6 +501,10 @@ class Items:
                 "  WHERE h.workspace_id = %(w)s AND h.item_id = %(i)s"
                 "    AND h.from_state = 'reviewing' AND h.detail->>'rule' = %(rule)s"
                 "    AND a.detail->'closed'->>'answer' = ANY(%(closing)s)"
+                "  UNION ALL"
+                "  SELECT s.sequence, s.detail->>'scope_accepted' FROM sortyard.item_run AS s"
+                "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
+                "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
                 ") AS verdict ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item, "rule": FIX_DIFF_RULE, "closing": list(CLOSING)},
             ).fetchone()
@@ -504,17 +516,25 @@ class Items:
         fix-diff-review). A review that rule held counts: a person's direct sends its held
         findings to the fix, so the review after that fix checks those. Empty when no review
         sent findings to a fix, or when the last verdict was an approval (commits after it are
-        no fix: their review is an ordinary one)."""
+        no fix: their review is an ordinary one). Empty too when a person's accepting answer at
+        a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
+        findings were the growth, now accepted, never findings a later fix answers."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT r.detail->'findings' FROM sortyard.item_run AS r"
-                " JOIN sortyard.event AS e ON e.id = r.event_id"
-                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
-                "   AND r.cause = 'outcome'"
-                "   AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                " 'unanswered-after-fix')"
-                " ORDER BY r.sequence DESC LIMIT 1",
-                (tenant, item),
+                "SELECT findings FROM ("
+                "  SELECT r.sequence, r.detail->'findings' AS findings"
+                "  FROM sortyard.item_run AS r"
+                "  JOIN sortyard.event AS e ON e.id = r.event_id"
+                "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
+                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
+                "  'unanswered-after-fix')"
+                "  UNION ALL"
+                "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
+                "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
+                "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
+                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                {"w": tenant, "i": item},
             ).fetchone()
         found = row[0] if row else None  # an approval's stay lists none: no fix round since
         return [
@@ -558,6 +578,29 @@ class Items:
                     )
         return rounds
 
+    def scope_accepted(self, tenant: str, item: str) -> bool:
+        """Whether the item's last verdict is a person's accepting answer at a scope-growth stop
+        (sy-scope-waive-carries-to-merge): no review gave one since. A review of a later fix's
+        diff is then told that fix's growth and judges it as any fix's (the scope-growth rule),
+        though no findings went to the fix."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT accepted FROM ("
+                "  SELECT r.sequence, false AS accepted FROM sortyard.item_run AS r"
+                "  JOIN sortyard.event AS e ON e.id = r.event_id"
+                "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
+                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
+                "  'unanswered-after-fix')"
+                "  UNION ALL"
+                "  SELECT s.sequence, true FROM sortyard.item_run AS s"
+                "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
+                "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
+                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                {"w": tenant, "i": item},
+            ).fetchone()
+        return bool(row and row[0])
+
     def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The scope growth (sy-repeat-finding-redesign, CASE 2) the pushes of every fix round
         since the item's diff was last approved (its last move from reviewing to merging, or a
@@ -575,7 +618,7 @@ class Items:
                 "   AND r.sequence > COALESCE((SELECT max(a.sequence) FROM sortyard.item_run AS a"
                 "     WHERE a.workspace_id = %(w)s AND a.item_id = %(i)s"
                 "       AND ((a.state = 'merging' AND a.from_state = 'reviewing')"
-                "         OR (a.cause = 'decision' AND a.detail ? 'scope_accepted'))), 0)"
+                "         OR (" + _SCOPE_ACCEPTED_RUN.format(a="a") + "))), 0)"
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()

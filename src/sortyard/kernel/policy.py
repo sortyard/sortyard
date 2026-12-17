@@ -56,6 +56,9 @@ FIX_DIFF_RULE = "fix-diff-review"
 SCOPE_GROWTH_RULE = "scope-growth"
 #: The rules a held review's closing answer closes by its stay (`closes_held`).
 HELD_RULES = (FIX_DIFF_RULE, SCOPE_GROWTH_RULE)
+#: The closing answers that accept a scope-growth stop's growth (sy-scope-waive-carries-to-merge):
+#: a defer there keeps its earlier behaviour (no findings closed, no follow-up admitted).
+SCOPE_ACCEPTING = ("waive", "accept-out-of-scope")
 #: A need the lane file does not declare, to be added to it (G3): the item waits on a gap item
 #: naming the lane-file change, for the lane's resolver. Nothing is adopted: dependency sets come
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
