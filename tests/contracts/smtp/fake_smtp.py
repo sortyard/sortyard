@@ -4,10 +4,14 @@
 certificate made with `cryptography` (`cafile` is the file a client trusts). It speaks EHLO,
 STARTTLS (security `starttls`: required before AUTH) or implicit TLS (security `tls`), AUTH
 PLAIN and LOGIN (required before MAIL), MAIL, RCPT, DATA, RSET, NOOP and QUIT. A message is
-refused (554) without a Message-ID, a Date, a From equal to `sender`, or a List-Unsubscribe.
+refused (554) without a valid RFC 5322 Message-ID (`<left@right>`) and Date, a From equal to
+`sender`, or a List-Unsubscribe that is one literal `<http(s) or mailto URL>` (RFC 2369), or with
+an RFC 2047 encoded word over 75 characters or a header line over 998. A command line over 512
+octets gets 500 (RFC 5321 4.5.3.1.4; an AUTH response line may run to 12288, RFC 4954 4).
 A MAIL or RCPT whose path is not one `<local@domain>` mailbox gets 501, and 8-bit data without
 BODY=8BITMIME is refused (RFC 6152); `eightbitmime` False stops advertising it. `ehlo_reply`,
-`rcpt_reply` and `auth_reply` override those replies; `drop_in_data` closes the connection
+`rcpt_reply` and `auth_reply` override those replies, `auth_mechanisms` is the AUTH line
+advertised, `command_lines` every line read outside DATA; `drop_in_data` closes the connection
 mid-DATA. Accepted messages are in `messages`.
 """
 
@@ -24,6 +28,7 @@ import socketserver
 import ssl
 import tempfile
 import threading
+import urllib.parse
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
@@ -43,9 +48,32 @@ LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 DOMAIN = rf"(?:{LABEL}(?:\.{LABEL})*|\[[\x21-\x5a\x5e-\x7e]+\])"
 MAILBOX = re.compile(rf"(?P<local>{LOCAL_PART})@(?P<domain>{DOMAIN})")
 PARAMS = r"((?: [A-Za-z0-9-]+(?:=\S+)?)*)"
-MAIL_SYNTAX = re.compile(r"FROM:<([^<>\s]*)>" + PARAMS, re.IGNORECASE)
-RCPT_SYNTAX = re.compile(r"TO:<([^<>\s]*)>" + PARAMS, re.IGNORECASE)
-LIST_UNSUBSCRIBE = re.compile(rb"^List-Unsubscribe: <[^<>\s]+>\r?$", re.IGNORECASE | re.MULTILINE)
+# The path's boundary follows the quoted-string grammar: a quoted local part may hold spaces and
+# angle brackets ("first last"@example.org); outside quotes no space or bracket is allowed.
+PATH = r'<((?:"(?:[^"\\\r\n]|\\.)*"|[^<>\s"])*)>'
+MAIL_SYNTAX = re.compile(r"FROM:" + PATH + PARAMS, re.IGNORECASE)
+RCPT_SYNTAX = re.compile(r"TO:" + PATH + PARAMS, re.IGNORECASE)
+LIST_UNSUBSCRIBE = re.compile(rb"^List-Unsubscribe: <([^<>\s]+)>\r?$", re.IGNORECASE | re.MULTILINE)
+# RFC 5322 3.6.4 msg-id: "<" id-left "@" id-right ">" (dot-atom-text, or a no-fold-literal right).
+DOT_ATOM = rf"{ATOM}(?:\.{ATOM})*"
+MESSAGE_ID = re.compile(rf"<{DOT_ATOM}@(?:{DOT_ATOM}|\[[\x21-\x5a\x5e-\x7e]*\])>")
+# RFC 5322 3.3 date-time (with the obsolete UT/GMT zones of 4.3).
+DATE = re.compile(
+    r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), )?(?P<day>\d{1,2}) "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} "
+    r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{4}|UT|GMT)"
+)
+ENCODED_WORD = re.compile(rb"=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=")
+COMMAND_LINE = 512
+AUTH_LINE = 12288
+
+
+def _is_list_url(url: str) -> bool:
+    """An RFC 2369 list URL this contract accepts: http(s) with a host, or mailto an address."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme in ("http", "https"):
+        return bool(parts.hostname)
+    return parts.scheme == "mailto" and is_mailbox(urllib.parse.unquote(parts.path))
 
 
 def is_mailbox(path: str) -> bool:
@@ -115,15 +143,18 @@ class _Handler(socketserver.StreamRequestHandler):
         self.wfile = self.connection.makefile("wb")
         self.tls = True
 
-    def _readline(self) -> str | None:
-        raw = self.rfile.readline(4096)
+    def _readline(self, limit: int = COMMAND_LINE) -> str | None:
+        raw = self.rfile.readline(1 << 16)
         if not raw:
             return None
+        self.too_long = len(raw) > limit
+        self.server.fake.command_lines.append(raw)
         return raw.decode("utf-8", "replace").rstrip("\r\n")
 
     def handle(self) -> None:
         fake = self.server.fake
         self.tls = False
+        self.too_long = False
         if fake.security == "tls":
             try:
                 self._wrap()
@@ -139,6 +170,9 @@ class _Handler(socketserver.StreamRequestHandler):
             line = self._readline()
             if line is None:
                 return
+            if self.too_long:
+                self._reply("500 5.5.2 line too long")
+                continue
             verb, _, arg = line.partition(" ")
             verb = verb.upper()
             if verb in ("EHLO", "HELO"):
@@ -153,7 +187,7 @@ class _Handler(socketserver.StreamRequestHandler):
                 if fake.security == "starttls" and not self.tls:
                     extensions.append("250-STARTTLS")
                 if self.tls:
-                    extensions.append("250-AUTH PLAIN LOGIN")
+                    extensions.append(f"250-AUTH {fake.auth_mechanisms}")
                 extensions[-1] = "250 " + extensions[-1][4:]
                 for extension in extensions:
                     self._reply(extension)
@@ -172,7 +206,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     self._reply("538 encryption required")
                     continue
                 user, password = self._auth(arg)
-                if fake.auth_reply:
+                if self.too_long:
+                    self._reply("500 5.5.6 authentication exchange line too long")
+                elif fake.auth_reply:
                     self._reply(fake.auth_reply)
                 elif (user, password) == (fake.user, fake.password):
                     authed = user
@@ -262,7 +298,7 @@ class _Handler(socketserver.StreamRequestHandler):
             if mechanism == "PLAIN":
                 if not initial:
                     self._reply("334 ")
-                    initial = self._readline() or ""
+                    initial = self._readline(AUTH_LINE) or ""
                 _, user, password = base64.b64decode(initial).decode().split("\0")
                 return user, password
             if mechanism == "LOGIN":
@@ -270,9 +306,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     user = base64.b64decode(initial).decode()
                 else:
                     self._reply("334 " + base64.b64encode(b"Username:").decode())
-                    user = base64.b64decode(self._readline() or "").decode()
+                    user = base64.b64decode(self._readline(AUTH_LINE) or "").decode()
                 self._reply("334 " + base64.b64encode(b"Password:").decode())
-                password = base64.b64decode(self._readline() or "").decode()
+                password = base64.b64decode(self._readline(AUTH_LINE) or "").decode()
                 return user, password
         except (ValueError, UnicodeDecodeError):
             pass
@@ -305,6 +341,8 @@ class FakeSMTP:
         self.ehlo_reply = ""
         self.eightbitmime = True
         self.drop_in_data = False
+        self.auth_mechanisms = "PLAIN LOGIN"
+        self.command_lines: list[bytes] = []
         self.messages: list[Received] = []
         self._dir = tempfile.TemporaryDirectory()
         cert, key = make_certificate(pathlib.Path(self._dir.name))
@@ -319,12 +357,33 @@ class FakeSMTP:
     def check(self, data: bytes) -> str:
         """Why the message is refused, or "" (RFC 5322 headers this contract requires)."""
         message = email.message_from_bytes(data, policy=email.policy.default)
+        raw = email.message_from_bytes(data, policy=email.policy.compat32)
         for header in REQUIRED_HEADERS:
             if not message.get(header):
                 return f"message lacks {header}"
+        head = data.split(b"\r\n\r\n", 1)[0]
+        if any(len(line) > 998 for line in head.split(b"\r\n")):
+            return "a header line is over 998 characters (RFC 5322 2.1.1)"
+        if any(len(word) > 75 for word in ENCODED_WORD.findall(head)):
+            return "an encoded word is over 75 characters (RFC 2047 2)"
+
+        def value(name: str) -> str:
+            return re.sub(r"\r?\n", "", str(raw[name])).strip()
+
+        if not MESSAGE_ID.fullmatch(value("Message-ID")):
+            return "Message-ID is not one <left@right> msg-id (RFC 5322 3.6.4)"
+        date = DATE.fullmatch(value("Date"))
+        if not date or not (
+            1 <= int(date["day"]) <= 31
+            and int(date["h"]) <= 23
+            and int(date["m"]) <= 59
+            and int(date["s"] or 0) <= 60
+        ):
+            return "Date is not an RFC 5322 date-time (3.3)"
         if str(message["From"]) != self.sender:
             return "From is not the configured sender"
-        if not LIST_UNSUBSCRIBE.search(data.split(b"\r\n\r\n", 1)[0]):
+        unsubscribe = LIST_UNSUBSCRIBE.search(head)
+        if not unsubscribe or not _is_list_url(unsubscribe.group(1).decode("ascii", "replace")):
             return "List-Unsubscribe is not one literal <URL> (RFC 2369)"
         return ""
 

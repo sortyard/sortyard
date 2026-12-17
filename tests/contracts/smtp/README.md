@@ -7,12 +7,16 @@ The strict fake SMTP server (`fake_smtp.py`) the email channel adapter
 - **RFC 5321** (Simple Mail Transfer Protocol): the dialogue EHLO, STARTTLS (RFC 3207), AUTH
   PLAIN and LOGIN (RFC 4954, required after TLS and before MAIL), MAIL, RCPT, DATA (with
   dot-stuffing and the `.` terminator), RSET, NOOP and QUIT, and its reply codes: 2xx success,
-  4xx transient, 5xx permanent. A MAIL FROM or RCPT TO whose path is not one `<local@domain>`
+  4xx transient, 5xx permanent. A command line over 512 octets (4.5.3.1.4) is answered 500; an
+  AUTH response line may run to 12288 (RFC 4954 4). A MAIL FROM or RCPT TO whose path is not one `<local@domain>`
   Mailbox (4.1.2: a Dot-string or Quoted-string local part, a domain or address literal) is
-  answered 501.
-- **RFC 5322** (Internet Message Format): a message is accepted only with a `Message-ID`, a
-  `Date`, a `From` equal to the configured sender, and a `List-Unsubscribe` (RFC 2369);
-  otherwise DATA is answered 554.
+  answered 501; the path ends at the first `>` outside a quoted string, so
+  `"first last"@example.org` is a mailbox.
+- **RFC 5322** (Internet Message Format): a message is accepted only with a `Message-ID` that is
+  one `<left@right>` msg-id (3.6.4), a `Date` that is a date-time (3.3), a `From` equal to the
+  configured sender, a `List-Unsubscribe` that is one literal `<URL>`, http(s) with a host or
+  mailto a mailbox (RFC 2369), no header line over 998 characters (2.1.1) and no encoded word
+  over 75 (RFC 2047 2); otherwise DATA is answered 554.
 
 The server runs in-process on the standard library (`socketserver`, `ssl`), with a throwaway
 test certificate made with `cryptography` for `localhost` and `127.0.0.1`. Tests set a reply to

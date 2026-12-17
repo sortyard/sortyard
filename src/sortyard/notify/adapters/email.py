@@ -22,7 +22,7 @@ import ssl
 from collections.abc import Mapping
 from email.message import EmailMessage
 from typing import ClassVar
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from sortyard.notify.ports import (
     CONTENT_FREE_TEXT,
@@ -43,12 +43,55 @@ SECURITIES = ("starttls", "tls")
 REQUIRED = ("HOST", "PORT", "SECURITY", "USER", "FROM", "PREFERENCES_URL")
 # 7-bit safe on the wire whatever the relay advertises (RFC 6152: no 8BITMIME needed): a body
 # that is not ASCII goes quoted-printable or base64, a header that is not ASCII as encoded words.
-# Two line policies: an encoded body line is at most 76 characters (RFC 2045 6.7 and 6.8), while
-# headers fold only past RFC 5322's 998, so the List-Unsubscribe URL stays literal (RFC 2369).
+# Three line policies: an encoded body line is at most 76 characters (RFC 2045 6.7 and 6.8);
+# every header folds at 76 (a continuation line is a space and at most one encoded word, and
+# Python's folder fills the line, so an encoded word stays within 75, RFC 2047 2); only the literal
+# List-Unsubscribe header folds past RFC 5322's 998 alone, so its URL stays literal (RFC 2369).
 HEADER_LINE = 998
-POLICY = email.policy.SMTP.clone(cte_type="7bit", max_line_length=HEADER_LINE)
-BODY_POLICY = POLICY.clone(max_line_length=76)
 UNSUBSCRIBE = "List-Unsubscribe"
+LITERAL_POLICY = email.policy.SMTP.clone(cte_type="7bit", max_line_length=HEADER_LINE)
+
+
+ENCODED_WORD = 75
+
+
+def encoded_words(text: str, first: int = ENCODED_WORD) -> list[str]:
+    """`text` as RFC 2047 B encoded words, none longer than 75 (the first at most `first`)."""
+
+    def word(chunk: str) -> str:
+        return f"=?utf-8?b?{base64.b64encode(chunk.encode('utf-8')).decode('ascii')}?="
+
+    words: list[str] = []
+    chunk = ""
+    for character in text:
+        limit = first if not words else ENCODED_WORD
+        if chunk and len(word(chunk + character)) > limit:
+            words.append(word(chunk))
+            chunk = ""
+        chunk += character
+    words.append(word(chunk))
+    return words
+
+
+class _HeaderPolicy(email.policy.EmailPolicy):
+    """Folds every header at `max_line_length` except List-Unsubscribe, kept literal to 998."""
+
+    def _fold(self, name: str, value: object, refold_binary: bool = False) -> str:
+        if name.lower() == UNSUBSCRIBE.lower():
+            return str(LITERAL_POLICY._fold(name, value, refold_binary))  # type: ignore[attr-defined]
+        if name.lower() == "subject" and not str(value).isascii():
+            # Encoded here: the library's folder drops the space at a word boundary between
+            # adjacent encoded words. Each word is whole UTF-8 characters, at most 75 long.
+            lines = encoded_words(str(value), first=75 - len(f"{name}: ") + 1)
+            return f"{name}: " + f"{self.linesep} ".join(lines) + self.linesep
+        return str(super()._fold(name, value, refold_binary))  # type: ignore[misc]
+
+
+POLICY = _HeaderPolicy(linesep="\r\n", cte_type="7bit", max_line_length=76)
+BODY_POLICY = POLICY.clone(max_line_length=76)
+# RFC 5321 4.5.3.1.4: a command line is at most 512 octets with its CRLF; an AUTH whose initial
+# response would pass that sends it after the 334 challenge instead (RFC 4954 4).
+COMMAND_LINE = 512 - 2
 # The longest URL whose literal "List-Unsubscribe: <URL>" line fits RFC 5322's 998 characters.
 MAX_URL = HEADER_LINE - len(f"{UNSUBSCRIBE}: <>")
 
@@ -73,11 +116,16 @@ class EmailConfigError(ValueError):
 
 
 def answer_link(link: str, answer: str) -> str:
-    """`link` with exactly one `answer=<answer>` in its query, its other parameters kept."""
+    """`link` with exactly one `answer=<answer>` in its query. Every other query field is kept
+    byte for byte (an opaque `%A3` stays `%A3`): only the fields named `answer` are dropped."""
     parts = urlsplit(link)
-    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "answer"]
-    query = [*kept, ("answer", answer)]
-    return urlunsplit(parts._replace(query=urlencode(query)))
+    kept = [
+        field
+        for field in parts.query.split("&")
+        if field and unquote(field.partition("=")[0].replace("+", " ")) != "answer"
+    ]
+    query = "&".join([*kept, "answer=" + quote(answer, safe="")])
+    return urlunsplit(parts._replace(query=query))
 
 
 class EmailChannel:
@@ -113,6 +161,17 @@ class EmailChannel:
             )
         self.cafile = settings.get("CAFILE") or None
         self._secret = secret
+        # A CA bundle that cannot be read is a configuration error, surfaced at load, before
+        # any delivery is claimed; send still reports one that goes away later as DeliveryFailed.
+        try:
+            self._context()
+        except (OSError, ValueError) as unreadable:
+            raise EmailConfigError(
+                f"email channel CAFILE cannot be loaded ({type(unreadable).__name__})"
+            ) from None
+
+    def _context(self) -> ssl.SSLContext:
+        return ssl.create_default_context(cafile=self.cafile)
 
     def message_id(self, notification: Notification) -> str:
         return f"<{notification.id}@{self.domain}>"
@@ -147,12 +206,30 @@ class EmailChannel:
         return DeliveryFailed(reason, retryable)
 
     def send(self, address: Address, notification: Notification) -> DeliveryRef:
-        message = self.render(address, notification)
+        # Every failure before the SMTP dialogue (an unrenderable message, a password the secret
+        # reader cannot give, a CA bundle gone unreadable) is a DeliveryFailed, never a raw
+        # exception the dispatcher would take as ambiguous. Nothing was sent: none is retryable
+        # by itself, so each is permanent and names only its kind (never the secret's text).
+        try:
+            message = self.render(address, notification)
+        except Exception as failure:
+            raise DeliveryFailed(
+                f"email message cannot be rendered ({type(failure).__name__})", retryable=False
+            ) from None
         try:
             password = self._secret("password").decode("utf-8")
         except UnicodeDecodeError:
             raise DeliveryFailed("SMTP password is not valid UTF-8", retryable=False) from None
-        context = ssl.create_default_context(cafile=self.cafile)
+        except Exception as failure:
+            raise DeliveryFailed(
+                f"SMTP password cannot be read ({type(failure).__name__})", retryable=False
+            ) from None
+        try:
+            context = self._context()
+        except (OSError, ValueError) as failure:
+            raise DeliveryFailed(
+                f"SMTP CA bundle cannot be loaded ({type(failure).__name__})", retryable=False
+            ) from None
         try:
             client: smtplib.SMTP
             if self.security == "tls":
@@ -205,6 +282,11 @@ class EmailChannel:
             raise self._failed(
                 f"SMTP delivery failed ({type(failure).__name__})", True, password
             ) from None
+        except Exception as failure:
+            # Any other failure in the dialogue still goes through the DeliveryFailed contract.
+            raise self._failed(
+                f"SMTP delivery failed ({type(failure).__name__})", False, password
+            ) from None
         return DeliveryRef(CHANNEL, message["Message-ID"])
 
     @staticmethod
@@ -225,15 +307,24 @@ class EmailChannel:
         def b64(value: bytes) -> str:
             return base64.b64encode(value).decode("ascii")
 
+        def auth(mechanism: str, initial: str) -> tuple[int, bytes]:
+            # The initial response rides on the command only while the line fits 512 octets.
+            if len(f"AUTH {mechanism} {initial}") <= COMMAND_LINE:
+                return client.docmd("AUTH", f"{mechanism} {initial}")
+            code, text = client.docmd("AUTH", mechanism)
+            return client.docmd(initial) if code == 334 else (code, text)
+
         if "PLAIN" in mechanisms:
-            code, text = client.docmd("AUTH", "PLAIN " + b64(b"\0" + user + b"\0" + secret))
+            code, text = auth("PLAIN", b64(b"\0" + user + b"\0" + secret))
         elif "LOGIN" in mechanisms:
-            code, text = client.docmd("AUTH", "LOGIN " + b64(user))
+            code, text = auth("LOGIN", b64(user))
             if code == 334:
                 code, text = client.docmd(b64(secret))
         else:
             raise smtplib.SMTPNotSupportedError("no AUTH mechanism in common")
-        if code not in (235, 503):
+        # Only a 235 on this connection authenticates; anything else (a 503 included: this
+        # fresh connection had no earlier AUTH) is a refusal, classed by its code.
+        if code != 235:
             raise smtplib.SMTPAuthenticationError(code, text)
 
     def receive(self, request: InboundRequest) -> Answer:

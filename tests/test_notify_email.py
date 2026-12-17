@@ -4,6 +4,7 @@ against the strict SMTP fake (tests/contracts/smtp)."""
 from __future__ import annotations
 
 import datetime as dt
+import pathlib
 import re
 import smtplib
 import ssl
@@ -337,3 +338,146 @@ def test_case_1_a_950_character_preferences_url_is_accepted_and_literal(fake: Fa
     EmailChannel({**settings(fake), "PREFERENCES_URL": line_fits}, secret)
     with pytest.raises(ValueError):
         EmailChannel({**settings(fake), "PREFERENCES_URL": line_fits + "x"}, secret)
+
+
+def test_case_3_answer_links_keep_the_query_bytes_but_answer() -> None:
+    from sortyard.notify.adapters.email import answer_link
+
+    link = "https://sortyard.example.org/console/bind?t=%A3%ff&x=a+b&answer=old&ans%77er=x#f"
+    assert answer_link(link, "confirm") == (
+        "https://sortyard.example.org/console/bind?t=%A3%ff&x=a+b&answer=confirm#f"
+    )
+    assert answer_link("https://h.example/p", "a b") == "https://h.example/p?answer=a%20b"
+
+
+def test_case_3_an_opaque_query_value_reaches_the_message_unchanged(fake: FakeSMTP) -> None:
+    link = LINK + "&t=%A3"
+    EmailChannel(settings(fake), secret).send(TO, notification(link=link))
+    urls = URL.findall(body(fake))
+    assert urls == [f"{link}&answer={answer}" for answer in ("approve", "reject", "later")]
+
+
+@pytest.mark.parametrize("mechanism", ["PLAIN", "LOGIN"])
+def test_case_1_long_credentials_authenticate_by_challenge(mechanism: str) -> None:
+    user, password = "u" * 255, "p" * 255
+    with FakeSMTP(user=user, password=password, sender=SENDER) as server:
+        server.auth_mechanisms = mechanism
+        channel = EmailChannel({**settings(server), "USER": user}, lambda name: password.encode())
+        channel.send(TO, notification())
+        assert server.messages[0].authenticated_as == user
+        commands = [line for line in server.command_lines if line[:5].upper() == b"AUTH "]
+        assert commands and all(len(line) <= 512 for line in commands)
+
+
+def test_the_fake_refuses_a_command_line_over_512_octets(fake: FakeSMTP) -> None:
+    client = smtplib.SMTP("localhost", fake.port, timeout=5)
+    try:
+        client.ehlo()
+        assert client.docmd("NOOP", "x" * 600)[0] == 500
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("reply", ["503 5.5.1 already authenticated", "503 bad sequence"])
+def test_case_6_a_503_to_auth_is_a_permanent_refusal(fake: FakeSMTP, reply: str) -> None:
+    fake.auth_reply = reply
+    with pytest.raises(DeliveryFailed) as failed:
+        EmailChannel(settings(fake), secret).send(TO, notification())
+    assert failed.value.retryable is False
+    assert not fake.messages
+
+
+def test_case_4_encoded_headers_fold_to_75_character_words() -> None:
+    long_workspace = "Café ☕ " + "Ünïcödé-wörkspace " * 12
+    url = PREFERENCES + "?pad=" + "x" * (950 - len(PREFERENCES) - len("?pad="))
+    sender = "Sörtyard ☃ Notifications Team Of The Long Display Name Ünïcödé <notify@example.org>"
+    with FakeSMTP(password=PASSWORD, sender=sender) as server:
+        EmailChannel(
+            {**settings(server), "FROM": server.sender, "PREFERENCES_URL": url}, secret
+        ).send(TO, notification(item=NotificationItem(workspace=long_workspace)))
+        (received,) = server.messages
+        head = received.data.partition(b"\r\n\r\n")[0]
+        words = re.findall(rb"=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=", head)
+        assert words and all(len(word) <= 75 for word in words)
+        assert long_workspace in str(received.message["Subject"])
+        assert f"\r\nList-Unsubscribe: <{url}>\r\n".encode() in received.data
+
+
+def test_case_7_preflight_failures_are_delivery_failed(fake: FakeSMTP, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    def unreadable(name: str) -> bytes:
+        raise PermissionError("/var/run/secrets/password")
+
+    with pytest.raises(DeliveryFailed) as failed:
+        EmailChannel(settings(fake), unreadable).send(TO, notification())
+    assert failed.value.retryable is False
+    cafile = tmp_path / "ca.pem"
+    cafile.write_bytes(pathlib.Path(fake.cafile).read_bytes())
+    channel = EmailChannel({**settings(fake), "CAFILE": str(cafile)}, secret)
+    cafile.unlink()
+    with pytest.raises(DeliveryFailed) as failed:
+        channel.send(TO, notification())
+    assert failed.value.retryable is False
+    with pytest.raises(ValueError):
+        EmailChannel({**settings(fake), "CAFILE": str(cafile)}, secret)
+    with pytest.raises(DeliveryFailed) as failed:
+        EmailChannel(settings(fake), secret).send(
+            Address("email", "a@b\r\nBcc: x@y"), notification()
+        )
+    assert failed.value.retryable is False
+    assert not fake.messages
+
+
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("Message-ID", "not-an-id"),
+        ("Message-ID", "<no-at-sign>"),
+        ("Date", "yesterday"),
+        ("Date", "Thu, 17 Dec 2026 25:00:00 +0000"),
+        ("List-Unsubscribe", "<bogus>"),
+        ("List-Unsubscribe", "https://example.org/no-brackets"),
+        ("Subject", "=?utf-8?q?" + "a" * 80 + "?="),
+    ],
+)
+def test_the_fake_refuses_malformed_required_headers(
+    fake: FakeSMTP, header: str, value: str
+) -> None:
+    headers = {
+        "Message-ID": "<n-1@example.org>",
+        "Date": "Thu, 17 Dec 2026 07:00:00 +0000",
+        "From": SENDER,
+        "List-Unsubscribe": f"<{PREFERENCES}>",
+        "Subject": "s",
+        header: value,
+    }
+    data = "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\nbody\r\n"
+    assert fake.check(data.encode())
+    good = {
+        **headers,
+        header: {
+            "Message-ID": "<n-1@example.org>",
+            "Date": "17 Dec 2026 07:00 GMT",
+            "List-Unsubscribe": "<mailto:leave@example.org>",
+            "Subject": "=?utf-8?q?caf=C3=A9?=",
+        }[header],
+    }
+    assert (
+        fake.check(("".join(f"{k}: {v}\r\n" for k, v in good.items()) + "\r\nb\r\n").encode()) == ""
+    )
+
+
+@pytest.mark.parametrize(
+    "path", ['"first last"@example.org', '"a<b>c"@example.org', '"q\\"x"@example.org']
+)
+def test_the_fake_accepts_a_quoted_local_part_with_spaces(fake: FakeSMTP, path: str) -> None:
+    client = smtplib.SMTP("localhost", fake.port, timeout=5)
+    try:
+        client.ehlo()
+        client.starttls(context=ssl.create_default_context(cafile=fake.cafile))
+        client.ehlo()
+        client.login("sortyard", PASSWORD)
+        assert client.docmd("MAIL", f"FROM:<{path}>")[0] == 250
+        assert client.docmd("RCPT", f"TO:<{path}> NOTIFY=NEVER")[0] == 250
+        assert client.docmd("RCPT", 'TO:<"open@example.org>')[0] == 501
+    finally:
+        client.close()
