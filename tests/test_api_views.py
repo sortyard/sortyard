@@ -2905,3 +2905,128 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
         assert not any("\x00" in x for x in got.body["reasons"])
     unbound_reasons = request_api.ws("GET", "/view-requests", "viewer").body["items"][1]["reasons"]
     assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons
+
+
+# --- the built-in evals view (sy-console-view-evals-v2, owner intent I96) ---------------------
+#
+# /evals lists the workspace's eval runs from listEvalRuns. The fake API it is shown against is
+# console/src/views/evals-view.fixture.json (the console's rendering of it is the "built-in evals
+# view" block of console/src/views/runtime.test.tsx), held here to listEvalRuns' 200 contract.
+
+EVALS_FIXTURE = ROOT / "console" / "src" / "views" / "evals-view.fixture.json"
+EVALS_COLUMNS = [
+    ("eval/id", "Eval"),
+    ("eval/version", "Version"),
+    ("subject_ref", "Subject"),
+    ("verdict", "Verdict"),
+    ("score", "Score"),
+    ("absent_reason", "Absent reason"),
+    ("ran_at", "Ran"),
+]
+
+
+def _evals_table() -> dict[str, Any]:
+    spec_ = views.builtin_views()["evals"]["spec"]
+    tables = [c for c in every_component(spec_) if c["component"] == "Table"]
+    assert len(tables) == 1, tables
+    return tables[0]
+
+
+def _evals_answer(answer: dict[str, Any]) -> list[dict[str, Any]]:
+    """listEvalRuns' answer, held to its 200 contract, shown as the view's table shows it: one
+    row per run, each column's value (None where the run has no such field) and its link."""
+    from tests.fake_kernel_api import Contract
+
+    contract = Contract()
+    errors = contract.response_errors(
+        contract.operation("listEvalRuns"), 200, "application/json", answer
+    )
+    assert errors == [], errors
+    table = _evals_table()
+    data = {"runs": answer}
+    shown = []
+    for run in _resolve(data, table["rows"]["@path"]):
+        row: dict[str, Any] = {}
+        for col in table["columns"]:
+            try:
+                row[col["header"]] = _row_value(run, col["key"])
+            except KeyError:
+                row[col["header"]] = None
+        href = table["route"]
+        for link in table["linkFields"]:
+            href = href.replace("{" + link["name"] + "}", urllib.parse.quote(run[link["field"]]))
+        row["link"] = href
+        shown.append(row)
+    return shown
+
+
+def test_evals_case_1_one_row_per_run_with_its_fields_and_the_subject_links_to_its_item() -> None:
+    """CASE 1: against a contract-level fake of listEvalRuns the view shows one row per run:
+    eval and version, subject (linking to /items/<subject>), verdict, score, absent reason, when
+    it ran."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    table = _evals_table()
+    assert [(c["key"], c["header"]) for c in table["columns"]] == EVALS_COLUMNS
+    subject = next(c for c in table["columns"] if c["key"] == "subject_ref")
+    assert subject["kind"] == "link"
+    rows = _evals_answer(answer)
+    assert len(rows) == len(answer["items"]) == 3
+    assert rows[0] == {
+        "Eval": "eval-review-green",
+        "Version": "1.2.0",
+        "Subject": "ITEM-7",
+        "Verdict": "pass",
+        "Score": 0.92,
+        "Absent reason": None,
+        "Ran": "2026-12-17T10:00:00Z",
+        "link": "/items/ITEM-7",
+    }
+    assert [r["link"] for r in rows] == ["/items/ITEM-7", "/items/ITEM-8", "/items/ITEM-9"]
+
+
+def test_evals_case_2_absent_reason_shown_missing_score_empty_and_no_runs_an_empty_note() -> None:
+    """CASE 2: a run whose verdict is absent shows its absent reason; a run without a score shows
+    the score empty; no runs at all shows the table's empty note, not an error."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    rows = {r["Subject"]: r for r in _evals_answer(answer)}
+    absent = rows["ITEM-8"]
+    assert (absent["Verdict"], absent["Absent reason"]) == ("absent", "no deploy observed")
+    assert absent["Score"] is None
+    assert rows["ITEM-9"]["Score"] is None and rows["ITEM-9"]["Verdict"] == "fail"
+    assert _evals_answer({"items": [], "next_cursor": None}) == []
+    assert _evals_table()["empty"] == "No eval runs in this workspace"
+
+
+@requires_postgres
+def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(api: Api) -> None:
+    """CASE 3: the evals view keeps the built-in view rules (every binding a GET a viewer may
+    call, every shown value a field of listEvalRuns' response), and a viewer's listViews names it
+    with a title and a route that needs no parameter, so the navigation opens it at /evals."""
+    assert not any(e.startswith("evals.json") for e in views.builtin_errors())
+    listed = api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    entry = next(v for v in listed.body["items"] if v["id"] == "evals")
+    assert (entry["builtin"], entry["title"]) == (True, "Evals")
+    spec_ = entry["spec"]
+    assert spec_["route"] == "/evals" and views.route_params(spec_["route"]) == []
+    assert views.errors(spec_) == []
+    got = api.ws("GET", "/views/evals", "viewer")
+    assert got.status == 200 and got.body == entry
+    assert [b["operation"] for b in spec_["bindings"]] == ["listEvalRuns"]
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    view_fields.check_bound_fields(spec_)
+    assert view_fields.unbound_values(spec_) == []
+    # A field listEvalRuns does not serve is caught, at the top of a run and nested in its eval.
+    for key in ("model", "eval/name"):
+        broken = copy.deepcopy(spec_)
+        for comp in every_component(broken):
+            if comp["id"] == "runs":
+                comp["columns"].append({"key": key, "header": "Model", "kind": "text"})
+        assert view_fields.unbound_values(broken) != [], key
+    # The bound read answers a viewer as the view binds it (an empty workspace: no runs).
+    for path, request in _bound_reads(got.body, {}):
+        reply = api.call("GET", request, token=api.tokens["viewer"])
+        assert reply.status == 200, (request, reply.body)
+        assert reply.body["items"] == [] and path == "/runs"
