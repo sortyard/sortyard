@@ -809,6 +809,10 @@
       "null"
      ]
     },
+    "break_glass": {
+     "const": true,
+     "description": "The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of names the accountable human the token was issued for. Absent otherwise."
+    },
     "channel": {
      "enum": [
       "ui",
@@ -1077,9 +1081,28 @@
     "on_behalf_of": {
      "additionalProperties": false,
      "description": "The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the workspace's reserved system principal (pre-run machine actions), its reserved legacy_operator principal (a filer token from before build entry 6 renewed before the session cutover; a human token naming no one is refused since), or the named human a break-glass operator token was issued on behalf of (SY-DEC-028 (4).3). Never empty.",
+     "else": {
+      "properties": {
+       "id": {
+        "pattern": "\\S"
+       }
+      }
+     },
+     "if": {
+      "properties": {
+       "kind": {
+        "not": {
+         "const": "human"
+        }
+       }
+      }
+     },
      "properties": {
       "id": {
-       "$ref": "#/$defs/id"
+       "description": "The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200 characters, a full name such as \"Jo Smith\" or \"Zoë Ødegård\" included).",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
       },
       "kind": {
        "enum": [
@@ -1094,6 +1117,13 @@
       "kind",
       "id"
      ],
+     "then": {
+      "properties": {
+       "id": {
+        "$ref": "#/$defs/id"
+       }
+      }
+     },
      "type": "object"
     },
     "priority_tier": {
@@ -6463,6 +6493,70 @@
        "principal_id",
        "escalation",
        "decision"
+      ],
+      "type": "object"
+     },
+     "OperatorToken": {
+      "additionalProperties": false,
+      "properties": {
+       "break_glass": {
+        "const": true
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "on_behalf_of": {
+        "additionalProperties": false,
+        "description": "The accountable human the token was issued for.",
+        "properties": {
+         "id": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "kind": {
+          "const": "human"
+         }
+        },
+        "required": [
+         "kind",
+         "id"
+        ],
+        "type": "object"
+       },
+       "project_id": {
+        "$ref": "common.schema.json#/$defs/ref",
+        "description": "The project the binding is confined to, when it is."
+       },
+       "role": {
+        "description": "The binding's role at issue; the token always authenticates with the binding's current role.",
+        "enum": [
+         "admin",
+         "operator",
+         "viewer",
+         "filer"
+        ],
+        "type": "string"
+       },
+       "role_binding_id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "token": {
+        "description": "Bearer token; returned once, never retrievable again.",
+        "type": "string"
+       },
+       "token_id": {
+        "description": "The token's id (never its value): what the AuditLog entry of the issue names.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "token",
+       "token_id",
+       "role",
+       "role_binding_id",
+       "on_behalf_of",
+       "break_glass",
+       "expires_at"
       ],
       "type": "object"
      },

@@ -15742,6 +15742,98 @@
         "x-sortyard-capability": "token.issue"
       }
     },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/operator-tokens": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "role_binding_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "issueOperatorToken",
+        "summary": "Issue a break-glass operator token",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Only for an operator-role RoleBinding (`admin`, `operator`, `viewer` or `filer`), under the same rules as `sortyard-api --issue-operator-token` (SY-DEC-028 (1).6, (4).3): the token names the accountable human it is issued for (`on_behalf_of`, required: 422 `on_behalf_of_required`), is flagged `break_glass` (every AuditLog entry and Event of its actions carries both), and authenticates with the binding's current role. Refused, with no token stored, for a disabled operator (422 `operator_disabled`), a binding scoped to a project that names none (422 `out_of_binding_scope`) or a service-account binding (409 `not_an_operator_binding`; those take `issueServiceAccountToken`). A project-scoped admin issues only for a binding confined to its project (403 `project_scope`). The token's value is in this response only and is never readable again; the issue is written to the AuditLog without it. The lifetime is the CLI's default (12 hours), capped at the server's token lifetime.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "on_behalf_of": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "The accountable human the token is issued for, by name.",
+                    "x-sortyard-api-defined": true
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "on_behalf_of"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Issued (shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
+        "x-sortyard-capability": "token.issue"
+      }
+    },
     "/v1/workspaces/{workspace_id}/item-projects": {
       "parameters": [
         {
@@ -26511,6 +26603,70 @@
           "notifier"
         ],
         "description": "\u00a77 agent roles of agent-service-account RoleBindings."
+      },
+      "OperatorToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "token_id",
+          "role",
+          "role_binding_id",
+          "on_behalf_of",
+          "break_glass",
+          "expires_at"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Bearer token; returned once, never retrievable again."
+          },
+          "token_id": {
+            "type": "string",
+            "description": "The token's id (never its value): what the AuditLog entry of the issue names."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "operator",
+              "viewer",
+              "filer"
+            ],
+            "description": "The binding's role at issue; the token always authenticates with the binding's current role."
+          },
+          "role_binding_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "project_id": {
+            "$ref": "common.schema.json#/$defs/ref",
+            "description": "The project the binding is confined to, when it is."
+          },
+          "on_behalf_of": {
+            "type": "object",
+            "required": [
+              "kind",
+              "id"
+            ],
+            "properties": {
+              "kind": {
+                "const": "human"
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "description": "The accountable human the token was issued for."
+          },
+          "break_glass": {
+            "const": true
+          },
+          "expires_at": {
+            "$ref": "common.schema.json#/$defs/timestamp"
+          }
+        },
+        "additionalProperties": false
       },
       "ServiceAccountToken": {
         "type": "object",
