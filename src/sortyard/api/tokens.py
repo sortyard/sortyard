@@ -14,7 +14,19 @@
 
 A project-scoped admin reaches only its own project's tokens: every token of a binding scoped
 to its project, and on a workspace-wide binding the tokens confined to its project (as
-issuance lets it issue them, `auth.issue_service_account_token`). Anything else is 403.
+issuance lets it issue them, `auth.issue_service_account_token`). A token's project is its
+``project_id`` or, for a build-worker token (confined by ``stage_run_id`` only), its stage
+run's task's project: the one place that is worked out is ``_PROJECT``. Anything else is 403.
+listRoleBindings shows such an admin the workspace-wide bindings holding a live token of its
+project too, so it can start from the list.
+
+A token row written before 0038 without its attribution (a human-role token naming no one, or
+a service-account token naming someone) breaks ``operator_token_names_a_human``, which every
+UPDATE checks, and sign-in refuses it (`auth.authenticate`). Such a row is not live: it is
+never listed, and revoking it answers 409 (``legacy_token``) and changes nothing.
+
+No response echoes a path identifier that matched nothing: a caller who pastes a token or its
+SHA-256 where an id belongs never gets it back.
 """
 
 from __future__ import annotations
@@ -24,13 +36,41 @@ from typing import Any
 
 from sortyard.api import permissions, store
 from sortyard.api.handlers import Reply, Request, handles, in_project_scope, listing
-from sortyard.api.store import Doc, conflict, forbidden, not_found
+from sortyard.api.store import ApiError, Doc, conflict, forbidden
 
 #: The columns a token is listed by: never ``token_sha256``.
 _COLUMNS = (
-    "id, role, issued_at, expires_at, revoked_at, break_glass, on_behalf_of, project_id,"
-    " stage_run_id"
+    "t.id, t.role, t.issued_at, t.expires_at, t.revoked_at, t.break_glass, t.on_behalf_of,"
+    " t.project_id, t.stage_run_id"
 )
+
+#: The project a token row ``t`` of ``sortyard.api_token`` is confined to: its own
+#: ``project_id``, or its stage run's task's project (a build-worker token stores only
+#: ``stage_run_id``; `auth._stage_run_project` resolves it the same way at issuance).
+_PROJECT = (
+    "COALESCE(t.project_id, (SELECT tk.project_id FROM sortyard.stage_run AS sr"
+    " JOIN sortyard.chain AS c ON c.workspace_id = sr.workspace_id AND c.id = sr.chain_id"
+    " JOIN sortyard.task AS tk ON tk.workspace_id = c.workspace_id AND tk.id = c.task_id"
+    " WHERE sr.workspace_id = t.workspace_id AND sr.id = t.stage_run_id))"
+)
+
+#: Whether row ``t`` holds ``operator_token_names_a_human`` (0038), the constraint every UPDATE
+#: of it is checked against: only such a row can be revoked.
+_ATTRIBUTED = (
+    "(CASE WHEN t.role IN ("
+    + ", ".join(f"'{r}'" for r in permissions.HUMAN_ROLES)
+    + ") THEN t.on_behalf_of IS NOT NULL AND t.break_glass"
+    " ELSE t.on_behalf_of IS NULL AND NOT t.break_glass END)"
+)
+
+#: A live token: neither revoked nor expired, and attributed (so revocable).
+_LIVE = f"t.revoked_at IS NULL AND t.expires_at > now() AND {_ATTRIBUTED}"
+
+
+def _unknown(what: str) -> ApiError:
+    """404 for a path identifier that matched nothing, never echoing it: what was supplied may
+    be a token or its SHA-256 pasted in place of an id."""
+    return ApiError(404, "Not Found", f"no such {what} in this workspace", "not_found")
 
 
 def _ts(value: datetime | None) -> str | None:
@@ -67,7 +107,7 @@ def _binding(req: Request) -> tuple[Doc, str | None]:
     rbid = req.params["role_binding_id"]
     binding = store.get(req.conn, "role_binding", req.workspace_id, rbid)
     if binding is None:
-        raise not_found("role binding", rbid)
+        raise _unknown("role binding")
     own = req.principal.project_id
     if own is None:
         return binding, None
@@ -84,8 +124,13 @@ def list_role_bindings(req: Request) -> Reply:
     extra = None
     if own is not None:
         extra = (
-            "doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s",
-            [own],
+            "((doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s)"
+            " OR (COALESCE(doc -> 'scope' ->> 'kind', 'workspace') <> 'project'"
+            "     AND EXISTS (SELECT 1 FROM sortyard.api_token AS t"
+            "       WHERE t.workspace_id = sortyard.role_binding.workspace_id"
+            "         AND t.role_binding_id = sortyard.role_binding.id"
+            f"        AND {_LIVE} AND {_PROJECT} = %s)))",
+            [own, own],
         )
     return listing(req, "role_binding", {}, extra=extra)
 
@@ -94,11 +139,11 @@ def list_role_bindings(req: Request) -> Reply:
 def list_role_binding_tokens(req: Request) -> Reply:
     binding, confined = _binding(req)
     rows = req.conn.execute(
-        f"SELECT {_COLUMNS} FROM sortyard.api_token"
-        " WHERE workspace_id = %s AND role_binding_id = %s"
-        "   AND revoked_at IS NULL AND expires_at > now()"
-        "   AND (%s::text IS NULL OR project_id = %s)"
-        " ORDER BY issued_at, id",
+        f"SELECT {_COLUMNS} FROM sortyard.api_token AS t"
+        " WHERE t.workspace_id = %s AND t.role_binding_id = %s"
+        f"  AND {_LIVE}"
+        f"  AND (%s::text IS NULL OR {_PROJECT} = %s)"
+        " ORDER BY t.issued_at, t.id",
         [req.workspace_id, binding["id"], confined, confined],
     ).fetchall()
     return Reply(200, {"items": [_token(r) for r in rows]})
@@ -109,22 +154,30 @@ def revoke_token(req: Request) -> Reply:
     binding, confined = _binding(req)
     token_id = req.params["token_id"]
     row = req.conn.execute(
-        f"SELECT {_COLUMNS} FROM sortyard.api_token"
-        " WHERE id = %s AND workspace_id = %s AND role_binding_id = %s FOR UPDATE",
+        f"SELECT {_COLUMNS}, {_PROJECT}, {_ATTRIBUTED} FROM sortyard.api_token AS t"
+        " WHERE t.id = %s AND t.workspace_id = %s AND t.role_binding_id = %s FOR UPDATE",
         [token_id, req.workspace_id, binding["id"]],
     ).fetchone()
     if row is None:
-        raise not_found("token", token_id)
-    before = _token(row)
-    if confined is not None and before["project_id"] != confined:
+        raise _unknown("token on this role binding")
+    *columns, project, attributed = row
+    before = _token(columns)
+    if confined is not None and project != confined:
         raise forbidden(f"this token is confined to project {confined!r}", "project_scope")
     if before["revoked_at"] is not None:
         raise conflict(
             f"token {token_id!r} was already revoked at {before['revoked_at']}; nothing changed",
             "already_revoked",
         )
+    if not attributed:
+        raise conflict(
+            f"token {token_id!r} was issued before tokens named their human (0038) and is"
+            " already refused at sign-in; nothing changed",
+            "legacy_token",
+        )
     revoked = req.conn.execute(
-        f"UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s RETURNING {_COLUMNS}",
+        "UPDATE sortyard.api_token AS t SET revoked_at = now() WHERE t.id = %s"
+        f" RETURNING {_COLUMNS}",
         [token_id],
     ).fetchone()
     after = _token(revoked)
