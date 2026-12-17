@@ -758,6 +758,11 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
     if role in permissions.AGENT_ROLES:
         if binding.get("role") != "agent-service-account":
             return None
+        # A service-account token neither is break-glass nor names a human (0038). A row from
+        # before 0038 that does is refused, as an unattributed human-role one is below:
+        # neither can be revoked (`tokens.revoke_token`), so neither may be live.
+        if break_glass or behalf:
+            return None
     else:
         role = binding.get("role")
         if role not in permissions.HUMAN_ROLES:

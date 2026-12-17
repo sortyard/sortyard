@@ -329,9 +329,11 @@ rules; a change only by a person's own session (an operator or break-glass token
   [createActingIdentity](../../../spec/openapi.json#L22034),
   [revokeActingIdentity](../../../spec/openapi.json#L22145) (design, not served). The store
   functions exist.
-- **Role binding read, update, delete:** [listRoleBindings](../../../spec/openapi.json#L15314),
-  [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
-  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served).
+- **Role binding read, update, delete:** [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
+  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served). `listRoleBindings`,
+  `listRoleBindingTokens` (a binding's live tokens: id, kind, issued, expires, break-glass, on
+  whose behalf; never the token or its hash) and `revokeToken` (an admin's; audited, refused on
+  the token's next request) are served by [`sortyard.api.tokens`](../../../src/sortyard/api/tokens.py).
 - **SORTYARD-307** `sy-automation-principal` (Backlog): automation acts as its own principal,
   never as the owner. Today machine writes are on behalf of `system`, and automation that needs
   a human role uses an operator token on behalf of a human. Whether a separate principal is still
