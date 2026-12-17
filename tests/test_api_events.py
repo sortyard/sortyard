@@ -584,57 +584,132 @@ LOSSES = {
 }
 
 
+#: How long the test waits on an event the stream sets before it calls the stream stuck. A
+#: bound on a hang, never the synchronisation: every step waits for the event that says the
+#: stream reached it, however slowly the machine runs.
+HANG_SECONDS = 600.0
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
 def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
-    api: Api, monkeypatch: pytest.MonkeyPatch
+    api: Api, monkeypatch: pytest.MonkeyPatch, loss: str
 ) -> None:
     """stream-outlives-authorization: a reader that stops reading blocks a frame's write; the
-    frame is written in chunks, each with a deadline of at most a second, and the caller is
-    checked again before every chunk. Revoking the token, ending it or confining it to a
-    project while the frame is blocked ends the stream at the next check (within about a
-    second, long before the frame's own deadline), and the rest of the frame is never sent."""
-    monkeypatch.setattr(events, "WRITE_SECONDS", 120.0)
-    assert events.CHUNK_SECONDS <= 1.0
-    before = ledger_of(api)[-1]["seq"]
-    count, size = 40, 1024 * 1024
-    with api.db() as conn:
-        for n in range(count):
-            store.append_event(
-                conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": f"{n}:" + "x" * size}
-            )
-    host, port = api.base.removeprefix("http://").split(":")
-    for loss, sql in LOSSES.items():
-        token = viewer_token(api, f"op-slow-{loss}")
-        sock = socket.socket()
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        serving = {t for t in threading.enumerate() if "process_request" in t.name}
-        sock.connect((host, int(port)))
+    frame is written in chunks, each with a deadline, and the caller is checked again before
+    every chunk. Revoking the token, ending it or confining it to a project while the frame is
+    blocked mid-way ends the stream at the next check, once the chunk's deadline passes: the
+    stream never goes on to wait for another chunk, and the rest of the frame is never sent,
+    even once the reader drains its socket.
+
+    Synchronised by events alone: the stream is parked inside the chunk's wait until the loss
+    has committed; that wait then ends as a passed deadline does (nothing written), and the
+    bytes are counted once the stream's handler has returned. No clock decides it."""
+    monkeypatch.setattr(events, "WRITE_SECONDS", 3600.0)
+    monkeypatch.setattr(events, "CHUNK_SECONDS", 3600.0)
+    sent = bytearray()
+    lock = threading.Lock()
+    # Only this test's own connection is counted, held and watched (streams other tests left
+    # open follow the workspace too).
+    client: list[Any] = [None]
+
+    def ours(sock: socket.socket) -> bool:
         try:
-            sock.sendall(
-                f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
-                f"Authorization: Bearer {token}\r\n\r\n".encode()
-            )
-            sock.settimeout(60)
-            got = b""
-            while b"data: " not in got:  # the stream is writing; then it is never read
-                got += sock.recv(4096)
-            time.sleep(1.5)  # the first frame (a megabyte) is blocked in its write
-            with api.db() as conn:
-                conn.execute(sql, [auth.hash_token(token)])
-            lost = time.monotonic()
-            # Never reading: the stream ends at the next check, not at the frame's deadline.
-            while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
-                assert time.monotonic() - lost < 5.0, f"{loss}: a chunk was sent after the check"
-                time.sleep(0.1)
-            sock.settimeout(20)
-            while chunk := sock.recv(1 << 20):
-                got += chunk
+            return bool(sock.getpeername() == client[0])
+        except OSError:
+            return False
+
+    send = socket.socket.send
+
+    def counted(self: socket.socket, data: Any, *flags: int) -> int:
+        n = send(self, data, *flags)
+        if ours(self):
+            with lock:
+                sent.extend(bytes(data[:n]))
+        return n
+
+    monkeypatch.setattr(socket.socket, "send", counted)
+    held, resume, ended = threading.Event(), threading.Event(), threading.Event()
+    waited_after_loss: list[bool] = []
+    wait = api_service.writable
+
+    def watched(sock: socket.socket, timeout: float) -> bool:
+        if not ours(sock):
+            return wait(sock, timeout)
+        if held.is_set():
+            # The chunk's deadline passed after the loss, yet the stream waits for another.
+            waited_after_loss.append(True)
+            return wait(sock, timeout)
+        if wait(sock, 0):
+            return True
+        # The socket takes no more bytes: the stream is parked inside this chunk's wait until
+        # the test has taken its authorization away; then the wait ends as its deadline would,
+        # with nothing written.
+        held.set()
+        resume.wait()
+        return False
+
+    monkeypatch.setattr(api_service, "writable", watched)
+    stream = api_service.Handler._event_stream
+
+    def finished(self: api_service.Handler, *args: Any) -> None:
+        try:
+            stream(self, *args)
         finally:
-            sock.close()
-        assert got.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
-        body = got.split(b"\r\n\r\n", 1)[1]
-        # The first frame was cut where its authorization was lost: the rest never sent.
-        assert body.count(b"data: ") < count, loss
-        assert not body.endswith(b"\n\n") and len(body) < count * size, (loss, len(body))
+            if ours(self.connection):
+                ended.set()
+
+    monkeypatch.setattr(api_service.Handler, "_event_stream", finished)
+    # One frame larger than any socket buffer: it blocks mid-frame.
+    before = ledger_of(api)[-1]["seq"]
+    with api.db() as conn:
+        store.append_event(
+            conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": "x" * (16 << 20)}
+        )
+    host, port = api.base.removeprefix("http://").split(":")
+    token = viewer_token(api, f"op-slow-{loss}")
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.connect((host, int(port)))
+    client[0] = sock.getsockname()
+    got = b""
+    try:
+        sock.sendall(
+            f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
+            f"Authorization: Bearer {token}\r\n\r\n".encode()
+        )
+        # Never read: the stream fills the socket and is parked mid-frame in a chunk's wait.
+        assert held.wait(HANG_SECONDS), "the stream never blocked in a chunk's wait"
+        assert not ended.is_set()
+        with lock:
+            at_loss = len(sent)
+            cut = bytes(sent)
+        assert b"data: " in cut and not cut.endswith(b"\n\n"), "not blocked mid-frame"
+        with api.db() as conn:
+            conn.execute(LOSSES[loss], [auth.hash_token(token)])
+        resume.set()
+        # The reader drains everything the server sends until it closes the connection after
+        # the stream's handler returns; the first byte past the count at the loss fails the
+        # test there.
+        sock.settimeout(HANG_SECONDS)
+        while chunk := sock.recv(1 << 20):
+            got += chunk
+            with lock:
+                total = len(sent)
+            assert total == at_loss, (loss, "sent after the loss", total - at_loss)
+            head, sep, body = got.partition(b"\r\n\r\n")
+            assert not sep or len(body) <= at_loss, (loss, "read after the loss", len(body))
+        assert ended.wait(HANG_SECONDS), "the stream never ended"
+    finally:
+        resume.set()  # never leave the server's thread parked
+        sock.close()
+    assert not waited_after_loss, (loss, "the stream went on to another chunk after the loss")
+    with lock:
+        total = len(sent)
+    assert total == at_loss, (loss, total - at_loss)
+    head, _, body = got.partition(b"\r\n\r\n")
+    assert head.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
+    # The first frame was cut where its authorization was lost: the rest never sent.
+    assert body == cut and not body.endswith(b"\n\n"), loss
 
 
 def test_a_stream_is_refused_where_postgres_allows_prepared_transactions(
@@ -672,12 +747,6 @@ def test_last_event_id_is_at_most_19_digits(api: Api, streams: list[Stream]) -> 
         assert api.call("GET", f"{EVENTS}?after_seq={bad}", "admin").status == 400
         assert Stream(api, f"after_seq={bad}").response.status == 400
     assert api.call("GET", f"{EVENTS}?after_seq={'9' * 19}", "admin").status == 200
-
-
-#: How long the test waits on an event the stream sets before it calls the stream stuck. A
-#: bound on a hang, never the synchronisation: every step waits for the event that says the
-#: stream reached it, however slowly the machine runs.
-HANG_SECONDS = 600.0
 
 
 @pytest.mark.parametrize("loss", list(LOSSES))
