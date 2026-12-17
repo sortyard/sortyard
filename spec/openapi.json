@@ -22333,12 +22333,11 @@
       ],
       "get": {
         "operationId": "listMembers",
-        "x-sortyard-status": "design",
         "summary": "The workspace's members: principal and role",
         "tags": [
           "Admin"
         ],
-        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. The caller is a signed-in member's session (an owner or admin answers role admin, role=member operator, a viewer viewer) or an admin's break-glass token.",
         "responses": {
           "200": {
             "description": "OK",
@@ -22409,12 +22408,11 @@
       ],
       "patch": {
         "operationId": "changeMemberRole",
-        "x-sortyard-status": "design",
         "summary": "Change a member's role",
         "tags": [
           "Admin"
         ],
-        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights \u2229 identity_rights`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights \u2229 identity_rights`). The caller is a signed-in owner or admin's own session (an operator or break-glass token is refused, 403 `session_required`; `sortyard.principals.change_role` holds the rules); a role that is none of `owner`, `admin`, `member`, `viewer` is refused (422): a change it may not make is refused with its reason (403 `above_changer`, 409 `last_owner`) and changes nothing; every change writes an AuditLog entry, and the member's next request is served under the new role. A caller that is no workspace member is refused (403, `not_a_member`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -22461,6 +22459,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           }
         },
         "x-sortyard-roles": [
@@ -22476,12 +22477,11 @@
       },
       "delete": {
         "operationId": "removeMember",
-        "x-sortyard-status": "design",
         "summary": "Remove a member",
         "tags": [
           "Admin"
         ],
-        "description": "Removes the principal from the workspace: in the same transaction its sessions in the workspace end and its acting identities there are revoked (kept, with `revoked_at`, so what they did stays attributable). An owner removes anyone; an admin a `member` or `viewer` only. The last owner cannot be removed (409, `last_owner`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "Removes the principal from the workspace: in the same transaction its sessions in the workspace end and its acting identities there are revoked (kept, with `revoked_at`, so what they did stays attributable). An owner removes anyone; an admin a `member` or `viewer` only. The last owner cannot be removed (409, `last_owner`). The caller is a signed-in owner or admin's own session (an operator or break-glass token is refused, 403 `session_required`; `sortyard.principals.remove_member`); the removed member's next request is refused (401). Every removal writes an AuditLog entry. A caller that is no workspace member is refused (403, `not_a_member`).",
         "responses": {
           "204": {
             "description": "Removed"

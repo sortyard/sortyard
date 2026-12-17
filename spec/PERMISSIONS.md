@@ -280,9 +280,9 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `pollClaudeSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
 | `submitClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
 | `cancelClaudeSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
-| `listMembers` | GET | `/v1/workspaces/{workspace_id}/members` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
-| `changeMemberRole` | PATCH | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
-| `removeMember` | DELETE | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `listMembers` | GET | `/v1/workspaces/{workspace_id}/members` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
+| `changeMemberRole` | PATCH | `/v1/workspaces/{workspace_id}/members/{principal_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `removeMember` | DELETE | `/v1/workspaces/{workspace_id}/members/{principal_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `createInvite` | POST | `/v1/workspaces/{workspace_id}/invites` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `acceptInvite` | POST | `/v1/workspaces/{workspace_id}/invites/accept` | design |  |  |  |  |  |  |  |  |  |  | ✓ |
 | `listActingIdentities` | GET | `/v1/workspaces/{workspace_id}/acting-identities` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
