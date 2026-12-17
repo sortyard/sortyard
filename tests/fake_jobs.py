@@ -149,6 +149,8 @@ class FakeCluster:
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
     # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
     unreadable: set[tuple[str, str]] = field(default_factory=set)
+    # When each Job (by name) started: its `activeDeadlineSeconds` counts from it.
+    started: dict[str, float] = field(default_factory=dict)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -405,12 +407,30 @@ class FakeCluster:
         if method == "PATCH" and resource == "job":
             # A JSON merge patch of a Job's `spec.suspend` only, as the version read. Suspended,
             # the Job controller makes no pod and deletes its active ones (a pod held until
-            # collected is only marked for deletion).
+            # collected is only marked for deletion). Or of its `spec.activeDeadlineSeconds`
+            # alone (a positive whole number): counted from the Job's start, when that much has
+            # passed already the Job controller fails the Job (DeadlineExceeded) as `fail` does.
             meta = request.get("metadata") or {}
+            spec = request.get("spec") or {}
+            if set(spec) == {"activeDeadlineSeconds"} and not set(request) - {"metadata", "spec"}:
+                seconds = spec["activeDeadlineSeconds"]
+                if type(seconds) is not int or seconds <= 0 or set(meta) - {"resourceVersion"}:
+                    self.violations.append(f"{what}: the patch is not one the fake applies")
+                    return self._status(422, "Invalid", "patch refused")
+                current["spec"]["activeDeadlineSeconds"] = seconds
+                self._serial += 1
+                current["metadata"]["resourceVersion"] = str(self._serial)
+                ended = any(
+                    c.get("status") == "True" and c.get("type") in ("Complete", "Failed")
+                    for c in (current.get("status") or {}).get("conditions") or ()
+                )
+                if not ended and time.time() - self.started.get(name, time.time()) >= seconds:
+                    self.fail(name, "DeadlineExceeded")
+                return 200, copy.deepcopy(self.objects[("job", name)])
             if (
                 set(request) - {"metadata", "spec"}
                 or set(meta) - {"resourceVersion"}
-                or set(request.get("spec") or {}) != {"suspend"}
+                or set(spec) != {"suspend"}
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
                 return self._status(422, "Invalid", "patch refused")
@@ -576,6 +596,7 @@ class FakeCluster:
         self.objects[(resource, name)] = stored
         if resource == "job":
             stored["status"] = {"active": 1}
+            self.started[name] = time.time()
             template = stored["spec"]["template"]
             self._serial += 1
             pod_name = f"{name}-{self._serial:05d}"

@@ -725,7 +725,7 @@ def test_view_agent_case_1_one_unbound_job_per_pending_request(tmp_path: pathlib
         job = cluster.get("job", name)
         container = job["spec"]["template"]["spec"]["containers"][0]
         deadline = {e["name"]: e["value"] for e in container["env"]}["SORTYARD_DEADLINE"]
-        assert text.rstrip("}\n ").splitlines()[-1].strip() == f'"deadline": "{deadline}"'
+        assert text.splitlines()[-1].strip() == f'"deadline": "{deadline}"}}'
         assert job["metadata"]["annotations"][view_agent.DEADLINE_ANNOTATION] == deadline
         assert "date -u" in held["rule"]
         # No API token, no GitHub token, no stored credential: no Secret named or mounted.
@@ -859,6 +859,144 @@ def test_view_agent_case_3_a_failed_job_fails_the_request_and_is_removed(
         else:
             assert kept[0]["unstarted"] is False
             assert "working" in kept[0]["log"][view_agent.CONTAINER]
+
+    _viewing(tmp_path, env)(scenario)
+
+
+@requires_postgres
+def test_view_agent_case_2_the_answer_is_read_whole_from_the_jobs_standard_output(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer is the last answer line of the `view` container's whole standard output:
+    one longer than the log kept of it (LOG_LIMIT) is taken whole, and a line is ended by the
+    protocol's newline alone (a U+2028 or U+0085 inside the JSON is part of it)."""
+    monkeypatch.setattr(view_agent, "LOG_LIMIT", 1024)
+    overview = views.builtin_views()["overview"]["spec"]
+    broken = view_spec()
+    broken["a2ui"][1]["updateComponents"]["components"][1]["columns"][0]["header"] = (
+        "Title\u2028by\x85state"
+    )
+    answers = [
+        json.dumps(overview, separators=(",", ":")),
+        json.dumps(broken, ensure_ascii=False),
+    ]
+    assert len(answers[0]) > 4 * view_agent.LOG_LIMIT
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        asked = [_ask(api, f"View {n}") for n in range(len(answers))]
+        await service.view_pass()
+        for request_id, answer in zip(asked, answers, strict=True):
+            name = view_agent.job_name(request_id)
+            cluster.write(name, view_agent.CONTAINER, "thinking about it\n")
+            cluster.write(name, view_agent.CONTAINER, view_agent.ANSWER_MARK + answer + "\n")
+            cluster.write(name, view_agent.CONTAINER, "done\n")
+            cluster.finish(name, "", container=view_agent.CONTAINER)
+        await service.view_pass()
+        for request_id, answer in zip(asked, answers, strict=True):
+            got = _read(api, request_id)
+            assert got["state"] == "answered", got
+            assert got["answer_spec"] == json.loads(answer)
+            kept = _kept(api, request_id)
+            assert len(kept) == 1 and "thinking about it" in kept[0]["log"][view_agent.CONTAINER]
+            assert view_agent.job_name(request_id) not in cluster.names("job")
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+@pytest.mark.parametrize("how", ["answered", "exit"])
+def test_view_agent_a_job_whose_log_cannot_be_read_is_kept_until_it_is(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """R4: a Job is deleted only once the log of every container of it that started was read;
+    one the cluster cannot give now (a 400) is never kept as empty, and the Job stays, to be
+    collected on a later pass."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        pod = cluster._pod_of(name)["metadata"]["name"]
+        cluster.write(name, view_agent.CONTAINER, "working\n")
+        if how == "answered":
+            cluster.finish(name, json.dumps(view_spec()), container=view_agent.CONTAINER)
+        else:
+            cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        cluster.unreadable.add((pod, view_agent.CONTAINER))
+        await service.view_pass()
+        await service.view_pass()
+        assert name in cluster.names("job") and _kept(api, request_id) == []
+        assert _read(api, request_id)["state"] == ("pending" if how == "answered" else "failed")
+        cluster.unreadable.discard((pod, view_agent.CONTAINER))
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == ("answered" if how == "answered" else "failed"), got
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and "working" in kept[0]["log"][view_agent.CONTAINER], kept
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_evidence_already_kept_is_never_overwritten(tmp_path: pathlib.Path) -> None:
+    """R4: what a pass kept of a Job stands: a later pass (its delete refused the first time)
+    whose read of the log fails does not replace it with an empty record."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        pod = cluster._pod_of(name)["metadata"]["name"]
+        cluster.write(name, view_agent.CONTAINER, "working\n")
+        cluster.finish(name, json.dumps(view_spec()), container=view_agent.CONTAINER)
+        cluster.refuse_once[("PATCH", "pod", pod)] = 503
+        await service.view_pass()
+        assert _read(api, request_id)["state"] == "answered"
+        assert name in cluster.names("job")
+        first = _kept(api, request_id)
+        assert len(first) == 1 and "working" in first[0]["log"][view_agent.CONTAINER]
+        cluster.unreadable.add((pod, view_agent.CONTAINER))  # rotated away since
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        assert _kept(api, request_id) == first
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_case_3_a_job_still_running_past_its_cutoff_fails_and_is_stopped(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The cutoff the brief's last line gives decides for a Job still running too: past it,
+    the request is failed as timed out and the Job is stopped then (not on Kubernetes' timer
+    from its start), its log kept and the Job removed."""
+    env = {**VIEW_ENV, "SORTYARD_VIEW_AGENT_DEADLINE_SECONDS": "1"}
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        deadline = cluster.get("job", name)["metadata"]["annotations"][
+            view_agent.DEADLINE_ANNOTATION
+        ]
+        last = cluster.get("configmap", name)["data"]["brief.json"].splitlines()[-1]
+        assert deadline in last
+        cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])
+        cluster.write(name, view_agent.CONTAINER, "working\n")
+        await asyncio.sleep(1.5)
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "failed", got
+        assert any(f"passed its deadline ({deadline})" in r for r in got["reasons"]), got
+        await service.view_pass()
+        assert name not in cluster.names("job") and name not in cluster.names("configmap")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and "working" in kept[0]["log"][view_agent.CONTAINER], kept
 
     _viewing(tmp_path, env)(scenario)
 

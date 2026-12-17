@@ -14,22 +14,29 @@ Postgres and, for each:
   account token and no stored credential, and it gets no repository, GitHub or API token;
   it is given its deadline (R6, `SORTYARD_DEADLINE`). A later pass finds the Job by its name
   and makes no second one;
-- with its Job still running, or not every result of it final yet, waits (R4);
+- with its Job still running before the cutoff its brief gave, or not every result of it
+  final yet, waits (R4). Still running past that cutoff, the request is failed as timed out
+  and the Job is stopped (its Kubernetes deadline set to what has passed, so its controller
+  fails it and kills its pod, held until collected); it is collected and removed once ended;
 - with its Job ended, collects what each of its pods left (R4): every container's log and
   termination message, kept in `sortyard.console_view_job` before anything is deleted; a pod
   that never started (the one exception) is kept there as `unstarted`, with nothing to
-  collect. The answer is the last `ANSWER_MARK` line of the `view` container's log, or its
-  termination message when it printed none: a view spec, as JSON. A Job that succeeded by its
+  collect. Each pod is kept once, only when the log of every container of it that started was
+  read; one whose log cannot be read keeps the Job for a later pass, and a pod already kept is
+  never written again. The answer is the last `ANSWER_MARK` line of the `view` container's
+  whole standard output (read on its own, not cut at LOG_LIMIT, lines split on `\n` alone),
+  or its termination message when it printed none: a view spec, as JSON. A Job that succeeded by its
   deadline has its answer taken through saveView's check (`view_requests.record_answer`):
   answered with the spec when it passes, failed with every reason when not (an answer too
   deeply nested to check is failed so). A Job that failed, never started, or ended after its
   deadline leaves the request failed with that reason. Only then is the Job removed, with what
   it made (`Jobs.delete_collected`: the pod versions collected, each final; R4).
 
-One deadline decides (R6): the time the brief, its last key and `SORTYARD_DEADLINE` give,
+One deadline decides (R6): the time the brief's last line and `SORTYARD_DEADLINE` give,
 fixed at launch and kept on the Job (`DEADLINE_ANNOTATION`). Kubernetes' own
-`activeDeadlineSeconds` counts from the Job's start, so never before it; an answer whose
-container finished after the deadline is not taken.
+`activeDeadlineSeconds` counts from the Job's start, so never before it, and is only a
+backstop: a Job still running past the cutoff is stopped then, and an answer whose container
+finished after the cutoff is not taken.
 
 The brief is published (its ConfigMap) before the Job is made, so no Job runs without it; a
 brief too large for a ConfigMap, or a launch the cluster refuses, fails the request saying so.
@@ -46,8 +53,10 @@ import asyncio
 import json
 import logging
 import time
+import urllib.error
 import urllib.parse
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import urllib.request
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -61,12 +70,14 @@ from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
     JOB_LABEL,
+    MERGE_PATCH,
     RUNNING,
     SUCCEEDED,
     JobsError,
     JobStatus,
     KubeJobs,
 )
+from sortyard.lane.jobs import LOG as LOG_ACCEPT
 
 log = logging.getLogger("sortyard.kernel.view_agent")
 
@@ -160,8 +171,10 @@ def brief(
 
 
 def brief_text(held: Mapping[str, Any]) -> str:
-    """The brief as its ConfigMap holds it: one key a line at the top level, `deadline` last."""
-    return json.dumps(held, ensure_ascii=False, indent=1)
+    """The brief as its ConfigMap holds it: one key a line at the top level, `deadline` last,
+    the closing brace on its line, so the brief's last physical line carries the cutoff (R6)."""
+    text = json.dumps(held, ensure_ascii=False, indent=1)
+    return text.removesuffix("\n}") + "}"
 
 
 def view_job(
@@ -250,15 +263,24 @@ def answer_of(message: str) -> tuple[Any, list[str]]:
 DEEP = "the view agent's answer is not a view spec: it is nested too deeply to check"
 
 
-def answer_text(logs: Mapping[str, str], message: str) -> str:
-    """The answer: the last `ANSWER_MARK` line of the `view` container's log (each line led
-    by its time), else its termination message."""
-    found = None
-    for line in (logs.get(CONTAINER) or "").splitlines():
-        _, _, text = line.partition(" ")  # the time the line was printed
-        if text.startswith(ANSWER_MARK):
-            found = text[len(ANSWER_MARK) :]
-    return message if found is None else found
+def answer_line(chunks: Iterable[bytes]) -> str | None:
+    """The last `ANSWER_MARK` line of a container's whole standard output (as printed, no time
+    before each line), split on the protocol's newline (`\\n`) alone: a line's other Unicode
+    line breaks (U+2028, U+0085, a carriage return) are part of it. Only that line is held."""
+    mark = ANSWER_MARK.encode()
+    found: bytes | None = None
+    line = bytearray()
+    for chunk in chunks:
+        *ended, rest = chunk.split(b"\n")
+        for part in ended:
+            line += part
+            if line.startswith(mark):
+                found = bytes(line[len(mark) :])
+            line.clear()
+        line += rest
+    if line.startswith(mark):  # the last line, not ended by a newline
+        found = bytes(line[len(mark) :])
+    return None if found is None else found.decode(errors="replace")
 
 
 def _instant(text: str | None) -> float | None:
@@ -337,10 +359,25 @@ class ViewAgent:
         if status is None:
             self._launch(row, self._agent)
             return
-        if status.phase == RUNNING or not status.final:
-            return  # still running, or a result not final yet: collected later (R4)
+        if status.phase == RUNNING:
+            # Still active: the request's cutoff decides, not Kubernetes' timer from its start.
+            job = self._client.get(name)
+            if job is not None and self._past_cutoff(job):
+                deadline = _notes(job).get(DEADLINE_ANNOTATION)
+                self._fail(
+                    workspace,
+                    request_id,
+                    [
+                        f"the view agent's Job passed its deadline ({deadline}): it was still"
+                        " running, and is stopped"
+                    ],
+                )
+                self._stop(name)
+            return  # collected once it has ended (R4)
+        if not status.final:
+            return  # a result not final yet: collected later (R4)
         job = self._client.get(name)
-        logs = self._collect(name, status, job)
+        kept = self._collect(name, status, job)
         reasons: list[str] = []
         spec: Any = None
         if status.phase == SUCCEEDED and not status.unstarted:
@@ -348,7 +385,11 @@ class ViewAgent:
             if late:
                 reasons = [late]
             else:
-                spec, reasons = answer_of(answer_text(logs, status.messages.get(CONTAINER, "")))
+                # Its whole standard output, read on its own (not the kept log, which is cut at
+                # LOG_LIMIT); a read that fails leaves the request pending for the next pass.
+                found = self._answer(name, status)
+                text = status.messages.get(CONTAINER, "") if found is None else found
+                spec, reasons = answer_of(text)
         else:
             reasons = [failure_of(status)]
         if reasons:
@@ -360,43 +401,51 @@ class ViewAgent:
                         view_requests.record_answer(conn, workspace, request_id, spec)
             except RecursionError:
                 self._fail(workspace, request_id, [DEEP])
-        self._client.delete_collected(name, status)
+        if kept:
+            self._client.delete_collected(name, status)
 
-    def _collect(
-        self, name: str, status: JobStatus, job: Mapping[str, Any] | None
-    ) -> dict[str, str]:
-        """Keep what each pod of the Job left (R4), before anything of it is deleted: its
-        containers' logs and messages, or that it never started. Answers the logs of the pod
-        the answer is read from (the first that succeeded, else the first)."""
+    def _collect(self, name: str, status: JobStatus, job: Mapping[str, Any] | None) -> bool:
+        """Keep what each pod of the Job left (R4), before anything of it is deleted: the log
+        and termination message of each of its containers that started, or that it never
+        started. A pod is kept once, when every one of its started containers' logs was read
+        whole: a pod already kept is never read or written again (its first good record
+        stands), and one with a log that cannot be read is kept on a later pass. Answers
+        whether every pod is kept: only then may the Job be deleted."""
         meta = (job or {}).get("metadata") or {}
         notes = meta.get("annotations") or {}
         labels = meta.get("labels") or {}
         uid = str(meta.get("uid") or name)
         workspace = notes.get(WORKSPACE_ANNOTATION) or None
         request_id = notes.get(REQUEST_ANNOTATION) or labels.get(REQUEST_LABEL) or ""
-        rows: list[tuple[str, bool, dict[str, str], dict[str, str]]] = []
-        answer: dict[str, str] | None = None
-        ordered = sorted(status.pods, key=lambda pod: pod.phase != "Succeeded")
-        for pod in ordered:
-            never = status.unstarted or (not pod.messages and pod.phase in ("Pending", "Failed"))
-            logs = (
-                {}
-                if never and not pod.messages
-                else (self._client.logs(name, {}, LOG_LIMIT, pod=pod.name) or {})
-            )
-            if answer is None:
-                answer = logs
-            rows.append((pod.name, never and not pod.messages and not logs, logs, pod.messages))
-        if not rows:  # ended with no pod while its pods are held: it never had one
-            rows.append(("", True, {}, {}))
+        pods: list[tuple[str, dict[str, str], dict[str, str]]] = [
+            (pod.name, {} if status.unstarted else dict(pod.messages), dict(pod.messages))
+            for pod in status.pods
+        ]
+        if not pods:  # ended with no pod while its pods are held: it never had one
+            pods.append(("", {}, {}))
         with self._connect() as conn:
-            for pod_name, unstarted, logs, messages in rows:
+            done = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT pod FROM sortyard.console_view_job WHERE job_uid = %s", (uid,)
+                ).fetchall()
+            }
+        complete = True
+        for pod_name, started, messages in pods:
+            if pod_name in done:
+                continue
+            try:
+                logs = {each: self._log(pod_name, each) for each in started}
+            except JobsError as error:
+                log.warning("view Job %s: pod %r log not read, kept: %s", name, pod_name, error)
+                complete = False
+                continue
+            unstarted = not started  # the one exception R4 allows, recorded as such
+            with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO sortyard.console_view_job (job, job_uid, pod, workspace_id,"
                     " request_id, unstarted, log, messages) VALUES (%s, %s, %s, %s, %s, %s,"
-                    " %s, %s) ON CONFLICT (job_uid, pod) DO UPDATE SET log = EXCLUDED.log,"
-                    " messages = EXCLUDED.messages, unstarted = EXCLUDED.unstarted,"
-                    " collected_at = clock_timestamp()",
+                    " %s, %s) ON CONFLICT (job_uid, pod) DO NOTHING",
                     (
                         name,
                         uid,
@@ -408,12 +457,68 @@ class ViewAgent:
                         Jsonb(_storable(messages)),
                     ),
                 )
-        for pod_name, unstarted, _, _ in rows:
-            if unstarted:  # the one exception R4 allows, recorded as such
+            if unstarted:
                 log.info(
                     "view Job %s: pod %r never started; deleted with no result", name, pod_name
                 )
-        return answer or {}
+        return complete
+
+    def _log(self, pod: str, container: str) -> str:
+        """A started container's log as kept (each line led by its time, the first LOG_LIMIT
+        bytes). Any answer but the log (a 400 of a log rotated away or a node gone, a pod
+        gone) is a `JobsError`: never read as an empty log."""
+        client = self._client
+        query = {"container": container, "timestamps": "true", "limitBytes": str(LOG_LIMIT)}
+        path = f"{client._core}/pods/{pod}/log?{urllib.parse.urlencode(query)}"
+        raw = client._raw("GET", path, accept=LOG_ACCEPT)
+        return (raw or b"").decode(errors="replace")
+
+    def _answer(self, name: str, status: JobStatus) -> str | None:
+        """The answer the `view` container printed: the last `ANSWER_MARK` line of its whole
+        standard output, read as it streams (no LOG_LIMIT), of the pod the answer is read from
+        (the one that succeeded). None when it printed none."""
+        pod = next((p.name for p in status.pods if p.phase == "Succeeded"), None)
+        if pod is None:
+            return None
+        client = self._client
+        query = urllib.parse.urlencode({"container": CONTAINER})
+        path = f"{client._core}/pods/{pod}/log?{query}"
+        request = urllib.request.Request(
+            client.base_url + path,
+            method="GET",
+            headers={"Accept": LOG_ACCEPT, "Authorization": f"Bearer {client.token()}"},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=client._timeout, context=client.context
+            ) as response:
+                return answer_line(_chunks(response))
+        except urllib.error.HTTPError as error:
+            with error:
+                raise JobsError(f"GET {path.split('?')[0]} answered {error.code}") from None
+        except (OSError, ValueError) as error:
+            raise JobsError(f"GET {path.split('?')[0]} failed: {type(error).__name__}") from None
+
+    def _past_cutoff(self, job: Mapping[str, Any]) -> bool:
+        """Whether a Job still active has passed the cutoff its request was given (R6): now is
+        after it, and its `view` container did not finish by it (one that did, its Job not yet
+        marked ended, is waited for)."""
+        cutoff = _instant(_notes(job).get(DEADLINE_ANNOTATION))
+        if cutoff is None or self._clock() <= cutoff:
+            return False
+        finished = self._finished(job)
+        return finished is None or finished > cutoff
+
+    def _stop(self, name: str) -> None:
+        """End a Job still active past its cutoff now: its deadline, counted by Kubernetes from
+        its start, is set to what has passed already, so its controller fails it
+        (DeadlineExceeded) and kills its pod, which stays held until collected (R4)."""
+        client = self._client
+        patch = {"spec": {"activeDeadlineSeconds": 1}}
+        client._call(
+            "PATCH", f"{client._batch}/jobs/{name}", patch, absent=404, content=MERGE_PATCH
+        )
+        log.info("view Job %s: past its cutoff, stopped", name)
 
     def _late(self, job: Mapping[str, Any] | None, status: JobStatus) -> str | None:
         """Why a succeeded Job's answer is not taken for time: its container finished after
@@ -537,8 +642,14 @@ class ViewAgent:
                 continue
             try:
                 status = client.results(name)
-                if status is not None and status.phase != RUNNING and status.final:
-                    self._collect(name, status, client.get(name))
+                if status is not None and status.phase == RUNNING:
+                    if self._past_cutoff(job):  # its request settled, it still runs: stopped
+                        self._stop(name)
+                elif (
+                    status is not None
+                    and status.final
+                    and self._collect(name, status, client.get(name))
+                ):
                     client.delete_collected(name, status)
             except Exception as error:  # one Job's fault never holds up the others
                 log.warning("view Jobs sweep, %s: %r", name, error)
@@ -550,6 +661,15 @@ class ViewAgent:
             except Exception as error:  # one pass's failure never stops the loop
                 log.warning("view agent pass: %s", error)
             await sleep(interval)
+
+
+def _notes(job: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    return ((job or {}).get("metadata") or {}).get("annotations") or {}
+
+
+def _chunks(response: Any, size: int = 64 * 1024) -> Iterator[bytes]:
+    while chunk := response.read(size):
+        yield chunk
 
 
 def _storable(held: Mapping[str, str]) -> dict[str, str]:
