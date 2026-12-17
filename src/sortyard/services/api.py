@@ -44,6 +44,7 @@ import math
 import os
 import pathlib
 import re
+import select
 import signal
 import socket
 import struct
@@ -103,6 +104,14 @@ def exact_json(body: object) -> str:
     for mark, number in marks.items():
         text = text.replace(mark, number)
     return text
+
+
+def writable(sock: socket.socket, timeout: float) -> bool:
+    """Whether `sock` takes bytes within `timeout` seconds (a stream's chunk waits here, never
+    in its send, so authorization is read again between the wait and the send)."""
+    poller = select.poll()
+    poller.register(sock, select.POLLOUT)
+    return bool(poller.poll(max(0, int(timeout * 1000))))
 
 
 @dataclass(frozen=True)
@@ -523,17 +532,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         sock = self.connection
 
+        def allowed(conn: Any) -> float | None:
+            """When the caller's token expires, read again now (revocation, expiry, role,
+            scope), or None when it may no longer read the ledger."""
+            return stream.authorized(conn) if stream.authorized is not None else math.inf
+
         def send(conn: Any, frame: bytes) -> bool:
-            """Writes `frame` in chunks of at most `events.CHUNK_BYTES`, reading the caller's
-            authorization (revocation, expiry, role, scope) again before every chunk; each
-            chunk's write has a deadline of at most `events.CHUNK_SECONDS`, never past the
-            token's expiry, and a chunk that misses it is tried again only after the next
-            check. False when the stream must end (the caller may no longer read, or the
-            frame missed `events.WRITE_SECONDS`): nothing more of the frame is sent."""
+            """Writes `frame` in chunks of at most `events.CHUNK_BYTES`. Before every chunk it
+            waits, at most `events.CHUNK_SECONDS` and never past the token's expiry, for the
+            socket to take bytes; then, after that wait and immediately before the send, it
+            reads the caller's authorization (revocation, expiry, role, scope) again, and only
+            then sends what the socket takes at once, without blocking. False when the stream
+            must end (the caller may no longer read, or the frame missed
+            `events.WRITE_SECONDS`): nothing more of the frame is sent."""
             rest = memoryview(frame)
             started = time.monotonic()
             while rest:
-                expires = stream.authorized(conn) if stream.authorized is not None else math.inf
+                expires = allowed(conn)
                 if expires is None:
                     return False
                 limit = min(
@@ -543,11 +558,17 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if limit <= 0:
                     return False
-                sock.settimeout(limit)
+                if not writable(sock, limit):
+                    continue  # nothing was sent: checked again before the next wait
+                # The wait may have outlasted a revocation, an expiry or a narrowed scope.
+                expires = allowed(conn)
+                if expires is None or expires <= time.time():
+                    return False
                 try:
+                    sock.setblocking(False)  # the send itself never waits
                     sent = sock.send(rest[: events.CHUNK_BYTES])
-                except TimeoutError:
-                    continue  # nothing of the chunk was sent: check again before retrying
+                except (BlockingIOError, InterruptedError):
+                    continue
                 rest = rest[sent:]
             return True
 

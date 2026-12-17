@@ -645,7 +645,8 @@ def remove_credential(
         raise store.not_found("model_credential", credential_id)
     right, resource = _write_right(found.scope, found.owner_id, actor.workspace_id)
     can(actor, identity, right, resource).require()
-    conn.execute("DELETE FROM sortyard.model_credential WHERE id = %s", [credential_id])
+    # Recorded while the row stands, so the Event names the credential's owner as it was
+    # (sortyard.event.credential_owners, migration 0051).
     store.record(
         conn,
         actor.workspace_id,
@@ -657,6 +658,7 @@ def remove_credential(
         before=found.body(),
         after=None,
     )
+    conn.execute("DELETE FROM sortyard.model_credential WHERE id = %s", [credential_id])
     # Last, inside the transaction: the row (locked) is gone only once the value is. The
     # removal bumps the slot's revision and leaves a tombstone (R3).
     _fenced_write(

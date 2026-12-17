@@ -39,6 +39,7 @@ from sortyard.api import auth, events, permissions, store
 from sortyard.console import views
 from sortyard.kernel.ledger import Ledger
 from sortyard.secrets import slots
+from sortyard.services import api as api_service
 from tests.api_harness import (
     ITEM,
     OTHER_WS,
@@ -797,3 +798,135 @@ def test_last_event_id_is_at_most_19_digits(api: Api, streams: list[Stream]) -> 
         assert api.call("GET", f"{EVENTS}?after_seq={bad}", "admin").status == 400
         assert Stream(api, f"after_seq={bad}").response.status == 400
     assert api.call("GET", f"{EVENTS}?after_seq={'9' * 19}", "admin").status == 200
+
+
+def test_a_revocation_during_the_writability_wait_sends_nothing_more(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stream-outlives-authorization: a reader that stops reading leaves the stream waiting for
+    its socket to take bytes; the token is revoked, expired or confined to a project during
+    that one wait, then the reader drains the socket so it is writable again. Authorization is
+    read again after the wait and before the nonblocking send: not one byte more is sent."""
+    monkeypatch.setattr(events, "WRITE_SECONDS", 600.0)
+    monkeypatch.setattr(events, "CHUNK_SECONDS", 300.0)  # one wait outlasts the loss
+    sent: dict[int, int] = {}
+    lock = threading.Lock()
+    send = socket.socket.send
+
+    def counted(self: socket.socket, data: Any, *flags: int) -> int:
+        n = send(self, data, *flags)
+        with lock:
+            sent[self.fileno()] = sent.get(self.fileno(), 0) + n
+        return n
+
+    monkeypatch.setattr(socket.socket, "send", counted)
+    waiting = threading.Event()
+    wait = api_service.writable
+
+    def watched(sock: socket.socket, timeout: float) -> bool:
+        ready = wait(sock, 0)
+        if ready:
+            return True
+        waiting.set()
+        return wait(sock, timeout)
+
+    monkeypatch.setattr(api_service, "writable", watched)
+    before = ledger_of(api)[-1]["seq"]
+    with api.db() as conn:
+        for n in range(20):
+            store.append_event(
+                conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": f"{n}:" + "y" * (1 << 20)}
+            )
+    host, port = api.base.removeprefix("http://").split(":")
+    for loss, sql in LOSSES.items():
+        token = viewer_token(api, f"op-wait-{loss}")
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        serving = {t for t in threading.enumerate() if "process_request" in t.name}
+        waiting.clear()
+        with lock:
+            sent.clear()
+        sock.connect((host, int(port)))
+        try:
+            sock.sendall(
+                f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
+                f"Authorization: Bearer {token}\r\n\r\n".encode()
+            )
+            assert waiting.wait(30), loss  # blocked: the socket takes no more bytes
+            time.sleep(0.3)
+            with lock:
+                at_loss = sum(sent.values())
+            with api.db() as conn:
+                conn.execute(sql, [auth.hash_token(token)])
+            # Now writable again: the reader drains everything the server will ever send.
+            sock.settimeout(20)
+            got = b""
+            while chunk := sock.recv(1 << 20):
+                got += chunk
+            deadline = time.monotonic() + 10
+            while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
+                assert time.monotonic() < deadline, loss
+                time.sleep(0.1)
+        finally:
+            sock.close()
+        with lock:
+            total = sum(sent.values())
+        assert total == at_loss, (loss, total - at_loss)
+        head, _, body = got.partition(b"\r\n\r\n")
+        assert head.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
+        # What reached the reader is exactly what was sent before the loss: the rest never.
+        assert len(body) == at_loss and body.count(b"data: ") < 20, loss
+
+
+def test_a_reclaimed_slot_keeps_each_events_recorded_owner(api: Api, streams: list[Stream]) -> None:
+    """personal-credential-identifiers-exposed: one principal's personal slot is removed and
+    claimed again, under the very same id, by another principal whose owner prefix is the
+    same. Each Event shows the id only to the principal that owned it when the Event was
+    recorded (full id, never the registry as it is now): neither sees the other's identifiers
+    on old or new Events, nor confirms them through object_id, and a stream opened before the
+    reclaim applies this to each Event it is sent."""
+    prefixes: dict[str, str] = {}
+    for n in itertools.count():
+        pid = f"op-reclaim-{n}"
+        prefix = personal(WS, pid, "x").split("/p-")[1][:8]
+        if prefix in prefixes:
+            first, second = prefixes[prefix], pid
+            break
+        prefixes[prefix] = pid
+    for pid in (first, second):
+        api.tokens[pid] = viewer_token(api, pid)
+    slot = register(api, first, "reused")
+    assert personal(WS, second, "reused") == slot
+    before = ledger_of(api)[-1]["seq"]
+    old = append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
+    watching = {pid: Stream(api, f"after_seq={before}", role=pid) for pid in (first, second)}
+    streams.extend(watching.values())
+    filtered = {
+        pid: Stream(api, f"after_seq={before}&object_id={slot}", role=pid)
+        for pid in (first, second)
+    }
+    streams.extend(filtered.values())
+    with api.db() as conn:  # removed: the Event recorded while the row stands
+        store.append_event(conn, WS, ACTOR, "credential", slot, "credential.removed", facts={})
+        conn.execute("DELETE FROM sortyard.model_credential WHERE id = %s", [slot])
+    removed = old + 1
+    assert register(api, second, "reused") == slot
+    new = append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
+    owner_of = {old: first, removed: first, new: second}
+    for me in (first, second):
+        listed = list_all(api, f"after_seq={before}", me)
+        streamed = [d for _, d in watching[me].events(3)]
+        for served in (listed, streamed):
+            assert [e["seq"] for e in served] == [old, removed, new]
+            for event in served:
+                if owner_of[event["seq"]] == me:
+                    assert event["object"]["id"] == slot, (me, event["seq"])
+                else:
+                    assert event["object"]["id"] == events.WITHHELD_ID, (me, event["seq"])
+                    assert slot.split("/")[-1] not in json.dumps(event), (me, event["seq"])
+        mine = [s for s, o in owner_of.items() if o == me]
+        for hidden in (slot, slot.split("/")[-1]):
+            got = [e["seq"] for e in list_all(api, f"after_seq={before}&object_id={hidden}", me)]
+            assert got == (mine if hidden == slot else []), (me, hidden)
+        assert [s for s, _ in filtered[me].events(len(mine))] == mine
+        filtered[me].no_event(0.5)
