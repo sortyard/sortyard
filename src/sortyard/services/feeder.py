@@ -23,13 +23,19 @@ An entry is ready when:
   whose spec of record the project's spec stage writes before any build (SY-DEC-045); the
   stage runs in the item's lane slot, so asks are never admitted faster than the lane works;
 - every entry or item it is blocked by is an item in a merged state (its pinned table's, else
-  the shipped table's), so an entry never takes a slot only to wait;
+  the shipped table's), so an entry never takes a slot only to wait; an entry it is blocked by
+  stands for the item it was admitted as, which may have a fresh id (below);
 - it was not refused before as it stands now (below);
 - it was not created by a filer (a principal whose binding has the role filer), unless the lane
   says `take-filed = true`: a filer may file work but not start it, so the feeder does not start
   it for them unless the deployment chooses so.
 
 Entries are taken in rank order (smaller first), then oldest first.
+
+**An entry whose id names an ended item is admitted under a fresh id.** An open entry whose id
+is an item's that ended without merging (withdrawn, say) is admitted by the API as a new item
+`<id>-vN`, the first such id no item or entry has (`sortyard.kernel.admission.fresh_id`). The
+entry keeps its id, so an entry blocked by it waits on the new item and readies when it merges.
 
 **A refusal is remembered, not retried every pass.** An admission the API refuses (4xx) is
 recorded in `sortyard.backlog_admit_refusal` with the status, the API's reason and the entry's
@@ -98,7 +104,7 @@ import psycopg
 
 from sortyard.api import auth
 from sortyard.kernel import scheduler
-from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER
+from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER, entry_item
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import pins_ready
@@ -147,7 +153,9 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
         "                   WHERE NOT EXISTS (SELECT 1 FROM sortyard.item AS b" + spec_join + ""
         "                                     WHERE b.workspace_id = e.workspace_id"
-        "                                       AND b.id = blocker.id"
+        "                                       AND b.id = "
+        + entry_item("e.workspace_id", "blocker.id")
+        + ""
         f"                                       AND b.state = ANY({merged})))"
         " ORDER BY e.rank, e.created_at LIMIT %(limit)s"
     )
